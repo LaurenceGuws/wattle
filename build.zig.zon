@@ -1,0 +1,23 @@
+.{
+    .name = .wattle,
+    .version = "0.1.0",
+    .fingerprint = 0x4082841c841d9d2c, // Changing this has security and trust implications.
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .sdl = .{ .path = "vendor/sdl" },
+        .howl_text = .{ .path = "vendor/howl-text" },
+    },
+    .paths = .{
+        ".zigversion",
+        ".zig-audit.json",
+        "LICENSE",
+        "README.md",
+        "AGENTS.md",
+        "build.zig",
+        "build.zig.zon",
+        "assets/fonts",
+        "src",
+        "vendor/sdl",
+        "vendor/howl-text",
+    },
+}
