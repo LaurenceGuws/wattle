@@ -491,3 +491,41 @@ test "GIF first-frame-only path allocates the canvas exactly once" {
         try std.testing.expectEqualSlices(u8, entry.expected, result.pixels);
     }
 }
+
+test "opaque group conversion and every mixed-alpha lane preserve the scalar matte oracle" {
+    const allocator = std.testing.allocator;
+    const matte: image.Matte = .{ .red = 13, .green = 71, .blue = 129 };
+    const endian = @import("builtin").cpu.arch.endian();
+    for (1..25) |count| {
+        const storage = try allocator.alignedAlloc(u8, .fromByteUnits(16), count * 4);
+        var decoded: image.Image = .{
+            .width = @intCast(count),
+            .height = 1,
+            .pixels = storage,
+            .allocator = allocator,
+            .storage = storage,
+        };
+        defer decoded.deinit();
+        var expected: [24 * 4]u8 = undefined;
+        // One non-opaque sample at each possible position, including
+        // each vector boundary and tail. The final case is fully opaque.
+        for (0..count + 1) |mixed| {
+            for (0..256) |alpha| {
+                decoded.format = .rgba8;
+                for (0..count) |i| {
+                    const sample = [4]u8{ @truncate(i * 31 + 17), @truncate(i * 73 + 29), @truncate(i * 113 + 43), if (i == mixed) @intCast(alpha) else 255 };
+                    storage[i * 4 ..][0..4].* = sample;
+                    const a: u32 = sample[3];
+                    const r = (@as(u32, sample[0]) * a + @as(u32, matte.red) * (255 - a) + 127) / 255;
+                    const g = (@as(u32, sample[1]) * a + @as(u32, matte.green) * (255 - a) + 127) / 255;
+                    const b = (@as(u32, sample[2]) * a + @as(u32, matte.blue) * (255 - a) + 127) / 255;
+                    std.mem.writeInt(u32, expected[i * 4 ..][0..4], r << 16 | g << 8 | b, endian);
+                }
+                try decoded.compositeXrgb(matte);
+                try std.testing.expectEqual(image.PixelFormat.xrgb8888, decoded.format);
+                try std.testing.expect(decoded.pixels.ptr == storage.ptr);
+                try std.testing.expectEqualSlices(u8, expected[0 .. count * 4], decoded.pixels);
+            }
+        }
+    }
+}

@@ -3,6 +3,7 @@
 //! the call. Separate threads have separate contexts; reentry is refused.
 const std = @import("std");
 const image = @import("root.zig");
+const integrity = @import("checksum.zig");
 
 /// Sufficient alignment for the selected C decoder's scalar/SIMD allocations.
 pub const alignment = 16;
@@ -107,7 +108,7 @@ export fn wattle_image_inflated_size() usize {
 }
 
 export fn wattle_image_adler32(bytes: [*]const u8, size: usize) u32 {
-    return std.hash.Adler32.hash(bytes[0..size]);
+    return integrity.adler32(bytes[0..size]);
 }
 
 extern fn wattle_image_stb_decode(bytes: [*]const u8, size: usize, width: u32, height: u32, format: u8) ?[*]u8;

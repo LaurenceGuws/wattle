@@ -59,18 +59,51 @@ pub const Image = struct {
         if (self.format != .rgba8) return error.InvalidImage;
         const count = @as(usize, self.width) * self.height;
         std.debug.assert(self.pixels.len == count * 4);
-        for (0..count) |index| {
-            const bytes = self.pixels[index * 4 ..][0..4];
-            const rgba = bytes.*;
-            const alpha: u32 = rgba[3];
-            // Most photo pixels are opaque. Do not evaluate an identity
-            // composition; the alpha-dependent rule remains exact for icons.
-            const red = if (alpha == 255) @as(u32, rgba[0]) else composite(rgba[0], matte.red, alpha);
-            const green = if (alpha == 255) @as(u32, rgba[1]) else composite(rgba[1], matte.green, alpha);
-            const blue = if (alpha == 255) @as(u32, rgba[2]) else composite(rgba[2], matte.blue, alpha);
-            std.mem.writeInt(u32, bytes, red << 16 | green << 8 | blue, @import("builtin").cpu.arch.endian());
+        // An opaque group is a channel permutation, not blending.
+        // Vector byte shuffles preserve the exact native XRGB layout on
+        // either endian and avoid a separate opacity scan of the image.
+        const group = 8;
+        const Bytes = @Vector(group * 4, u8);
+        const alpha_indices: @Vector(group, i32) = comptime blk: {
+            var indices: [group]i32 = undefined;
+            for (&indices, 0..) |*value, i| value.* = @intCast(i * 4 + 3);
+            break :blk indices;
+        };
+        const order: @Vector(group * 4, i32) = comptime blk: {
+            var indices: [group * 4]i32 = undefined;
+            for (0..group) |i| {
+                const offset: i32 = @intCast(i * 4);
+                indices[i * 4 ..][0..4].* = if (@import("builtin").cpu.arch.endian() == .little)
+                    .{ offset + 2, offset + 1, offset, -1 }
+                else
+                    .{ -1, offset, offset + 1, offset + 2 };
+            }
+            break :blk indices;
+        };
+        const zero: Bytes = @splat(0);
+        var remaining = self.pixels;
+        while (remaining.len >= group * 4) {
+            const bytes = remaining[0 .. group * 4];
+            const rgba: Bytes = bytes.*;
+            const alpha = @shuffle(u8, rgba, zero, alpha_indices);
+            if (@reduce(.And, alpha == @as(@Vector(group, u8), @splat(255)))) {
+                bytes.* = @shuffle(u8, rgba, zero, order);
+            } else {
+                for (0..group) |index| compositePixel(bytes[index * 4 ..][0..4], matte);
+            }
+            remaining = remaining[group * 4 ..];
         }
+        for (0..remaining.len / 4) |index| compositePixel(remaining[index * 4 ..][0..4], matte);
         self.format = .xrgb8888;
+    }
+
+    fn compositePixel(bytes: *[4]u8, matte: Matte) void {
+        const rgba = bytes.*;
+        const alpha: u32 = rgba[3];
+        const red = if (alpha == 255) @as(u32, rgba[0]) else composite(rgba[0], matte.red, alpha);
+        const green = if (alpha == 255) @as(u32, rgba[1]) else composite(rgba[1], matte.green, alpha);
+        const blue = if (alpha == 255) @as(u32, rgba[2]) else composite(rgba[2], matte.blue, alpha);
+        std.mem.writeInt(u32, bytes, red << 16 | green << 8 | blue, @import("builtin").cpu.arch.endian());
     }
 
     fn composite(source: u8, matte: u8, alpha: u32) u32 {

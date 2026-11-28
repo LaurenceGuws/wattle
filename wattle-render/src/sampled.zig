@@ -420,6 +420,61 @@ fn paintReduction(target: render.Target, viewport: render.Viewport, source: rend
     }
 }
 
+// At the measured 3:2 reduction, the same Q16 pixel centres select
+// fractions 1/4 and 3/4 alternately. Use the existing packed RGB lane
+// technique with weights 9,3,3,1; no intermediate rounding. Restrict
+// admission to exact integer origin/identity viewport and both axes.
+fn threeHalvesOrigin(viewport: render.Viewport, destination: render.FractionalRect, crop: render.Rect) ?[2]i32 {
+    const origin = integerOrigin(viewport, destination) orelse return null;
+    if (@trunc(destination.width) != destination.width or @trunc(destination.height) != destination.height) return null;
+    if (destination.width * 3 != @as(f64, @floatFromInt(crop.width)) * 2 or
+        destination.height * 3 != @as(f64, @floatFromInt(crop.height)) * 2) return null;
+    return origin;
+}
+
+fn quarterOpaque(a: u32, b: u32, c: u32, d: u32) u32 {
+    const rb: u32 = 0x00ff00ff;
+    const g: u32 = 0x0000ff00;
+    // Every separated lane is <= 16*255+8 < 65536.
+    const rb_sum = 9 * (a & rb) + 3 * ((b & rb) + (c & rb)) + (d & rb);
+    const g_sum = 9 * (a & g) + 3 * ((b & g) + (c & g)) + (d & g);
+    return ((rb_sum + 0x00080008) >> 4 & rb) | ((g_sum + 0x00000800) >> 4 & g);
+}
+
+fn paintThreeHalves(target: render.Target, viewport: render.Viewport, source: render.PixelView, crop: render.Rect, origin: [2]i32, visible: render.Rect) void {
+    const relative_x: usize = @intCast(@as(i64, visible.x) - viewport.physical.x - origin[0]);
+    const relative_y: usize = @intCast(@as(i64, visible.y) - viewport.physical.y - origin[1]);
+    const source_left = @as(usize, @intCast(crop.x)) * 4;
+    const source_top: usize = @intCast(crop.y);
+    const target_left = @as(usize, @intCast(visible.x)) * 4;
+    const target_top: usize = @intCast(visible.y);
+    std.debug.assert(@as(u64, relative_x + visible.width) * 3 <= @as(u64, crop.width) * 2);
+    std.debug.assert(@as(u64, relative_y + visible.height) * 3 <= @as(u64, crop.height) * 2);
+    for (0..visible.height) |row| {
+        const y = relative_y + row;
+        const first_y = y + y / 2;
+        const major_y = first_y + y % 2;
+        const minor_y = first_y + (1 - y % 2);
+        const top_offset = (source_top + major_y) * source.stride_bytes + source_left;
+        const bottom_offset = (source_top + minor_y) * source.stride_bytes + source_left;
+        const top_row = source.pixels[top_offset..][0 .. @as(usize, crop.width) * 4];
+        const bottom_row = source.pixels[bottom_offset..][0 .. @as(usize, crop.width) * 4];
+        const target_offset = (target_top + row) * target.stride_bytes + target_left;
+        const target_row = target.pixels[target_offset..][0 .. @as(usize, visible.width) * 4];
+        for (0..visible.width) |column| {
+            const x = relative_x + column;
+            const first_x = x + x / 2;
+            const major = (first_x + x % 2) * 4;
+            const minor = (first_x + (1 - x % 2)) * 4;
+            const a = std.mem.readInt(u32, top_row[major..][0..4], endian);
+            const b = std.mem.readInt(u32, top_row[minor..][0..4], endian);
+            const c = std.mem.readInt(u32, bottom_row[major..][0..4], endian);
+            const d = std.mem.readInt(u32, bottom_row[minor..][0..4], endian);
+            std.mem.writeInt(u32, target_row[column * 4 ..][0..4], quarterOpaque(a, b, c, d), endian);
+        }
+    }
+}
+
 /// Paint only validated visible pixels while mapping against the full original
 /// destination. Format and filter dispatch occur outside the pixel loops.
 pub fn paint(target: render.Target, viewport: render.Viewport, source: render.PixelView, crop: render.Rect, destination: render.FractionalRect, visible: render.Rect, opacity: u8, tint: render.Rgb, comptime format: render.PixelFormat, comptime filter: render.Filter) void {
@@ -437,6 +492,10 @@ pub fn paint(target: render.Target, viewport: render.Viewport, source: render.Pi
     if (format == .xrgb8888 and filter == .linear and opacity == 255) {
         if (integerReduction(viewport, destination, crop)) |reduction| {
             paintReduction(target, viewport, source, crop, reduction, visible);
+            return;
+        }
+        if (threeHalvesOrigin(viewport, destination, crop)) |origin| {
+            paintThreeHalves(target, viewport, source, crop, origin, visible);
             return;
         }
     }
@@ -646,4 +705,72 @@ test "integer opaque reduction matches general Q16 filtering for odd and even ax
     fractional.x += 0.25;
     try std.testing.expect(integerReduction(viewport, fractional, .{ .x = 1, .y = 2, .width = 14, .height = 10 }) == null);
     try std.testing.expect(integerReduction(viewport, destination, .{ .x = 1, .y = 2, .width = 15, .height = 10 }) == null);
+}
+
+test "exact three halves reduction preserves clipped quarter taps and padding" {
+    const tint: render.Rgb = .{ .red = 255, .green = 255, .blue = 255 };
+    const viewport: render.Viewport = .{
+        .logical = .{ .width = 12, .height = 10 },
+        .physical = .{ .x = 1, .y = 1, .width = 12, .height = 10 },
+    };
+    const crop: render.Rect = .{ .x = 1, .y = 2, .width = 15, .height = 12 };
+    var bytes: [17 * 73]u8 = undefined;
+    var prng = std.Random.DefaultPrng.init(0x33524154494f);
+    prng.random().bytes(&bytes);
+    const source = try render.PixelView.init(&bytes, .{
+        .extent = .{ .width = 18, .height = 17 },
+        .stride_bytes = 73,
+        .max_bytes = bytes.len,
+        .format = .xrgb8888,
+    });
+    const options: render.Target.Options = .{ .width_px = 14, .height_px = 12, .stride_bytes = 59, .max_bytes = 708 };
+    // Every starting parity and odd/even clipped tail, negative logical
+    // origin and nonzero viewport/crop origins. Preserve padding and X.
+    for (0..2) |y| {
+        for (0..2) |x| {
+            for (1..9) |height| {
+                for (1..11) |width| {
+                    if (x + width > 10 or y + height > 8) continue;
+                    const destination: render.FractionalRect = .{ .x = 0, .y = 0, .width = 10, .height = 8 };
+                    const visible: render.Rect = .{ .x = @intCast(x + 1), .y = @intCast(y + 1), .width = @intCast(width), .height = @intCast(height) };
+                    var expected: [713]u8 = @splat(0xa5);
+                    var actual = expected;
+                    paintLinear(try render.Target.init(&expected, options), viewport, source, crop, destination, visible, 255, tintChannels(tint), .xrgb8888, true);
+                    paintThreeHalves(try render.Target.init(&actual, options), viewport, source, crop, threeHalvesOrigin(viewport, destination, crop).?, visible);
+                    try std.testing.expectEqualSlices(u8, &expected, &actual);
+                }
+            }
+        }
+    }
+    const destination: render.FractionalRect = .{ .x = -1, .y = -1, .width = 10, .height = 8 };
+    const visible: render.Rect = .{ .x = 1, .y = 1, .width = 9, .height = 7 };
+    var expected: [713]u8 = @splat(0xa5);
+    var actual = expected;
+    paintLinear(try render.Target.init(&expected, options), viewport, source, crop, destination, visible, 255, tintChannels(tint), .xrgb8888, true);
+    paintThreeHalves(try render.Target.init(&actual, options), viewport, source, crop, threeHalvesOrigin(viewport, destination, crop).?, visible);
+    try std.testing.expectEqualSlices(u8, &expected, &actual);
+    var fractional = destination;
+    fractional.x += 0.25;
+    try std.testing.expect(threeHalvesOrigin(viewport, fractional, crop) == null);
+    fractional = destination;
+    fractional.width += 1;
+    try std.testing.expect(threeHalvesOrigin(viewport, fractional, crop) == null);
+}
+
+test "packed quarter weights match independent per-channel arithmetic" {
+    var prng = std.Random.DefaultPrng.init(0x51554152544552);
+    const random = prng.random();
+    for (0..65536) |_| {
+        const a = random.int(u32);
+        const b = random.int(u32);
+        const c = random.int(u32);
+        const d = random.int(u32);
+        var expected: u32 = 0;
+        for ([_]u5{ 0, 8, 16 }) |shift| {
+            const sum = 9 * ((a >> shift) & 255) + 3 * ((b >> shift) & 255) + 3 * ((c >> shift) & 255) + ((d >> shift) & 255);
+            expected |= ((sum + 8) / 16) << shift;
+        }
+        try std.testing.expectEqual(expected, quarterOpaque(a, b, c, d));
+    }
+    try std.testing.expectEqual(@as(u32, 0xffffff), quarterOpaque(0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff));
 }

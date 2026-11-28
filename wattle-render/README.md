@@ -64,8 +64,13 @@ and integral destination origin, an odd reduction factor samples a texel
 centre and an even factor samples two equal-weight neighbours. Combining
 those exact taps in separate packed RGB lanes and rounding once preserves
 the Q16 result, including clipped crops and the zero unused output byte.
-Nonintegral ratios, mapped viewports and partial opacity keep the general
-sampled path. This is bilinear sampling, not a new area-resampling policy.
+The measured exact 3:2 reduction on both axes also has a packed-channel
+path at identity viewport scale and integral destination origin. Its
+alternating quarter and three-quarter Q16 taps combine as weights
+9,3,3,1 with one final rounding, including odd clip starts and tails.
+Other nonintegral ratios, mapped viewports and partial opacity keep the
+general sampled path. This is bilinear sampling, not a new area-resampling
+policy.
 The old scalar implementation is compiled only into tests as an
 equivalence reference.
 

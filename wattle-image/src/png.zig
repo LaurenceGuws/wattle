@@ -1,6 +1,7 @@
 //! Strict static PNG admission before the private STB decoder can allocate.
 const std = @import("std");
 const image = @import("root.zig");
+const integrity = @import("checksum.zig");
 
 const signature = "\x89PNG\r\n\x1a\n";
 
@@ -94,7 +95,7 @@ pub fn inspect(encoded: []const u8, limits: image.Limits) image.Error!image.Geom
         if (kind[2] & 0x20 != 0) return error.InvalidImage;
         const data = remaining[8..][0..len];
         const checksum = std.mem.readInt(u32, remaining[8 + len ..][0..4], .big);
-        if (std.hash.Crc32.hash(remaining[4..][0 .. len + 4]) != checksum) return error.InvalidImage;
+        if (integrity.crc32(remaining[4..][0 .. len + 4]) != checksum) return error.InvalidImage;
         remaining = remaining[len + 12 ..];
         const chunk = std.mem.readInt(u32, kind, .big);
         if (header == null) {

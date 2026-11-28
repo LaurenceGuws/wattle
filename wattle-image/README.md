@@ -113,6 +113,14 @@ The static path allocates only the returned canvas, with bounded local
 dictionary/expansion scratch and no animation history/background
 allocation or extra image copy.
 
+PNG CRC-32 uses a portable eight-slice table (8192 static bytes),
+and Adler-32 groups sixteen byte lanes into bounded 4096-byte blocks.
+Both compute the same full IEEE CRC and zlib checksum as the standard
+library, with independent reference tests, exact bounds and no
+allocation. Every admitted PNG chunk and the complete inflated stream
+are still checked. These are implementation optimizations, not weaker
+admission or alternative codec paths.
+
 There is no second decode or checksum bypass. Unknown critical chunks
 and CgBI are refused. Ancillary metadata is ignored (but CRC-checked);
 PNG output is the static default image of APNG, not animation. This is
@@ -143,7 +151,10 @@ unique Image ownership and release exactly once. The original decoder
 output allocation is detached without copying, with a hidden aligned
 allocation prefix. No renderer-specific output or matte is implicit. compositeXrgb converts
 straight RGBA8 in place to native-endian numeric 0x00RRGGBB, with one
-round-half-up encoded-channel composition over the supplied opaque matte.
+round-half-up encoded-channel composition over the supplied opaque matte. Complete
+eight-pixel opaque groups use an exact vector byte permutation to native
+XRGB; any mixed group and the tail use the same scalar alpha rule.
+There is no opacity pre-scan, extra buffer or changed ownership.
 The Image format records the conversion, repeated conversion is refused.
 Opaque pixels use the identity-composition fast path. The caller may
 modify pixels but must preserve the admitted geometry and ownership.
