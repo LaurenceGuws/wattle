@@ -12,7 +12,25 @@ const image_h = 144;
 const image_bytes = image_w * image_h * 4;
 const target_bytes = width * height * 4;
 const Texture = if (native) render.Texture else *render.SDL_Texture;
-const Scenario = enum { solid, glyph, image };
+const Scenario = enum {
+    solid,
+    glyph,
+    image,
+    glyph_fractional,
+
+    fn glyphs(self: Scenario) bool {
+        return self == .glyph or self == .glyph_fractional;
+    }
+    fn glyphWidth(self: Scenario) u32 {
+        return if (self == .glyph_fractional) 15 else glyph_w;
+    }
+    fn glyphHeight(self: Scenario) u32 {
+        return if (self == .glyph_fractional) 25 else glyph_h;
+    }
+};
+const fractional_logical_width = 576;
+const fractional_logical_height = 416;
+const fractional_scale: f32 = 1.25;
 const Tracker = struct {
     live: usize = 0,
     peak: usize = 0,
@@ -84,7 +102,7 @@ const Cpu = struct {
     target: render.Target,
     textures: [glyph_count]Texture = undefined,
     count: usize = 0,
-    fn init(a: std.mem.Allocator, bytes: []u8, count: usize) !Cpu {
+    fn init(a: std.mem.Allocator, bytes: []u8, count: usize, _: Scenario) !Cpu {
         const target = try render.Target.init(bytes, .{ .width_px = width, .height_px = height, .stride_bytes = width * 4, .max_bytes = bytes.len });
         const renderer = try render.Renderer.init(a, .{ .backend = .cpu, .limits = .{ .max_textures = @intCast(count), .max_texture_bytes = image_bytes, .max_total_texture_bytes = 2 * 1024 * 1024 } });
         return .{ .renderer = renderer, .target = target };
@@ -102,7 +120,14 @@ const Cpu = struct {
         return self.renderer.usage().texture_bytes;
     }
     fn draw(self: *Cpu, scenario: Scenario, iteration: usize) !void {
-        const frame = try self.renderer.begin(self.target, null);
+        const viewport: ?render.Viewport = if (scenario == .glyph_fractional)
+            .{
+                .logical = .{ .width = fractional_logical_width, .height = fractional_logical_height },
+                .physical = .{ .x = 0, .y = 0, .width = width, .height = height },
+            }
+        else
+            null;
+        const frame = try self.renderer.begin(self.target, viewport);
         errdefer frame.abort() catch |err| std.log.err("frame abort failed: {t}", .{err});
         try frame.clear(.{ .red = 32, .green = 64, .blue = 96 });
         const canvas = try frame.canvas();
@@ -112,10 +137,10 @@ const Cpu = struct {
                 const c = tint(i, iteration);
                 try canvas.fillRect(.{ .x = @intCast(r[0]), .y = @intCast(r[1]), .width = r[2], .height = r[3] }, .{ .red = c[0], .green = c[1], .blue = c[2] });
             },
-            .glyph => for (0..480) |i| {
-                const r = glyphRect(i);
+            .glyph, .glyph_fractional => for (0..480) |i| {
+                const r = glyphDestination(scenario, i);
                 const c = tint(i, iteration);
-                try canvas.drawTextureMask(self.textures[i % glyph_count], .{ .destination = .{ .x = @floatFromInt(r[0]), .y = @floatFromInt(r[1]), .width = glyph_w, .height = glyph_h }, .filter = .linear }, .{ .red = c[0], .green = c[1], .blue = c[2] });
+                try canvas.drawTextureMask(self.textures[i % glyph_count], .{ .destination = .{ .x = r.x, .y = r.y, .width = r.width, .height = r.height }, .filter = .linear }, .{ .red = c[0], .green = c[1], .blue = c[2] });
             },
             .image => try canvas.drawTexture(self.textures[0], .{ .destination = .{ .x = 0, .y = 50, .width = width, .height = 405 }, .filter = .linear }),
         }
@@ -131,15 +156,19 @@ const Sdl = struct {
     textures: [glyph_count]Texture = undefined,
     count: usize = 0,
     stored: usize = 0,
-    fn init(_: std.mem.Allocator, bytes: []u8, _: usize) !Sdl {
+    fn init(_: std.mem.Allocator, bytes: []u8, _: usize, scenario: Scenario) !Sdl {
         if (render.SDL_GetVersion() != 3004012) return error.Version;
         const surface = render.SDL_CreateSurfaceFrom(width, height, render.SDL_PIXELFORMAT_XRGB8888, bytes.ptr, width * 4) orelse return error.Surface;
         errdefer render.SDL_DestroySurface(surface);
         const renderer = render.SDL_CreateSoftwareRenderer(surface) orelse return error.Renderer;
+        errdefer render.SDL_DestroyRenderer(renderer);
+        if (scenario == .glyph_fractional) {
+            try check(render.SDL_SetRenderLogicalPresentation(renderer, fractional_logical_width, fractional_logical_height, render.SDL_LOGICAL_PRESENTATION_LETTERBOX));
+        }
         return .{ .renderer = renderer, .surface = surface };
     }
     fn upload(self: *Sdl, bytes: []u8, w: u32, h: u32, mask: bool) !void {
-        var expanded: [glyph_w * glyph_h * 4]u8 = undefined;
+        var expanded: [15 * 25 * 4]u8 = undefined;
         const rgba = if (mask) blk: {
             for (bytes, 0..) |alpha, i| expanded[i * 4 ..][0..4].* = .{ 255, 255, 255, alpha };
             break :blk expanded[0 .. bytes.len * 4];
@@ -168,12 +197,12 @@ const Sdl = struct {
                 const rect: render.SDL_FRect = .{ .x = @floatFromInt(r[0]), .y = @floatFromInt(r[1]), .w = @floatFromInt(r[2]), .h = @floatFromInt(r[3]) };
                 try check(render.SDL_RenderFillRect(self.renderer, &rect));
             },
-            .glyph => for (0..480) |i| {
-                const r = glyphRect(i);
+            .glyph, .glyph_fractional => for (0..480) |i| {
+                const r = glyphDestination(scenario, i);
                 const c = tint(i, iteration);
                 const tex = self.textures[i % glyph_count];
                 try check(render.SDL_SetTextureColorMod(tex, c[0], c[1], c[2]));
-                const rect: render.SDL_FRect = .{ .x = @floatFromInt(r[0]), .y = @floatFromInt(r[1]), .w = glyph_w, .h = glyph_h };
+                const rect: render.SDL_FRect = .{ .x = r.x, .y = r.y, .w = r.width, .h = r.height };
                 try check(render.SDL_RenderTexture(self.renderer, tex, null, &rect));
             },
             .image => {
@@ -192,8 +221,21 @@ const Sdl = struct {
 fn solidRect(i: usize) [4]u32 {
     return .{ @intCast((i * 73) % 660), @intCast((i * 41) % 480), 60, 40 };
 }
-fn glyphRect(i: usize) [2]u32 {
-    return .{ @intCast((i % 40) * 18), @intCast((i / 40) * 40) };
+const GlyphDestination = struct { x: f32, y: f32, width: f32, height: f32 };
+fn glyphDestination(scenario: Scenario, index: usize) GlyphDestination {
+    const x: f32 = @floatFromInt((index % 40) * 18);
+    const y: f32 = @floatFromInt((index / 40) * 40);
+    if (scenario == .glyph_fractional) {
+        // Raster at physical density, then place through logical coordinates,
+        // including quarter-pixel pen offsets as in shaped text.
+        return .{
+            .x = (x + @as(f32, @floatFromInt(index % 4)) * 0.25) / fractional_scale,
+            .y = (y + @as(f32, @floatFromInt(index % 3)) * 0.25) / fractional_scale,
+            .width = 15 / fractional_scale,
+            .height = 25 / fractional_scale,
+        };
+    }
+    return .{ .x = x, .y = y, .width = glyph_w, .height = glyph_h };
 }
 fn tint(i: usize, iteration: usize) [3]u8 {
     return .{ @truncate(i * 37 + iteration), @truncate(i * 71 + 32), @truncate(i * 11 + 96) };
@@ -207,6 +249,7 @@ pub fn main() !void {
         's' => .solid,
         'g' => .glyph,
         'i' => .image,
+        'f' => .glyph_fractional,
         else => return error.Scenario,
     };
     try exercise(&tracker, allocator, scenario);
@@ -217,24 +260,27 @@ pub fn main() !void {
 fn exercise(tracker: *Tracker, allocator: std.mem.Allocator, scenario: Scenario) !void {
     const rounds: usize = switch (scenario) {
         .solid => 800,
-        .glyph => 400,
+        .glyph, .glyph_fractional => 400,
         .image => 80,
     };
     const count: usize = switch (scenario) {
         .solid => 0,
-        .glyph => glyph_count,
+        .glyph, .glyph_fractional => glyph_count,
         .image => 1,
     };
     const bytes = try allocator.alloc(u8, target_bytes);
     defer allocator.free(bytes);
     @memset(bytes, 0);
-    var backend = try (if (native) Cpu else Sdl).init(allocator, bytes, count);
+    var backend = try (if (native) Cpu else Sdl).init(allocator, bytes, count, scenario);
     defer backend.deinit();
-    if (scenario == .glyph) {
-        var glyph: [glyph_w * glyph_h]u8 = undefined;
+    if (scenario.glyphs()) {
+        var glyph: [15 * 25]u8 = undefined;
+        const glyph_width = scenario.glyphWidth();
+        const glyph_height = scenario.glyphHeight();
+        const pixels = glyph[0 .. glyph_width * glyph_height];
         for (0..glyph_count) |i| {
-            for (&glyph, 0..) |*value, j| value.* = if ((j + i) % 7 == 0) 0 else if ((j + i) % 5 == 0) 255 else @truncate(j * 13 + i * 29);
-            try backend.upload(&glyph, glyph_w, glyph_h, true);
+            for (pixels, 0..) |*value, j| value.* = if ((j + i) % 7 == 0) 0 else if ((j + i) % 5 == 0) 255 else @truncate(j * 13 + i * 29);
+            try backend.upload(pixels, glyph_width, glyph_height, true);
         }
     } else if (scenario == .image) {
         const image = try allocator.alloc(u8, image_bytes);

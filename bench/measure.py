@@ -17,7 +17,7 @@ import time
 
 from summarize import summarize
 
-SCENARIOS = {"solid": (b"s", 800), "glyph": (b"g", 400), "image": (b"i", 80)}
+SCENARIOS = {"solid": (b"s", 800), "glyph": (b"g", 400), "image": (b"i", 80), "glyph_fractional": (b"f", 400)}
 FRAME_BYTES = 720 * 520 * 4
 FIELDS = ("live_bytes", "peak_bytes", "allocations", "frees", "payload_bytes", "sdl_allocations")
 
@@ -222,6 +222,7 @@ def parse_args():
     parser.add_argument("--cpu", type=int)
     parser.add_argument("--controller-cpu", type=int)
     parser.add_argument("--baseline-native", type=Path)
+    parser.add_argument("--workloads", choices=("all", "core", "fractional"), default="all")
     args = parser.parse_args()
     if not 1 <= args.repeats <= 20:
         parser.error("repeats must be in 1..20")
@@ -233,6 +234,9 @@ def main():
     require(platform.system() == "Linux", "benchmark requires Linux /proc")
     require(shutil.which("taskset") is not None, "taskset is required")
     allowed, cpu, controller = choose_affinity(args)
+    scenarios = tuple(name for name in SCENARIOS if
+                      args.workloads == "all" or
+                      (args.workloads == "fractional") == (name == "glyph_fractional"))
     binaries = {"native": args.native.resolve(strict=True), "sdl": args.sdl.resolve(strict=True)}
     if args.baseline_native:
         binaries["baseline"] = args.baseline_native.resolve(strict=True)
@@ -271,7 +275,7 @@ def main():
         "controller_cpu": controller, "cpu_core": cpu_core(cpu),
         "controller_core": cpu_core(controller), "clock_ticks_per_second": os.sysconf("SC_CLK_TCK"),
         "page_size_bytes": os.sysconf("SC_PAGE_SIZE"), "repeats": args.repeats,
-        "workloads": {name: rounds for name, (_, rounds) in SCENARIOS.items()},
+        "workloads": {name: SCENARIOS[name][1] for name in scenarios},
         "target_extent": [720, 520], "idle_seconds": 1, "active_sample_interval_seconds": 0.05,
     }
     try:
@@ -284,22 +288,22 @@ def main():
     for rep in range(args.repeats):
         # Rotate order across three-way A/B; reverse for the original pair.
         order = names[rep % len(names):] + names[:rep % len(names)]
-        for scenario in SCENARIOS:
+        for scenario in scenarios:
             for backend in order:
                 result = run(binaries[backend], backend, scenario, cpu, False, output)
                 result["rep"] = rep
                 runs.append(result)
                 write_json(output / "raw.json", runs)
                 print(f"{rep} {scenario:5s} {backend:8s} CPU {result['cpu_ns_per_frame']/1e6:.6f} ms/frame", flush=True)
-    for scenario in SCENARIOS:
+    for scenario in scenarios:
         for backend in reversed(names):
             result = run(binaries[backend], backend, scenario, cpu, True, output)
             runs.append(result)
             write_json(output / "raw.json", runs)
-    summary = summarize(output, runs, names, args.repeats)
+    summary = summarize(output, runs, names, args.repeats, scenarios)
     write_json(output / "summary.json", summary)
     if "baseline" in names:
-        for scenario in SCENARIOS:
+        for scenario in scenarios:
             require(summary[scenario]["pixels_vs_baseline"]["identical"],
                     f"native pixel regression in {scenario}; evidence retained at {output}")
     identity["complete"] = True

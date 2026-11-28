@@ -33,11 +33,11 @@ def distribution(samples):
     return {"median": stats.median(samples), "min": min(samples), "max": max(samples)}
 
 
-def summarize(output, runs, names, repeats):
-    if len(runs) != 3 * len(names) * (repeats + 1):
+def summarize(output, runs, names, repeats, scenarios):
+    if len(runs) != len(scenarios) * len(names) * (repeats + 1):
         raise RuntimeError("incomplete benchmark run")
     result = {}
-    for scenario in ("solid", "glyph", "image"):
+    for scenario in scenarios:
         data = result[scenario] = {}
         for backend in names:
             timing = [r for r in runs if r["backend"] == backend and r["scenario"] == scenario and not r["memory_run"]]

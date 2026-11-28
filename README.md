@@ -92,9 +92,13 @@ directory is rejected rather than overwritten. Options include
 using the same workload protocol, with exact native frame equality required.
 The run saves all exact executable copies in `bin/` for future comparison.
 
-The 720x520 synthetic workloads cover solid fills, retained alpha glyph masks
-and scaled straight-RGBA images; they exclude shaping, decoding and actual
-window presentation. Timing uses process CPU and monotonic wall clocks, in
+The 720x520 synthetic workloads cover solid fills, retained alpha glyph masks,
+scaled straight-RGBA images, and density-matched 15x25 glyph masks in a
+576x416 logical viewport (1.25x scale, fractional pen positions). They exclude
+shaping, decoding and actual window presentation. Use
+`-Dbench-workloads=core` when comparing with an older three-workload baseline,
+or `-Dbench-workloads=fractional` for the new case alone. Default is all four.
+A supplied baseline must support every selected workload. Timing uses process CPU and monotonic wall clocks, in
 interleaved fresh processes. Separate memory runs retain cold, ready, warm,
 post-render, released and idle observations, sampled active peaks, Linux
 RSS/PSS/private/shared/anonymous/file/shmem/virtual/swap/page-table facts and

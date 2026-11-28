@@ -4,6 +4,18 @@ Read README.md and the source-local contracts and tests first. Wattle owns
 borrowed CPU drawing, text presentation and concrete UI components, never
 application state, Wayland presentation, D-Bus, input injection, or a resident.
 
+Zero accepted technical debt. Deliver idiomatic, pragmatic Zig: direct
+control flow, narrow responsibilities, checked arithmetic, bounded storage,
+one explicit owner per lifetime and one semantic implementation. Do not
+publish known correctness defects, speculative abstractions, unqualified
+fast paths, abandoned experiments, misleading names or follow-up cleanup
+obligations. A test-only independent oracle is evidence, not a runtime
+fallback. Resolve debt in the affected scope before acceptance; if a known
+material defect cannot be resolved, hold that checkpoint and record why.
+Unimplemented future capabilities and explicitly staged migration references
+are scope boundaries, not permission to leave broken behavior. Do not claim
+the whole repository is proven debt-free merely because its gates pass.
+
 Prefer direct Zig values, checked bounds, explicit lifetimes and real pixel
 proofs. No mandatory retained tree, per-widget backing store, generic event
 system or speculative interfaces. A new abstraction needs a real consumer.
