@@ -18,6 +18,7 @@
         "build.zig.zon",
         "assets/fonts",
         "src",
+        "bench",
         "wattle-render",
         "vendor/sdl",
         "vendor/howl-text",

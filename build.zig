@@ -71,7 +71,7 @@ pub fn build(b: *std.Build) void {
     const audit_command = b.addSystemCommand(&.{ "zig-audit", "check" });
     audit_command.setCwd(b.path("."));
     audit.dependOn(&audit_command.step);
-    const format = b.addFmt(.{ .paths = &.{ b.path("src"), b.path("build.zig"), b.path("build.zig.zon") }, .check = true });
+    const format = b.addFmt(.{ .paths = &.{ b.path("src"), b.path("bench"), b.path("build.zig"), b.path("build.zig.zon") }, .check = true });
     const check = b.step("check", "Check formatting, audit, and test");
     check.dependOn(&format.step);
     check.dependOn(audit);
@@ -80,7 +80,79 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&render.builder.top_level_steps.get("test").?.step);
     audit.dependOn(&render.builder.top_level_steps.get("audit").?.step);
     check.dependOn(&render.builder.top_level_steps.get("check").?.step);
+    // Host-side /proc measurement is deliberately opt-in, not a test gate.
+    if (target.result.os.tag == .linux and b.graph.host.result.os.tag == .linux and
+        target.result.cpu.arch == b.graph.host.result.cpu.arch)
+    {
+        addBenchmarks(b, target, optimize, render.module("wattle_render"), module, sdl.artifact("SDL3"));
+    }
     b.default_step = test_step;
+}
+
+fn addBenchmarks(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    native_module: *std.Build.Module,
+    legacy_module: *std.Build.Module,
+    sdl_archive: *std.Build.Step.Compile,
+) void {
+    const compile = b.step("bench-build", "Compile both LLVM renderer benchmark executables");
+    const runner = b.addSystemCommand(&.{ "python3", "-B" });
+    runner.addFileArg(b.path("bench/measure.py"));
+    runner.setCwd(b.path("."));
+    runner.has_side_effects = true;
+    for ([_]bool{ true, false }) |native| {
+        const options = b.addOptions();
+        options.addOption(bool, "native", native);
+        const root = b.createModule(.{
+            .root_source_file = b.path("bench/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = true,
+        });
+        root.addOptions("bench_options", options);
+        if (native) {
+            root.addImport("wattle_render", native_module);
+        } else {
+            root.addImport("wattle", legacy_module);
+        }
+        const exe = b.addExecutable(.{
+            .name = if (native) "native-bench" else "sdl-bench",
+            .root_module = root,
+            .use_llvm = true,
+            .use_lld = false,
+        });
+        compile.dependOn(&exe.step);
+        runner.addArtifactArg2(exe, .{});
+    }
+    runner.addArg("--sdl-archive");
+    runner.addArtifactArg2(sdl_archive, .{});
+    runner.addArgs(&.{ "--zig", b.graph.zig_exe, "--optimize", @tagName(optimize) });
+    // zig-audit: acknowledge panic
+    // reason: Build configuration cannot recover from allocation failure.
+    const triple = target.query.zigTriple(b.allocator) catch @panic("OOM");
+    // zig-audit: acknowledge panic
+    // reason: Build configuration cannot recover from allocation failure.
+    const cpu_query = target.query.serializeCpuAlloc(b.allocator) catch @panic("OOM");
+    runner.addArgs(&.{ "--target", triple, "--cpu-query", cpu_query, "--cpu-model", target.result.cpu.model.name });
+    if (b.option([]const u8, "bench-out", "Fresh evidence directory (default: unique zig-out/bench run)")) |out| {
+        runner.addArgs(&.{ "--out", out });
+    }
+    const repeats = b.option(u32, "bench-repeats", "Timing repetitions per workload/backend (1..20, default 5)") orelse 5;
+    runner.addArgs(&.{ "--repeats", b.fmt("{d}", .{repeats}) });
+    if (b.option(u32, "bench-cpu", "Logical CPU for benchmark processes")) |cpu| {
+        runner.addArgs(&.{ "--cpu", b.fmt("{d}", .{cpu}) });
+    }
+    if (b.option(u32, "bench-controller-cpu", "Logical CPU for the measurement controller")) |cpu| {
+        runner.addArgs(&.{ "--controller-cpu", b.fmt("{d}", .{cpu}) });
+    }
+    if (b.option([]const u8, "bench-baseline", "Frozen native benchmark executable for exact-pixel A/B")) |baseline| {
+        runner.addArgs(&.{ "--baseline-native", baseline });
+    }
+    const bench = b.step("bench", "Measure CPU, full RAM accounting and pixels against pinned SDL");
+    bench.dependOn(compile);
+    bench.dependOn(&runner.step);
 }
 
 fn optimizeOption(b: *std.Build) std.builtin.OptimizeMode {

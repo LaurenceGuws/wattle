@@ -1,0 +1,82 @@
+"""Summarize fresh-process timing and Linux memory samples without hiding variance."""
+
+import statistics as stats
+import struct
+
+
+def medians(samples):
+    keys = set.intersection(*(set(sample) for sample in samples))
+    return {key: stats.median(sample[key] for sample in samples) for key in sorted(keys)}
+
+
+def pixel_difference(output, scenario, first, second):
+    a = (output / f"{first}-{scenario}.xrgb").read_bytes()
+    b = (output / f"{second}-{scenario}.xrgb").read_bytes()
+    if len(a) != 720 * 520 * 4 or len(a) != len(b):
+        raise RuntimeError("unexpected capture extent")
+    count = maximum = total = unused_only = 0
+    # XRGB8888 words are native-endian.
+    for (av,), (bv,) in zip(struct.iter_unpack("=I", a), struct.iter_unpack("=I", b)):
+        delta = [abs(((av >> shift) & 255) - ((bv >> shift) & 255)) for shift in (0, 8, 16)]
+        count += any(delta)
+        maximum = max(maximum, *delta)
+        total += sum(delta)
+        unused_only += av != bv and not any(delta)
+    return {
+        "identical": a == b, "rgb_different": count, "pixels": 720 * 520,
+        "max_channel_difference": maximum, "mean_channel_difference": total / (720 * 520 * 3),
+        "unused_byte_only_difference": unused_only,
+    }
+
+
+def distribution(samples):
+    return {"median": stats.median(samples), "min": min(samples), "max": max(samples)}
+
+
+def summarize(output, runs, names, repeats):
+    if len(runs) != 3 * len(names) * (repeats + 1):
+        raise RuntimeError("incomplete benchmark run")
+    result = {}
+    for scenario in ("solid", "glyph", "image"):
+        data = result[scenario] = {}
+        for backend in names:
+            timing = [r for r in runs if r["backend"] == backend and r["scenario"] == scenario and not r["memory_run"]]
+            memory = [r for r in runs if r["backend"] == backend and r["scenario"] == scenario and r["memory_run"]]
+            if len(timing) != repeats or len(memory) != 1:
+                raise RuntimeError("missing timing or memory trials")
+            memory = memory[0]
+            if len({r["frame_sha256"] for r in timing + [memory]}) != 1:
+                raise RuntimeError(f"unstable pixels: {backend}/{scenario}")
+            phases = {}
+            for stage in ("cold", "ready", "warm", "post", "released"):
+                samples = [r["stages"][stage] for r in timing]
+                smaps = [r["memory"]["smaps"] for r in samples]
+                phases[stage] = {
+                    "smaps_kib_medians": medians(smaps),
+                    "status_medians": medians([r["memory"]["status"] for r in samples]),
+                    "uss_kib_median": stats.median(r["Private_Clean_kib"] + r["Private_Dirty_kib"] for r in smaps),
+                    "shared_kib_median": stats.median(r["Shared_Clean_kib"] + r["Shared_Dirty_kib"] for r in smaps),
+                    "allocator_medians": medians([r["allocator"] for r in samples]),
+                }
+            peak = [max(s["memory"]["status"]["VmHWM_kib"] for s in r["stages"].values()) for r in timing]
+            memory_peak = max(
+                [s["memory"]["status"]["VmHWM_kib"] for s in memory["stages"].values()]
+                + [s["status"]["VmHWM_kib"] for s in memory["active_samples"]]
+            )
+            data[backend] = {
+                "cpu_us": distribution([r["cpu_ns_per_frame"] / 1000 for r in timing]),
+                "wall_us": distribution([r["wall_ns_per_frame"] / 1000 for r in timing]),
+                "phases": phases,
+                "observed_rss_hwm_kib_median": stats.median(peak),
+                "memory_run_observed_rss_hwm_kib": memory_peak,
+                "active_sample_count": len(memory["active_samples"]),
+                "active_pss_kib_max": max((s["smaps"]["Pss_kib"] for s in memory["active_samples"]), default=None),
+                "idle_delta": memory["idle_delta"], "frame_sha256": memory["frame_sha256"],
+            }
+            print(f"{scenario:5s} {backend:8s}: {data[backend]['cpu_us']['median']:.3f} us CPU/frame, "
+                  f"{phases['post']['smaps_kib_medians']['Pss_kib']} KiB PSS post, "
+                  f"{phases['released']['smaps_kib_medians']['Pss_kib']} KiB PSS released", flush=True)
+        data["pixels"] = pixel_difference(output, scenario, "native", "sdl")
+        if "baseline" in names:
+            data["pixels_vs_baseline"] = pixel_difference(output, scenario, "native", "baseline")
+    return result

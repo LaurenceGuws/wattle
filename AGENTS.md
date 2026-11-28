@@ -23,6 +23,11 @@ and font-native dependencies are not authorization to add new C glue.
 Measure matching CPU time and the full memory spectrum (RSS/PSS, private/
 shared, anonymous/file/shmem, virtual/peak/swap, allocation and idle state)
 before promoting a runtime change.
+The root-owned opt-in bench graph is the comparative CPU/RAM harness.
+Preserve workload and pixel semantics across candidate comparisons; keep
+frozen run evidence under the active workstream, not in tracked source.
+Run bench with explicit ReleaseFast/native flags and a fresh evidence
+directory; benchmark execution is not part of the normal check gate.
 
 Use `zig build check` for formatting, source audit and tests. Requalify real
 consumers after changes to drawing, geometry or resource lifetimes. Use

@@ -29,7 +29,7 @@ zig build test
 zig build check # also requires zig-audit
 ```
 
-No executable is installed. Consumers import the `wattle` module from a pinned
+The ordinary build installs no executable. Consumers import the `wattle` module from a pinned
 Zig package dependency, passing their target and optimization mode.
 
 ```zig
@@ -66,6 +66,43 @@ The child owns its own version, tests and source audit; the root forwards
 its exact module and composes its gates. No SDL, font or window dependency
 is required by this child. The existing `wattle` module and SDL-backed UI
 remain unchanged until the consumer migration is qualified.
+
+## Renderer benchmark
+
+The root build owns the comparative renderer benchmark. On a native Linux
+host, with Python 3 and taskset:
+
+```sh
+zig build bench-build -Doptimize=ReleaseFast -Dcpu=native
+zig build bench -Doptimize=ReleaseFast -Dcpu=native
+```
+
+The benchmark builds separate LLVM executables from the same native and
+pinned SDL module graph, using the requested optimization and CPU target.
+The normal test/check steps never run timing workloads. The benchmark source
+is included in the ordinary formatting and owned-source audit. Neither the
+native renderer nor the production UI acquires a dependency on the sampler.
+
+The default evidence directory is a fresh `zig-out/bench/run-*`. Use
+`-Dbench-out=/path/to/new-directory` to retain a named run; an existing
+directory is rejected rather than overwritten. Options include
+`-Dbench-repeats=5` (1..20), `-Dbench-cpu=N` and
+`-Dbench-controller-cpu=N` (otherwise chosen from allowed affinity).
+`-Dbench-baseline=/path/to/native-bench` adds a frozen native executable
+using the same workload protocol, with exact native frame equality required.
+The run saves all exact executable copies in `bin/` for future comparison.
+
+The 720x520 synthetic workloads cover solid fills, retained alpha glyph masks
+and scaled straight-RGBA images; they exclude shaping, decoding and actual
+window presentation. Timing uses process CPU and monotonic wall clocks, in
+interleaved fresh processes. Separate memory runs retain cold, ready, warm,
+post-render, released and idle observations, sampled active peaks, Linux
+RSS/PSS/private/shared/anonymous/file/shmem/virtual/swap/page-table facts and
+Zig-owned allocation accounting. SDL internal allocation counts may be
+unavailable. Output includes `identity.json`, `raw.json`, `summary.json`,
+frame captures and stderr; a complete identity is written only after the
+run and any requested native pixel comparison pass. CPU results are not an
+automatic pass/fail performance threshold. No physical display is opened.
 
 ## Provenance and licenses
 
