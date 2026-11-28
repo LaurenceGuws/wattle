@@ -108,6 +108,10 @@ frame captures and stderr; a complete identity is written only after the
 run and any requested native pixel comparison pass. CPU results are not an
 automatic pass/fail performance threshold. No physical display is opened.
 
+Real opaque image fixtures with explicit CC0 provenance are available in
+[`bench/fixtures/`](bench/fixtures/README.md). They are not embedded in the
+renderer, and are not yet timed by the synthetic workload graph.
+
 ## Provenance and licenses
 
 The initial UI source and embedded Noto Sans asset come from Wayspot at
