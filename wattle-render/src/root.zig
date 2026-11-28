@@ -588,6 +588,9 @@ test {
     // reason: Discover the separate native pixel proof root, not a runtime value.
     _ = @import("tests.zig");
     // zig-audit: acknowledge discard
+    // reason: Include internal sampling-kernel equivalence proofs.
+    _ = sampled;
+    // zig-audit: acknowledge discard
     // reason: Discover the independent public ownership and lifetime proofs.
     _ = @import("owner_tests.zig");
 }

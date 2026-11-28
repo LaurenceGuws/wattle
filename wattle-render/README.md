@@ -40,6 +40,17 @@ caller also excludes aliases through separate mappings and concurrent
 mutation. No allocation, retained source pointer or texture ownership is
 introduced by a draw.
 
+Exact one-to-one sampling avoids reconstruction and interpolation for
+integral destination origins at identity-scale viewports within the
+documented binary64 bound. Nearest and aligned draws share direct
+source-over arithmetic. General linear sampling reuses two exact horizontal
+source rows in 128-pixel tiles (5,632 bytes of stack-local array storage,
+plus small local values). No cache survives a draw and no heap storage is
+added. A single signed vertical interpolation product and constant
+division preserve the original Q16 weights and final channel rounding.
+The old scalar implementation is compiled only into tests as an
+equivalence reference.
+
 ## Retained resources and frame ownership
 
 Renderer.init selects the qualified CPU backend and allocates a bounded slot
