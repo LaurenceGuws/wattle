@@ -272,3 +272,338 @@ test "adjacent representable fractional edges straddling a pixel centre" {
     try std.testing.expectEqual(@as(u32, 0x00aa5503), std.mem.readInt(u32, pixels[0..4], endian));
     try std.testing.expectEqualSlices(u8, &(@as([8]u8, @splat(0))), pixels[4..]);
 }
+
+test "alpha8 masks blend encoded tint exactly for every coverage and opacity endpoint" {
+    var coverage: [259]u8 = @splat(0x5a);
+    for (coverage[0..256], 0..) |*alpha, index| alpha.* = @intCast(index);
+    const source = try render.PixelView.init(&coverage, .{
+        .extent = .{ .width = 256, .height = 1 },
+        .stride_bytes = coverage.len,
+        .max_bytes = coverage.len,
+        .format = .alpha8,
+    });
+    var storage: [256 * 4 + 3]u8 = @splat(0x5a);
+    const target = try Target.init(&storage, .{ .width_px = 256, .height_px = 1, .stride_bytes = storage.len, .max_bytes = storage.len });
+    const root = try Canvas.root(target);
+    const tint: Rgb = .{ .red = 200, .green = 50, .blue = 100 };
+    const endian = @import("builtin").cpu.arch.endian();
+    for ([_]u8{ 0, 1, 128, 254, 255 }) |opacity| {
+        for (0..256) |index| std.mem.writeInt(u32, storage[index * 4 ..][0..4], 0xa5204060, endian);
+        try root.drawMask(source, .{
+            .destination = .{ .x = 0, .y = 0, .width = 256, .height = 1 },
+            .filter = .nearest,
+            .opacity = opacity,
+        }, tint);
+        for (0..256) |index| {
+            const alpha = @as(f64, @floatFromInt(index)) / 255.0 * (@as(f64, @floatFromInt(opacity)) / 255.0);
+            const expected: u32 = if (alpha == 0)
+                0xa5204060
+            else
+                (@as(u32, @intFromFloat(@round(32.0 * (1 - alpha) + 200.0 * alpha))) << 16) |
+                    (@as(u32, @intFromFloat(@round(64.0 * (1 - alpha) + 50.0 * alpha))) << 8) |
+                    @as(u32, @intFromFloat(@round(96.0 * (1 - alpha) + 100.0 * alpha)));
+            try std.testing.expectEqual(expected, std.mem.readInt(u32, storage[index * 4 ..][0..4], endian));
+        }
+        try std.testing.expectEqualSlices(u8, &.{ 0x5a, 0x5a, 0x5a }, storage[256 * 4 ..]);
+    }
+    try std.testing.expectEqualSlices(u8, &.{ 0x5a, 0x5a, 0x5a }, coverage[256..]);
+}
+
+test "straight RGBA filtering does not leak fully transparent colours" {
+    const bytes = [_]u8{ 255, 0, 0, 0, 0, 0, 255, 255, 0x5a };
+    const source = try render.PixelView.init(&bytes, .{
+        .extent = .{ .width = 2, .height = 1 },
+        .stride_bytes = 9,
+        .max_bytes = 9,
+        .format = .rgba8,
+    });
+    var storage: [19]u8 = @splat(0x5a);
+    const target = try Target.init(&storage, .{ .width_px = 4, .height_px = 1, .stride_bytes = 19, .max_bytes = 19 });
+    const root = try Canvas.root(target);
+    const endian = @import("builtin").cpu.arch.endian();
+    const base: Rgb = .{ .red = 32, .green = 64, .blue = 96 };
+    const cases = [_]struct { filter: render.Filter, words: [4]u32 }{
+        .{ .filter = .nearest, .words = .{ 0x00204060, 0x00204060, 0x000000ff, 0x000000ff } },
+        .{ .filter = .linear, .words = .{ 0x00204060, 0x00183088, 0x000810d7, 0x000000ff } },
+    };
+    for (cases) |case| {
+        try target.clear(base);
+        try root.drawImage(source, .{ .destination = .{ .x = 0, .y = 0, .width = 4, .height = 1 }, .filter = case.filter });
+        for (case.words, 0..) |word, index| {
+            try std.testing.expectEqual(word, std.mem.readInt(u32, storage[index * 4 ..][0..4], endian));
+        }
+        try std.testing.expectEqualSlices(u8, &.{ 0x5a, 0x5a, 0x5a }, storage[16..]);
+    }
+}
+
+test "two-dimensional crop clamps filtering to its own texels" {
+    var bytes: [51]u8 = @splat(255);
+    // 4x3, 17-byte pitch; surrounding opaque white must not bleed in.
+    bytes[17 + 4 ..][0..8].* = .{ 255, 0, 0, 0, 0, 255, 0, 255 };
+    bytes[34 + 4 ..][0..8].* = .{ 0, 0, 255, 128, 255, 255, 255, 64 };
+    const source = try render.PixelView.init(&bytes, .{
+        .extent = .{ .width = 4, .height = 3 },
+        .stride_bytes = 17,
+        .max_bytes = 51,
+        .format = .rgba8,
+    });
+    const crop: render.Rect = .{ .x = 1, .y = 1, .width = 2, .height = 2 };
+    var storage: [4 * 4 * 4]u8 = @splat(0);
+    const target = try Target.init(&storage, .{ .width_px = 4, .height_px = 4, .stride_bytes = 16, .max_bytes = storage.len });
+    const root = try Canvas.root(target);
+    const black: Rgb = .{ .red = 0, .green = 0, .blue = 0 };
+    const endian = @import("builtin").cpu.arch.endian();
+    try root.drawImage(source, .{
+        .source = crop,
+        .destination = .{ .x = 0, .y = 0, .width = 4, .height = 4 },
+        .filter = .nearest,
+    });
+    const words = [2][2]u32{ .{ 0, 0x0000ff00 }, .{ 0x00000080, 0x00404040 } };
+    for (0..4) |y| {
+        for (0..4) |x| try std.testing.expectEqual(words[y / 2][x / 2], std.mem.readInt(u32, storage[(y * 4 + x) * 4 ..][0..4], endian));
+    }
+    try target.clear(black);
+    try root.drawImage(source, .{
+        .source = crop,
+        .destination = .{ .x = 0, .y = 0, .width = 4, .height = 4 },
+        .filter = .linear,
+    });
+    for ([_]usize{ 0, 3 }) |y| {
+        for ([_]usize{ 0, 3 }) |x| try std.testing.expectEqual(words[y / 2][x / 2], std.mem.readInt(u32, storage[(y * 4 + x) * 4 ..][0..4], endian));
+    }
+    // The exact centre of the crop gives four equal premultiplied weights:
+    // red=16, green=79.75, blue=48 over black.
+    try target.clear(black);
+    try root.drawImage(source, .{
+        .source = crop,
+        .destination = .{ .x = 1, .y = 2, .width = 1, .height = 1 },
+        .filter = .linear,
+    });
+    for (0..16) |index| try std.testing.expectEqual(@as(u32, if (index == 9) 0x00105030 else 0), std.mem.readInt(u32, storage[index * 4 ..][0..4], endian));
+}
+
+test "fractional mapped image clipping retains original sample coordinates" {
+    const bytes = [_]u8{
+        255, 0,  0,   255, 0,  255, 0,   127, 0,   0,  255, 255, 0x5a,
+        8,   90, 120, 255, 50, 100, 200, 0,   200, 40, 0,   128, 0x5a,
+    };
+    const source = try render.PixelView.init(&bytes, .{
+        .extent = .{ .width = 3, .height = 2 },
+        .stride_bytes = 13,
+        .max_bytes = 26,
+        .format = .rgba8,
+    });
+    const pitch = 47;
+    var full: [8 * pitch]u8 = @splat(0x5a);
+    var clipped: [8 * pitch]u8 = @splat(0x5a);
+    const options: Target.Options = .{ .width_px = 11, .height_px = 8, .stride_bytes = pitch, .max_bytes = full.len };
+    const viewport: render.Viewport = .{ .logical = .{ .width = 6, .height = 4 }, .physical = .{ .x = 1, .y = 1, .width = 9, .height = 6 } };
+    const full_target = try Target.init(&full, options);
+    const clipped_target = try Target.init(&clipped, options);
+    const root = try Canvas.rootMapped(full_target, viewport);
+    const parent = try (try Canvas.rootMapped(clipped_target, viewport)).child(.{ .x = 2, .y = 1, .width = 3, .height = 3 });
+    const child = try parent.child(.{ .x = -1, .y = 0, .width = 4, .height = 3 });
+    const endian = @import("builtin").cpu.arch.endian();
+    for ([_]render.Filter{ .nearest, .linear }) |filter| {
+        try full_target.clear(background);
+        try clipped_target.clear(background);
+        try root.drawImage(source, .{
+            .destination = .{ .x = 0.25, .y = 0.5, .width = 5.5, .height = 3 },
+            .filter = filter,
+            .opacity = 173,
+        });
+        try child.drawImage(source, .{
+            .destination = .{ .x = -0.75, .y = -0.5, .width = 5.5, .height = 3 },
+            .filter = filter,
+            .opacity = 173,
+        });
+        for (0..8) |y| {
+            for (0..11) |x| {
+                // Independent inverse-centre test for inherited [2,5)x[1,4).
+                const inside = centreInside(viewport.physical, viewport.logical, @intCast(x), @intCast(y), .{ 8, 4, 20, 16 });
+                const offset = y * pitch + x * 4;
+                const expected = if (inside) std.mem.readInt(u32, full[offset..][0..4], endian) else 0x00112233;
+                try std.testing.expectEqual(expected, std.mem.readInt(u32, clipped[offset..][0..4], endian));
+            }
+            try std.testing.expectEqualSlices(u8, &.{ 0x5a, 0x5a, 0x5a }, clipped[y * pitch + 44 ..][0..3]);
+        }
+    }
+}
+
+test "sample admission rejects malformed source and overlapping storage before mutation" {
+    var storage: [40]u8 = @splat(0x5a);
+    const target = try Target.init(storage[8..32], .{ .width_px = 2, .height_px = 2, .stride_bytes = 12, .max_bytes = 24 });
+    const root = try Canvas.root(target);
+    const outside = try root.child(.{ .x = 9, .y = 9, .width = 1, .height = 1 });
+    const rgba = [_]u8{ 100, 50, 10, 255 };
+    const source = try render.PixelView.init(&rgba, .{ .extent = .{ .width = 1, .height = 1 }, .stride_bytes = 4, .max_bytes = 4, .format = .rgba8 });
+    const draw: render.Sample = .{ .destination = .{ .x = 0, .y = 0, .width = 2, .height = 2 }, .filter = .linear };
+    try std.testing.expectError(error.FormatMismatch, root.drawMask(source, draw, ink));
+    var malformed = source;
+    malformed.stride_bytes = 3;
+    try std.testing.expectError(error.InvalidStride, outside.drawImage(malformed, draw));
+    malformed = source;
+    malformed.max_bytes = 3;
+    try std.testing.expectError(error.SourceTooLarge, root.drawImage(malformed, draw));
+    malformed = source;
+    malformed.extent.height = 2;
+    malformed.max_bytes = 8;
+    try std.testing.expectError(error.InvalidStorage, root.drawImage(malformed, draw));
+    malformed.stride_bytes = std.math.maxInt(usize);
+    try std.testing.expectError(error.ArithmeticOverflow, root.drawImage(malformed, draw));
+    var invalid = draw;
+    invalid.source = .{ .x = 1, .y = 0, .width = 1, .height = 1 };
+    try std.testing.expectError(error.InvalidSourceRegion, outside.drawImage(source, invalid));
+    invalid.source = .{ .x = 0, .y = 0, .width = 0, .height = 1 };
+    try std.testing.expectError(error.InvalidSourceRegion, root.drawImage(source, invalid));
+    invalid = draw;
+    invalid.destination.width = std.math.nan(f64);
+    try std.testing.expectError(error.InvalidGeometry, outside.drawImage(source, invalid));
+    // Includes a source whose bytes touch only padding of the target span.
+    for ([_]usize{ 6, 8, 16, 28 }) |offset| {
+        const alias = try render.PixelView.init(storage[offset..][0..4], .{
+            .extent = .{ .width = 1, .height = 1 },
+            .stride_bytes = 4,
+            .max_bytes = 4,
+            .format = .rgba8,
+        });
+        var invisible = draw;
+        invisible.opacity = 0;
+        try std.testing.expectError(error.AliasedStorage, outside.drawImage(alias, invisible));
+        try std.testing.expectError(error.AliasedStorage, root.drawImage(alias, draw));
+    }
+    for (storage) |byte| try std.testing.expectEqual(@as(u8, 0x5a), byte);
+    // A disjoint source adjacent to the end of the admitted span is valid.
+    storage[32..36].* = rgba;
+    const adjacent = try render.PixelView.init(storage[32..36], .{
+        .extent = .{ .width = 1, .height = 1 },
+        .stride_bytes = 4,
+        .max_bytes = 4,
+        .format = .rgba8,
+    });
+    try root.drawImage(adjacent, draw);
+    const endian = @import("builtin").cpu.arch.endian();
+    for (0..2) |y| {
+        for (0..2) |x| try std.testing.expectEqual(@as(u32, 0x0064320a), std.mem.readInt(u32, storage[8 + y * 12 + x * 4 ..][0..4], endian));
+        try std.testing.expectEqualSlices(u8, &.{ 0x5a, 0x5a, 0x5a, 0x5a }, storage[16 + y * 12 ..][0..4]);
+    }
+    try std.testing.expectEqualSlices(u8, &rgba, storage[32..36]);
+}
+
+test "linear mask filtering preserves coverage and ordered composition" {
+    const bytes = [_]u8{ 0, 255, 0x5a };
+    const source = try render.PixelView.init(&bytes, .{
+        .extent = .{ .width = 2, .height = 1 },
+        .stride_bytes = 3,
+        .max_bytes = 3,
+        .format = .alpha8,
+    });
+    var storage: [21]u8 = @splat(0x5a);
+    const target = try Target.init(&storage, .{ .width_px = 5, .height_px = 1, .stride_bytes = 21, .max_bytes = 21 });
+    const root = try Canvas.root(target);
+    const base: Rgb = .{ .red = 32, .green = 64, .blue = 96 };
+    const tint: Rgb = .{ .red = 200, .green = 50, .blue = 100 };
+    const options: render.Sample = .{ .destination = .{ .x = 0, .y = 0, .width = 5, .height = 1 }, .filter = .linear, .opacity = 128 };
+    const endian = @import("builtin").cpu.arch.endian();
+    try target.clear(base);
+    // Texel-centre positions for 2 -> 5 give clamped weights
+    // 0, 0.1, 0.5, 0.9, 1, rounded to Q16.
+    const weights = [_]u32{ 0, 6554, 32768, 58982, 65536 };
+    for (0..2) |pass| {
+        const before = storage;
+        try root.drawMask(source, options, tint);
+        for (weights, 0..) |weight, index| {
+            const previous = std.mem.readInt(u32, before[index * 4 ..][0..4], endian);
+            const alpha = @as(f64, @floatFromInt(weight)) / 65536.0 * 128.0 / 255.0;
+            const expected: u32 = if (weight == 0)
+                previous
+            else
+                (@as(u32, @intFromFloat(@round(@as(f64, @floatFromInt((previous >> 16) & 255)) * (1 - alpha) + 200 * alpha))) << 16) |
+                    (@as(u32, @intFromFloat(@round(@as(f64, @floatFromInt((previous >> 8) & 255)) * (1 - alpha) + 50 * alpha))) << 8) |
+                    @as(u32, @intFromFloat(@round(@as(f64, @floatFromInt(previous & 255)) * (1 - alpha) + 100 * alpha)));
+            try std.testing.expectEqual(expected, std.mem.readInt(u32, storage[index * 4 ..][0..4], endian));
+        }
+        try std.testing.expectEqual(@as(u8, 0x5a), storage[20]);
+        // Both draws use the preceding destination, not the original clear.
+        if (pass == 1) try std.testing.expect(!std.mem.eql(u8, &before, &storage));
+    }
+}
+
+test "nearest source positions agree with independent rational oracle across small scales" {
+    const endian = @import("builtin").cpu.arch.endian();
+    var bytes: [16 * 4]u8 = undefined;
+    for (0..16) |index| bytes[index * 4 ..][0..4].* = .{ @intCast(index + 1), 0, 0, 255 };
+    for (1..17) |source_width| {
+        const source = try render.PixelView.init(bytes[0 .. source_width * 4], .{
+            .extent = .{ .width = @intCast(source_width), .height = 1 },
+            .stride_bytes = source_width * 4,
+            .max_bytes = source_width * 4,
+            .format = .rgba8,
+        });
+        for (1..33) |width_px| {
+            var storage: [32 * 4]u8 = @splat(0);
+            const target = try Target.init(&storage, .{ .width_px = @intCast(width_px), .height_px = 1, .stride_bytes = width_px * 4, .max_bytes = width_px * 4 });
+            const root = try Canvas.root(target);
+            try root.drawImage(source, .{
+                .destination = .{ .x = 0, .y = 0, .width = @floatFromInt(width_px), .height = 1 },
+                .filter = .nearest,
+            });
+            for (0..width_px) |x| {
+                const sample = (2 * x + 1) * source_width / (2 * width_px);
+                const expected = @as(u32, @intCast(sample + 1)) << 16;
+                try std.testing.expectEqual(expected, std.mem.readInt(u32, storage[x * 4 ..][0..4], endian));
+            }
+            for (storage[width_px * 4 ..]) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
+        }
+    }
+}
+
+test "mapped nearest positions follow independent Q16 rational oracle" {
+    const endian = @import("builtin").cpu.arch.endian();
+    var bytes: [8 * 4]u8 = undefined;
+    for (0..8) |index| bytes[index * 4 ..][0..4].* = .{ @intCast(index + 1), 0, 0, 255 };
+    for (1..7) |logical_width| {
+        for (1..14) |physical_width| {
+            for ([_]i32{ -2, -1, 0, 1, 2 }) |left_quarters| {
+                for ([_]i32{ 1, 2, 3, 4, 5, 6, 8, 9, 10, 12 }) |span_quarters| {
+                    for (1..9) |source_width| {
+                        var storage: [13 * 4]u8 = @splat(0);
+                        const target = try Target.init(&storage, .{
+                            .width_px = @intCast(physical_width),
+                            .height_px = 1,
+                            .stride_bytes = physical_width * 4,
+                            .max_bytes = physical_width * 4,
+                        });
+                        const root = try Canvas.rootMapped(target, .{
+                            .logical = .{ .width = @intCast(logical_width), .height = 1 },
+                            .physical = .{ .x = 0, .y = 0, .width = @intCast(physical_width), .height = 1 },
+                        });
+                        const source = try render.PixelView.init(bytes[0 .. source_width * 4], .{
+                            .extent = .{ .width = @intCast(source_width), .height = 1 },
+                            .stride_bytes = source_width * 4,
+                            .max_bytes = source_width * 4,
+                            .format = .rgba8,
+                        });
+                        try root.drawImage(source, .{
+                            .destination = .{ .x = @as(f64, @floatFromInt(left_quarters)) / 4, .y = 0, .width = @as(f64, @floatFromInt(span_quarters)) / 4, .height = 1 },
+                            .filter = .nearest,
+                        });
+                        for (0..physical_width) |x| {
+                            // In quarter-logical units, the exact centre is
+                            // 2*(2*x+1)*logical_width / physical_width.
+                            const delta: i64 = @as(i64, @intCast(2 * (2 * x + 1) * logical_width)) -
+                                @as(i64, left_quarters) * @as(i64, @intCast(physical_width));
+                            const span: i64 = @as(i64, span_quarters) * @as(i64, @intCast(physical_width));
+                            const expected: u32 = if (delta < 0 or delta >= span) 0 else blk: {
+                                const coordinate = @divFloor(2 * delta * @as(i64, @intCast(source_width)) * 65536 + span, 2 * span);
+                                const sample = @min(source_width - 1, @as(usize, @intCast(@divFloor(coordinate, 65536))));
+                                break :blk @as(u32, @intCast(sample + 1)) << 16;
+                            };
+                            try std.testing.expectEqual(expected, std.mem.readInt(u32, storage[x * 4 ..][0..4], endian));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

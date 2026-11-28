@@ -1,5 +1,6 @@
 //! Native CPU drawing with checked logical mapping. All storage is borrowed from the caller.
 const std = @import("std");
+const sampled = @import("sampled.zig");
 
 /// Explicit target admission and geometry failures.
 pub const Error = error{
@@ -9,6 +10,10 @@ pub const Error = error{
     TargetTooLarge,
     ArithmeticOverflow,
     InvalidGeometry,
+    SourceTooLarge,
+    FormatMismatch,
+    InvalidSourceRegion,
+    AliasedStorage,
 };
 
 /// Opaque RGB ink; the initial XRGB8888 target writes a zero unused byte.
@@ -235,6 +240,94 @@ pub const Viewport = struct {
     }
 };
 
+fn storageSpan(extent: Extent, stride_bytes: usize, bytes_per_pixel: usize) Error!usize {
+    try extent.validate();
+    const row_bytes = std.math.mul(usize, extent.width, bytes_per_pixel) catch return error.ArithmeticOverflow;
+    if (stride_bytes < row_bytes) return error.InvalidStride;
+    return std.math.mul(usize, stride_bytes, extent.height) catch error.ArithmeticOverflow;
+}
+
+/// Read-only sampled pixel representation, distinct from the native XRGB target.
+pub const PixelFormat = enum {
+    alpha8,
+    rgba8,
+
+    fn bytesPerPixel(self: PixelFormat) usize {
+        return switch (self) {
+            .alpha8 => 1,
+            .rgba8 => 4,
+        };
+    }
+};
+
+/// Borrowed alpha coverage or straight RGBA bytes. The caller retains storage
+/// ownership and must not mutate or retire the view during a synchronous draw.
+/// Source and target must not alias, including through different mappings of
+/// the same storage. Draw admission rejects overlapping virtual address spans.
+pub const PixelView = struct {
+    pixels: []const u8,
+    extent: Extent,
+    stride_bytes: usize,
+    max_bytes: usize,
+    format: PixelFormat,
+
+    /// Positive pixel dimensions, byte stride and admitted storage budget.
+    pub const Options = struct {
+        extent: Extent,
+        stride_bytes: usize,
+        max_bytes: usize,
+        format: PixelFormat,
+    };
+
+    /// Admit a read-only source view without allocating or copying.
+    pub fn init(pixels: []const u8, options: Options) Error!PixelView {
+        const self: PixelView = .{
+            .pixels = pixels,
+            .extent = options.extent,
+            .stride_bytes = options.stride_bytes,
+            .max_bytes = options.max_bytes,
+            .format = options.format,
+        };
+        try self.validate();
+        return self;
+    }
+
+    /// Reject malformed source storage before any sampling.
+    pub fn validate(self: PixelView) Error!void {
+        const size_bytes = try storageSpan(self.extent, self.stride_bytes, self.format.bytesPerPixel());
+        if (size_bytes > self.max_bytes) return error.SourceTooLarge;
+        if (size_bytes > self.pixels.len) return error.InvalidStorage;
+    }
+
+    fn crop(self: PixelView, region: ?Rect) Error!Rect {
+        const bounds = self.extent.bounds();
+        const result = region orelse bounds;
+        try result.validate();
+        if (result.width == 0 or result.height == 0 or
+            !bounds.containsRect(result)) return error.InvalidSourceRegion;
+        return result;
+    }
+};
+
+/// Nearest texel or alpha-aware bilinear filtering, clamped to the source region.
+/// Both use a source coordinate rounded to 16 fractional bits.
+pub const Filter = enum { nearest, linear };
+
+/// A source region mapped to an unclipped fractional local destination.
+pub const Sample = struct {
+    source: ?Rect = null,
+    destination: FractionalRect,
+    filter: Filter,
+    opacity: u8 = 255,
+};
+
+fn overlaps(first: []const u8, second: []const u8) bool {
+    const a = @intFromPtr(first.ptr);
+    const b = @intFromPtr(second.ptr);
+    // Subtract in address order, avoiding addition past the address range.
+    return if (a <= b) b - a < first.len else a - b < second.len;
+}
+
 /// A synchronous mutable borrow of native-endian XRGB8888 bytes.
 /// The caller admits the complete strided extent, keeps storage alive, and
 /// excludes concurrent writers. Validation also guards fabricated values.
@@ -268,10 +361,7 @@ pub const Target = struct {
 
     /// Reject invalid dimensions, overflow, short storage or a budget violation.
     pub fn validate(self: Target) Error!void {
-        try (Extent{ .width = self.width_px, .height = self.height_px }).validate();
-        const row_bytes = std.math.mul(usize, self.width_px, 4) catch return error.ArithmeticOverflow;
-        if (self.stride_bytes < row_bytes) return error.InvalidStride;
-        const size_bytes = std.math.mul(usize, self.stride_bytes, self.height_px) catch return error.ArithmeticOverflow;
+        const size_bytes = try storageSpan(.{ .width = self.width_px, .height = self.height_px }, self.stride_bytes, 4);
         if (size_bytes > self.max_bytes) return error.TargetTooLarge;
         if (size_bytes > self.pixels.len) return error.InvalidStorage;
     }
@@ -372,6 +462,34 @@ pub const Canvas = struct {
         try self.validate();
         const absolute = try local.translated(self.bounds);
         self.paintLogical(absolute, color);
+    }
+
+    /// Draw alpha8 coverage tinted with encoded RGB, over initialized opaque pixels.
+    pub fn drawMask(self: Canvas, source: PixelView, options: Sample, tint: Rgb) Error!void {
+        try self.drawSampled(source, options, tint, .alpha8);
+    }
+
+    /// Draw straight RGBA bytes with alpha-aware filtering and source-over.
+    pub fn drawImage(self: Canvas, source: PixelView, options: Sample) Error!void {
+        try self.drawSampled(source, options, .{ .red = 255, .green = 255, .blue = 255 }, .rgba8);
+    }
+
+    fn drawSampled(self: Canvas, source: PixelView, options: Sample, tint: Rgb, comptime format: PixelFormat) Error!void {
+        try self.validate();
+        try source.validate();
+        if (source.format != format) return error.FormatMismatch;
+        const crop = try source.crop(options.source);
+        const absolute = try options.destination.translated(self.bounds);
+        const target_size = self.target.stride_bytes * self.target.height_px;
+        const source_size = source.stride_bytes * source.extent.height;
+        if (overlaps(self.target.pixels[0..target_size], source.pixels[0..source_size])) return error.AliasedStorage;
+        const clip = self.clip orelse return;
+        const visible = self.viewport.projectClipped(absolute, clip) orelse return;
+        if (options.opacity == 0) return;
+        switch (options.filter) {
+            .nearest => sampled.paint(self, source, crop, absolute, visible, options.opacity, tint, format, .nearest),
+            .linear => sampled.paint(self, source, crop, absolute, visible, options.opacity, tint, format, .linear),
+        }
     }
 
     fn paintLogical(self: Canvas, absolute: FractionalRect, color: Rgb) void {
