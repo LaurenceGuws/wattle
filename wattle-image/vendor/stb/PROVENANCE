@@ -1,0 +1,12 @@
+Upstream: https://github.com/nothings/stb
+Commit: 31c1ad37456438565541f4919958214b6e762fb4
+File: stb_image.h v2.30
+Acquired: 2026-07-19 from /tmp/wayspot-stb-source
+SHA-256: 594c2fe35d49488b4382dbfaec8f98366defca819d916ac95becf3e75f4200b3
+
+Wattle intake: copied the exact tracked Wayspot snapshot, 2026-11-28.
+MIT alternative selected; original dual-license notice preserved.
+The SHA-256 above is the original upstream file, before Wattle changes.
+WATTLE.patch is the complete local diff against that exact file.
+Reverse-applying it reproduces the original hash; no patching tool is
+needed at build time. See ../../README.md for scope and qualification.

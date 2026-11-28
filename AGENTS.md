@@ -30,8 +30,10 @@ staged reference until
 qualified migration. The distribution root owns build/test/benchmark
 coordination, not new runtime implementation. Root gates forward child module identity and compose
 child check/test/audit; do not duplicate owned source coverage. Image
-decoding belongs to the separately planned wattle-image package, not
-rendering or UI. Shared icon assets stay optional and outside render.
+decoding belongs to the independent wattle-image package, not
+rendering or UI. The operator selected the exact STB 2.30 vendor snapshot;
+qualify each enabled format, keep C private, Zig owns all allocation and
+strict admission. Preserve the reversible vendor patch and its notices. Shared icon assets stay optional and outside render.
 Do not silently update vendor snapshots or lose their license notices.
 
 With pinned Zig 0.17.0, qualify runtime artifacts with LLVM code generation
@@ -39,7 +41,8 @@ and the Zig linker on the current Linux host. Consumers choose their final
 executable codegen; require LLVM for production performance qualification.
 Keep native rendering, allocation and resource ownership in Zig. Avoid C
 interop where Zig-owned mechanisms suffice; existing pinned SDL comparison
-and font-native dependencies are not authorization to add new C glue.
+and font-native dependencies, plus the explicitly selected STB decoder
+boundary, are not authorization to add other C glue.
 Measure matching CPU time and the full memory spectrum (RSS/PSS, private/
 shared, anonymous/file/shmem, virtual/peak/swap, allocation and idle state)
 before promoting a runtime change.

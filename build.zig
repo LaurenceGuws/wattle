@@ -13,6 +13,11 @@ pub fn build(b: *std.Build) void {
         // reason: Build configuration cannot recover from allocation failure.
         b.modules.put(b.allocator, name, ui.module(name)) catch @panic("OOM");
     }
+    const image = b.dependency("wattle_image", .{ .target = target, .optimize = optimize });
+    std.debug.assert(!b.modules.contains("wattle_image"));
+    // zig-audit: acknowledge panic
+    // reason: Build configuration cannot recover from allocation failure.
+    b.modules.put(b.allocator, "wattle_image", image.module("wattle_image")) catch @panic("OOM");
     const sdl = b.dependency("sdl", .{
         .target = target,
         .optimize = optimize,
@@ -87,6 +92,9 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&ui.builder.top_level_steps.get("test").?.step);
     audit.dependOn(&ui.builder.top_level_steps.get("audit").?.step);
     check.dependOn(&ui.builder.top_level_steps.get("check").?.step);
+    test_step.dependOn(&image.builder.top_level_steps.get("test").?.step);
+    audit.dependOn(&image.builder.top_level_steps.get("audit").?.step);
+    check.dependOn(&image.builder.top_level_steps.get("check").?.step);
     // Host-side /proc measurement is deliberately opt-in, not a test gate.
     if (target.result.os.tag == .linux and b.graph.host.result.os.tag == .linux and
         target.result.cpu.arch == b.graph.host.result.cpu.arch)

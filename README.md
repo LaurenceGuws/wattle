@@ -71,6 +71,17 @@ its exact module and composes its gates. No SDL, font or window dependency
 is required by this child. The existing `wattle` module remains available until the
 consumer migration is qualified.
 
+## Bounded image decoding
+
+[`wattle-image/`](wattle-image/README.md) is the independent image package.
+It uses the operator-selected pinned STB 2.30 snapshot through a narrow
+private C translation unit, explicit Zig ownership and caller limits.
+The first qualified format is strict static PNG, returning tight straight
+RGBA8; JPEG and other formats await their individual gates. There is no
+dependency on the image package in renderer or UI. Root forwards the
+exact child module and composes its gates. Import `wattle_image` only when
+the application needs decoding.
+
 ## Native UI
 
 The independent [`wattle-ui/`](wattle-ui/README.md) package consumes that
