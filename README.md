@@ -114,6 +114,17 @@ Root forwards the same module objects and composes each child-owned
 test/check/audit gate. The Noto Sans asset resides once in wattle-ui; the
 legacy reference uses the same font and Howl Text dependency.
 
+## Native-only distribution selection
+
+Native consumers can pass `.@"legacy-reference" = false` to the Wattle root
+dependency. This retains the exact native UI, render, optional icon and
+image module identities and native test graph, without requesting the
+vendored SDL dependency, exporting the legacy `wattle` module or creating
+the SDL comparison targets. For a standalone native-only gate use
+`zig build check -Dlegacy-reference=false`. The default remains true
+for existing reference consumers and the comparative benchmark commands.
+This is a build selection, not a runtime renderer fallback.
+
 ## Renderer benchmark
 
 The root build owns the comparative renderer benchmark. On a native Linux

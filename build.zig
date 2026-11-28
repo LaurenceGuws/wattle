@@ -18,7 +18,28 @@ pub fn build(b: *std.Build) void {
     // zig-audit: acknowledge panic
     // reason: Build configuration cannot recover from allocation failure.
     b.modules.put(b.allocator, "wattle_image", image.module("wattle_image")) catch @panic("OOM");
-    const sdl = b.dependency("sdl", .{
+    const legacy_reference = b.option(bool, "legacy-reference", "Include the preserved SDL reference module and comparison tests (default: true)") orelse true;
+    const test_step = b.step("test", "Run selected UI, renderer and image tests");
+    const audit = b.step("audit", "Audit owned Zig source");
+    const audit_command = b.addSystemCommand(&.{ "zig-audit", "check" });
+    audit_command.setCwd(b.path("."));
+    audit.dependOn(&audit_command.step);
+    const format = b.addFmt(.{ .paths = &.{ b.path("legacy/sdl-ui"), b.path("bench"), b.path("build.zig"), b.path("build.zig.zon") }, .check = true });
+    const check = b.step("check", "Check formatting, audit, and test");
+    check.dependOn(&format.step);
+    check.dependOn(audit);
+    check.dependOn(test_step);
+    // Child-owned gates retain the exact module and proof identities.
+    test_step.dependOn(&ui.builder.top_level_steps.get("test").?.step);
+    audit.dependOn(&ui.builder.top_level_steps.get("audit").?.step);
+    check.dependOn(&ui.builder.top_level_steps.get("check").?.step);
+    test_step.dependOn(&image.builder.top_level_steps.get("test").?.step);
+    audit.dependOn(&image.builder.top_level_steps.get("audit").?.step);
+    check.dependOn(&image.builder.top_level_steps.get("check").?.step);
+    b.default_step = test_step;
+    if (!legacy_reference) return;
+    // Only the reference graph can request the vendored SDL dependency.
+    const sdl = b.dependencyLazy("sdl", .{
         .target = target,
         .optimize = optimize,
         .preferred_linkage = .static,
@@ -43,7 +64,7 @@ pub fn build(b: *std.Build) void {
             "-USDL_VIDEO_OPENGL_EGL",
             "-USDL_VIDEO_VULKAN",
         }),
-    });
+    }) catch return;
     const headers = b.addWriteFiles();
     const sdl_header = headers.add(
         "wattle-sdl.h",
@@ -71,7 +92,6 @@ pub fn build(b: *std.Build) void {
     module.linkLibrary(sdl.artifact("SDL3"));
 
     const tests = b.addTest(.{ .root_module = module, .use_llvm = true, .use_lld = false });
-    const test_step = b.step("test", "Run independent UI geometry and CPU pixel tests");
     test_step.dependOn(&b.addRunArtifact(tests).step);
     const comparison = b.createModule(.{ .root_source_file = b.path("bench/ui_reference_tests.zig"), .target = target, .optimize = optimize });
     comparison.addImport("wattle", module);
@@ -79,29 +99,12 @@ pub fn build(b: *std.Build) void {
     comparison.addImport("wattle_render", ui.module("wattle_render"));
     const reference_tests = b.addTest(.{ .root_module = comparison, .use_llvm = true, .use_lld = false });
     test_step.dependOn(&b.addRunArtifact(reference_tests).step);
-    const audit = b.step("audit", "Audit owned Zig source");
-    const audit_command = b.addSystemCommand(&.{ "zig-audit", "check" });
-    audit_command.setCwd(b.path("."));
-    audit.dependOn(&audit_command.step);
-    const format = b.addFmt(.{ .paths = &.{ b.path("legacy/sdl-ui"), b.path("bench"), b.path("build.zig"), b.path("build.zig.zon") }, .check = true });
-    const check = b.step("check", "Check formatting, audit, and test");
-    check.dependOn(&format.step);
-    check.dependOn(audit);
-    check.dependOn(test_step);
-    // Child-owned gates retain the exact module and proof identities.
-    test_step.dependOn(&ui.builder.top_level_steps.get("test").?.step);
-    audit.dependOn(&ui.builder.top_level_steps.get("audit").?.step);
-    check.dependOn(&ui.builder.top_level_steps.get("check").?.step);
-    test_step.dependOn(&image.builder.top_level_steps.get("test").?.step);
-    audit.dependOn(&image.builder.top_level_steps.get("audit").?.step);
-    check.dependOn(&image.builder.top_level_steps.get("check").?.step);
     // Host-side /proc measurement is deliberately opt-in, not a test gate.
     if (target.result.os.tag == .linux and b.graph.host.result.os.tag == .linux and
         target.result.cpu.arch == b.graph.host.result.cpu.arch)
     {
         addBenchmarks(b, target, optimize, ui.module("wattle_render"), ui.module("wattle_ui"), module, sdl.artifact("SDL3"));
     }
-    b.default_step = test_step;
 }
 
 fn addBenchmarks(
