@@ -82,6 +82,13 @@ const Mapping = struct {
 const LinearChannels = @Vector(4, u32);
 const WeightedChannels = @Vector(4, u64);
 
+// A mask is coverage, not four channels of colour. Its uniform tint can
+// be applied after interpolation because multiplication distributes over
+// the exact integer weights. Keep only coverage in each horizontal row.
+fn Horizontal(comptime format: render.PixelFormat) type {
+    return if (format == .alpha8) u32 else LinearChannels;
+}
+
 // Tile width bounds the stack even for extremely wide admitted targets.
 // Horizontal sums fit u32: 255*255*65536 < 2^32. Vertical sums fit u64.
 // Each tile keeps only two exact horizontal source rows, not an image cache.
@@ -98,13 +105,13 @@ fn loadPixel(row: []const u8, x: usize, tint: render.Rgb, comptime format: rende
         row[x * 4 ..][0..4].*;
 }
 
-fn loadChannels(row: []const u8, x: u32, tint: render.Rgb, comptime format: render.PixelFormat) LinearChannels {
-    const rgba = loadPixel(row, x, tint, format);
+fn loadPremultiplied(row: []const u8, x: u32) LinearChannels {
+    const rgba = row[@as(usize, x) * 4 ..][0..4].*;
     const alpha: u32 = rgba[3];
     return .{ @as(u32, rgba[0]) * alpha, @as(u32, rgba[1]) * alpha, @as(u32, rgba[2]) * alpha, alpha };
 }
 
-fn horizontalRow(output: []LinearChannels, source: render.PixelView, crop: render.Rect, row_index: u32, positions: []const Axis.Pair, tint: render.Rgb, comptime format: render.PixelFormat) void {
+fn horizontalRow(comptime format: render.PixelFormat, output: []Horizontal(format), source: render.PixelView, crop: render.Rect, row_index: u32, positions: []const Axis.Pair) void {
     std.debug.assert(row_index < crop.height);
     std.debug.assert(output.len == positions.len);
     const bytes_per_pixel: usize = if (format == .alpha8) 1 else 4;
@@ -112,38 +119,60 @@ fn horizontalRow(output: []LinearChannels, source: render.PixelView, crop: rende
         @as(usize, @intCast(crop.x)) * bytes_per_pixel;
     const source_row = source.pixels[offset..][0 .. @as(usize, crop.width) * bytes_per_pixel];
     for (output, positions) |*result, position| {
-        const first = loadChannels(source_row, position.first, tint, format);
-        const second = loadChannels(source_row, position.second, tint, format);
-        result.* = first * @as(LinearChannels, @splat(weight_one - position.fraction)) +
-            second * @as(LinearChannels, @splat(position.fraction));
+        if (format == .alpha8) {
+            const first: u32 = source_row[position.first];
+            const second: u32 = source_row[position.second];
+            result.* = first * (weight_one - position.fraction) + second * position.fraction;
+        } else {
+            const first = loadPremultiplied(source_row, position.first);
+            const second = loadPremultiplied(source_row, position.second);
+            result.* = first * @as(LinearChannels, @splat(weight_one - position.fraction)) +
+                second * @as(LinearChannels, @splat(position.fraction));
+        }
     }
 }
 
-fn blendLinear(pixel: *[4]u8, top: LinearChannels, bottom: LinearChannels, fraction: u32, opacity: u8, comptime full_opacity: bool) void {
+fn blendLinear(comptime format: render.PixelFormat, pixel: *[4]u8, top: Horizontal(format), bottom: Horizontal(format), fraction: u32, opacity: u8, tint: render.Rgb, comptime full_opacity: bool) void {
     const denominator: u32 = if (full_opacity) 255 else 255 * 255;
-    const weight_sum: u64 = @as(u64, weight_one) * weight_one;
-    const wide_denominator = denominator * weight_sum;
-    // Lerp using one signed product per channel. Both horizontal sums
-    // are below 2^32, so their signed difference times Q16 fits i64.
-    const Signed = @Vector(4, i64);
-    const first: Signed = @as(Signed, top);
-    const second: Signed = @as(Signed, bottom);
-    const filtered: WeightedChannels = @intCast(first * @as(Signed, @splat(weight_one)) +
-        (second - first) * @as(Signed, @splat(fraction)));
+    const wide_denominator = @as(u64, denominator) * weight_one * weight_one;
+
+    const filtered: WeightedChannels = if (format == .alpha8) blk: {
+        const coverage = @as(u64, top) * (weight_one - fraction) + @as(u64, bottom) * fraction;
+        break :blk @splat(coverage);
+    } else @as(WeightedChannels, top) * @as(WeightedChannels, @splat(weight_one - fraction)) +
+        @as(WeightedChannels, bottom) * @as(WeightedChannels, @splat(fraction));
     const weighted = if (full_opacity) filtered else filtered * @as(WeightedChannels, @splat(opacity));
     const contribution = weighted[3];
     if (contribution == 0) return;
     std.debug.assert(contribution <= wide_denominator);
+
     const background = std.mem.readInt(u32, pixel, endian);
-    const prior: WeightedChannels = .{ (background >> 16) & 255, (background >> 8) & 255, background & 255, 0 };
-    // Division by the Q32 weight sum can be performed first, after adding
-    // the full rounding term. The remaining denominator is a small constant.
-    // floor(n / (a*b)) == floor(floor(n/a)/b).
-    const numerator = weighted + prior * @as(WeightedChannels, @splat(wide_denominator - contribution)) +
-        @as(WeightedChannels, @splat(wide_denominator / 2));
+    const prior: LinearChannels = .{ (background >> 16) & 255, (background >> 8) & 255, background & 255, 0 };
+    const numerator: LinearChannels = if (format == .alpha8) blk: {
+        // A uniform tint permits one signed correction: background*D +
+        // (tint-background)*coverage. The background term is integral in
+        // Q32, so add it after flooring the signed correction. The largest
+        // magnitude is bounded by 255*65025*2^32 + D/2 < 2^57.
+        const SignedChannels = @Vector(4, i32);
+        const SignedWide = @Vector(4, i64);
+        const ink: SignedChannels = .{ tint.red, tint.green, tint.blue, 0 };
+        const delta = ink - @as(SignedChannels, @intCast(prior));
+        const correction = @as(SignedWide, delta) * @as(SignedWide, @splat(@as(i64, @intCast(contribution)))) +
+            @as(SignedWide, @splat(@as(i64, @intCast(wide_denominator / 2))));
+        const adjusted: SignedChannels = @intCast(correction >> @as(@Vector(4, u6), @splat(32)));
+        const result = @as(SignedChannels, @intCast(prior)) * @as(SignedChannels, @splat(@as(i32, @intCast(denominator)))) + adjusted;
+        std.debug.assert(@reduce(.And, result >= @as(SignedChannels, @splat(0))));
+        break :blk @intCast(result);
+    } else blk: {
+        const rounded = weighted + @as(WeightedChannels, prior) * @as(WeightedChannels, @splat(wide_denominator - contribution)) +
+            @as(WeightedChannels, @splat(wide_denominator / 2));
+        break :blk @intCast(rounded >> @as(@Vector(4, u6), @splat(32)));
+    };
+    // Remove Q32 only after the full rounding term. The reduced numerator
+    // fits u16 at full opacity (255*255 + 127), otherwise u32.
+    // floor(n/(a*b)) == floor(floor(n/a)/b).
     const Reduced = @Vector(4, if (full_opacity) u16 else u32);
-    // Full-opacity reduced numerator is <= 255*255 + 127, fitting u16.
-    const reduced: Reduced = @intCast(numerator >> @as(@Vector(4, u6), @splat(32)));
+    const reduced: Reduced = @intCast(numerator);
     const result: LinearChannels = @intCast(reduced / @as(Reduced, @splat(denominator)));
     std.debug.assert(result[0] <= 255);
     std.debug.assert(result[1] <= 255);
@@ -165,7 +194,7 @@ fn paintLinear(target: render.Target, viewport: render.Viewport, source: render.
     std.debug.assert(vertical.destination_span > 0);
 
     var positions: [linear_tile_width]Axis.Pair = undefined;
-    var rows: [2][linear_tile_width]LinearChannels = undefined;
+    var rows: [2][linear_tile_width]Horizontal(format) = undefined;
     var column: u32 = 0;
     while (column < visible.width) {
         const tile_width = @min(linear_tile_width, visible.width - column);
@@ -178,7 +207,7 @@ fn paintLinear(target: render.Target, viewport: render.Viewport, source: render.
             const position = vertical.linear(relative_y + @as(u32, @intCast(row)));
             const first_slot: usize = if (resident[1] == position.first) 1 else 0;
             if (resident[first_slot] != position.first) {
-                horizontalRow(rows[first_slot][0..tile_width], source, crop, position.first, tile_positions, tint, format);
+                horizontalRow(format, rows[first_slot][0..tile_width], source, crop, position.first, tile_positions);
                 resident[first_slot] = position.first;
             }
             // Zero vertical weight needs only the first source row.
@@ -187,13 +216,13 @@ fn paintLinear(target: render.Target, viewport: render.Viewport, source: render.
             else
                 1 - first_slot;
             if (second_slot != first_slot and resident[second_slot] != position.second) {
-                horizontalRow(rows[second_slot][0..tile_width], source, crop, position.second, tile_positions, tint, format);
+                horizontalRow(format, rows[second_slot][0..tile_width], source, crop, position.second, tile_positions);
                 resident[second_slot] = position.second;
             }
             const offset = (top + row) * target.stride_bytes + (left + column) * 4;
             const target_row = target.pixels[offset..][0 .. @as(usize, tile_width) * 4];
             for (0..tile_width) |x| {
-                blendLinear(target_row[x * 4 ..][0..4], rows[first_slot][x], rows[second_slot][x], position.fraction, opacity, full_opacity);
+                blendLinear(format, target_row[x * 4 ..][0..4], rows[first_slot][x], rows[second_slot][x], position.fraction, opacity, tint, full_opacity);
             }
         }
         column += tile_width;
@@ -421,6 +450,42 @@ test "scaled paths preserve the frozen scalar sampling contract across tile boun
                     try std.testing.expectEqualSlices(u8, &expected, &actual);
                 }
             }
+        }
+    }
+}
+
+test "scaled uniform tint correction matches integer source-over for all alpha and opacity bytes" {
+    const D: u64 = 65025 * @as(u64, weight_one) * weight_one;
+    for (0..256) |alpha| {
+        for (0..256) |opacity| {
+            const top: u32 = @as(u32, @intCast(alpha)) * weight_one;
+            const bottom: u32 = @as(u32, @intCast(255 - alpha)) * weight_one;
+            const fraction: u32 = @intCast((alpha * 257 + opacity * 13) % weight_one);
+            const ink: render.Rgb = .{
+                .red = @truncate(alpha * 19 + opacity),
+                .green = @truncate(opacity * 17 + alpha),
+                .blue = @truncate(alpha + opacity * 31),
+            };
+            const background: u32 = 0x7f315baf;
+            var pixel = std.mem.toBytes(background);
+            if (opacity == 255) {
+                blendLinear(.alpha8, &pixel, top, bottom, fraction, @intCast(opacity), ink, true);
+            } else {
+                blendLinear(.alpha8, &pixel, top, bottom, fraction, @intCast(opacity), ink, false);
+            }
+            const coverage = (@as(u64, top) * (weight_one - fraction) + @as(u64, bottom) * fraction) * opacity;
+            const expected: u32 = if (coverage == 0) background else blk: {
+                const colors = [3]u8{ ink.red, ink.green, ink.blue };
+                var word: u32 = 0;
+                for (colors, 0..) |color, channel| {
+                    const shift: u5 = @intCast((2 - channel) * 8);
+                    const prior = (background >> shift) & 255;
+                    const value = (@as(u64, color) * coverage + prior * (D - coverage) + D / 2) / D;
+                    word |= @as(u32, @intCast(value)) << shift;
+                }
+                break :blk word;
+            };
+            try std.testing.expectEqual(expected, std.mem.readInt(u32, &pixel, endian));
         }
     }
 }

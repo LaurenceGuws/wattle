@@ -44,10 +44,14 @@ Exact one-to-one sampling avoids reconstruction and interpolation for
 integral destination origins at identity-scale viewports within the
 documented binary64 bound. Nearest and aligned draws share direct
 source-over arithmetic. General linear sampling reuses two exact horizontal
-source rows in 128-pixel tiles (5,632 bytes of stack-local array storage,
-plus small local values). No cache survives a draw and no heap storage is
-added. A single signed vertical interpolation product and constant
-division preserve the original Q16 weights and final channel rounding.
+source rows in 128-pixel tiles (5,632 bytes of stack-local array storage
+for RGBA, 2,560 for alpha masks, plus small local values). A uniform mask
+tint is applied only after interpolation of coverage. Its source-over
+operation uses an exact signed colour correction; RGBA uses unsigned
+weighted sums. Both remove the Q32 weight factor only after adding the
+rounding term, and share the final channel division. No cache survives
+a draw, no heap storage is added, and the original Q16 weights and final
+rounding are preserved.
 The old scalar implementation is compiled only into tests as an
 equivalence reference.
 
