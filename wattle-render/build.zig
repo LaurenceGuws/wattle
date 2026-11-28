@@ -14,7 +14,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    const tests = b.addTest(.{ .root_module = module, .use_llvm = false, .use_lld = false });
+    const tests = b.addTest(.{ .root_module = module, .use_llvm = true, .use_lld = false });
     const test_step = b.step("test", "Execute native physical-pixel proofs");
     test_step.dependOn(&b.addRunArtifact(tests).step);
 

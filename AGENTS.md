@@ -14,6 +14,16 @@ legacy UI until qualified migration. Root gates forward child module identity
 and compose child check/test/audit; do not duplicate owned source coverage.
 Do not silently update vendor snapshots or lose their license notices.
 
+With pinned Zig 0.17.0, qualify runtime artifacts with LLVM code generation
+and the Zig linker on the current Linux host. Consumers choose their final
+executable codegen; require LLVM for production performance qualification.
+Keep native rendering, allocation and resource ownership in Zig. Avoid C
+interop where Zig-owned mechanisms suffice; existing pinned SDL comparison
+and font-native dependencies are not authorization to add new C glue.
+Measure matching CPU time and the full memory spectrum (RSS/PSS, private/
+shared, anonymous/file/shmem, virtual/peak/swap, allocation and idle state)
+before promoting a runtime change.
+
 Use `zig build check` for formatting, source audit and tests. Requalify real
 consumers after changes to drawing, geometry or resource lifetimes. Use
 exact pinned dependencies; never make a consumer resolve to a sibling checkout

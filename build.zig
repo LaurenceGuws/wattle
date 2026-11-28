@@ -64,7 +64,7 @@ pub fn build(b: *std.Build) void {
     module.addImport("howl_text", howl_text.module("howl_text"));
     module.linkLibrary(sdl.artifact("SDL3"));
 
-    const tests = b.addTest(.{ .root_module = module, .use_llvm = false, .use_lld = false });
+    const tests = b.addTest(.{ .root_module = module, .use_llvm = true, .use_lld = false });
     const test_step = b.step("test", "Run independent UI geometry and CPU pixel tests");
     test_step.dependOn(&b.addRunArtifact(tests).step);
     const audit = b.step("audit", "Audit owned Zig source");

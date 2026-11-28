@@ -80,4 +80,7 @@ legacy SDL behavior. Offscreen renderable textures and GPU synchronization
 are not implemented. The legacy Wattle UI is unchanged until qualified
 migration.
 
-Run `zig build check` with the repository's pinned compiler and zig-audit.
+Run `zig build check` with pinned Zig 0.17.0 and zig-audit. The test graph
+uses LLVM code generation and Zig's linker. Consumer executables choose
+codegen themselves; use LLVM for qualification. Native storage is allocated
+through the caller's Zig allocator, with no libc requirement.
