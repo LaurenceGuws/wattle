@@ -7,6 +7,7 @@ const jpeg = @import("jpeg.zig");
 const bmp = @import("bmp.zig");
 const tga = @import("tga.zig");
 const pnm = @import("pnm.zig");
+const gif = @import("gif.zig");
 
 /// All image admission and allocation bounds are explicit caller policy.
 pub const Limits = struct {
@@ -17,12 +18,13 @@ pub const Limits = struct {
     /// Peak simultaneous decoder allocations, including output, temporary
     /// allocations and allocation metadata. Excludes borrowed input and stack.
     max_allocated_bytes: usize,
-    /// Maximum PNG chunks, JPEG markers (including restarts), or TGA RLE packets.
+    /// Maximum PNG chunks, JPEG markers (including restarts), TGA RLE
+    /// packets, or GIF blocks and variable sub-blocks.
     max_chunks: usize,
 };
 
 /// Only qualified encoded formats are admitted.
-pub const Format = enum(u8) { png = 0, jpeg = 1, bmp = 2, tga = 3, pnm = 4 };
+pub const Format = enum(u8) { png = 0, jpeg = 1, bmp = 2, tga = 3, pnm = 4, gif = 5 };
 
 /// Malformed or unsupported input never transfers an image allocation.
 pub const Error = error{
@@ -120,6 +122,7 @@ pub fn decode(allocator: std.mem.Allocator, format: Format, encoded: []const u8,
         .bmp => try bmp.inspect(encoded, limits),
         .tga => try tga.inspect(encoded, limits),
         .pnm => try pnm.inspect(encoded, limits),
+        .gif => try gif.inspect(encoded, limits),
     };
     return native.decode(allocator, format, encoded, limits, geometry);
 }

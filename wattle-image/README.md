@@ -2,7 +2,8 @@
 
 Independent bounded static image decoding package. The operator selected
 stb_image 2.30 after the comparative Zig/C codec shootout. The qualified formats
-are static PNG, 8-bit Huffman JPEG, uncompressed BMP, static TGA and binary PGM/PPM.
+are static PNG, 8-bit Huffman JPEG, uncompressed BMP, static TGA, binary
+PGM/PPM and GIF static first-frame extraction.
 Other selected stb raster formats
 will earn their own format gates. No SDL, renderer, UI, font, window,
 filesystem, application-discovery or image encoder dependency.
@@ -88,6 +89,30 @@ within the original input allocation before RGBA expansion, and avoids
 an extra full 16-bit RGBA allocation. Maxval255 needs no normalization.
 See the Netpbm PGM/PPM specifications for the binary container grammar.
 
+GIF admits GIF87a/GIF89a and returns the first image on its logical
+screen. Global/local palettes, frame offsets, transparency and all four
+interlace passes are supported. The entire block envelope, image
+rectangles, palettes, graphics control, comment/application extensions,
+subblocks and exact trailer are validated before allocation; the
+structural count limit bounds top-level blocks and variable subblocks.
+Only the first frame's LZW stream is semantically decoded. Later image
+payloads are skipped after structural validation, not certified as
+valid LZW. No playback, animation frames, disposal rendering or timing
+API. Plain Text and unknown extensions are refused. The first image
+starts on transparent black if it declares transparency or has no
+global palette; otherwise a partial image uses the global background
+color (including index zero). Transparent samples leave the canvas
+unchanged. Pixel aspect ratio and metadata are not applied.
+
+The selected STB LZW implementation now uses a bounded 4096-entry
+dictionary (frozen when full until clear), iterative prefix expansion,
+strict initial clear/EOI and exact output sample count, bounded palette
+indices and no invented EOF bytes or extra whole compressed bytes after
+EOI. This is a strict first-frame subset, not a universal GIF validator.
+The static path allocates only the returned canvas, with bounded local
+dictionary/expansion scratch and no animation history/background
+allocation or extra image copy.
+
 There is no second decode or checksum bypass. Unknown critical chunks
 and CgBI are refused. Ancillary metadata is ignored (but CRC-checked);
 PNG output is the static default image of APNG, not animation. This is
@@ -125,8 +150,8 @@ modify pixels but must preserve the admitted geometry and ownership.
 
 Caller budgets cover encoded length, side, pixels, final output, maximum
 simultaneous decoder allocation bytes and PNG chunk/JPEG marker/TGA RLE
-packet count (including JPEG restart markers); BMP, raw TGA and PNM have
-fixed framing, so that particular count limit is not used. The allocation
+packet/GIF block and variable sub-block count (including JPEG restart
+markers); BMP, raw TGA and PNM have fixed framing, so that particular count limit is not used. The allocation
 cap includes intermediate buffers, output and metadata, including both
 old and new allocations during realloc; excludes caller input, stack,
 allocator overhead and unrelated memory. Hard implementation ceilings
@@ -150,7 +175,7 @@ from original small PPM/PGM data via cjpeg and ImageMagick; the exact
 original pinned STB reference produces the frozen RGBA oracles. Explicit
 offline regeneration uses generate-jpeg.py and generate-jpeg-negative.py,
 with jpeg-reference.c; none are normal build dependencies. Child check
-covers the full PNG, JPEG, BMP, TGA and PNM corpora and all Zig allocation failure
+covers the full PNG, JPEG, BMP, TGA, PNM and GIF corpora and all Zig allocation failure
 positions, limits, concurrency, malformed framing/inflation/entropy, and
 exact in-place matte composition. BMP fixtures in tests/bmp-valid.bin and
 bmp-invalid.bin are generated from original samples and independent
@@ -159,7 +184,10 @@ TGA fixtures in tests/tga-valid.bin and tga-invalid.bin are generated
 from original samples, packet framing and independent pixel oracles by
 tests/generate-tga.py. Binary PGM/PPM fixtures in tests/pnm-valid.bin and
 pnm-invalid.bin use original sample values and independent normalization
-oracles, reproducible with tests/generate-pnm.py. The vendor remains
+oracles, reproducible with tests/generate-pnm.py. GIF fixtures in tests/gif-valid.bin and gif-invalid.bin are generated
+by tests/generate-gif.py with explicit LZW code packing and independent
+pixel oracles, including dictionary saturation and later-frame scope.
+The static GIF path has a separate one-allocation proof. The vendor remains
 hand-written C; finite sanitizer/fuzz evidence is not
 a blanket memory-safety claim. Strict verification costs CPU versus
 unmodified permissive STB; measured references and current scope are

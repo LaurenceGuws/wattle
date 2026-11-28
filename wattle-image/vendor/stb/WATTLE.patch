@@ -364,13 +364,178 @@
 +      }
 +   }
 +
-@@ -7509 +7551 @@
+@@ -6569 +6611,2 @@
+-   stbi__gif_lzw codes[8192];
++   stbi__gif_lzw codes[4096];
++   int wattle_static, wattle_remaining, wattle_colors;
+@@ -6618 +6660,0 @@
+-   stbi__g_failure_reason = "";
+@@ -6654 +6696,3 @@
+-static void stbi__out_gif_code(stbi__gif *g, stbi__uint16 code)
++// GIF dictionary prefixes always refer to older codes. Expand backwards
++// into bounded scratch, then emit forwards without recursive stack growth.
++static int stbi__out_gif_code(stbi__gif *g, stbi__uint16 code)
+@@ -6656,31 +6700,33 @@
+-   stbi_uc *p, *c;
+-   int idx;
+-
+-   // recurse to decode the prefixes, since the linked-list is backwards,
+-   // and working backwards through an interleaved image would be nasty
+-   if (g->codes[code].prefix >= 0)
+-      stbi__out_gif_code(g, g->codes[code].prefix);
+-
+-   if (g->cur_y >= g->max_y) return;
+-
+-   idx = g->cur_x + g->cur_y;
+-   p = &g->out[idx];
+-   g->history[idx / 4] = 1;
+-
+-   c = &g->color_table[g->codes[code].suffix * 4];
+-   if (c[3] > 128) { // don't render transparent pixels;
+-      p[0] = c[2];
+-      p[1] = c[1];
+-      p[2] = c[0];
+-      p[3] = c[3];
+-   }
+-   g->cur_x += 4;
+-
+-   if (g->cur_x >= g->max_x) {
+-      g->cur_x = g->start_x;
+-      g->cur_y += g->step;
+-
+-      while (g->cur_y >= g->max_y && g->parse > 0) {
+-         g->step = (1 << g->parse) * g->line_size;
+-         g->cur_y = g->start_y + (g->step >> 1);
+-         --g->parse;
++   stbi_uc suffixes[4096];
++   int count = 0;
++   for (;;) {
++      int prefix;
++      if (count == 4096 || count >= g->wattle_remaining) return 0;
++      suffixes[count++] = g->codes[code].suffix;
++      prefix = g->codes[code].prefix;
++      if (prefix < 0) break;
++      if (prefix >= code) return 0;
++      code = (stbi__uint16) prefix;
++   }
++   g->wattle_remaining -= count;
++   while (count) {
++      stbi_uc index = suffixes[--count];
++      stbi_uc *p, *c;
++      int idx;
++      if (index >= g->wattle_colors || g->cur_y >= g->max_y) return 0;
++      idx = g->cur_x + g->cur_y;
++      p = &g->out[idx];
++      if (g->history) g->history[idx / 4] = 1;
++      c = &g->color_table[index * 4];
++      if (c[3] > 128 && (!g->wattle_static || index != g->transparent)) {
++         p[0] = c[2]; p[1] = c[1]; p[2] = c[0]; p[3] = c[3];
++      }
++      g->cur_x += 4;
++      if (g->cur_x >= g->max_x) {
++         g->cur_x = g->start_x;
++         g->cur_y += g->step;
++         while (g->cur_y >= g->max_y && g->parse > 0) {
++            g->step = (1 << g->parse) * g->line_size;
++            g->cur_y = g->start_y + (g->step >> 1);
++            --g->parse;
++         }
+@@ -6688,0 +6735 @@
++   return 1;
+@@ -6700 +6747 @@
+-   if (lzw_cs > 12) return NULL;
++   if (lzw_cs < 2 || lzw_cs > 8) return NULL;
+@@ -6720,0 +6768 @@
++            if (stbi__at_eof(s)) return NULL;
+@@ -6722,2 +6770 @@
+-            if (len == 0)
+-               return g->out;
++            if (len == 0) return NULL; // missing EOI
+@@ -6724,0 +6772 @@
++         if (stbi__at_eof(s)) return NULL;
+@@ -6740,3 +6788,3 @@
+-            stbi__skip(s, len);
+-            while ((len = stbi__get8(s)) > 0)
+-               stbi__skip(s,len);
++            // Only residual bits in the final byte are padding.
++            if (first || g->wattle_remaining || len != 0 || valid_bits > 7 ||
++                stbi__at_eof(s) || stbi__get8(s) != 0) return NULL;
+@@ -6749,6 +6797,3 @@
+-            if (oldcode >= 0) {
+-               p = &g->codes[avail++];
+-               if (avail > 8192) {
+-                  return stbi__errpuc("too many codes", "Corrupt GIF");
+-               }
+-
++            if (code == avail && (oldcode < 0 || avail == 4096)) return NULL;
++            if (oldcode >= 0 && avail < 4096) {
++               p = &g->codes[avail];
+@@ -6758,2 +6803,2 @@
+-            } else if (code == avail)
+-               return stbi__errpuc("illegal code in raster", "Corrupt GIF");
++               ++avail;
++            }
+@@ -6761 +6806 @@
+-            stbi__out_gif_code(g, (stbi__uint16) code);
++            if (!stbi__out_gif_code(g, (stbi__uint16) code)) return NULL;
+@@ -6794,3 +6839,5 @@
+-      g->background = (stbi_uc *) stbi__malloc(4 * pcount);
+-      g->history = (stbi_uc *) stbi__malloc(pcount);
+-      if (!g->out || !g->background || !g->history)
++      if (!g->wattle_static) {
++         g->background = (stbi_uc *) stbi__malloc(4 * pcount);
++         g->history = (stbi_uc *) stbi__malloc(pcount);
++      }
++      if (!g->out || (!g->wattle_static && (!g->background || !g->history)))
+@@ -6803,2 +6850,2 @@
+-      memset(g->background, 0x00, 4 * pcount); // state of the background (starts transparent)
+-      memset(g->history, 0x00, pcount);        // pixels that were affected previous frame
++      if (g->background) memset(g->background, 0x00, 4 * pcount);
++      if (g->history) memset(g->history, 0x00, pcount);
+@@ -6840 +6887 @@
+-   memset( g->history, 0x00, g->w * g->h );        // pixels that were affected previous frame
++   if (g->history) memset( g->history, 0x00, g->w * g->h );        // pixels that were affected previous frame
+@@ -6854 +6901 @@
+-            if (((x + w) > (g->w)) || ((y + h) > (g->h)))
++            if (!w || !h || ((x + w) > (g->w)) || ((y + h) > (g->h)))
+@@ -6872,0 +6920 @@
++            g->wattle_remaining = w*h;
+@@ -6884,0 +6933 @@
++               g->wattle_colors = 2 << (g->lflags & 7);
+@@ -6886,0 +6936 @@
++               g->wattle_colors = 2 << (g->flags & 7);
+@@ -6889,0 +6940,13 @@
++            if (g->transparent >= g->wattle_colors) return NULL;
++            // The static caller wants a logical-screen image. An opaque
++            // partial first frame uses the global background, including
++            // index zero. A transparent frame starts on transparent black.
++            if (g->wattle_static && g->transparent < 0 && (g->flags & 0x80) &&
++                (w != g->w || h != g->h)) {
++               stbi_uc *c = g->pal[g->bgindex];
++               for (pi = 0; pi < g->w*g->h; ++pi) {
++                  g->out[4*pi] = c[2]; g->out[4*pi+1] = c[1];
++                  g->out[4*pi+2] = c[0]; g->out[4*pi+3] = 255;
++               }
++            }
++
+@@ -6895 +6958 @@
+-            if (first_frame && (g->bgindex > 0)) {
++            if (!g->wattle_static && first_frame && (g->bgindex > 0)) {
+@@ -6919 +6982 @@
+-                  if (g->transparent >= 0) {
++                  if (!g->wattle_static && g->transparent >= 0) {
+@@ -6924 +6987 @@
+-                     if (g->transparent >= 0) {
++                     if (!g->wattle_static && g->transparent >= 0) {
+@@ -7053,0 +7117 @@
++   g.wattle_static = 1;
+@@ -7509 +7573 @@
 -   STBI_NOTUSED(ri);
 +   int maximum, samples, i;
-@@ -7511 +7553 @@
+@@ -7511 +7575 @@
 -   ri->bits_per_channel = stbi__pnm_info(s, (int *)&s->img_x, (int *)&s->img_y, (int *)&s->img_n);
 +   ri->bits_per_channel = stbi__pnm_info(s, (int *)&s->img_x, (int *)&s->img_y, (int *)&s->img_n, &maximum);
-@@ -7532,5 +7574,22 @@
+@@ -7532,5 +7596,22 @@
 -   if (req_comp && req_comp != s->img_n) {
 -      if (ri->bits_per_channel == 16) {
 -         out = (stbi_uc *) stbi__convert_format16((stbi__uint16 *) out, s->img_n, req_comp, s->img_x, s->img_y);
@@ -398,15 +563,15 @@
 +            return stbi__errpuc("bad sample", "Corrupt PNM");
 +         }
 +         out[i] = (stbi_uc)((value * 255u + (unsigned int)maximum/2) / (unsigned int)maximum);
-@@ -7537,0 +7597,4 @@
+@@ -7537,0 +7619,4 @@
 +   }
 +   ri->bits_per_channel = 8;
 +   if (req_comp && req_comp != s->img_n) {
 +      out = stbi__convert_format(out, s->img_n, req_comp, s->img_x, s->img_y);
-@@ -7581 +7644 @@
+@@ -7581 +7666 @@
 -static int      stbi__pnm_info(stbi__context *s, int *x, int *y, int *comp)
 +static int      stbi__pnm_info(stbi__context *s, int *x, int *y, int *comp, int *maximum)
-@@ -7616,3 +7679,4 @@
+@@ -7616,3 +7701,4 @@
 -   if (maxv > 65535)
 -      return stbi__err("max value > 65535", "PPM image supports only 8-bit and 16-bit images");
 -   else if (maxv > 255)
@@ -414,9 +579,9 @@
 +      return stbi__err("bad max value", "Corrupt PNM");
 +   if (maximum) *maximum = maxv;
 +   if (maxv > 255)
-@@ -7626 +7690 @@
+@@ -7626 +7712 @@
 -   if (stbi__pnm_info(s, NULL, NULL, NULL) == 16)
 +   if (stbi__pnm_info(s, NULL, NULL, NULL, NULL) == 16)
-@@ -7659 +7723 @@
+@@ -7659 +7745 @@
 -   if (stbi__pnm_info(s, x, y, comp))  return 1;
 +   if (stbi__pnm_info(s, x, y, comp, NULL))  return 1;

@@ -457,3 +457,37 @@ test "PNM truncation and shared limits refuse without allocation" {
 test "PNM bounded header and payload mutation sweep" {
     try rasterMutation(.pnm, @embedFile("pnm-valid.bin"), 140, 0x504e4d4641);
 }
+
+test "GIF first frame exact palette, transparency, interlace, offsets and bounded full dictionary" {
+    try rasterCorpus(.gif, @embedFile("gif-valid.bin"), 139);
+}
+
+test "GIF refuses malformed framing, palette and first-frame LZW" {
+    try rasterNegative(.gif, @embedFile("gif-invalid.bin"), 34);
+}
+
+test "GIF truncation and shared limits refuse before allocation" {
+    try rasterLimits(.gif, @embedFile("gif-valid.bin"));
+    var remaining: []const u8 = @embedFile("gif-valid.bin");
+    const entry = Case.next(&remaining).?;
+    var small = limits;
+    small.max_chunks = 0;
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.LimitExceeded, image.decode(failing.allocator(), .gif, entry.encoded, small));
+    try std.testing.expectEqual(@as(usize, 0), failing.alloc_index);
+}
+
+test "GIF bounded header and payload mutation sweep" {
+    try rasterMutation(.gif, @embedFile("gif-valid.bin"), 139, 0x4749464641);
+}
+
+test "GIF first-frame-only path allocates the canvas exactly once" {
+    var remaining: []const u8 = @embedFile("gif-valid.bin");
+    while (Case.next(&remaining)) |entry| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+        var result = try image.decode(failing.allocator(), .gif, entry.encoded, limits);
+        defer result.deinit();
+        try std.testing.expectEqual(@as(usize, 1), failing.alloc_index);
+        try std.testing.expectEqualSlices(u8, entry.expected, result.pixels);
+    }
+}

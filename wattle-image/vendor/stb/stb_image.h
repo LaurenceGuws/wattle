@@ -6608,7 +6608,8 @@ typedef struct
    int flags, bgindex, ratio, transparent, eflags;
    stbi_uc  pal[256][4];
    stbi_uc lpal[256][4];
-   stbi__gif_lzw codes[8192];
+   stbi__gif_lzw codes[4096];
+   int wattle_static, wattle_remaining, wattle_colors;
    stbi_uc *color_table;
    int parse, step;
    int lflags;
@@ -6657,7 +6658,6 @@ static int stbi__gif_header(stbi__context *s, stbi__gif *g, int *comp, int is_in
    if (version != '7' && version != '9')    return stbi__err("not GIF", "Corrupt GIF");
    if (stbi__get8(s) != 'a')                return stbi__err("not GIF", "Corrupt GIF");
 
-   stbi__g_failure_reason = "";
    g->w = stbi__get16le(s);
    g->h = stbi__get16le(s);
    g->flags = stbi__get8(s);
@@ -6693,41 +6693,46 @@ static int stbi__gif_info_raw(stbi__context *s, int *x, int *y, int *comp)
    return 1;
 }
 
-static void stbi__out_gif_code(stbi__gif *g, stbi__uint16 code)
+// GIF dictionary prefixes always refer to older codes. Expand backwards
+// into bounded scratch, then emit forwards without recursive stack growth.
+static int stbi__out_gif_code(stbi__gif *g, stbi__uint16 code)
 {
-   stbi_uc *p, *c;
-   int idx;
-
-   // recurse to decode the prefixes, since the linked-list is backwards,
-   // and working backwards through an interleaved image would be nasty
-   if (g->codes[code].prefix >= 0)
-      stbi__out_gif_code(g, g->codes[code].prefix);
-
-   if (g->cur_y >= g->max_y) return;
-
-   idx = g->cur_x + g->cur_y;
-   p = &g->out[idx];
-   g->history[idx / 4] = 1;
-
-   c = &g->color_table[g->codes[code].suffix * 4];
-   if (c[3] > 128) { // don't render transparent pixels;
-      p[0] = c[2];
-      p[1] = c[1];
-      p[2] = c[0];
-      p[3] = c[3];
+   stbi_uc suffixes[4096];
+   int count = 0;
+   for (;;) {
+      int prefix;
+      if (count == 4096 || count >= g->wattle_remaining) return 0;
+      suffixes[count++] = g->codes[code].suffix;
+      prefix = g->codes[code].prefix;
+      if (prefix < 0) break;
+      if (prefix >= code) return 0;
+      code = (stbi__uint16) prefix;
    }
-   g->cur_x += 4;
-
-   if (g->cur_x >= g->max_x) {
-      g->cur_x = g->start_x;
-      g->cur_y += g->step;
-
-      while (g->cur_y >= g->max_y && g->parse > 0) {
-         g->step = (1 << g->parse) * g->line_size;
-         g->cur_y = g->start_y + (g->step >> 1);
-         --g->parse;
+   g->wattle_remaining -= count;
+   while (count) {
+      stbi_uc index = suffixes[--count];
+      stbi_uc *p, *c;
+      int idx;
+      if (index >= g->wattle_colors || g->cur_y >= g->max_y) return 0;
+      idx = g->cur_x + g->cur_y;
+      p = &g->out[idx];
+      if (g->history) g->history[idx / 4] = 1;
+      c = &g->color_table[index * 4];
+      if (c[3] > 128 && (!g->wattle_static || index != g->transparent)) {
+         p[0] = c[2]; p[1] = c[1]; p[2] = c[0]; p[3] = c[3];
+      }
+      g->cur_x += 4;
+      if (g->cur_x >= g->max_x) {
+         g->cur_x = g->start_x;
+         g->cur_y += g->step;
+         while (g->cur_y >= g->max_y && g->parse > 0) {
+            g->step = (1 << g->parse) * g->line_size;
+            g->cur_y = g->start_y + (g->step >> 1);
+            --g->parse;
+         }
       }
    }
+   return 1;
 }
 
 static stbi_uc *stbi__process_gif_raster(stbi__context *s, stbi__gif *g)
@@ -6739,7 +6744,7 @@ static stbi_uc *stbi__process_gif_raster(stbi__context *s, stbi__gif *g)
    stbi__gif_lzw *p;
 
    lzw_cs = stbi__get8(s);
-   if (lzw_cs > 12) return NULL;
+   if (lzw_cs < 2 || lzw_cs > 8) return NULL;
    clear = 1 << lzw_cs;
    first = 1;
    codesize = lzw_cs + 1;
@@ -6760,10 +6765,11 @@ static stbi_uc *stbi__process_gif_raster(stbi__context *s, stbi__gif *g)
    for(;;) {
       if (valid_bits < codesize) {
          if (len == 0) {
+            if (stbi__at_eof(s)) return NULL;
             len = stbi__get8(s); // start new block
-            if (len == 0)
-               return g->out;
+            if (len == 0) return NULL; // missing EOI
          }
+         if (stbi__at_eof(s)) return NULL;
          --len;
          bits |= (stbi__int32) stbi__get8(s) << valid_bits;
          valid_bits += 8;
@@ -6779,28 +6785,25 @@ static stbi_uc *stbi__process_gif_raster(stbi__context *s, stbi__gif *g)
             oldcode = -1;
             first = 0;
          } else if (code == clear + 1) { // end of stream code
-            stbi__skip(s, len);
-            while ((len = stbi__get8(s)) > 0)
-               stbi__skip(s,len);
+            // Only residual bits in the final byte are padding.
+            if (first || g->wattle_remaining || len != 0 || valid_bits > 7 ||
+                stbi__at_eof(s) || stbi__get8(s) != 0) return NULL;
             return g->out;
          } else if (code <= avail) {
             if (first) {
                return stbi__errpuc("no clear code", "Corrupt GIF");
             }
 
-            if (oldcode >= 0) {
-               p = &g->codes[avail++];
-               if (avail > 8192) {
-                  return stbi__errpuc("too many codes", "Corrupt GIF");
-               }
-
+            if (code == avail && (oldcode < 0 || avail == 4096)) return NULL;
+            if (oldcode >= 0 && avail < 4096) {
+               p = &g->codes[avail];
                p->prefix = (stbi__int16) oldcode;
                p->first = g->codes[oldcode].first;
                p->suffix = (code == avail) ? p->first : g->codes[code].first;
-            } else if (code == avail)
-               return stbi__errpuc("illegal code in raster", "Corrupt GIF");
+               ++avail;
+            }
 
-            stbi__out_gif_code(g, (stbi__uint16) code);
+            if (!stbi__out_gif_code(g, (stbi__uint16) code)) return NULL;
 
             if ((avail & codemask) == 0 && avail <= 0x0FFF) {
                codesize++;
@@ -6833,17 +6836,19 @@ static stbi_uc *stbi__gif_load_next(stbi__context *s, stbi__gif *g, int *comp, i
          return stbi__errpuc("too large", "GIF image is too large");
       pcount = g->w * g->h;
       g->out = (stbi_uc *) stbi__malloc(4 * pcount);
-      g->background = (stbi_uc *) stbi__malloc(4 * pcount);
-      g->history = (stbi_uc *) stbi__malloc(pcount);
-      if (!g->out || !g->background || !g->history)
+      if (!g->wattle_static) {
+         g->background = (stbi_uc *) stbi__malloc(4 * pcount);
+         g->history = (stbi_uc *) stbi__malloc(pcount);
+      }
+      if (!g->out || (!g->wattle_static && (!g->background || !g->history)))
          return stbi__errpuc("outofmem", "Out of memory");
 
       // image is treated as "transparent" at the start - ie, nothing overwrites the current background;
       // background colour is only used for pixels that are not rendered first frame, after that "background"
       // color refers to the color that was there the previous frame.
       memset(g->out, 0x00, 4 * pcount);
-      memset(g->background, 0x00, 4 * pcount); // state of the background (starts transparent)
-      memset(g->history, 0x00, pcount);        // pixels that were affected previous frame
+      if (g->background) memset(g->background, 0x00, 4 * pcount);
+      if (g->history) memset(g->history, 0x00, pcount);
       first_frame = 1;
    } else {
       // second frame - how do we dispose of the previous one?
@@ -6879,7 +6884,7 @@ static stbi_uc *stbi__gif_load_next(stbi__context *s, stbi__gif *g, int *comp, i
    }
 
    // clear my history;
-   memset( g->history, 0x00, g->w * g->h );        // pixels that were affected previous frame
+   if (g->history) memset( g->history, 0x00, g->w * g->h );        // pixels that were affected previous frame
 
    for (;;) {
       int tag = stbi__get8(s);
@@ -6893,7 +6898,7 @@ static stbi_uc *stbi__gif_load_next(stbi__context *s, stbi__gif *g, int *comp, i
             y = stbi__get16le(s);
             w = stbi__get16le(s);
             h = stbi__get16le(s);
-            if (((x + w) > (g->w)) || ((y + h) > (g->h)))
+            if (!w || !h || ((x + w) > (g->w)) || ((y + h) > (g->h)))
                return stbi__errpuc("bad Image Descriptor", "Corrupt GIF");
 
             g->line_size = g->w * 4;
@@ -6912,6 +6917,7 @@ static stbi_uc *stbi__gif_load_next(stbi__context *s, stbi__gif *g, int *comp, i
                g->cur_y = g->max_y;
 
             g->lflags = stbi__get8(s);
+            g->wattle_remaining = w*h;
 
             if (g->lflags & 0x40) {
                g->step = 8 * g->line_size; // first interlaced spacing
@@ -6924,17 +6930,32 @@ static stbi_uc *stbi__gif_load_next(stbi__context *s, stbi__gif *g, int *comp, i
             if (g->lflags & 0x80) {
                stbi__gif_parse_colortable(s,g->lpal, 2 << (g->lflags & 7), g->eflags & 0x01 ? g->transparent : -1);
                g->color_table = (stbi_uc *) g->lpal;
+               g->wattle_colors = 2 << (g->lflags & 7);
             } else if (g->flags & 0x80) {
                g->color_table = (stbi_uc *) g->pal;
+               g->wattle_colors = 2 << (g->flags & 7);
             } else
                return stbi__errpuc("missing color table", "Corrupt GIF");
+
+            if (g->transparent >= g->wattle_colors) return NULL;
+            // The static caller wants a logical-screen image. An opaque
+            // partial first frame uses the global background, including
+            // index zero. A transparent frame starts on transparent black.
+            if (g->wattle_static && g->transparent < 0 && (g->flags & 0x80) &&
+                (w != g->w || h != g->h)) {
+               stbi_uc *c = g->pal[g->bgindex];
+               for (pi = 0; pi < g->w*g->h; ++pi) {
+                  g->out[4*pi] = c[2]; g->out[4*pi+1] = c[1];
+                  g->out[4*pi+2] = c[0]; g->out[4*pi+3] = 255;
+               }
+            }
 
             o = stbi__process_gif_raster(s, g);
             if (!o) return NULL;
 
             // if this was the first frame,
             pcount = g->w * g->h;
-            if (first_frame && (g->bgindex > 0)) {
+            if (!g->wattle_static && first_frame && (g->bgindex > 0)) {
                // if first frame, any pixel not drawn to gets the background color
                for (pi = 0; pi < pcount; ++pi) {
                   if (g->history[pi] == 0) {
@@ -6958,12 +6979,12 @@ static stbi_uc *stbi__gif_load_next(stbi__context *s, stbi__gif *g, int *comp, i
                   g->delay = 10 * stbi__get16le(s); // delay - 1/100th of a second, saving as 1/1000ths.
 
                   // unset old transparent
-                  if (g->transparent >= 0) {
+                  if (!g->wattle_static && g->transparent >= 0) {
                      g->pal[g->transparent][3] = 255;
                   }
                   if (g->eflags & 0x01) {
                      g->transparent = stbi__get8(s);
-                     if (g->transparent >= 0) {
+                     if (!g->wattle_static && g->transparent >= 0) {
                         g->pal[g->transparent][3] = 0;
                      }
                   } else {
@@ -7093,6 +7114,7 @@ static void *stbi__gif_load(stbi__context *s, int *x, int *y, int *comp, int req
    stbi__gif g;
    memset(&g, 0, sizeof(g));
    STBI_NOTUSED(ri);
+   g.wattle_static = 1;
 
    u = stbi__gif_load_next(s, &g, comp, req_comp, 0);
    if (u == (stbi_uc *) s) u = 0;  // end of animated gif marker

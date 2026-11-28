@@ -19,6 +19,7 @@ static unsigned char *wattle_png_inflate(unsigned char *bytes, unsigned int size
 #define STBI_ONLY_BMP
 #define STBI_ONLY_TGA
 #define STBI_ONLY_PNM
+#define STBI_ONLY_GIF
 #define STBI_NO_STDIO
 #define STBI_NO_LINEAR
 #define STBI_NO_FAILURE_STRINGS
@@ -86,6 +87,7 @@ unsigned char *wattle_image_stb_decode(const unsigned char *bytes, size_t size, 
     case 2: pixels = stbi__bmp_load(&context, &w, &h, &components, 4, &info); break;
     case 3: pixels = stbi__tga_load(&context, &w, &h, &components, 4, &info); break;
     case 4: pixels = stbi__pnm_load(&context, &w, &h, &components, 4, &info); break;
+    case 5: pixels = stbi__gif_load(&context, &w, &h, &components, 4, &info); break;
     default: return NULL;
     }
     if (pixels && (w <= 0 || h <= 0 || (uint32_t)w != width || (uint32_t)h != height)) {
