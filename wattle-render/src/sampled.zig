@@ -127,8 +127,7 @@ const Premultiplied = struct {
 
 /// Paint only validated visible pixels while mapping against the full original
 /// destination. Format and filter dispatch occur outside the pixel loops.
-pub fn paint(canvas: render.Canvas, source: render.PixelView, crop: render.Rect, destination: render.FractionalRect, visible: render.Rect, opacity: u8, tint: render.Rgb, comptime format: render.PixelFormat, comptime filter: render.Filter) void {
-    const viewport = canvas.viewport;
+pub fn paint(target: render.Target, viewport: render.Viewport, source: render.PixelView, crop: render.Rect, destination: render.FractionalRect, visible: render.Rect, opacity: u8, tint: render.Rgb, comptime format: render.PixelFormat, comptime filter: render.Filter) void {
     const horizontal: Axis = .{
         .logical_extent = @floatFromInt(viewport.logical.width),
         .physical_extent = @floatFromInt(viewport.physical.width),
@@ -158,8 +157,8 @@ pub fn paint(canvas: render.Canvas, source: render.PixelView, crop: render.Rect,
             vertical.nearest(relative_y + y)
         else
             vertical.linear(relative_y + y);
-        const offset = (@as(usize, top) + row) * canvas.target.stride_bytes + @as(usize, left) * 4;
-        const target_row = canvas.target.pixels[offset..][0 .. @as(usize, visible.width) * 4];
+        const offset = (@as(usize, top) + row) * target.stride_bytes + @as(usize, left) * 4;
+        const target_row = target.pixels[offset..][0 .. @as(usize, visible.width) * 4];
         for (0..visible.width) |column| {
             const x: u32 = @intCast(column);
             const pixel = if (filter == .nearest)

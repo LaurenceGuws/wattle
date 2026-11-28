@@ -1,10 +1,12 @@
 const std = @import("std");
+const render_build = @import("wattle_render");
 
-/// Export one CPU-only SDL-backed Zig module, shared by all consumers.
+/// Export the native renderer and preserved SDL-backed UI modules.
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = optimizeOption(b);
-    const render = b.dependency("wattle_render", .{ .target = target, .optimize = optimize });
+    const backends = b.option(render_build.BackendSet, "backends", "Included renderer backends (default: all qualified, currently cpu)") orelse .all;
+    const render = b.dependency("wattle_render", .{ .target = target, .optimize = optimize, .backends = backends });
     std.debug.assert(!b.modules.contains("wattle_render"));
     // zig-audit: acknowledge panic
     // reason: Build configuration cannot recover from allocation failure.

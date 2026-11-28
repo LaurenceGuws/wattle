@@ -1,6 +1,28 @@
 //! Native CPU drawing with checked logical mapping. All storage is borrowed from the caller.
 const std = @import("std");
 const sampled = @import("sampled.zig");
+const owner = @import("owner.zig");
+
+/// Opaque rendering and retained resource owner.
+pub const Renderer = owner.Renderer;
+/// One synchronous drawing lease.
+pub const Frame = owner.Frame;
+/// Exact renderer-scoped retained resource identity.
+pub const Texture = owner.Texture;
+/// Runtime backend identity.
+pub const Backend = owner.Backend;
+/// Runtime backend selection.
+pub const BackendChoice = owner.BackendChoice;
+/// Renderer creation options.
+pub const RendererOptions = owner.Options;
+/// Retained resource admission limits.
+pub const Limits = owner.Limits;
+/// Retained payload accounting.
+pub const Usage = owner.Usage;
+/// Pixel origin for partial texture updates.
+pub const Offset = owner.Offset;
+/// Backends actually included in this build.
+pub const availableBackends = owner.availableBackends;
 
 /// Explicit target admission and geometry failures.
 pub const Error = error{
@@ -14,6 +36,16 @@ pub const Error = error{
     FormatMismatch,
     InvalidSourceRegion,
     AliasedStorage,
+    BackendUnavailable,
+    IdentityExhausted,
+    IdentityBusy,
+    WrongOwner,
+    StaleTexture,
+    TextureLimit,
+    TextureBudget,
+    FrameActive,
+    StaleFrame,
+    FrameRequired,
 };
 
 /// Opaque RGB ink; the initial XRGB8888 target writes a zero unused byte.
@@ -252,7 +284,8 @@ pub const PixelFormat = enum {
     alpha8,
     rgba8,
 
-    fn bytesPerPixel(self: PixelFormat) usize {
+    /// Byte size of one source pixel.
+    pub fn bytesPerPixel(self: PixelFormat) usize {
         return switch (self) {
             .alpha8 => 1,
             .rgba8 => 4,
@@ -321,7 +354,10 @@ pub const Sample = struct {
     opacity: u8 = 255,
 };
 
-fn overlaps(first: []const u8, second: []const u8) bool {
+/// Test whether two virtual address spans overlap; callers exclude distinct
+/// mappings of the same storage separately.
+pub fn spansOverlap(first: []const u8, second: []const u8) bool {
+    if (first.len == 0 or second.len == 0) return false;
     const a = @intFromPtr(first.ptr);
     const b = @intFromPtr(second.ptr);
     // Subtract in address order, avoiding addition past the address range.
@@ -396,9 +432,11 @@ pub const Target = struct {
 };
 
 /// A cheap borrowed view. Clipping never changes the requested local origin.
-/// Like Target, a Canvas must not outlive or race its underlying storage.
+/// A managed view resolves its live frame before touching the target. A raw
+/// borrowed view requires the caller to enforce its own storage lifetime and
+/// exclusive access; never bypass an active frame's target borrow.
 pub const Canvas = struct {
-    target: Target,
+    backing: union(enum) { borrowed: Target, managed: Frame },
     viewport: Viewport,
     bounds: Rect,
     clip: ?Rect,
@@ -416,12 +454,28 @@ pub const Canvas = struct {
         try target.validate();
         try viewport.validate(target.bounds());
         const bounds = viewport.logical.bounds();
-        return .{ .target = target, .viewport = viewport, .bounds = bounds, .clip = bounds };
+        return .{ .backing = .{ .borrowed = target }, .viewport = viewport, .bounds = bounds, .clip = bounds };
     }
 
-    fn validate(self: Canvas) Error!void {
-        try self.target.validate();
-        try self.viewport.validate(self.target.bounds());
+    /// Construct a managed view from the exact live frame mapping.
+    pub fn fromFrame(frame: Frame) Error!Canvas {
+        const active = try owner.resolveFrame(frame);
+        const viewport = active.viewport;
+        const bounds = viewport.logical.bounds();
+        return .{ .backing = .{ .managed = frame }, .viewport = viewport, .bounds = bounds, .clip = bounds };
+    }
+
+    fn validatedTarget(self: Canvas) Error!Target {
+        const target = switch (self.backing) {
+            .borrowed => |target| target,
+            .managed => |frame| blk: {
+                const active = try owner.resolveFrame(frame);
+                if (!std.meta.eql(active.viewport, self.viewport)) return error.InvalidGeometry;
+                break :blk active.target;
+            },
+        };
+        try target.validate();
+        try self.viewport.validate(target.bounds());
         try self.bounds.validate();
         if (self.clip) |clip| {
             try clip.validate();
@@ -429,14 +483,17 @@ pub const Canvas = struct {
                 !self.bounds.containsRect(clip) or
                 !self.viewport.logical.bounds().containsRect(clip)) return error.InvalidGeometry;
         }
+        return target;
     }
 
     /// Compose a child coordinate space without allocation or mutable clip state.
     pub fn child(self: Canvas, local: Rect) Error!Canvas {
-        try self.validate();
+        // zig-audit: acknowledge discard
+        // reason: Child admission must check the live target but does not retain its raw storage.
+        _ = try self.validatedTarget();
         const bounds = try local.translated(self.bounds);
         return .{
-            .target = self.target,
+            .backing = self.backing,
             .viewport = self.viewport,
             .bounds = bounds,
             .clip = if (self.clip) |clip| clip.intersect(bounds) else null,
@@ -445,23 +502,23 @@ pub const Canvas = struct {
 
     /// Fill only the visible portion of this view.
     pub fn fill(self: Canvas, color: Rgb) Error!void {
-        try self.validate();
-        self.paintLogical(FractionalRect.fromRect(self.bounds), color);
+        const target = try self.validatedTarget();
+        self.paintLogical(target, FractionalRect.fromRect(self.bounds), color);
     }
 
     /// Fill a local integer rectangle, intersecting every inherited clip.
     /// All fallible geometry checks precede writes.
     pub fn fillRect(self: Canvas, local: Rect, color: Rgb) Error!void {
-        try self.validate();
+        const target = try self.validatedTarget();
         const absolute = try local.translated(self.bounds);
-        self.paintLogical(FractionalRect.fromRect(absolute), color);
+        self.paintLogical(target, FractionalRect.fromRect(absolute), color);
     }
 
     /// Fill finite fractional local geometry using shared pixel-centre edges.
     pub fn fillFractionalRect(self: Canvas, local: FractionalRect, color: Rgb) Error!void {
-        try self.validate();
+        const target = try self.validatedTarget();
         const absolute = try local.translated(self.bounds);
-        self.paintLogical(absolute, color);
+        self.paintLogical(target, absolute, color);
     }
 
     /// Draw alpha8 coverage tinted with encoded RGB, over initialized opaque pixels.
@@ -474,27 +531,46 @@ pub const Canvas = struct {
         try self.drawSampled(source, options, .{ .red = 255, .green = 255, .blue = 255 }, .rgba8);
     }
 
+    /// Draw a renderer-owned RGBA texture through a live managed canvas.
+    pub fn drawTexture(self: Canvas, texture: Texture, options: Sample) Error!void {
+        const source = try self.textureView(texture);
+        try self.drawImage(source, options);
+    }
+
+    /// Draw a renderer-owned alpha8 texture tinted with encoded RGB.
+    pub fn drawTextureMask(self: Canvas, texture: Texture, options: Sample, tint: Rgb) Error!void {
+        const source = try self.textureView(texture);
+        try self.drawMask(source, options, tint);
+    }
+
+    fn textureView(self: Canvas, texture: Texture) Error!PixelView {
+        return switch (self.backing) {
+            .borrowed => error.FrameRequired,
+            .managed => |frame| owner.resolveTexture(frame, texture),
+        };
+    }
+
     fn drawSampled(self: Canvas, source: PixelView, options: Sample, tint: Rgb, comptime format: PixelFormat) Error!void {
-        try self.validate();
+        const target = try self.validatedTarget();
         try source.validate();
         if (source.format != format) return error.FormatMismatch;
         const crop = try source.crop(options.source);
         const absolute = try options.destination.translated(self.bounds);
-        const target_size = self.target.stride_bytes * self.target.height_px;
+        const target_size = target.stride_bytes * target.height_px;
         const source_size = source.stride_bytes * source.extent.height;
-        if (overlaps(self.target.pixels[0..target_size], source.pixels[0..source_size])) return error.AliasedStorage;
+        if (spansOverlap(target.pixels[0..target_size], source.pixels[0..source_size])) return error.AliasedStorage;
         const clip = self.clip orelse return;
         const visible = self.viewport.projectClipped(absolute, clip) orelse return;
         if (options.opacity == 0) return;
         switch (options.filter) {
-            .nearest => sampled.paint(self, source, crop, absolute, visible, options.opacity, tint, format, .nearest),
-            .linear => sampled.paint(self, source, crop, absolute, visible, options.opacity, tint, format, .linear),
+            .nearest => sampled.paint(target, self.viewport, source, crop, absolute, visible, options.opacity, tint, format, .nearest),
+            .linear => sampled.paint(target, self.viewport, source, crop, absolute, visible, options.opacity, tint, format, .linear),
         }
     }
 
-    fn paintLogical(self: Canvas, absolute: FractionalRect, color: Rgb) void {
+    fn paintLogical(self: Canvas, target: Target, absolute: FractionalRect, color: Rgb) void {
         const clip = self.clip orelse return;
-        if (self.viewport.projectClipped(absolute, clip)) |visible| self.target.paint(visible, color);
+        if (self.viewport.projectClipped(absolute, clip)) |visible| target.paint(visible, color);
     }
 };
 
@@ -511,4 +587,7 @@ test {
     // zig-audit: acknowledge discard
     // reason: Discover the separate native pixel proof root, not a runtime value.
     _ = @import("tests.zig");
+    // zig-audit: acknowledge discard
+    // reason: Discover the independent public ownership and lifetime proofs.
+    _ = @import("owner_tests.zig");
 }

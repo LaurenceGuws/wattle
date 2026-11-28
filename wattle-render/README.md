@@ -40,9 +40,44 @@ caller also excludes aliases through separate mappings and concurrent
 mutation. No allocation, retained source pointer or texture ownership is
 introduced by a draw.
 
-This is a staged CPU drawing contract, not the complete renderer/backend,
-owned-texture or frame-submission API. Shared-edge coverage and alpha-aware
-filtering intentionally differ from legacy SDL behavior. The legacy Wattle UI
-is unchanged until qualified migration.
+## Retained resources and frame ownership
+
+Renderer.init selects the qualified CPU backend and allocates a bounded slot
+table. The caller supplies texture-count, per-texture and aggregate payload
+limits. createTexture copies admitted alpha8 or RGBA8 pixels into tight owned
+storage; padding is not retained. updateTexture replaces a contained region
+without changing format or identity; destroyTexture immediately retires the
+allocation. All operations are serialized by the caller. Upload can allocate;
+update, draw and frame operations do not. The usage report counts retained
+payload, excluding slot metadata, allocator overhead and borrowed storage.
+Texture identities distinguish live owners and allocations, even when a slot
+or owner address is reused.
+
+Renderer.begin admits one exclusive Target borrow and optional Viewport.
+Frame.canvas yields managed views, whose operations check the exact live
+frame identity before accessing pixels. Frame.end and Frame.abort revoke
+all copies of the lease and derived canvases; they neither present nor roll
+back earlier CPU writes. A failed draw rejects that operation; the caller
+must not present an incomplete frame. The owner and allocator must outlive
+all operations; target storage must remain alive and exclusively borrowed
+until completion. No operation is valid on a destroyed renderer. Texture
+uploads, updates and retirement may occur inside a frame. No thread, GPU
+submission or compositor release is implied.
+
+A caller may still use a raw Target and Canvas.root/rootMapped for explicit
+headless synchronous drawing. Managed and raw canvases share one pixel
+implementation. Retained texture drawing requires a live managed frame.
+Do not bypass an active frame's exclusive target borrow with a raw canvas.
+
+The build option backends=all (default) includes all qualified backends;
+backends=cpu selects only CPU. These are currently the same graph.
+Runtime .auto and .cpu select CPU, .vulkan returns BackendUnavailable, and
+availableBackends reports only CPU. Unsupported build choices are rejected.
+No pretend Vulkan implementation or dynamic dispatch is introduced.
+
+Shared-edge coverage and alpha-aware filtering intentionally differ from
+legacy SDL behavior. Offscreen renderable textures and GPU synchronization
+are not implemented. The legacy Wattle UI is unchanged until qualified
+migration.
 
 Run `zig build check` with the repository's pinned compiler and zig-audit.
