@@ -58,7 +58,8 @@ need a compositor or D-Bus session.
 ## Native renderer foundation
 
 The independent `wattle-render/` package now provides checked borrowed
-physical XRGB targets, solid drawing, and nested clipped canvases. Import
+physical XRGB targets, logical viewports, fractional solid drawing and nested
+clipped canvases. Import
 `wattle_render` from the root dependency (or build the child directly).
 The child owns its own version, tests and source audit; the root forwards
 its exact module and composes its gates. No SDL, font or window dependency
