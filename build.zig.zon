@@ -4,6 +4,7 @@
     .fingerprint = 0x4082841c841d9d2c, // Changing this has security and trust implications.
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
+        .wattle_render = .{ .path = "wattle-render" },
         .sdl = .{ .path = "vendor/sdl" },
         .howl_text = .{ .path = "vendor/howl-text" },
     },
@@ -17,6 +18,7 @@
         "build.zig.zon",
         "assets/fonts",
         "src",
+        "wattle-render",
         "vendor/sdl",
         "vendor/howl-text",
     },

@@ -4,6 +4,11 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = optimizeOption(b);
+    const render = b.dependency("wattle_render", .{ .target = target, .optimize = optimize });
+    std.debug.assert(!b.modules.contains("wattle_render"));
+    // zig-audit: acknowledge panic
+    // reason: Build configuration cannot recover from allocation failure.
+    b.modules.put(b.allocator, "wattle_render", render.module("wattle_render")) catch @panic("OOM");
     const sdl = b.dependency("sdl", .{
         .target = target,
         .optimize = optimize,
@@ -69,6 +74,10 @@ pub fn build(b: *std.Build) void {
     check.dependOn(&format.step);
     check.dependOn(audit);
     check.dependOn(test_step);
+    // Child-owned gates retain the exact module and proof identities.
+    test_step.dependOn(&render.builder.top_level_steps.get("test").?.step);
+    audit.dependOn(&render.builder.top_level_steps.get("audit").?.step);
+    check.dependOn(&render.builder.top_level_steps.get("check").?.step);
     b.default_step = test_step;
 }
 
