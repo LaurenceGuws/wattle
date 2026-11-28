@@ -300,30 +300,38 @@ test "opaque JPEG in-place normalization matches original wallpaper RGB" {
     }
 }
 
-fn bmpAllocationProof(allocator: std.mem.Allocator, entry: Case) !void {
-    var result = try image.decode(allocator, .bmp, entry.encoded, limits);
+fn rasterAllocationProof(allocator: std.mem.Allocator, format: image.Format, entry: Case) !void {
+    var result = try image.decode(allocator, format, entry.encoded, limits);
     defer result.deinit();
     try std.testing.expectEqual(entry.width, result.width);
     try std.testing.expectEqual(entry.height, result.height);
     try std.testing.expectEqualSlices(u8, entry.expected, result.pixels);
 }
 
-test "BMP indexed direct colour top-down CORE INFO V3 V4 V5 and bitfields exact pixels" {
-    var remaining: []const u8 = @embedFile("bmp-valid.bin");
+fn rasterCorpus(format: image.Format, bytes: []const u8, expected_count: usize) !void {
+    var remaining = bytes;
     var count: usize = 0;
     while (Case.next(&remaining)) |entry| {
-        bmpAllocationProof(std.testing.allocator, entry) catch |err| {
-            std.debug.print("BMP fixture {d}: {t}\n", .{ count, err });
+        rasterAllocationProof(std.testing.allocator, format, entry) catch |err| {
+            std.debug.print("{t} fixture {d}: {t}\n", .{ format, count, err });
             return err;
         };
-        try std.testing.checkAllAllocationFailures(std.testing.allocator, bmpAllocationProof, .{entry});
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, rasterAllocationProof, .{ format, entry });
         count += 1;
     }
-    try std.testing.expectEqual(@as(usize, 146), count);
+    try std.testing.expectEqual(expected_count, count);
 }
 
-test "BMP rejects malformed geometry palette masks and framing" {
-    var remaining: []const u8 = @embedFile("bmp-invalid.bin");
+test "BMP indexed direct colour top-down CORE INFO V3 V4 V5 and bitfields exact pixels" {
+    try rasterCorpus(.bmp, @embedFile("bmp-valid.bin"), 146);
+}
+
+test "TGA raw and RLE, palette origins, alpha and four orientations exact pixels" {
+    try rasterCorpus(.tga, @embedFile("tga-valid.bin"), 165);
+}
+
+fn rasterNegative(format: image.Format, bytes: []const u8, expected_count: usize) !void {
+    var remaining = bytes;
     var count: usize = 0;
     while (remaining.len != 0) {
         const name_len = std.mem.readInt(u32, remaining[0..4], .little);
@@ -331,46 +339,74 @@ test "BMP rejects malformed geometry palette masks and framing" {
         const name = remaining[8..][0..name_len];
         const encoded = remaining[8 + @as(usize, name_len) ..][0..size];
         remaining = remaining[8 + @as(usize, name_len) + size ..];
-        if (image.decode(std.testing.allocator, .bmp, encoded, limits)) |value| {
+        if (image.decode(std.testing.allocator, format, encoded, limits)) |value| {
             var result = value;
             result.deinit();
-            std.debug.print("unexpected BMP acceptance: {s}\n", .{name});
+            std.debug.print("unexpected {t} acceptance: {s}\n", .{ format, name });
             return error.InvalidImage;
         } else |err| try std.testing.expect(err == error.InvalidImage or err == error.UnsupportedFormat);
         count += 1;
     }
-    try std.testing.expectEqual(@as(usize, 26), count);
+    try std.testing.expectEqual(expected_count, count);
 }
 
-test "BMP truncation and shared limits refuse without allocation" {
-    var remaining: []const u8 = @embedFile("bmp-valid.bin");
+test "BMP rejects malformed geometry palette masks and framing" {
+    try rasterNegative(.bmp, @embedFile("bmp-invalid.bin"), 26);
+}
+
+test "TGA rejects malformed framing, palette indices, packets and unsupported attributes" {
+    try rasterNegative(.tga, @embedFile("tga-invalid.bin"), 26);
+}
+
+fn rasterLimits(format: image.Format, bytes: []const u8) !void {
+    var remaining = bytes;
     const entry = Case.next(&remaining).?;
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     for (0..entry.encoded.len) |length| {
-        try std.testing.expectError(error.InvalidImage, image.decode(failing.allocator(), .bmp, entry.encoded[0..length], limits));
+        try std.testing.expectError(error.InvalidImage, image.decode(failing.allocator(), format, entry.encoded[0..length], limits));
     }
     var small = limits;
     small.max_encoded_bytes = entry.encoded.len - 1;
-    try std.testing.expectError(error.LimitExceeded, image.decode(failing.allocator(), .bmp, entry.encoded, small));
+    try std.testing.expectError(error.LimitExceeded, image.decode(failing.allocator(), format, entry.encoded, small));
     small = limits;
     small.max_side = entry.width - 1;
-    try std.testing.expectError(error.LimitExceeded, image.decode(failing.allocator(), .bmp, entry.encoded, small));
+    try std.testing.expectError(error.LimitExceeded, image.decode(failing.allocator(), format, entry.encoded, small));
     small = limits;
     small.max_pixels = @as(u64, entry.width) * entry.height - 1;
-    try std.testing.expectError(error.LimitExceeded, image.decode(failing.allocator(), .bmp, entry.encoded, small));
+    try std.testing.expectError(error.LimitExceeded, image.decode(failing.allocator(), format, entry.encoded, small));
     small = limits;
     small.max_output_bytes = entry.expected.len - 1;
-    try std.testing.expectError(error.LimitExceeded, image.decode(failing.allocator(), .bmp, entry.encoded, small));
+    try std.testing.expectError(error.LimitExceeded, image.decode(failing.allocator(), format, entry.encoded, small));
     try std.testing.expectEqual(@as(usize, 0), failing.alloc_index);
-    try std.testing.expectError(error.OutOfMemory, image.decode(failing.allocator(), .bmp, entry.encoded, limits));
+    try std.testing.expectError(error.OutOfMemory, image.decode(failing.allocator(), format, entry.encoded, limits));
     small = limits;
     small.max_allocated_bytes = entry.expected.len;
-    try std.testing.expectError(error.LimitExceeded, image.decode(std.testing.allocator, .bmp, entry.encoded, small));
+    try std.testing.expectError(error.LimitExceeded, image.decode(std.testing.allocator, format, entry.encoded, small));
 }
 
-test "BMP bounded header and payload mutation sweep" {
-    var remaining: []const u8 = @embedFile("bmp-valid.bin");
-    var rng = std.Random.DefaultPrng.init(0x424d504641);
+test "BMP truncation and shared limits refuse without allocation" {
+    try rasterLimits(.bmp, @embedFile("bmp-valid.bin"));
+}
+
+test "TGA truncation and shared limits refuse without allocation" {
+    try rasterLimits(.tga, @embedFile("tga-valid.bin"));
+    var remaining: []const u8 = @embedFile("tga-valid.bin");
+    while (Case.next(&remaining)) |entry| {
+        if (entry.encoded[2] >= 9) {
+            var small = limits;
+            small.max_chunks = 0;
+            var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+            try std.testing.expectError(error.LimitExceeded, image.decode(failing.allocator(), .tga, entry.encoded, small));
+            try std.testing.expectEqual(@as(usize, 0), failing.alloc_index);
+            return;
+        }
+    }
+    return error.InvalidImage;
+}
+
+fn rasterMutation(format: image.Format, corpus: []const u8, count: usize, seed: u64) !void {
+    var remaining = corpus;
+    var rng = std.Random.DefaultPrng.init(seed);
     const random = rng.random();
     var decoded_count: usize = 0;
     var refused_count: usize = 0;
@@ -383,7 +419,7 @@ test "BMP bounded header and payload mutation sweep" {
             bytes[offset] ^= @as(u8, 1) << random.int(u3);
             var constrained = limits;
             constrained.max_allocated_bytes = 64 * 1024;
-            if (image.decode(std.testing.allocator, .bmp, bytes, constrained)) |value| {
+            if (image.decode(std.testing.allocator, format, bytes, constrained)) |value| {
                 var result = value;
                 defer result.deinit();
                 try std.testing.expectEqual(@as(usize, result.width) * result.height * 4, result.pixels.len);
@@ -395,5 +431,13 @@ test "BMP bounded header and payload mutation sweep" {
         }
     }
     try std.testing.expect(decoded_count > 0 and refused_count > 0);
-    try std.testing.expectEqual(@as(usize, 146 * 128), decoded_count + refused_count);
+    try std.testing.expectEqual(count * 128, decoded_count + refused_count);
+}
+
+test "BMP bounded header and payload mutation sweep" {
+    try rasterMutation(.bmp, @embedFile("bmp-valid.bin"), 146, 0x424d504641);
+}
+
+test "TGA bounded header and payload mutation sweep" {
+    try rasterMutation(.tga, @embedFile("tga-valid.bin"), 165, 0x5447414641);
 }

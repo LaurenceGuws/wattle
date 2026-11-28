@@ -21,6 +21,8 @@ pub fn build(b: *std.Build) void {
     module.addAnonymousImport("jpeg-invalid.bin", .{ .root_source_file = b.path("tests/jpeg-invalid.bin") });
     module.addAnonymousImport("bmp-valid.bin", .{ .root_source_file = b.path("tests/bmp-valid.bin") });
     module.addAnonymousImport("bmp-invalid.bin", .{ .root_source_file = b.path("tests/bmp-invalid.bin") });
+    module.addAnonymousImport("tga-valid.bin", .{ .root_source_file = b.path("tests/tga-valid.bin") });
+    module.addAnonymousImport("tga-invalid.bin", .{ .root_source_file = b.path("tests/tga-invalid.bin") });
     const tests = b.addTest(.{ .root_module = module, .use_llvm = true, .use_lld = false });
     const test_step = b.step("test", "Run bounded raster decoding proofs");
     test_step.dependOn(&b.addRunArtifact(tests).step);

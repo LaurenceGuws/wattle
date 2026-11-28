@@ -5874,7 +5874,7 @@ errorEnd:
 }
 
 // read 16bit value and convert to 24bit RGB
-static void stbi__tga_read_rgb16(stbi__context *s, stbi_uc* out)
+static void stbi__tga_read_rgb16(stbi__context *s, stbi_uc* out, int alpha)
 {
    stbi__uint16 px = (stbi__uint16)stbi__get16le(s);
    stbi__uint16 fiveBitMask = 31;
@@ -5887,10 +5887,7 @@ static void stbi__tga_read_rgb16(stbi__context *s, stbi_uc* out)
    out[1] = (stbi_uc)((g * 255)/31);
    out[2] = (stbi_uc)((b * 255)/31);
 
-   // some people claim that the most significant bit might be used for alpha
-   // (possibly if an alpha-bit is set in the "image descriptor byte")
-   // but that only made 16bit test images completely translucent..
-   // so let's treat all 15 and 16bit TGAs as RGB with no alpha.
+   if (alpha) out[3] = (px & 0x8000) ? 255 : 0;
 }
 
 static void *stbi__tga_load(stbi__context *s, int *x, int *y, int *comp, int req_comp, stbi__result_info *ri)
@@ -5909,8 +5906,10 @@ static void *stbi__tga_load(stbi__context *s, int *x, int *y, int *comp, int req
    int tga_height = stbi__get16le(s);
    int tga_bits_per_pixel = stbi__get8(s);
    int tga_comp, tga_rgb16=0;
-   int tga_inverted = stbi__get8(s);
-   // int tga_alpha_bits = tga_inverted & 15; // the 4 lowest bits - unused (useless?)
+   int descriptor = stbi__get8(s);
+   int tga_inverted = 1 - ((descriptor >> 5) & 1);
+   int tga_right_to_left = descriptor & 16;
+   int tga_alpha_bits = descriptor & 15;
    //   image data
    unsigned char *tga_data;
    unsigned char *tga_palette = NULL;
@@ -5932,11 +5931,12 @@ static void *stbi__tga_load(stbi__context *s, int *x, int *y, int *comp, int req
       tga_image_type -= 8;
       tga_is_RLE = 1;
    }
-   tga_inverted = 1 - ((tga_inverted >> 5) & 1);
 
    //   If I'm paletted, then I'll use the number of bits from the palette
    if ( tga_indexed ) tga_comp = stbi__tga_get_comp(tga_palette_bits, 0, &tga_rgb16);
    else tga_comp = stbi__tga_get_comp(tga_bits_per_pixel, (tga_image_type == 3), &tga_rgb16);
+
+   if (tga_rgb16 && tga_alpha_bits == 1) tga_comp = 4;
 
    if(!tga_comp) // shouldn't really happen, stbi__tga_test() should have ensured basic consistency
       return stbi__errpuc("bad format", "Can't find out TGA pixelformat");
@@ -5959,7 +5959,10 @@ static void *stbi__tga_load(stbi__context *s, int *x, int *y, int *comp, int req
       for (i=0; i < tga_height; ++i) {
          int row = tga_inverted ? tga_height -i - 1 : i;
          stbi_uc *tga_row = tga_data + row*tga_width*tga_comp;
-         stbi__getn(s, tga_row, tga_width * tga_comp);
+         if (!stbi__getn(s, tga_row, tga_width * tga_comp)) {
+            STBI_FREE(tga_data);
+            return stbi__errpuc("short row", "Corrupt TGA");
+         }
       }
    } else  {
       //   do I need to load a palette?
@@ -5970,8 +5973,7 @@ static void *stbi__tga_load(stbi__context *s, int *x, int *y, int *comp, int req
             return stbi__errpuc("bad palette", "Corrupt TGA");
          }
 
-         //   any data to skip? (offset usually = 0)
-         stbi__skip(s, tga_palette_start );
+         // The palette origin is an index, not a byte offset.
          //   load the palette
          tga_palette = (unsigned char*)stbi__malloc_mad2(tga_palette_len, tga_comp, 0);
          if (!tga_palette) {
@@ -5980,9 +5982,8 @@ static void *stbi__tga_load(stbi__context *s, int *x, int *y, int *comp, int req
          }
          if (tga_rgb16) {
             stbi_uc *pal_entry = tga_palette;
-            STBI_ASSERT(tga_comp == STBI_rgb);
             for (i=0; i < tga_palette_len; ++i) {
-               stbi__tga_read_rgb16(s, pal_entry);
+               stbi__tga_read_rgb16(s, pal_entry, tga_comp == 4);
                pal_entry += tga_comp;
             }
          } else if (!stbi__getn(s, tga_palette, tga_palette_len * tga_comp)) {
@@ -6020,17 +6021,18 @@ static void *stbi__tga_load(stbi__context *s, int *x, int *y, int *comp, int req
             {
                // read in index, then perform the lookup
                int pal_idx = (tga_bits_per_pixel == 8) ? stbi__get8(s) : stbi__get16le(s);
-               if ( pal_idx >= tga_palette_len ) {
-                  // invalid index
-                  pal_idx = 0;
+               pal_idx -= tga_palette_start;
+               if (pal_idx < 0 || pal_idx >= tga_palette_len) {
+                  STBI_FREE(tga_palette);
+                  STBI_FREE(tga_data);
+                  return stbi__errpuc("bad palette index", "Corrupt TGA");
                }
                pal_idx *= tga_comp;
                for (j = 0; j < tga_comp; ++j) {
                   raw_data[j] = tga_palette[pal_idx+j];
                }
             } else if(tga_rgb16) {
-               STBI_ASSERT(tga_comp == STBI_rgb);
-               stbi__tga_read_rgb16(s, raw_data);
+               stbi__tga_read_rgb16(s, raw_data, tga_comp == 4);
             } else {
                //   read in the data raw
                for (j = 0; j < tga_comp; ++j) {
@@ -6069,6 +6071,21 @@ static void *stbi__tga_load(stbi__context *s, int *x, int *y, int *comp, int req
       if ( tga_palette != NULL )
       {
          STBI_FREE( tga_palette );
+      }
+   }
+
+   // The horizontal origin bit is independent of the vertical origin.
+   if (tga_right_to_left) {
+      for (j=0; j < tga_height; ++j) {
+         stbi_uc *row = tga_data + j*tga_width*tga_comp;
+         for (i=0; i < tga_width/2; ++i) {
+            stbi_uc *a = row + i*tga_comp;
+            stbi_uc *b = row + (tga_width-1-i)*tga_comp;
+            int c;
+            for (c=0; c<tga_comp; ++c) {
+               stbi_uc tmp = a[c]; a[c] = b[c]; b[c] = tmp;
+            }
+         }
       }
    }
 

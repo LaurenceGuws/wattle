@@ -2,7 +2,8 @@
 
 Independent bounded static image decoding package. The operator selected
 stb_image 2.30 after the comparative Zig/C codec shootout. The qualified formats
-are static PNG, 8-bit Huffman JPEG and uncompressed BMP. Other selected stb raster formats
+are static PNG, 8-bit Huffman JPEG, uncompressed BMP and static TGA.
+Other selected stb raster formats
 will earn their own format gates. No SDL, renderer, UI, font, window,
 filesystem, application-discovery or image encoder dependency.
 
@@ -48,10 +49,29 @@ alpha bytes are preserved. RLE, embedded compressed data, unsupported
 DIB variants, embedded ICC profiles and trailing data are refused.
 No metadata/color-space transforms are performed. Vendor corrections
 fix CORE palette offsets, V3 inline mask handling, unused BI_RGB16 alpha,
-palette bounds and duplicate pixel-gap consumption. All three codecs
+palette bounds and duplicate pixel-gap consumption. All admitted codecs
 now dispatch directly from the admitted format; no generic STB probing.
 The JPEG cold header parser has one measured noinline boundary to
 preserve entropy-kernel code generation when adding codecs.
+
+TGA admits raw and RLE indexed, truecolor and grayscale images (types
+1/2/3 and 9/10/11). Indexed samples are 8/16-bit with a bounded palette
+origin/range; palette entries may be 8-bit gray or 15/16/24/32-bit
+color. Truecolor 15/16/24/32-bit and gray8/gray-alpha16 are supported.
+All four storage orientations become top-down left-to-right. RGB555
+samples retain STB's floor(sample*255/31) conversion; 16-bit color with
+one declared attribute bit preserves one-bit alpha, and 32-bit color
+preserves stored alpha with descriptor attribute count zero or eight
+for compatibility. Gray-alpha16 requires eight alpha bits. Packet
+framing and exact decoded sample count are validated before allocation;
+the structural count limit bounds RLE packets, not raw pixels. Both
+literal and repeated packets are supported, including across row
+boundaries. A nonzero palette origin is an index, not a byte offset,
+and every lookup is bounded. A standard 26-byte TGA2 footer without
+extension/developer areas is optional; those areas, unsupported
+interleaving/attribute counts, and other trailing data are refused.
+Image placement offsets and ID bytes have no pixel semantics here.
+The existing vendor decoder reconstructs pixels; no second decoder.
 
 There is no second decode or checksum bypass. Unknown critical chunks
 and CgBI are refused. Ancillary metadata is ignored (but CRC-checked);
@@ -88,9 +108,9 @@ Opaque pixels use the identity-composition fast path. The caller may
 modify pixels but must preserve the admitted geometry and ownership.
 
 Caller budgets cover encoded length, side, pixels, final output, maximum
-simultaneous decoder allocation bytes and PNG chunk/JPEG marker count
-(including restart markers); BMP has fixed framing, so that particular
-count limit is not used. The allocation
+simultaneous decoder allocation bytes and PNG chunk/JPEG marker/TGA RLE
+packet count (including JPEG restart markers); BMP and raw TGA have
+fixed framing, so that particular count limit is not used. The allocation
 cap includes intermediate buffers, output and metadata, including both
 old and new allocations during realloc; excludes caller input, stack,
 allocator overhead and unrelated memory. Hard implementation ceilings
@@ -114,13 +134,14 @@ from original small PPM/PGM data via cjpeg and ImageMagick; the exact
 original pinned STB reference produces the frozen RGBA oracles. Explicit
 offline regeneration uses generate-jpeg.py and generate-jpeg-negative.py,
 with jpeg-reference.c; none are normal build dependencies. Child check
-covers the full PNG, JPEG and BMP corpora and all Zig allocation failure
+covers the full PNG, JPEG, BMP and TGA corpora and all Zig allocation failure
 positions, limits, concurrency, malformed framing/inflation/entropy, and
 exact in-place matte composition. BMP fixtures in tests/bmp-valid.bin and
 bmp-invalid.bin are generated from original samples and independent
 expected pixels by tests/generate-bmp.py, with no external codec needed.
-The
-vendor remains hand-written C; finite sanitizer/fuzz evidence is not
+TGA fixtures in tests/tga-valid.bin and tga-invalid.bin are generated
+from original samples, packet framing and independent pixel oracles by
+tests/generate-tga.py. The vendor remains hand-written C; finite sanitizer/fuzz evidence is not
 a blanket memory-safety claim. Strict verification costs CPU versus
 unmodified permissive STB; measured references and current scope are
 recorded in the workstream. Further codec work is not authorized to
