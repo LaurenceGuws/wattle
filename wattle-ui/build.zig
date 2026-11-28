@@ -25,9 +25,25 @@ pub fn build(b: *std.Build) void {
     forward(b, "wattle_render", render.module("wattle_render"));
     forward(b, "howl_text", text.module("howl_text"));
 
+    const icons = b.addModule("wattle_icons", .{
+        .root_source_file = b.path("src/icons.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    icons.addImport("wattle_render", render.module("wattle_render"));
+    for ([_][]const u8{
+        "lucide_search.bin",        "lucide_x.bin",                "lucide_plus.bin",
+        "lucide_chevron_right.bin", "lucide_chevron_up.bin",       "lucide_chevron_down.bin",
+        "lucide_ellipsis.bin",      "lucide_minus.bin",            "lucide_pencil.bin",
+        "devicon_git_original.bin", "devicon_neovim_original.bin",
+    }) |name| {
+        icons.addAnonymousImport(name, .{ .root_source_file = b.path(b.fmt("assets/icons/raster/{s}", .{name})) });
+    }
+    const icon_tests = b.addTest(.{ .root_module = icons, .use_llvm = true, .use_lld = false });
     const tests = b.addTest(.{ .root_module = module, .use_llvm = true, .use_lld = false });
     const test_step = b.step("test", "Run native UI and renderer proofs");
     test_step.dependOn(&b.addRunArtifact(tests).step);
+    test_step.dependOn(&b.addRunArtifact(icon_tests).step);
     test_step.dependOn(&render.builder.top_level_steps.get("test").?.step);
 
     const audit = b.step("audit", "Audit native UI and renderer owned source");

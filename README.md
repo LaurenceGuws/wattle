@@ -84,6 +84,15 @@ dependency on the image package in renderer or UI. Root forwards the
 exact child module and composes its gates. Import `wattle_image` only when
 the application needs decoding.
 
+## Optional icons
+
+The `wattle_icons` sibling module in `wattle-ui` exposes curated
+Lucide masks and original-color Devicon marks. Select an explicit
+compile-time catalog; borrow exact physical raster variants or prepare
+ordinary renderer textures. No runtime SVG, font or image-decoder
+dependency. See [the UI icon contract and usage](wattle-ui/README.md#optional-curated-icons)
+and [asset notices](wattle-ui/assets/icons/NOTICE.md).
+
 ## Native UI
 
 The independent [`wattle-ui/`](wattle-ui/README.md) package consumes that

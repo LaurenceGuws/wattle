@@ -65,3 +65,65 @@ wrong-owner/stale frames and Zig allocation failure cleanup. The optional
 root `-Dbench-workloads=ui` comparison measures a real shaped-text scene
 with the same pinned font and widget content. It does not replace real
 Wayspot visual/input or lifecycle qualification.
+
+## Optional curated icons
+
+Import the sibling module `wattle_icons` from this package or Wattle's
+distribution root. It uses the exact renderer module and does not import
+UI text, fonts, SDL or the image decoder. It is not imported by ordinary
+`wattle_ui` or `wattle_render`. Choose a compile-time name subset:
+
+```zig
+const icons = @import("wattle_icons");
+const Controls = icons.Catalog(&.{ .lucide_search, .lucide_x });
+const name = try Controls.lookup("lucide_search"); // optional runtime lookup
+const texture = try Controls.prepare(renderer, name, 24);
+defer renderer.destroyTexture(texture) catch |err| {
+    std.log.err("icon retirement failed: {t}", .{err});
+};
+// In a live managed frame:
+try canvas.drawTextureMask(texture, .{
+    .destination = .{ .x = 4, .y = 4, .width = 16, .height = 16 },
+    .filter = .linear,
+}, .{ .red = 235, .green = 235, .blue = 240 });
+```
+
+Catalog selection is compile-time and immutable; duplicate names are a
+compile error. Empty, custom subset, `icons.lucide`, `icons.devicon`, or
+`icons.all` are explicit choices. Runtime lookup distinguishes unknown
+from excluded names, and unsupported physical sizes fail explicitly.
+No global index, resolver, fallback, or per-application cache. The
+initial set is nine existing Howl controls (search, x, plus, three
+chevrons, ellipsis, minus, pencil) and original-color Git and Neovim
+marks. Stable enum tag spellings are the runtime names.
+
+Exact physical square sizes: 16, 18, 20, 23, 24, 25, 27, 28, 30, 32,
+35, 36, 40, 48, 64. The set includes nearest-integer physical extents
+for 16/18/20-unit controls at 1, 1.25, 1.5, 1.75 and 2 densities.
+The caller chooses an admitted size from its viewport, density and
+logical bounds; no implicit nearest-size substitution or hidden
+rasterization. Use existing sampling geometry for placement/opacity.
+Lucide uses Alpha8 coverage, tint at draw time. Devicon uses straight
+original-color RGBA8, no tint. Check `name.format()` if selecting
+dynamically. `view` borrows immutable static pixels for direct
+drawMask/drawImage, `prepare` creates an ordinary renderer-owned
+Texture; the application owns the handle lifetime, recreates as needed
+on density changes and shares existing renderer budgets. Draw with
+drawTextureMask or drawTexture and retire through destroyTexture.
+No extra per-draw allocation, upload, rasterization or texture owner.
+Prepared textures may be reused only within their original live renderer.
+
+Source assets, generated raw rasters, exact manifest and notices are
+under `assets/icons/`. See `assets/icons/NOTICE.md`: Lucide/Feather
+ISC/MIT, Devicon MIT and separate CC BY 3.0 artwork attribution for Git
+and Neovim. Preserve applicable notices with redistribution, including
+binary consumers. This is not a blanket license to other logos.
+Offline regeneration is explicit, with the pinned tools recorded in
+`raster/manifest.json`: run `python3 assets/icons/generate.py --output
+FRESH_DIRECTORY` and compare that directory byte-for-byte with
+`assets/icons/raster/`. Ordinary builds do not invoke the rasterizer,
+Python, network, SVG parser or image decoder. All eleven icon blobs
+total 283356 raw bytes across 165 variants; actual executable exclusion
+has been checked for a two-icon and empty selection. The rest of the
+distribution and ordinary UI do not acquire these assets merely by
+being built. Broader developer catalogs and general SVG are deferred.

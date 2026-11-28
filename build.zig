@@ -7,7 +7,7 @@ pub fn build(b: *std.Build) void {
     const optimize = optimizeOption(b);
     const backends = b.option(ui_build.BackendSet, "backends", "Included renderer backends (default: all qualified, currently cpu)") orelse .all;
     const ui = b.dependency("wattle_ui", .{ .target = target, .optimize = optimize, .backends = backends });
-    for ([_][]const u8{ "wattle_ui", "wattle_render" }) |name| {
+    for ([_][]const u8{ "wattle_ui", "wattle_render", "wattle_icons" }) |name| {
         std.debug.assert(!b.modules.contains(name));
         // zig-audit: acknowledge panic
         // reason: Build configuration cannot recover from allocation failure.
