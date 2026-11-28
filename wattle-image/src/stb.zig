@@ -3,7 +3,6 @@
 //! the call. Separate threads have separate contexts; reentry is refused.
 const std = @import("std");
 const image = @import("root.zig");
-const png = @import("png.zig");
 
 /// Sufficient alignment for the selected C decoder's scalar/SIMD allocations.
 pub const alignment = 16;
@@ -111,11 +110,11 @@ export fn wattle_image_adler32(bytes: [*]const u8, size: usize) u32 {
     return std.hash.Adler32.hash(bytes[0..size]);
 }
 
-extern fn wattle_image_stb_png(bytes: [*]const u8, size: usize, width: u32, height: u32) ?[*]u8;
+extern fn wattle_image_stb_decode(bytes: [*]const u8, size: usize, width: u32, height: u32, jpeg: bool) ?[*]u8;
 
 /// The successful output's original allocation is detached from the
 /// temporary owner, not copied. All other allocations must be retired.
-pub fn decodePng(allocator: std.mem.Allocator, encoded: []const u8, limits: image.Limits, geometry: png.Geometry) image.Error!image.Image {
+pub fn decode(allocator: std.mem.Allocator, format: image.Format, encoded: []const u8, limits: image.Limits, geometry: image.Geometry) image.Error!image.Image {
     if (active != null) return error.DecoderBusy;
     var context: Context = .{
         .allocator = allocator,
@@ -127,7 +126,7 @@ pub fn decodePng(allocator: std.mem.Allocator, encoded: []const u8, limits: imag
         active = null;
         context.cleanup();
     }
-    const pointer = wattle_image_stb_png(encoded.ptr, encoded.len, geometry.width, geometry.height) orelse {
+    const pointer = wattle_image_stb_decode(encoded.ptr, encoded.len, geometry.width, geometry.height, format == .jpeg) orelse {
         if (context.head != null) return error.DecoderContract;
         return context.failure orelse error.InvalidImage;
     };

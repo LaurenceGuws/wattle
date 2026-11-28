@@ -76,8 +76,9 @@ consumer migration is qualified.
 [`wattle-image/`](wattle-image/README.md) is the independent image package.
 It uses the operator-selected pinned STB 2.30 snapshot through a narrow
 private C translation unit, explicit Zig ownership and caller limits.
-The first qualified format is strict static PNG, returning tight straight
-RGBA8; JPEG and other formats await their individual gates. There is no
+Qualified static PNG and 8-bit Huffman JPEG return tight straight RGBA8,
+with explicit in-place XRGB matte normalization; other formats await
+their individual gates. There is no
 dependency on the image package in renderer or UI. Root forwards the
 exact child module and composes its gates. Import `wattle_image` only when
 the application needs decoding.

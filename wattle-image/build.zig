@@ -17,8 +17,10 @@ pub fn build(b: *std.Build) void {
     module.addIncludePath(b.path("vendor/stb"));
     module.addAnonymousImport("valid.bin", .{ .root_source_file = b.path("tests/valid.bin") });
     module.addAnonymousImport("invalid.bin", .{ .root_source_file = b.path("tests/invalid.bin") });
+    module.addAnonymousImport("jpeg-valid.bin", .{ .root_source_file = b.path("tests/jpeg-valid.bin") });
+    module.addAnonymousImport("jpeg-invalid.bin", .{ .root_source_file = b.path("tests/jpeg-invalid.bin") });
     const tests = b.addTest(.{ .root_module = module, .use_llvm = true, .use_lld = false });
-    const test_step = b.step("test", "Run bounded PNG decoding proofs");
+    const test_step = b.step("test", "Run bounded raster decoding proofs");
     test_step.dependOn(&b.addRunArtifact(tests).step);
     const audit_command = b.addSystemCommand(&.{ "zig-audit", "check" });
     audit_command.setCwd(b.path("."));

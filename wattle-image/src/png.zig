@@ -4,14 +4,6 @@ const image = @import("root.zig");
 
 const signature = "\x89PNG\r\n\x1a\n";
 
-/// Fully checked dimensions and exact filtered scanline extent.
-pub const Geometry = struct {
-    width: u32,
-    height: u32,
-    output_bytes: usize,
-    inflated_bytes: usize,
-};
-
 const Pass = struct { x: u32, y: u32, dx: u32, dy: u32 };
 const adam7 = [_]Pass{
     .{ .x = 0, .y = 0, .dx = 8, .dy = 8 },
@@ -24,7 +16,7 @@ const adam7 = [_]Pass{
 };
 
 const Header = struct {
-    geometry: Geometry,
+    geometry: image.Geometry,
     depth: u8,
     color: u8,
 
@@ -56,11 +48,7 @@ fn readHeader(data: []const u8, limits: image.Limits) image.Error!Header {
         else => depth == 8 or depth == 16,
     };
     if (!valid_depth or width == 0 or height == 0 or data[10] != 0 or data[11] != 0 or data[12] > 1) return error.InvalidImage;
-    if (width > @min(image.max_side, limits.max_side) or height > @min(image.max_side, limits.max_side)) return error.LimitExceeded;
-    const pixels = @as(u64, width) * height;
-    if (pixels > @min(image.max_pixels, limits.max_pixels)) return error.LimitExceeded;
-    const output_bytes = pixels * 4;
-    if (output_bytes > limits.max_output_bytes or output_bytes > limits.max_allocated_bytes) return error.LimitExceeded;
+    var geometry = try image.Geometry.init(width, height, limits);
     const passes = if (data[12] == 1) adam7[0..] else &[_]Pass{.{ .x = 0, .y = 0, .dx = 1, .dy = 1 }};
     var inflated: u64 = 0;
     for (passes) |pass| {
@@ -73,12 +61,8 @@ fn readHeader(data: []const u8, limits: image.Limits) image.Error!Header {
     // STB's internal buffer lengths are signed int. Hard side/pixel ceilings
     // bound these calculations on every supported 32- or 64-bit target.
     if (inflated > std.math.maxInt(c_int) or inflated > limits.max_allocated_bytes) return error.LimitExceeded;
-    return .{ .geometry = .{
-        .width = width,
-        .height = height,
-        .output_bytes = @intCast(output_bytes),
-        .inflated_bytes = @intCast(inflated),
-    }, .depth = depth, .color = color };
+    geometry.inflated_bytes = @intCast(inflated);
+    return .{ .geometry = geometry, .depth = depth, .color = color };
 }
 
 fn tag(comptime name: *const [4]u8) u32 {
@@ -87,7 +71,7 @@ fn tag(comptime name: *const [4]u8) u32 {
 
 /// Check full chunk framing, CRCs, required ordering and admitted geometry
 /// without allocating. Unknown ancillary chunks have no pixel semantics here.
-pub fn inspect(encoded: []const u8, limits: image.Limits) image.Error!Geometry {
+pub fn inspect(encoded: []const u8, limits: image.Limits) image.Error!image.Geometry {
     if (!std.mem.startsWith(u8, encoded, signature)) return error.InvalidImage;
     var remaining = encoded[signature.len..];
     var header: ?Header = null;

@@ -1980,6 +1980,7 @@ typedef struct
    int            code_bits;   // number of valid bits
    unsigned char  marker;      // marker seen while filling entropy buffer
    int            nomore;      // flag if we saw a marker so must stop
+   int            wattle_bad_bits;
 
    int            progressive;
    int            spec_start;
@@ -2075,10 +2076,16 @@ static void stbi__build_fast_ac(stbi__int16 *fast_ac, stbi__huffman *h)
 static void stbi__grow_buffer_unsafe(stbi__jpeg *j)
 {
    do {
-      unsigned int b = j->nomore ? 0 : stbi__get8(j->s);
+      unsigned int b;
+      if (j->nomore) return;
+      if (stbi__at_eof(j->s)) { j->wattle_bad_bits = 1; return; }
+      b = stbi__get8(j->s);
       if (b == 0xff) {
-         int c = stbi__get8(j->s);
-         while (c == 0xff) c = stbi__get8(j->s); // consume fill bytes
+         int c;
+         do {
+            if (stbi__at_eof(j->s)) { j->wattle_bad_bits = 1; return; }
+            c = stbi__get8(j->s);
+         } while (c == 0xff);
          if (c != 0) {
             j->marker = (unsigned char) c;
             j->nomore = 1;
@@ -2155,7 +2162,7 @@ stbi_inline static int stbi__extend_receive(stbi__jpeg *j, int n)
    unsigned int k;
    int sgn;
    if (j->code_bits < n) stbi__grow_buffer_unsafe(j);
-   if (j->code_bits < n) return 0; // ran out of bits from stream, return 0s intead of continuing
+   if (j->code_bits < n) { j->wattle_bad_bits = 1; return 0; }
 
    sgn = j->code_buffer >> 31; // sign bit always in MSB; 0 if MSB clear (positive), 1 if MSB set (negative)
    k = stbi_lrot(j->code_buffer, n);
@@ -2170,7 +2177,7 @@ stbi_inline static int stbi__jpeg_get_bits(stbi__jpeg *j, int n)
 {
    unsigned int k;
    if (j->code_bits < n) stbi__grow_buffer_unsafe(j);
-   if (j->code_bits < n) return 0; // ran out of bits from stream, return 0s intead of continuing
+   if (j->code_bits < n) { j->wattle_bad_bits = 1; return 0; }
    k = stbi_lrot(j->code_buffer, n);
    j->code_buffer = k & ~stbi__bmask[n];
    k &= stbi__bmask[n];
@@ -2182,7 +2189,7 @@ stbi_inline static int stbi__jpeg_get_bit(stbi__jpeg *j)
 {
    unsigned int k;
    if (j->code_bits < 1) stbi__grow_buffer_unsafe(j);
-   if (j->code_bits < 1) return 0; // ran out of bits from stream, return 0s intead of continuing
+   if (j->code_bits < 1) { j->wattle_bad_bits = 1; return 0; }
    k = j->code_buffer;
    j->code_buffer <<= 1;
    --j->code_bits;
@@ -2241,21 +2248,32 @@ static int stbi__jpeg_decode_block(stbi__jpeg *j, short data[64], stbi__huffman 
          j->code_buffer <<= s;
          j->code_bits -= s;
          // decode into unzigzag'd location
+         if (k >= 64) return stbi__err("bad AC run","Corrupt JPEG");
          zig = stbi__jpeg_dezigzag[k++];
-         data[zig] = (short) ((r >> 8) * dequant[zig]);
+         {
+            int value = (r >> 8) * dequant[zig];
+            if (value < SHRT_MIN || value > SHRT_MAX) return 0;
+            data[zig] = (short)value;
+         }
       } else {
          int rs = stbi__jpeg_huff_decode(j, hac);
          if (rs < 0) return stbi__err("bad huffman code","Corrupt JPEG");
          s = rs & 15;
          r = rs >> 4;
          if (s == 0) {
-            if (rs != 0xf0) break; // end block
+            if (rs == 0) break; // end block
+            if (rs != 0xf0 || k > 48) return stbi__err("bad AC run","Corrupt JPEG");
             k += 16;
          } else {
             k += r;
             // decode into unzigzag'd location
+            if (k >= 64) return stbi__err("bad AC run","Corrupt JPEG");
             zig = stbi__jpeg_dezigzag[k++];
-            data[zig] = (short) (stbi__extend_receive(j,s) * dequant[zig]);
+            {
+               int value = stbi__extend_receive(j,s) * dequant[zig];
+               if (value < SHRT_MIN || value > SHRT_MAX) return 0;
+               data[zig] = (short)value;
+            }
          }
       }
    } while (k < 64);
@@ -2284,8 +2302,11 @@ static int stbi__jpeg_decode_block_prog_dc(stbi__jpeg *j, short data[64], stbi__
       data[0] = (short) (dc * (1 << j->succ_low));
    } else {
       // refinement scan for DC coefficient
-      if (stbi__jpeg_get_bit(j))
-         data[0] += (short) (1 << j->succ_low);
+      if (stbi__jpeg_get_bit(j)) {
+         int value = data[0] + (1 << j->succ_low);
+         if (value > SHRT_MAX) return 0;
+         data[0] = (short)value;
+      }
    }
    return 1;
 }
@@ -2318,8 +2339,13 @@ static int stbi__jpeg_decode_block_prog_ac(stbi__jpeg *j, short data[64], stbi__
             if (s > j->code_bits) return stbi__err("bad huffman code", "Combined length longer than code bits available");
             j->code_buffer <<= s;
             j->code_bits -= s;
+            if (k > j->spec_end) return stbi__err("bad AC run","Corrupt JPEG");
             zig = stbi__jpeg_dezigzag[k++];
-            data[zig] = (short) ((r >> 8) * (1 << shift));
+            {
+               int value = (r >> 8) * (1 << shift);
+               if (value < SHRT_MIN || value > SHRT_MAX) return 0;
+               data[zig] = (short)value;
+            }
          } else {
             int rs = stbi__jpeg_huff_decode(j, hac);
             if (rs < 0) return stbi__err("bad huffman code","Corrupt JPEG");
@@ -2333,11 +2359,17 @@ static int stbi__jpeg_decode_block_prog_ac(stbi__jpeg *j, short data[64], stbi__
                   --j->eob_run;
                   break;
                }
+               if (k + 16 > j->spec_end + 1) return stbi__err("bad AC run","Corrupt JPEG");
                k += 16;
             } else {
                k += r;
+               if (k > j->spec_end) return stbi__err("bad AC run","Corrupt JPEG");
                zig = stbi__jpeg_dezigzag[k++];
-               data[zig] = (short) (stbi__extend_receive(j,s) * (1 << shift));
+               {
+                  int value = stbi__extend_receive(j,s) * (1 << shift);
+                  if (value < SHRT_MIN || value > SHRT_MAX) return 0;
+                  data[zig] = (short)value;
+               }
             }
          }
       } while (k <= j->spec_end);
@@ -2353,10 +2385,11 @@ static int stbi__jpeg_decode_block_prog_ac(stbi__jpeg *j, short data[64], stbi__
             if (*p != 0)
                if (stbi__jpeg_get_bit(j))
                   if ((*p & bit)==0) {
-                     if (*p > 0)
-                        *p += bit;
-                     else
-                        *p -= bit;
+                     {
+                        int value = *p + (*p > 0 ? bit : -bit);
+                        if (value < SHRT_MIN || value > SHRT_MAX) return 0;
+                        *p = (short)value;
+                     }
                   }
          }
       } else {
@@ -2393,10 +2426,11 @@ static int stbi__jpeg_decode_block_prog_ac(stbi__jpeg *j, short data[64], stbi__
                if (*p != 0) {
                   if (stbi__jpeg_get_bit(j))
                      if ((*p & bit)==0) {
-                        if (*p > 0)
-                           *p += bit;
-                        else
-                           *p -= bit;
+                        {
+                           int value = *p + (*p > 0 ? bit : -bit);
+                           if (value < SHRT_MIN || value > SHRT_MAX) return 0;
+                           *p = (short)value;
+                        }
                      }
                } else {
                   if (r == 0) {
@@ -2428,7 +2462,7 @@ stbi_inline static stbi_uc stbi__clamp(int x)
 
 // derived from jidctint -- DCT_ISLOW
 #define STBI__IDCT_1D(s0,s1,s2,s3,s4,s5,s6,s7) \
-   int t0,t1,t2,t3,p1,p2,p3,p4,p5,x0,x1,x2,x3; \
+   int64_t t0,t1,t2,t3,p1,p2,p3,p4,p5,x0,x1,x2,x3; \
    p2 = s2;                                    \
    p3 = s6;                                    \
    p1 = (p2+p3) * stbi__f2f(0.5411961f);       \
@@ -2466,7 +2500,8 @@ stbi_inline static stbi_uc stbi__clamp(int x)
 
 static void stbi__idct_block(stbi_uc *out, int out_stride, short data[64])
 {
-   int i,val[64],*v=val;
+   int i;
+   int64_t val[64],*v=val;
    stbi_uc *o;
    short *d = data;
 
@@ -2946,6 +2981,21 @@ static void stbi__jpeg_reset(stbi__jpeg *j)
    // since we don't even allow 1<<30 pixels
 }
 
+static int wattle_jpeg_after_mcu(stbi__jpeg *z, int last)
+{
+   if (z->wattle_bad_bits) return 0;
+   if (--z->todo > 0 && !last) return 1;
+   if (z->eob_run || z->code_bits < 0 || z->code_bits > 7) return 0;
+   if (z->marker == STBI__MARKER_none) stbi__grow_buffer_unsafe(z);
+   if (z->wattle_bad_bits || z->marker == STBI__MARKER_none ||
+       z->code_bits < 0 || z->code_bits > 7) return 0;
+   if (z->code_bits && (z->code_buffer >> (32 - z->code_bits)) != ((1u << z->code_bits) - 1)) return 0;
+   if (last) return !STBI__RESTART(z->marker);
+   if (!STBI__RESTART(z->marker)) return 0;
+   stbi__jpeg_reset(z);
+   return 1;
+}
+
 static int stbi__parse_entropy_coded_data(stbi__jpeg *z)
 {
    stbi__jpeg_reset(z);
@@ -2966,13 +3016,7 @@ static int stbi__parse_entropy_coded_data(stbi__jpeg *z)
                if (!stbi__jpeg_decode_block(z, data, z->huff_dc+z->img_comp[n].hd, z->huff_ac+ha, z->fast_ac[ha], n, z->dequant[z->img_comp[n].tq])) return 0;
                z->idct_block_kernel(z->img_comp[n].data+z->img_comp[n].w2*j*8+i*8, z->img_comp[n].w2, data);
                // every data block is an MCU, so countdown the restart interval
-               if (--z->todo <= 0) {
-                  if (z->code_bits < 24) stbi__grow_buffer_unsafe(z);
-                  // if it's NOT a restart, then just bail, so we get corrupt data
-                  // rather than no data
-                  if (!STBI__RESTART(z->marker)) return 1;
-                  stbi__jpeg_reset(z);
-               }
+               if (!wattle_jpeg_after_mcu(z, i == w-1 && j == h-1)) return 0;
             }
          }
          return 1;
@@ -2998,11 +3042,7 @@ static int stbi__parse_entropy_coded_data(stbi__jpeg *z)
                }
                // after all interleaved components, that's an interleaved MCU,
                // so now count down the restart interval
-               if (--z->todo <= 0) {
-                  if (z->code_bits < 24) stbi__grow_buffer_unsafe(z);
-                  if (!STBI__RESTART(z->marker)) return 1;
-                  stbi__jpeg_reset(z);
-               }
+               if (!wattle_jpeg_after_mcu(z, i == z->img_mcu_x-1 && j == z->img_mcu_y-1)) return 0;
             }
          }
          return 1;
@@ -3029,11 +3069,7 @@ static int stbi__parse_entropy_coded_data(stbi__jpeg *z)
                      return 0;
                }
                // every data block is an MCU, so countdown the restart interval
-               if (--z->todo <= 0) {
-                  if (z->code_bits < 24) stbi__grow_buffer_unsafe(z);
-                  if (!STBI__RESTART(z->marker)) return 1;
-                  stbi__jpeg_reset(z);
-               }
+               if (!wattle_jpeg_after_mcu(z, i == w-1 && j == h-1)) return 0;
             }
          }
          return 1;
@@ -3058,11 +3094,7 @@ static int stbi__parse_entropy_coded_data(stbi__jpeg *z)
                }
                // after all interleaved components, that's an interleaved MCU,
                // so now count down the restart interval
-               if (--z->todo <= 0) {
-                  if (z->code_bits < 24) stbi__grow_buffer_unsafe(z);
-                  if (!STBI__RESTART(z->marker)) return 1;
-                  stbi__jpeg_reset(z);
-               }
+               if (!wattle_jpeg_after_mcu(z, i == z->img_mcu_x-1 && j == z->img_mcu_y-1)) return 0;
             }
          }
          return 1;
@@ -3070,14 +3102,18 @@ static int stbi__parse_entropy_coded_data(stbi__jpeg *z)
    }
 }
 
-static void stbi__jpeg_dequantize(short *data, stbi__uint16 *dequant)
+static int stbi__jpeg_dequantize(short *data, stbi__uint16 *dequant)
 {
    int i;
-   for (i=0; i < 64; ++i)
-      data[i] *= dequant[i];
+   for (i=0; i < 64; ++i) {
+      int value = data[i] * (int)dequant[i];
+      if (value < SHRT_MIN || value > SHRT_MAX) return 0;
+      data[i] = (short)value;
+   }
+   return 1;
 }
 
-static void stbi__jpeg_finish(stbi__jpeg *z)
+static int stbi__jpeg_finish(stbi__jpeg *z)
 {
    if (z->progressive) {
       // dequantize and idct the data
@@ -3088,12 +3124,13 @@ static void stbi__jpeg_finish(stbi__jpeg *z)
          for (j=0; j < h; ++j) {
             for (i=0; i < w; ++i) {
                short *data = z->img_comp[n].coeff + 64 * (i + j * z->img_comp[n].coeff_w);
-               stbi__jpeg_dequantize(data, z->dequant[z->img_comp[n].tq]);
+               if (!stbi__jpeg_dequantize(data, z->dequant[z->img_comp[n].tq])) return 0;
                z->idct_block_kernel(z->img_comp[n].data+z->img_comp[n].w2*j*8+i*8, z->img_comp[n].w2, data);
             }
          }
       }
    }
+   return 1;
 }
 
 static int stbi__process_marker(stbi__jpeg *z, int m)
@@ -3347,6 +3384,7 @@ static int stbi__process_frame_header(stbi__jpeg *z, int scan)
          if (z->img_comp[i].raw_coeff == NULL)
             return stbi__free_jpeg_components(z, i+1, stbi__err("outofmem", "Out of memory"));
          z->img_comp[i].coeff = (short*) (((size_t) z->img_comp[i].raw_coeff + 15) & ~15);
+         memset(z->img_comp[i].coeff, 0, (size_t)z->img_comp[i].w2 * z->img_comp[i].h2 * sizeof(short));
       }
    }
 
@@ -3386,28 +3424,6 @@ static int stbi__decode_jpeg_header(stbi__jpeg *z, int scan)
    return 1;
 }
 
-static stbi_uc stbi__skip_jpeg_junk_at_end(stbi__jpeg *j)
-{
-   // some JPEGs have junk at end, skip over it but if we find what looks
-   // like a valid marker, resume there
-   while (!stbi__at_eof(j->s)) {
-      stbi_uc x = stbi__get8(j->s);
-      while (x == 0xff) { // might be a marker
-         if (stbi__at_eof(j->s)) return STBI__MARKER_none;
-         x = stbi__get8(j->s);
-         if (x != 0x00 && x != 0xff) {
-            // not a stuffed zero or lead-in to another marker, looks
-            // like an actual marker, return it
-            return x;
-         }
-         // stuffed zero has x=0 now which ends the loop, meaning we go
-         // back to regular scan loop.
-         // repeated 0xff keeps trying to read the next byte of the marker.
-      }
-   }
-   return STBI__MARKER_none;
-}
-
 // decode image to YCbCr format
 static int stbi__decode_jpeg_image(stbi__jpeg *j)
 {
@@ -3423,13 +3439,7 @@ static int stbi__decode_jpeg_image(stbi__jpeg *j)
       if (stbi__SOS(m)) {
          if (!stbi__process_scan_header(j)) return 0;
          if (!stbi__parse_entropy_coded_data(j)) return 0;
-         if (j->marker == STBI__MARKER_none ) {
-         j->marker = stbi__skip_jpeg_junk_at_end(j);
-            // if we reach eof without hitting a marker, stbi__get_marker() below will fail and we'll eventually return 0
-         }
          m = stbi__get_marker(j);
-         if (STBI__RESTART(m))
-            m = stbi__get_marker(j);
       } else if (stbi__DNL(m)) {
          int Ld = stbi__get16be(j->s);
          stbi__uint32 NL = stbi__get16be(j->s);
@@ -3437,12 +3447,11 @@ static int stbi__decode_jpeg_image(stbi__jpeg *j)
          if (NL != j->s->img_y) return stbi__err("bad DNL height", "Corrupt JPEG");
          m = stbi__get_marker(j);
       } else {
-         if (!stbi__process_marker(j, m)) return 1;
+         if (!stbi__process_marker(j, m)) return 0;
          m = stbi__get_marker(j);
       }
    }
-   if (j->progressive)
-      stbi__jpeg_finish(j);
+   if (j->progressive && !stbi__jpeg_finish(j)) return 0;
    return 1;
 }
 
@@ -3919,7 +3928,7 @@ static stbi_uc *load_jpeg_image(stbi__jpeg *z, int *out_x, int *out_y, int *comp
       }
 
       // can't error after this so, this is safe
-      output = (stbi_uc *) stbi__malloc_mad3(n, z->s->img_x, z->s->img_y, 1);
+      output = (stbi_uc *) stbi__malloc_mad3(n, z->s->img_x, z->s->img_y, n == 4 ? 0 : 1);
       if (!output) { stbi__cleanup_jpeg(z); return stbi__errpuc("outofmem", "Out of memory"); }
 
       // now go ahead and resample

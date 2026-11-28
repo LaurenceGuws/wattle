@@ -157,3 +157,145 @@ test "every admitted allocation budget boundary either refuses or returns exact 
     }
     try std.testing.expect(succeeded);
 }
+
+const JpegCase = struct {
+    width: u32,
+    height: u32,
+    name: []const u8,
+    encoded: []const u8,
+    expected: []const u8,
+
+    fn next(remaining: *[]const u8) ?JpegCase {
+        const data = remaining.*;
+        if (data.len == 0) return null;
+        const width = std.mem.readInt(u32, data[0..4], .little);
+        const height = std.mem.readInt(u32, data[4..8], .little);
+        const n = std.mem.readInt(u32, data[8..12], .little);
+        const m = std.mem.readInt(u32, data[12..16], .little);
+        const name_len = std.mem.readInt(u32, data[16..20], .little);
+        const start = 20 + @as(usize, name_len);
+        const end = start + n;
+        remaining.* = data[end + m ..];
+        return .{ .width = width, .height = height, .name = data[20..start], .encoded = data[start..end], .expected = data[end..][0..m] };
+    }
+};
+
+fn jpegAllocationProof(allocator: std.mem.Allocator, entry: JpegCase) !void {
+    var decoded = try image.decode(allocator, .jpeg, entry.encoded, limits);
+    defer decoded.deinit();
+    try std.testing.expectEqual(entry.width, decoded.width);
+    try std.testing.expectEqual(entry.height, decoded.height);
+    try std.testing.expectEqual(image.PixelFormat.rgba8, decoded.format);
+    try std.testing.expectEqualSlices(u8, entry.expected, decoded.pixels);
+}
+
+test "baseline progressive grayscale CMYK subsampling and restart JPEG match frozen original STB" {
+    var remaining: []const u8 = @embedFile("jpeg-valid.bin");
+    var count: usize = 0;
+    while (JpegCase.next(&remaining)) |entry| {
+        jpegAllocationProof(std.testing.allocator, entry) catch |err| {
+            std.debug.print("JPEG fixture {s}: {t}\n", .{ entry.name, err });
+            return err;
+        };
+        count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 20), count);
+}
+
+test "JPEG allocation failure positions unwind across corpus" {
+    var remaining: []const u8 = @embedFile("jpeg-valid.bin");
+    while (JpegCase.next(&remaining)) |entry| {
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, jpegAllocationProof, .{entry});
+    }
+}
+
+test "in-place opaque conversion retains original image allocation and exact RGB matte" {
+    var remaining: []const u8 = valid;
+    while (Case.next(&remaining)) |entry| {
+        var decoded = try image.decode(std.testing.allocator, .png, entry.encoded, limits);
+        defer decoded.deinit();
+        const original = decoded.pixels.ptr;
+        try decoded.compositeXrgb(.{ .red = 13, .green = 71, .blue = 129 });
+        try std.testing.expect(decoded.pixels.ptr == original);
+        try std.testing.expectEqual(image.PixelFormat.xrgb8888, decoded.format);
+        for (0..entry.expected.len / 4) |i| {
+            const rgba = entry.expected[i * 4 ..][0..4];
+            const a: u32 = rgba[3];
+            const r = (@as(u32, rgba[0]) * a + 13 * (255 - a) + 127) / 255;
+            const g = (@as(u32, rgba[1]) * a + 71 * (255 - a) + 127) / 255;
+            const b = (@as(u32, rgba[2]) * a + 129 * (255 - a) + 127) / 255;
+            try std.testing.expectEqual(r << 16 | g << 8 | b, std.mem.readInt(u32, decoded.pixels[i * 4 ..][0..4], @import("builtin").cpu.arch.endian()));
+        }
+        try std.testing.expectError(error.InvalidImage, decoded.compositeXrgb(.{ .red = 0, .green = 0, .blue = 0 }));
+    }
+}
+
+test "JPEG rejects structural errors and incomplete entropy before ownership transfer" {
+    var remaining: []const u8 = @embedFile("jpeg-invalid.bin");
+    var count: usize = 0;
+    while (remaining.len != 0) {
+        const name_len = std.mem.readInt(u32, remaining[0..4], .little);
+        const size = std.mem.readInt(u32, remaining[4..8], .little);
+        const name = remaining[8..][0..name_len];
+        const bytes = remaining[8 + @as(usize, name_len) ..][0..size];
+        remaining = remaining[8 + @as(usize, name_len) + size ..];
+        if (image.decode(std.testing.allocator, .jpeg, bytes, limits)) |value| {
+            var decoded = value;
+            decoded.deinit();
+            std.debug.print("unexpected JPEG acceptance: {s}\n", .{name});
+            return error.InvalidImage;
+        } else |err| {
+            if (err != error.InvalidImage and err != error.UnsupportedFormat) {
+                std.debug.print("unexpected JPEG error {s}: {t}\n", .{ name, err });
+                return err;
+            }
+        }
+        count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 26), count);
+}
+
+test "JPEG strict framing and caller limits reject before codec allocations" {
+    var remaining: []const u8 = @embedFile("jpeg-valid.bin");
+    const entry = JpegCase.next(&remaining).?;
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    for (0..entry.encoded.len) |n| {
+        try std.testing.expectError(error.InvalidImage, image.decode(failing.allocator(), .jpeg, entry.encoded[0..n], limits));
+    }
+    var small = limits;
+    small.max_side = entry.width - 1;
+    try std.testing.expectError(error.LimitExceeded, image.decode(failing.allocator(), .jpeg, entry.encoded, small));
+    small = limits;
+    small.max_pixels = @as(u64, entry.width) * entry.height - 1;
+    try std.testing.expectError(error.LimitExceeded, image.decode(failing.allocator(), .jpeg, entry.encoded, small));
+    small = limits;
+    small.max_output_bytes = entry.expected.len - 1;
+    try std.testing.expectError(error.LimitExceeded, image.decode(failing.allocator(), .jpeg, entry.encoded, small));
+    small = limits;
+    small.max_chunks = 1;
+    try std.testing.expectError(error.LimitExceeded, image.decode(failing.allocator(), .jpeg, entry.encoded, small));
+    try std.testing.expectError(error.InvalidImage, image.decode(failing.allocator(), .png, entry.encoded, limits));
+    var png_bytes: []const u8 = valid;
+    try std.testing.expectError(error.InvalidImage, image.decode(failing.allocator(), .jpeg, Case.next(&png_bytes).?.encoded, limits));
+    try std.testing.expectEqual(@as(usize, 0), failing.alloc_index);
+    try std.testing.expectError(error.OutOfMemory, image.decode(failing.allocator(), .jpeg, entry.encoded, limits));
+    small = limits;
+    small.max_allocated_bytes = entry.expected.len;
+    try std.testing.expectError(error.LimitExceeded, image.decode(std.testing.allocator, .jpeg, entry.encoded, small));
+}
+
+test "opaque JPEG in-place normalization matches original wallpaper RGB" {
+    var remaining: []const u8 = @embedFile("jpeg-valid.bin");
+    while (JpegCase.next(&remaining)) |entry| {
+        var decoded = try image.decode(std.testing.allocator, .jpeg, entry.encoded, limits);
+        defer decoded.deinit();
+        const original = decoded.pixels.ptr;
+        try decoded.compositeXrgb(.{ .red = 0, .green = 0, .blue = 0 });
+        try std.testing.expect(decoded.pixels.ptr == original);
+        for (0..entry.expected.len / 4) |i| {
+            const src = entry.expected[i * 4 ..][0..4];
+            const expected = @as(u32, src[0]) << 16 | @as(u32, src[1]) << 8 | src[2];
+            try std.testing.expectEqual(expected, std.mem.readInt(u32, decoded.pixels[i * 4 ..][0..4], @import("builtin").cpu.arch.endian()));
+        }
+    }
+}

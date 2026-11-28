@@ -1,8 +1,8 @@
 # wattle-image
 
 Independent bounded static image decoding package. The operator selected
-stb_image 2.30 after the comparative Zig/C codec shootout. This first
-qualified cut is PNG only; JPEG and other selected stb raster formats
+stb_image 2.30 after the comparative Zig/C codec shootout. The qualified formats
+are static PNG and 8-bit Huffman JPEG. Other selected stb raster formats
 will earn their own format gates. No SDL, renderer, UI, font, window,
 filesystem, application-discovery or image encoder dependency.
 
@@ -16,6 +16,23 @@ incorrect zlib window/footer/checksum, validates palette indices before
 lookup, handles zero-length IDAT and fixes the 16-to-8 OOM cleanup.
 The Zig framing validator checks the whole container, every chunk CRC,
 static IHDR/PLTE/tRNS/IDAT/IEND ordering and geometry before allocation.
+JPEG uses the same allocation owner and geometry admission. Its separate
+bounded marker/scan validator checks a single SOF0/SOF1/SOF2 frame,
+1/3/4 components, integral sampling, table definitions/references, unique
+scan components, sequential/progressive spectral and refinement ordering,
+restart sequence and exact EOI. Metadata is bounded but not interpreted
+for ICC or EXIF orientation. The narrow vendor changes refuse synthesized
+entropy bits, incomplete MCU/restart intervals, excess scan data and
+invalid marker recovery; coefficient storage narrowing is checked and
+the existing scalar IDCT uses widened intermediates. JPEG output retains
+STB's existing color conversion, including its supported grayscale and
+CMYK/YCCK paths. Arithmetic-coded, lossless, hierarchical, delayed-height,
+12-bit, fractional sampling and quantization-table redefinition after
+scans are not admitted. Coefficient products outside the vendor's signed
+short storage are refused. This is an explicit supported subset, not a
+universal JPEG validity proof. JPEG has no general integrity checksum;
+a changed but decodable stream is not necessarily invalid.
+
 There is no second decode or checksum bypass. Unknown critical chunks
 and CgBI are refused. Ancillary metadata is ignored (but CRC-checked);
 PNG output is the static default image of APNG, not animation. This is
@@ -34,17 +51,25 @@ var decoded = try image.decode(allocator, .png, encoded_bytes, .{
 });
 defer decoded.deinit();
 // decoded.width, decoded.height, decoded.pixels (tight straight RGBA8)
+// Optional explicit matte composition, in the same allocation:
+try decoded.compositeXrgb(.{ .red = 0, .green = 0, .blue = 0 });
 ```
 
 The encoded slice is borrowed throughout the synchronous call and must
 remain immutable. Every returned allocation is Zig-owned, tight
-top-down RGBA8 (16-bit samples retain their high byte); transfer the
+top-down RGBA8 by default (16-bit samples retain their high byte); transfer the
 unique Image ownership and release exactly once. The original decoder
 output allocation is detached without copying, with a hidden aligned
-allocation prefix. No renderer-specific output or matte is implicit.
+allocation prefix. No renderer-specific output or matte is implicit. compositeXrgb converts
+straight RGBA8 in place to native-endian numeric 0x00RRGGBB, with one
+round-half-up encoded-channel composition over the supplied opaque matte.
+The Image format records the conversion, repeated conversion is refused.
+Opaque pixels use the identity-composition fast path. The caller may
+modify pixels but must preserve the admitted geometry and ownership.
 
 Caller budgets cover encoded length, side, pixels, final output, maximum
-simultaneous decoder allocation bytes and chunk count. The allocation
+simultaneous decoder allocation bytes and PNG chunk/JPEG marker count
+(including restart markers). The allocation
 cap includes intermediate buffers, output and metadata, including both
 old and new allocations during realloc; excludes caller input, stack,
 allocator overhead and unrelated memory. Hard implementation ceilings
@@ -63,8 +88,14 @@ split/empty chunks. Exact current fixture bytes and independent expected
 pixels are in tests/valid.bin, negative cases in tests/invalid.bin,
 with reproducible original generator tests/generate.py (Python zlib
 only for explicit regeneration, never needed by ordinary builds).
-Child check covers the full corpus and all Zig allocation failure
-positions, limits, concurrency and malformed framing/inflation. The
+JPEG fixtures in tests/jpeg-valid.bin and jpeg-invalid.bin are generated
+from original small PPM/PGM data via cjpeg and ImageMagick; the exact
+original pinned STB reference produces the frozen RGBA oracles. Explicit
+offline regeneration uses generate-jpeg.py and generate-jpeg-negative.py,
+with jpeg-reference.c; none are normal build dependencies. Child check
+covers the full PNG and JPEG corpora and all Zig allocation failure
+positions, limits, concurrency, malformed framing/inflation/entropy, and
+exact in-place matte composition. The
 vendor remains hand-written C; finite sanitizer/fuzz evidence is not
 a blanket memory-safety claim. Strict verification costs CPU versus
 unmodified permissive STB; measured references and current scope are
