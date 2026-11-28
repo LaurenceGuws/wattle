@@ -110,7 +110,7 @@ export fn wattle_image_adler32(bytes: [*]const u8, size: usize) u32 {
     return std.hash.Adler32.hash(bytes[0..size]);
 }
 
-extern fn wattle_image_stb_decode(bytes: [*]const u8, size: usize, width: u32, height: u32, jpeg: bool) ?[*]u8;
+extern fn wattle_image_stb_decode(bytes: [*]const u8, size: usize, width: u32, height: u32, format: u8) ?[*]u8;
 
 /// The successful output's original allocation is detached from the
 /// temporary owner, not copied. All other allocations must be retired.
@@ -126,7 +126,7 @@ pub fn decode(allocator: std.mem.Allocator, format: image.Format, encoded: []con
         active = null;
         context.cleanup();
     }
-    const pointer = wattle_image_stb_decode(encoded.ptr, encoded.len, geometry.width, geometry.height, format == .jpeg) orelse {
+    const pointer = wattle_image_stb_decode(encoded.ptr, encoded.len, geometry.width, geometry.height, @backingInt(format)) orelse {
         if (context.head != null) return error.DecoderContract;
         return context.failure orelse error.InvalidImage;
     };

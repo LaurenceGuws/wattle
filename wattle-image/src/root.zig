@@ -4,6 +4,7 @@ const std = @import("std");
 const png = @import("png.zig");
 const native = @import("stb.zig");
 const jpeg = @import("jpeg.zig");
+const bmp = @import("bmp.zig");
 
 /// All image admission and allocation bounds are explicit caller policy.
 pub const Limits = struct {
@@ -19,7 +20,7 @@ pub const Limits = struct {
 };
 
 /// Only qualified encoded formats are admitted.
-pub const Format = enum { png, jpeg };
+pub const Format = enum(u8) { png = 0, jpeg = 1, bmp = 2 };
 
 /// Malformed or unsupported input never transfers an image allocation.
 pub const Error = error{
@@ -114,6 +115,7 @@ pub fn decode(allocator: std.mem.Allocator, format: Format, encoded: []const u8,
     const geometry = switch (format) {
         .png => try png.inspect(encoded, limits),
         .jpeg => try jpeg.inspect(encoded, limits),
+        .bmp => try bmp.inspect(encoded, limits),
     };
     return native.decode(allocator, format, encoded, limits, geometry);
 }

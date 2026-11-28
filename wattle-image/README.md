@@ -2,7 +2,7 @@
 
 Independent bounded static image decoding package. The operator selected
 stb_image 2.30 after the comparative Zig/C codec shootout. The qualified formats
-are static PNG and 8-bit Huffman JPEG. Other selected stb raster formats
+are static PNG, 8-bit Huffman JPEG and uncompressed BMP. Other selected stb raster formats
 will earn their own format gates. No SDL, renderer, UI, font, window,
 filesystem, application-discovery or image encoder dependency.
 
@@ -32,6 +32,26 @@ scans are not admitted. Coefficient products outside the vendor's signed
 short storage are refused. This is an explicit supported subset, not a
 universal JPEG validity proof. JPEG has no general integrity checksum;
 a changed but decodable stream is not necessarily invalid.
+
+BMP admits 12-byte CORE (1/4/8/24 bpp), 40-byte INFO, 56-byte V3,
+108-byte V4 and 124-byte V5 headers (1/4/8/16/24/32 bpp). Signed
+nonzero INFO height permits top-down storage. BI_RGB and 16/32-bit
+BI_BITFIELDS are supported, with contiguous disjoint nonzero RGB masks
+and optional alpha, each at most 8 bits and within the pixel depth.
+Indexed palette extent and optional colors-used agree; every consumed
+index is checked. Row padding, exact file/row extent, and the optional
+raster-size declaration are validated before allocation. Direct-color
+pixel offsets can include up to 1024 gap bytes, ignored. Indexed palettes
+have no implicit gap. Explicit bitfield alpha is preserved; BI_RGB32
+retains STB's all-zero-alpha-is-opaque convention, otherwise its stored
+alpha bytes are preserved. RLE, embedded compressed data, unsupported
+DIB variants, embedded ICC profiles and trailing data are refused.
+No metadata/color-space transforms are performed. Vendor corrections
+fix CORE palette offsets, V3 inline mask handling, unused BI_RGB16 alpha,
+palette bounds and duplicate pixel-gap consumption. All three codecs
+now dispatch directly from the admitted format; no generic STB probing.
+The JPEG cold header parser has one measured noinline boundary to
+preserve entropy-kernel code generation when adding codecs.
 
 There is no second decode or checksum bypass. Unknown critical chunks
 and CgBI are refused. Ancillary metadata is ignored (but CRC-checked);
@@ -69,7 +89,8 @@ modify pixels but must preserve the admitted geometry and ownership.
 
 Caller budgets cover encoded length, side, pixels, final output, maximum
 simultaneous decoder allocation bytes and PNG chunk/JPEG marker count
-(including restart markers). The allocation
+(including restart markers); BMP has fixed framing, so that particular
+count limit is not used. The allocation
 cap includes intermediate buffers, output and metadata, including both
 old and new allocations during realloc; excludes caller input, stack,
 allocator overhead and unrelated memory. Hard implementation ceilings
@@ -93,9 +114,12 @@ from original small PPM/PGM data via cjpeg and ImageMagick; the exact
 original pinned STB reference produces the frozen RGBA oracles. Explicit
 offline regeneration uses generate-jpeg.py and generate-jpeg-negative.py,
 with jpeg-reference.c; none are normal build dependencies. Child check
-covers the full PNG and JPEG corpora and all Zig allocation failure
+covers the full PNG, JPEG and BMP corpora and all Zig allocation failure
 positions, limits, concurrency, malformed framing/inflation/entropy, and
-exact in-place matte composition. The
+exact in-place matte composition. BMP fixtures in tests/bmp-valid.bin and
+bmp-invalid.bin are generated from original samples and independent
+expected pixels by tests/generate-bmp.py, with no external codec needed.
+The
 vendor remains hand-written C; finite sanitizer/fuzz evidence is not
 a blanket memory-safety claim. Strict verification costs CPU versus
 unmodified permissive STB; measured references and current scope are

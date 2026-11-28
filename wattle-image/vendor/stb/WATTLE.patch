@@ -173,7 +173,12 @@
 +   return 1;
 @@ -3349,0 +3387 @@
 +         memset(z->img_comp[i].coeff, 0, (size_t)z->img_comp[i].w2 * z->img_comp[i].h2 * sizeof(short));
-@@ -3389,22 +3426,0 @@
+@@ -3365 +3403,3 @@
+-static int stbi__decode_jpeg_header(stbi__jpeg *z, int scan)
++// Keep the cold header parser outside the entropy kernel. LLVM otherwise
++// inlines it when the enabled format set changes, increasing hot-loop spills.
++static __attribute__((noinline)) int stbi__decode_jpeg_header(stbi__jpeg *z, int scan)
+@@ -3389,22 +3428,0 @@
 -static stbi_uc stbi__skip_jpeg_junk_at_end(stbi__jpeg *j)
 -{
 -   // some JPEGs have junk at end, skip over it but if we find what looks
@@ -196,57 +201,57 @@
 -   return STBI__MARKER_none;
 -}
 -
-@@ -3426,4 +3441,0 @@
+@@ -3426,4 +3443,0 @@
 -         if (j->marker == STBI__MARKER_none ) {
 -         j->marker = stbi__skip_jpeg_junk_at_end(j);
 -            // if we reach eof without hitting a marker, stbi__get_marker() below will fail and we'll eventually return 0
 -         }
-@@ -3431,2 +3442,0 @@
+@@ -3431,2 +3444,0 @@
 -         if (STBI__RESTART(m))
 -            m = stbi__get_marker(j);
-@@ -3440 +3450 @@
+@@ -3440 +3452 @@
 -         if (!stbi__process_marker(j, m)) return 1;
 +         if (!stbi__process_marker(j, m)) return 0;
-@@ -3444,2 +3454 @@
+@@ -3444,2 +3456 @@
 -   if (j->progressive)
 -      stbi__jpeg_finish(j);
 +   if (j->progressive && !stbi__jpeg_finish(j)) return 0;
-@@ -3922 +3931 @@
+@@ -3922 +3933 @@
 -      output = (stbi_uc *) stbi__malloc_mad3(n, z->s->img_x, z->s->img_y, 1);
 +      output = (stbi_uc *) stbi__malloc_mad3(n, z->s->img_x, z->s->img_y, n == 4 ? 0 : 1);
-@@ -4181,0 +4191 @@
+@@ -4181,0 +4193 @@
 +   int wattle_past_end, wattle_window;
-@@ -4199 +4209,2 @@
+@@ -4199 +4211,2 @@
 -   return stbi__zeof(z) ? 0 : *z->zbuffer++;
 +   if (stbi__zeof(z)) { z->wattle_past_end = 1; return 0; }
 +   return *z->zbuffer++;
-@@ -4343 +4354 @@
+@@ -4343 +4356 @@
 -         if (zout - a->zout_start < dist) return stbi__err("bad dist","Corrupt PNG");
 +         if (dist > a->wattle_window || zout - a->zout_start < dist) return stbi__err("bad dist","Corrupt PNG");
-@@ -4429,2 +4440,2 @@
+@@ -4429,2 +4442,2 @@
 -   if (a->zbuffer + len > a->zbuffer_end) return stbi__err("read past buffer","Corrupt PNG");
 -   if (a->zout + len > a->zout_end)
 +   if (len > a->zbuffer_end - a->zbuffer) return stbi__err("read past buffer","Corrupt PNG");
 +   if (len > a->zout_end - a->zout)
-@@ -4442 +4453 @@
+@@ -4442 +4455 @@
 -   /* int cinfo = cmf >> 4; */
 +   int cinfo = cmf >> 4;
-@@ -4448 +4459,2 @@
+@@ -4448 +4461,2 @@
 -   // window = 1 << (8 + cinfo)... but who cares, we fully buffer output
 +   if (cinfo > 7) return stbi__err("bad zlib window","Corrupt PNG");
 +   a->wattle_window = 1 << (8 + cinfo);
-@@ -4515,0 +4528,2 @@
+@@ -4515,0 +4530,2 @@
 +   a->wattle_past_end = 0;
 +   a->wattle_window = 32768;
-@@ -4960,0 +4975,2 @@
+@@ -4960,0 +4977,2 @@
 +   for (i=0; i < pixel_count; ++i)
 +      if (orig[i] >= len) return stbi__err("bad palette index","Corrupt PNG");
-@@ -5181,0 +5198 @@
+@@ -5181,0 +5200 @@
 +            if (c.length == 0) break;
-@@ -5200 +5217 @@
+@@ -5200 +5219 @@
 -            stbi__uint32 raw_len, bpl;
 +            stbi__uint32 raw_len;
-@@ -5204,4 +5221,4 @@
+@@ -5204,4 +5223,4 @@
 -            // initial guess for decoded data size to avoid unnecessary reallocs
 -            bpl = (s->img_x * z->depth + 7) / 8; // bytes per line, per component
 -            raw_len = bpl * s->img_y * s->img_n /* pixels */ + s->img_y /* filter mode per row */;
@@ -255,3 +260,39 @@
 +            // Use its bounded adapter around the existing STB inflater.
 +            if (is_iphone) return stbi__err("nonstandard PNG","Corrupt PNG");
 +            z->expanded = wattle_png_inflate(z->idata, ioff, &raw_len);
+@@ -5432,0 +5452 @@
++         info->ma = 0; // BI_RGB ignores explicit masks
+@@ -5484,4 +5504,4 @@
+-            stbi__get32le(s);
+-            stbi__get32le(s);
+-            stbi__get32le(s);
+-            stbi__get32le(s);
++            info->mr = stbi__get32le(s);
++            info->mg = stbi__get32le(s);
++            info->mb = stbi__get32le(s);
++            info->ma = stbi__get32le(s);
+@@ -5493,4 +5513,6 @@
+-               info->mr = stbi__get32le(s);
+-               info->mg = stbi__get32le(s);
+-               info->mb = stbi__get32le(s);
+-               info->extra_read += 12;
++               if (hsz == 40) {
++                  info->mr = stbi__get32le(s);
++                  info->mg = stbi__get32le(s);
++                  info->mb = stbi__get32le(s);
++                  info->extra_read += 12;
++               }
+@@ -5558,2 +5580,2 @@
+-      if (info.bpp < 24)
+-         psize = (info.offset - info.extra_read - 24) / 3;
++      if (info.bpp < 16)
++         psize = (info.offset - info.extra_read - info.hsz) / 3;
+@@ -5619,0 +5642 @@
++               if (color >= psize) { STBI_FREE(out); return stbi__errpuc("bad palette index","Corrupt BMP"); }
+@@ -5639,0 +5663 @@
++               if (v >= psize) { STBI_FREE(out); return stbi__errpuc("bad palette index","Corrupt BMP"); }
+@@ -5645,0 +5670 @@
++               if (v >= psize) { STBI_FREE(out); return stbi__errpuc("bad palette index","Corrupt BMP"); }
+@@ -5658 +5683 @@
+-      stbi__skip(s, info.offset - info.extra_read - info.hsz);
++      // The non-paletted header path above already consumed the gap.

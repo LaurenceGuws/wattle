@@ -299,3 +299,101 @@ test "opaque JPEG in-place normalization matches original wallpaper RGB" {
         }
     }
 }
+
+fn bmpAllocationProof(allocator: std.mem.Allocator, entry: Case) !void {
+    var result = try image.decode(allocator, .bmp, entry.encoded, limits);
+    defer result.deinit();
+    try std.testing.expectEqual(entry.width, result.width);
+    try std.testing.expectEqual(entry.height, result.height);
+    try std.testing.expectEqualSlices(u8, entry.expected, result.pixels);
+}
+
+test "BMP indexed direct colour top-down CORE INFO V3 V4 V5 and bitfields exact pixels" {
+    var remaining: []const u8 = @embedFile("bmp-valid.bin");
+    var count: usize = 0;
+    while (Case.next(&remaining)) |entry| {
+        bmpAllocationProof(std.testing.allocator, entry) catch |err| {
+            std.debug.print("BMP fixture {d}: {t}\n", .{ count, err });
+            return err;
+        };
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, bmpAllocationProof, .{entry});
+        count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 146), count);
+}
+
+test "BMP rejects malformed geometry palette masks and framing" {
+    var remaining: []const u8 = @embedFile("bmp-invalid.bin");
+    var count: usize = 0;
+    while (remaining.len != 0) {
+        const name_len = std.mem.readInt(u32, remaining[0..4], .little);
+        const size = std.mem.readInt(u32, remaining[4..8], .little);
+        const name = remaining[8..][0..name_len];
+        const encoded = remaining[8 + @as(usize, name_len) ..][0..size];
+        remaining = remaining[8 + @as(usize, name_len) + size ..];
+        if (image.decode(std.testing.allocator, .bmp, encoded, limits)) |value| {
+            var result = value;
+            result.deinit();
+            std.debug.print("unexpected BMP acceptance: {s}\n", .{name});
+            return error.InvalidImage;
+        } else |err| try std.testing.expect(err == error.InvalidImage or err == error.UnsupportedFormat);
+        count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 26), count);
+}
+
+test "BMP truncation and shared limits refuse without allocation" {
+    var remaining: []const u8 = @embedFile("bmp-valid.bin");
+    const entry = Case.next(&remaining).?;
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    for (0..entry.encoded.len) |length| {
+        try std.testing.expectError(error.InvalidImage, image.decode(failing.allocator(), .bmp, entry.encoded[0..length], limits));
+    }
+    var small = limits;
+    small.max_encoded_bytes = entry.encoded.len - 1;
+    try std.testing.expectError(error.LimitExceeded, image.decode(failing.allocator(), .bmp, entry.encoded, small));
+    small = limits;
+    small.max_side = entry.width - 1;
+    try std.testing.expectError(error.LimitExceeded, image.decode(failing.allocator(), .bmp, entry.encoded, small));
+    small = limits;
+    small.max_pixels = @as(u64, entry.width) * entry.height - 1;
+    try std.testing.expectError(error.LimitExceeded, image.decode(failing.allocator(), .bmp, entry.encoded, small));
+    small = limits;
+    small.max_output_bytes = entry.expected.len - 1;
+    try std.testing.expectError(error.LimitExceeded, image.decode(failing.allocator(), .bmp, entry.encoded, small));
+    try std.testing.expectEqual(@as(usize, 0), failing.alloc_index);
+    try std.testing.expectError(error.OutOfMemory, image.decode(failing.allocator(), .bmp, entry.encoded, limits));
+    small = limits;
+    small.max_allocated_bytes = entry.expected.len;
+    try std.testing.expectError(error.LimitExceeded, image.decode(std.testing.allocator, .bmp, entry.encoded, small));
+}
+
+test "BMP bounded header and payload mutation sweep" {
+    var remaining: []const u8 = @embedFile("bmp-valid.bin");
+    var rng = std.Random.DefaultPrng.init(0x424d504641);
+    const random = rng.random();
+    var decoded_count: usize = 0;
+    var refused_count: usize = 0;
+    while (Case.next(&remaining)) |entry| {
+        const bytes = try std.testing.allocator.dupe(u8, entry.encoded);
+        defer std.testing.allocator.free(bytes);
+        for (0..128) |iteration| {
+            @memcpy(bytes, entry.encoded);
+            const offset = if (iteration % 2 == 0) random.uintLessThan(usize, @min(bytes.len, 138)) else random.uintLessThan(usize, bytes.len);
+            bytes[offset] ^= @as(u8, 1) << random.int(u3);
+            var constrained = limits;
+            constrained.max_allocated_bytes = 64 * 1024;
+            if (image.decode(std.testing.allocator, .bmp, bytes, constrained)) |value| {
+                var result = value;
+                defer result.deinit();
+                try std.testing.expectEqual(@as(usize, result.width) * result.height * 4, result.pixels.len);
+                decoded_count += 1;
+            } else |err| {
+                try std.testing.expect(err == error.InvalidImage or err == error.UnsupportedFormat or err == error.LimitExceeded);
+                refused_count += 1;
+            }
+        }
+    }
+    try std.testing.expect(decoded_count > 0 and refused_count > 0);
+    try std.testing.expectEqual(@as(usize, 146 * 128), decoded_count + refused_count);
+}

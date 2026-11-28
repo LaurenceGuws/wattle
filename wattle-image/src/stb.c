@@ -1,4 +1,4 @@
-// The only C translation unit. Private symbols and qualified PNG/JPEG configuration.
+// The only C translation unit. Private symbols and qualified raster configuration.
 #include <stddef.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -16,6 +16,7 @@ static unsigned char *wattle_png_inflate(unsigned char *bytes, unsigned int size
 #define STB_IMAGE_STATIC
 #define STBI_ONLY_PNG
 #define STBI_ONLY_JPEG
+#define STBI_ONLY_BMP
 #define STBI_NO_STDIO
 #define STBI_NO_LINEAR
 #define STBI_NO_FAILURE_STRINGS
@@ -63,7 +64,7 @@ static unsigned char *wattle_png_inflate(unsigned char *bytes, unsigned int size
 
 // Zig has already validated dimensions and framing; check the vendor
 // result agrees before transferring ownership. Never return C state.
-unsigned char *wattle_image_stb_decode(const unsigned char *bytes, size_t size, uint32_t width, uint32_t height, bool jpeg)
+unsigned char *wattle_image_stb_decode(const unsigned char *bytes, size_t size, uint32_t width, uint32_t height, uint8_t format)
 {
     if (!size || size > INT_MAX) return NULL;
     int w, h, components;
@@ -72,9 +73,17 @@ unsigned char *wattle_image_stb_decode(const unsigned char *bytes, size_t size, 
     stbi__context context;
     stbi__start_mem(&context, bytes, (int)size);
     stbi__result_info info = {0};
-    unsigned char *pixels = jpeg
-        ? stbi__jpeg_load(&context, &w, &h, &components, 4, &info)
-        : stbi__load_and_postprocess_8bit(&context, &w, &h, &components, 4);
+    unsigned char *pixels;
+    switch (format) {
+    case 0:
+        pixels = stbi__png_load(&context, &w, &h, &components, 4, &info);
+        if (pixels && info.bits_per_channel == 16)
+            pixels = stbi__convert_16_to_8((stbi__uint16 *)pixels, w, h, 4);
+        break;
+    case 1: pixels = stbi__jpeg_load(&context, &w, &h, &components, 4, &info); break;
+    case 2: pixels = stbi__bmp_load(&context, &w, &h, &components, 4, &info); break;
+    default: return NULL;
+    }
     if (pixels && (w <= 0 || h <= 0 || (uint32_t)w != width || (uint32_t)h != height)) {
         stbi_image_free(pixels);
         return NULL;
