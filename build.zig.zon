@@ -15,7 +15,7 @@
         "AGENTS.md",
         "build.zig",
         "build.zig.zon",
-        "src",
+        "legacy",
         "bench",
         "wattle-render",
         "wattle-ui",

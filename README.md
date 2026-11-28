@@ -6,7 +6,9 @@ A small Zig 0.17 drawing and UI composition library, extracted from
 Wayspot's actual picker and notification renderer. Wattle is a source
 distribution, not a process, compositor, desktop shell, or retained widget
 framework. The native renderer and native UI are independent package roots;
-the original SDL-backed module remains a staged migration reference.
+the original SDL-backed module resides under `legacy/sdl-ui/` as a staged
+migration reference. The root coordinates the distribution and build graph;
+new runtime implementation belongs in the independent child packages.
 
 - `Canvas`: borrowed local coordinates and inherited clipping over one renderer.
 - `Painter`: bounded UTF-8 shaping, wrapping and renderer-local glyph textures.

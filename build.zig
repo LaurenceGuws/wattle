@@ -53,7 +53,7 @@ pub fn build(b: *std.Build) void {
     const sdl_c = sdl_translate.createModule();
 
     const module = b.addModule("wattle", .{
-        .root_source_file = b.path("src/root.zig"),
+        .root_source_file = b.path("legacy/sdl-ui/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -78,7 +78,7 @@ pub fn build(b: *std.Build) void {
     const audit_command = b.addSystemCommand(&.{ "zig-audit", "check" });
     audit_command.setCwd(b.path("."));
     audit.dependOn(&audit_command.step);
-    const format = b.addFmt(.{ .paths = &.{ b.path("src"), b.path("bench"), b.path("build.zig"), b.path("build.zig.zon") }, .check = true });
+    const format = b.addFmt(.{ .paths = &.{ b.path("legacy/sdl-ui"), b.path("bench"), b.path("build.zig"), b.path("build.zig.zon") }, .check = true });
     const check = b.step("check", "Check formatting, audit, and test");
     check.dependOn(&format.step);
     check.dependOn(audit);
