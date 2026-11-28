@@ -77,7 +77,7 @@ consumer migration is qualified.
 It uses the operator-selected pinned STB 2.30 snapshot through a narrow
 private C translation unit, explicit Zig ownership and caller limits.
 Qualified static PNG, 8-bit Huffman JPEG, uncompressed BMP and raw/RLE
-TGA return tight straight RGBA8,
+TGA and binary PGM/PPM return tight straight RGBA8,
 with explicit in-place XRGB matte normalization; other formats await
 their individual gates. There is no
 dependency on the image package in renderer or UI. Root forwards the

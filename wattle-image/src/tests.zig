@@ -441,3 +441,19 @@ test "BMP bounded header and payload mutation sweep" {
 test "TGA bounded header and payload mutation sweep" {
     try rasterMutation(.tga, @embedFile("tga-valid.bin"), 165, 0x5447414641);
 }
+
+test "binary PGM and PPM exact Maxval normalization and big-endian samples" {
+    try rasterCorpus(.pnm, @embedFile("pnm-valid.bin"), 140);
+}
+
+test "PNM rejects malformed header, sample range, unsupported kinds and extra images" {
+    try rasterNegative(.pnm, @embedFile("pnm-invalid.bin"), 26);
+}
+
+test "PNM truncation and shared limits refuse without allocation" {
+    try rasterLimits(.pnm, @embedFile("pnm-valid.bin"));
+}
+
+test "PNM bounded header and payload mutation sweep" {
+    try rasterMutation(.pnm, @embedFile("pnm-valid.bin"), 140, 0x504e4d4641);
+}

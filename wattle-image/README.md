@@ -2,7 +2,7 @@
 
 Independent bounded static image decoding package. The operator selected
 stb_image 2.30 after the comparative Zig/C codec shootout. The qualified formats
-are static PNG, 8-bit Huffman JPEG, uncompressed BMP and static TGA.
+are static PNG, 8-bit Huffman JPEG, uncompressed BMP, static TGA and binary PGM/PPM.
 Other selected stb raster formats
 will earn their own format gates. No SDL, renderer, UI, font, window,
 filesystem, application-discovery or image encoder dependency.
@@ -73,6 +73,21 @@ interleaving/attribute counts, and other trailing data are refused.
 Image placement offsets and ID bytes have no pixel semantics here.
 The existing vendor decoder reconstructs pixels; no second decoder.
 
+PNM admits exactly one binary P5 grayscale or P6 RGB image. Positive
+decimal geometry, Maxval 1..65535, whitespace and comments between
+header tokens, and exactly one whitespace byte after Maxval precede the
+exact raster span. A whitespace or '#' sample is not a header token.
+CRLF is supported within the header but no extra delimiter byte is
+consumed after Maxval. Two-byte samples are big-endian. Samples above
+Maxval are refused; values normalize in encoded space to the nearest
+8-bit value (half up). Gray replicates to RGB, alpha is opaque. No gamma
+transform. Plain PGM/PPM, PBM, PAM, multiple images and trailing data
+are not admitted. The STB patch retains its bulk sample loading and
+channel conversion, corrects Maxval and endian handling, normalizes
+within the original input allocation before RGBA expansion, and avoids
+an extra full 16-bit RGBA allocation. Maxval255 needs no normalization.
+See the Netpbm PGM/PPM specifications for the binary container grammar.
+
 There is no second decode or checksum bypass. Unknown critical chunks
 and CgBI are refused. Ancillary metadata is ignored (but CRC-checked);
 PNG output is the static default image of APNG, not animation. This is
@@ -97,7 +112,8 @@ try decoded.compositeXrgb(.{ .red = 0, .green = 0, .blue = 0 });
 
 The encoded slice is borrowed throughout the synchronous call and must
 remain immutable. Every returned allocation is Zig-owned, tight
-top-down RGBA8 by default (16-bit samples retain their high byte); transfer the
+top-down RGBA8 by default (PNG 16-bit samples retain their high byte;
+PNM samples normalize by Maxval); transfer the
 unique Image ownership and release exactly once. The original decoder
 output allocation is detached without copying, with a hidden aligned
 allocation prefix. No renderer-specific output or matte is implicit. compositeXrgb converts
@@ -109,7 +125,7 @@ modify pixels but must preserve the admitted geometry and ownership.
 
 Caller budgets cover encoded length, side, pixels, final output, maximum
 simultaneous decoder allocation bytes and PNG chunk/JPEG marker/TGA RLE
-packet count (including JPEG restart markers); BMP and raw TGA have
+packet count (including JPEG restart markers); BMP, raw TGA and PNM have
 fixed framing, so that particular count limit is not used. The allocation
 cap includes intermediate buffers, output and metadata, including both
 old and new allocations during realloc; excludes caller input, stack,
@@ -134,14 +150,17 @@ from original small PPM/PGM data via cjpeg and ImageMagick; the exact
 original pinned STB reference produces the frozen RGBA oracles. Explicit
 offline regeneration uses generate-jpeg.py and generate-jpeg-negative.py,
 with jpeg-reference.c; none are normal build dependencies. Child check
-covers the full PNG, JPEG, BMP and TGA corpora and all Zig allocation failure
+covers the full PNG, JPEG, BMP, TGA and PNM corpora and all Zig allocation failure
 positions, limits, concurrency, malformed framing/inflation/entropy, and
 exact in-place matte composition. BMP fixtures in tests/bmp-valid.bin and
 bmp-invalid.bin are generated from original samples and independent
 expected pixels by tests/generate-bmp.py, with no external codec needed.
 TGA fixtures in tests/tga-valid.bin and tga-invalid.bin are generated
 from original samples, packet framing and independent pixel oracles by
-tests/generate-tga.py. The vendor remains hand-written C; finite sanitizer/fuzz evidence is not
+tests/generate-tga.py. Binary PGM/PPM fixtures in tests/pnm-valid.bin and
+pnm-invalid.bin use original sample values and independent normalization
+oracles, reproducible with tests/generate-pnm.py. The vendor remains
+hand-written C; finite sanitizer/fuzz evidence is not
 a blanket memory-safety claim. Strict verification costs CPU versus
 unmodified permissive STB; measured references and current scope are
 recorded in the workstream. Further codec work is not authorized to

@@ -959,7 +959,7 @@ static int      stbi__gif_info(stbi__context *s, int *x, int *y, int *comp);
 #ifndef STBI_NO_PNM
 static int      stbi__pnm_test(stbi__context *s);
 static void    *stbi__pnm_load(stbi__context *s, int *x, int *y, int *comp, int req_comp, stbi__result_info *ri);
-static int      stbi__pnm_info(stbi__context *s, int *x, int *y, int *comp);
+static int      stbi__pnm_info(stbi__context *s, int *x, int *y, int *comp, int *maximum);
 static int      stbi__pnm_is16(stbi__context *s);
 #endif
 
@@ -7548,9 +7548,9 @@ static int      stbi__pnm_test(stbi__context *s)
 static void *stbi__pnm_load(stbi__context *s, int *x, int *y, int *comp, int req_comp, stbi__result_info *ri)
 {
    stbi_uc *out;
-   STBI_NOTUSED(ri);
+   int maximum, samples, i;
 
-   ri->bits_per_channel = stbi__pnm_info(s, (int *)&s->img_x, (int *)&s->img_y, (int *)&s->img_n);
+   ri->bits_per_channel = stbi__pnm_info(s, (int *)&s->img_x, (int *)&s->img_y, (int *)&s->img_n, &maximum);
    if (ri->bits_per_channel == 0)
       return 0;
 
@@ -7571,12 +7571,33 @@ static void *stbi__pnm_load(stbi__context *s, int *x, int *y, int *comp, int req
       return stbi__errpuc("bad PNM", "PNM file truncated");
    }
 
-   if (req_comp && req_comp != s->img_n) {
-      if (ri->bits_per_channel == 16) {
-         out = (stbi_uc *) stbi__convert_format16((stbi__uint16 *) out, s->img_n, req_comp, s->img_x, s->img_y);
-      } else {
-         out = stbi__convert_format(out, s->img_n, req_comp, s->img_x, s->img_y);
+   // P5/P6 samples are bounded by Maxval. Two-byte samples are always
+   // big-endian, independent of the host. Normalize in the existing input
+   // allocation before channel expansion, rather than allocate a second
+   // full 16-bit RGBA image. Round to nearest in encoded sample space.
+   samples = s->img_n * s->img_x * s->img_y;
+   if (ri->bits_per_channel == 16) {
+      for (i=0; i<samples; ++i) {
+         unsigned int value = ((unsigned int)out[2*i] << 8) | out[2*i+1];
+         if (value > (unsigned int)maximum) {
+            STBI_FREE(out);
+            return stbi__errpuc("bad sample", "Corrupt PNM");
+         }
+         out[i] = (stbi_uc)((value * 255u + (unsigned int)maximum/2) / (unsigned int)maximum);
       }
+   } else if (maximum != 255) {
+      for (i=0; i<samples; ++i) {
+         unsigned int value = out[i];
+         if (value > (unsigned int)maximum) {
+            STBI_FREE(out);
+            return stbi__errpuc("bad sample", "Corrupt PNM");
+         }
+         out[i] = (stbi_uc)((value * 255u + (unsigned int)maximum/2) / (unsigned int)maximum);
+      }
+   }
+   ri->bits_per_channel = 8;
+   if (req_comp && req_comp != s->img_n) {
+      out = stbi__convert_format(out, s->img_n, req_comp, s->img_x, s->img_y);
       if (out == NULL) return out; // stbi__convert_format frees input on failure
    }
    return out;
@@ -7620,7 +7641,7 @@ static int      stbi__pnm_getinteger(stbi__context *s, char *c)
    return value;
 }
 
-static int      stbi__pnm_info(stbi__context *s, int *x, int *y, int *comp)
+static int      stbi__pnm_info(stbi__context *s, int *x, int *y, int *comp, int *maximum)
 {
    int maxv, dummy;
    char c, p, t;
@@ -7655,9 +7676,10 @@ static int      stbi__pnm_info(stbi__context *s, int *x, int *y, int *comp)
    stbi__pnm_skip_whitespace(s, &c);
 
    maxv = stbi__pnm_getinteger(s, &c);  // read max value
-   if (maxv > 65535)
-      return stbi__err("max value > 65535", "PPM image supports only 8-bit and 16-bit images");
-   else if (maxv > 255)
+   if (maxv <= 0 || maxv > 65535 || !stbi__pnm_isspace(c))
+      return stbi__err("bad max value", "Corrupt PNM");
+   if (maximum) *maximum = maxv;
+   if (maxv > 255)
       return 16;
    else
       return 8;
@@ -7665,7 +7687,7 @@ static int      stbi__pnm_info(stbi__context *s, int *x, int *y, int *comp)
 
 static int stbi__pnm_is16(stbi__context *s)
 {
-   if (stbi__pnm_info(s, NULL, NULL, NULL) == 16)
+   if (stbi__pnm_info(s, NULL, NULL, NULL, NULL) == 16)
 	   return 1;
    return 0;
 }
@@ -7698,7 +7720,7 @@ static int stbi__info_main(stbi__context *s, int *x, int *y, int *comp)
    #endif
 
    #ifndef STBI_NO_PNM
-   if (stbi__pnm_info(s, x, y, comp))  return 1;
+   if (stbi__pnm_info(s, x, y, comp, NULL))  return 1;
    #endif
 
    #ifndef STBI_NO_HDR
