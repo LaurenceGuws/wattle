@@ -74,6 +74,30 @@ policy.
 The old scalar implementation is compiled only into tests as an
 equivalence reference.
 
+## Transparent raster preparation
+
+`resizeRgba(source, output, extent, stride_bytes, max_bytes)` resizes a
+complete admitted straight-RGBA8 raster into caller-owned straight
+RGBA8 storage. This is texture preparation, not rendering into a
+retained texture or compositing over a matte. It reuses the Q16
+pixel-centre, alpha-weighted bilinear sampler and its bounded two-row
+tiles. Quantize alpha with one round-half-up; unpremultiply each RGB
+channel using the unrounded weighted alpha, then round once. If the
+resulting alpha is zero, RGB is zero. This prevents transparent
+coloured fringes. No linear-light transform or area reduction. The
+intermediate RGBA8 quantization means later compositing is not claimed
+identical to directly sampling the original source over XRGB.
+
+Source and destination must be valid, disjoint borrows including
+padding, with the caller excluding separate mappings of the same
+storage and concurrent writes. Refuse bad formats, geometry, stride,
+storage and byte budget before writing. All output pixels overwritten,
+row padding and trailing bytes untouched. No allocation, retained
+resource, extra decoder, dependency or implicit output buffer.
+Applications can prepare a small density-specific icon in scratch and
+upload it once through the existing renderer owner. This does not add
+a general renderable RGBA framebuffer backend.
+
 ## Retained resources and frame ownership
 
 Renderer.init selects the qualified CPU backend and allocates a bounded slot

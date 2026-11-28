@@ -256,6 +256,59 @@ fn paintLinear(target: render.Target, viewport: render.Viewport, source: render.
     }
 }
 
+/// Shared alpha-aware filtering into straight RGBA, for texture
+/// preparation rather than compositing onto a framebuffer. Reuse the
+/// exact horizontal premultiplied sums and Axis mapping.
+pub fn resizeRgba(source: render.PixelView, output: []u8, extent: render.Extent, stride_bytes: usize) void {
+    const crop: render.Rect = .{ .x = 0, .y = 0, .width = source.extent.width, .height = source.extent.height };
+    const viewport: render.Viewport = .{
+        .logical = extent,
+        .physical = .{ .x = 0, .y = 0, .width = extent.width, .height = extent.height },
+    };
+    const mapping = Mapping.init(viewport, .{ .x = 0, .y = 0, .width = @floatFromInt(extent.width), .height = @floatFromInt(extent.height) }, crop);
+    var positions: [linear_tile_width]Axis.Pair = undefined;
+    var rows: [2][linear_tile_width]LinearChannels = undefined;
+    var column: u32 = 0;
+    const full_weight: u64 = @as(u64, weight_one) * weight_one;
+    while (column < extent.width) {
+        const width = @min(linear_tile_width, extent.width - column);
+        for (positions[0..width], 0..) |*position, i| position.* = mapping.horizontal.linear(column + @as(u32, @intCast(i)));
+        var resident: [2]?u32 = .{ null, null };
+        for (0..extent.height) |y| {
+            const position = mapping.vertical.linear(@intCast(y));
+            const first_slot: usize = if (resident[1] == position.first) 1 else 0;
+            if (resident[first_slot] != position.first) {
+                horizontalRow(.rgba8, rows[first_slot][0..width], source, crop, position.first, positions[0..width]);
+                resident[first_slot] = position.first;
+            }
+            const second_slot = if (position.fraction == 0 or position.second == position.first) first_slot else 1 - first_slot;
+            if (second_slot != first_slot and resident[second_slot] != position.second) {
+                horizontalRow(.rgba8, rows[second_slot][0..width], source, crop, position.second, positions[0..width]);
+                resident[second_slot] = position.second;
+            }
+            const row = output[y * stride_bytes + @as(usize, column) * 4 ..][0 .. @as(usize, width) * 4];
+            for (0..width) |x| {
+                const filtered = @as(WeightedChannels, rows[first_slot][x]) * @as(WeightedChannels, @splat(weight_one - position.fraction)) +
+                    @as(WeightedChannels, rows[second_slot][x]) * @as(WeightedChannels, @splat(position.fraction));
+                const coverage = filtered[3];
+                const alpha: u8 = @intCast((coverage + full_weight / 2) / full_weight);
+                const pixel = row[x * 4 ..][0..4];
+                if (alpha == 0) {
+                    pixel.* = @splat(0);
+                } else {
+                    pixel.* = .{
+                        @intCast((filtered[0] + coverage / 2) / coverage),
+                        @intCast((filtered[1] + coverage / 2) / coverage),
+                        @intCast((filtered[2] + coverage / 2) / coverage),
+                        alpha,
+                    };
+                }
+            }
+        }
+        column += width;
+    }
+}
+
 // Exact one-to-one sampling needs no coordinate reconstruction or four-tap
 // filtering. Restrict this specialization to identity-scale viewports and
 // integral destination origins. Up to 2^26 the inverse centre multiplication
