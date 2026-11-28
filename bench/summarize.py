@@ -9,11 +9,15 @@ def medians(samples):
     return {key: stats.median(sample[key] for sample in samples) for key in sorted(keys)}
 
 
-def pixel_difference(output, scenario, first, second):
+def pixel_difference(output, scenario, first, second, pixels):
     a = (output / f"{first}-{scenario}.xrgb").read_bytes()
     b = (output / f"{second}-{scenario}.xrgb").read_bytes()
-    if len(a) != 720 * 520 * 4 or len(a) != len(b):
+    if len(a) != pixels * 4 or len(a) != len(b):
         raise RuntimeError("unexpected capture extent")
+    if a == b:
+        return {"identical": True, "rgb_different": 0, "pixels": pixels,
+                "max_channel_difference": 0, "mean_channel_difference": 0.0,
+                "unused_byte_only_difference": 0}
     count = maximum = total = unused_only = 0
     # XRGB8888 words are native-endian.
     for (av,), (bv,) in zip(struct.iter_unpack("=I", a), struct.iter_unpack("=I", b)):
@@ -23,8 +27,8 @@ def pixel_difference(output, scenario, first, second):
         total += sum(delta)
         unused_only += av != bv and not any(delta)
     return {
-        "identical": a == b, "rgb_different": count, "pixels": 720 * 520,
-        "max_channel_difference": maximum, "mean_channel_difference": total / (720 * 520 * 3),
+        "identical": a == b, "rgb_different": count, "pixels": pixels,
+        "max_channel_difference": maximum, "mean_channel_difference": total / (pixels * 3),
         "unused_byte_only_difference": unused_only,
     }
 
@@ -33,11 +37,11 @@ def distribution(samples):
     return {"median": stats.median(samples), "min": min(samples), "max": max(samples)}
 
 
-def summarize(output, runs, names, repeats, scenarios):
-    if len(runs) != len(scenarios) * len(names) * (repeats + 1):
+def summarize(output, runs, names, repeats, target_extents):
+    if len(runs) != len(target_extents) * len(names) * (repeats + 1):
         raise RuntimeError("incomplete benchmark run")
     result = {}
-    for scenario in scenarios:
+    for scenario, (width, height) in target_extents.items():
         data = result[scenario] = {}
         for backend in names:
             timing = [r for r in runs if r["backend"] == backend and r["scenario"] == scenario and not r["memory_run"]]
@@ -76,7 +80,7 @@ def summarize(output, runs, names, repeats, scenarios):
             print(f"{scenario:5s} {backend:8s}: {data[backend]['cpu_us']['median']:.3f} us CPU/frame, "
                   f"{phases['post']['smaps_kib_medians']['Pss_kib']} KiB PSS post, "
                   f"{phases['released']['smaps_kib_medians']['Pss_kib']} KiB PSS released", flush=True)
-        data["pixels"] = pixel_difference(output, scenario, "native", "sdl")
+        data["pixels"] = pixel_difference(output, scenario, "native", "sdl", width * height)
         if "baseline" in names:
-            data["pixels_vs_baseline"] = pixel_difference(output, scenario, "native", "baseline")
+            data["pixels_vs_baseline"] = pixel_difference(output, scenario, "native", "baseline", width * height)
     return result

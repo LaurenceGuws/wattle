@@ -75,14 +75,19 @@ fn writeAll(bytes: []const u8) !void {
         left = left[n..];
     }
 }
+fn readAll(bytes: []u8) !void {
+    var remaining = bytes;
+    while (remaining.len > 0) {
+        const n = linux.read(0, remaining.ptr, remaining.len);
+        if (linux.errno(n) == .INTR) continue;
+        if (linux.errno(n) != .SUCCESS or n == 0) return error.Read;
+        remaining = remaining[n..];
+    }
+}
 fn readByte() !u8 {
     var byte: [1]u8 = undefined;
-    while (true) {
-        const n = linux.read(0, &byte, 1);
-        if (linux.errno(n) == .INTR) continue;
-        if (n != 1) return error.Read;
-        return byte[0];
-    }
+    try readAll(&byte);
+    return byte[0];
 }
 fn clock(id: linux.clockid_t) !u64 {
     var ts: linux.timespec = undefined;
@@ -240,19 +245,112 @@ fn glyphDestination(scenario: Scenario, index: usize) GlyphDestination {
 fn tint(i: usize, iteration: usize) [3]u8 {
     return .{ @truncate(i * 37 + iteration), @truncate(i * 71 + 32), @truncate(i * 11 + 96) };
 }
+
+const Wallpaper = struct {
+    source_width: u32,
+    source_height: u32,
+    target_width: u32,
+    target_height: u32,
+    crop_y: u32,
+    crop_height: u32,
+    rounds: usize,
+
+    const down: Wallpaper = .{
+        .source_width = 3840,
+        .source_height = 2560,
+        .target_width = 1920,
+        .target_height = 1080,
+        .crop_y = 200,
+        .crop_height = 2160,
+        .rounds = 40,
+    };
+    const up: Wallpaper = .{
+        .source_width = 1920,
+        .source_height = 1280,
+        .target_width = 3840,
+        .target_height = 2160,
+        .crop_y = 100,
+        .crop_height = 1080,
+        .rounds = 20,
+    };
+
+    const Drawing = struct {
+        config: Wallpaper,
+        source: []u8,
+        target: []u8,
+
+        fn draw(self: Drawing, _: usize) !void {
+            const config = self.config;
+            if (native) {
+                const source = try render.PixelView.init(self.source, .{
+                    .extent = .{ .width = config.source_width, .height = config.source_height },
+                    .stride_bytes = @as(usize, config.source_width) * 4,
+                    .max_bytes = self.source.len,
+                    .format = .xrgb8888,
+                });
+                const target = try render.Target.init(self.target, .{
+                    .width_px = config.target_width,
+                    .height_px = config.target_height,
+                    .stride_bytes = @as(usize, config.target_width) * 4,
+                    .max_bytes = self.target.len,
+                });
+                const canvas = try render.Canvas.root(target);
+                try canvas.drawImage(source, .{
+                    .source = .{ .x = 0, .y = @intCast(config.crop_y), .width = config.source_width, .height = config.crop_height },
+                    .destination = .{ .x = 0, .y = 0, .width = @floatFromInt(config.target_width), .height = @floatFromInt(config.target_height) },
+                    .filter = .linear,
+                });
+            } else {
+                // Match Wayspot's real Source.scale path: temporary surface
+                // views of caller-owned XRGB storage, one scaled crop blit.
+                const source = render.SDL_CreateSurfaceFrom(@intCast(config.source_width), @intCast(config.source_height), render.SDL_PIXELFORMAT_XRGB8888, self.source.ptr, @intCast(config.source_width * 4)) orelse return error.Surface;
+                defer render.SDL_DestroySurface(source);
+                const target = render.SDL_CreateSurfaceFrom(@intCast(config.target_width), @intCast(config.target_height), render.SDL_PIXELFORMAT_XRGB8888, self.target.ptr, @intCast(config.target_width * 4)) orelse return error.Surface;
+                defer render.SDL_DestroySurface(target);
+                const crop: render.SDL_Rect = .{ .x = 0, .y = @intCast(config.crop_y), .w = @intCast(config.source_width), .h = @intCast(config.crop_height) };
+                const destination: render.SDL_Rect = .{ .x = 0, .y = 0, .w = @intCast(config.target_width), .h = @intCast(config.target_height) };
+                try check(render.SDL_BlitSurfaceScaled(source, &crop, target, &destination, render.SDL_SCALEMODE_LINEAR));
+            }
+        }
+    };
+
+    fn exercise(self: Wallpaper, tracker: *Tracker, allocator: std.mem.Allocator) !void {
+        if (!native) {
+            if (render.SDL_GetVersion() != 3004012) return error.Version;
+        }
+        const source = try allocator.alloc(u8, @as(usize, self.source_width) * self.source_height * 4);
+        defer allocator.free(source);
+        try readAll(source);
+        const target = try allocator.alloc(u8, @as(usize, self.target_width) * self.target_height * 4);
+        defer allocator.free(target);
+        @memset(target, 0);
+        try measure(Drawing, tracker, 0, target, self.rounds, .{ .config = self, .source = source, .target = target });
+    }
+};
+
+const SyntheticDrawing = struct {
+    backend: *(if (native) Cpu else Sdl),
+    scenario: Scenario,
+
+    fn draw(self: SyntheticDrawing, iteration: usize) !void {
+        try self.backend.draw(self.scenario, iteration);
+    }
+};
+
 /// Execute one finite workload, synchronized with the external Linux sampler.
 pub fn main() !void {
     var tracker: Tracker = .{};
     const allocator = tracker.allocator();
     try stage("cold", &tracker, 0);
-    const scenario: Scenario = switch (try readByte()) {
-        's' => .solid,
-        'g' => .glyph,
-        'i' => .image,
-        'f' => .glyph_fractional,
+    switch (try readByte()) {
+        's' => try exercise(&tracker, allocator, .solid),
+        'g' => try exercise(&tracker, allocator, .glyph),
+        'i' => try exercise(&tracker, allocator, .image),
+        'f' => try exercise(&tracker, allocator, .glyph_fractional),
+        'd' => try Wallpaper.down.exercise(&tracker, allocator),
+        'u' => try Wallpaper.up.exercise(&tracker, allocator),
         else => return error.Scenario,
-    };
-    try exercise(&tracker, allocator, scenario);
+    }
     try stage("released", &tracker, 0);
     if (try readByte() != 'q') return error.Protocol;
 }
@@ -288,19 +386,23 @@ fn exercise(tracker: *Tracker, allocator: std.mem.Allocator, scenario: Scenario)
         for (0..image_w * image_h) |i| image[i * 4 ..][0..4].* = .{ @truncate(i * 7), @truncate(i / 13), @truncate(i * 3), @truncate(i * 19) };
         try backend.upload(image, image_w, image_h, false);
     }
-    try stage("ready", tracker, backend.payload());
+    try measure(SyntheticDrawing, tracker, backend.payload(), bytes, rounds, .{ .backend = &backend, .scenario = scenario });
+}
+
+fn measure(comptime Drawing: type, tracker: *Tracker, payload: usize, bytes: []const u8, rounds: usize, drawing: Drawing) !void {
+    try stage("ready", tracker, payload);
     if (try readByte() != 'w') return error.Protocol;
-    for (0..10) |i| try backend.draw(scenario, i);
-    try stage("warm", tracker, backend.payload());
+    for (0..10) |i| try drawing.draw(i);
+    try stage("warm", tracker, payload);
     if (try readByte() != 'r') return error.Protocol;
     const wall = try clock(.MONOTONIC);
     const cpu = try clock(.PROCESS_CPUTIME_ID);
-    for (0..rounds) |i| try backend.draw(scenario, i);
+    for (0..rounds) |i| try drawing.draw(i);
     const cpu_ns = try clock(.PROCESS_CPUTIME_ID) - cpu;
     const wall_ns = try clock(.MONOTONIC) - wall;
     var line: [256]u8 = undefined;
     try writeAll(try std.fmt.bufPrint(&line, "timing {d} {d} {d}\n", .{ rounds, cpu_ns, wall_ns }));
-    try stage("post", tracker, backend.payload());
+    try stage("post", tracker, payload);
     if (try readByte() != 'p') return error.Protocol;
     try writeAll(bytes);
     if (try readByte() != 'd') return error.Protocol;

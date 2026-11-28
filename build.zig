@@ -139,7 +139,7 @@ fn addBenchmarks(
     if (b.option([]const u8, "bench-out", "Fresh evidence directory (default: unique zig-out/bench run)")) |out| {
         runner.addArgs(&.{ "--out", out });
     }
-    const workloads = b.option(enum { all, core, fractional }, "bench-workloads", "Benchmark workload subset (default: all)") orelse .all;
+    const workloads = b.option(enum { all, synthetic, core, fractional, wallpaper }, "bench-workloads", "Benchmark workload subset (default: synthetic)") orelse .synthetic;
     runner.addArgs(&.{ "--workloads", @tagName(workloads) });
     const repeats = b.option(u32, "bench-repeats", "Timing repetitions per workload/backend (1..20, default 5)") orelse 5;
     runner.addArgs(&.{ "--repeats", b.fmt("{d}", .{repeats}) });

@@ -59,7 +59,7 @@ need a compositor or D-Bus session.
 
 The independent `wattle-render/` package now provides checked borrowed
 physical XRGB targets, logical viewports, fractional solid drawing, nested
-clipped canvases, alpha masks, sampled RGBA images, retained textures and
+clipped canvases, alpha masks, sampled RGBA and opaque XRGB images, retained textures and
 synchronous frame leases. Import
 `wattle_render` from the root dependency (or build the child directly).
 The child owns its own version, tests and source audit; the root forwards
@@ -97,8 +97,9 @@ scaled straight-RGBA images, and density-matched 15x25 glyph masks in a
 576x416 logical viewport (1.25x scale, fractional pen positions). They exclude
 shaping, decoding and actual window presentation. Use
 `-Dbench-workloads=core` when comparing with an older three-workload baseline,
-or `-Dbench-workloads=fractional` for the new case alone. Default is all four.
-A supplied baseline must support every selected workload. Timing uses process CPU and monotonic wall clocks, in
+or `-Dbench-workloads=fractional` for the fractional case alone. The
+default `synthetic` selects the original four cases. A supplied baseline
+must support every selected workload. Timing uses process CPU and monotonic wall clocks, in
 interleaved fresh processes. Separate memory runs retain cold, ready, warm,
 post-render, released and idle observations, sampled active peaks, Linux
 RSS/PSS/private/shared/anonymous/file/shmem/virtual/swap/page-table facts and
@@ -108,9 +109,25 @@ frame captures and stderr; a complete identity is written only after the
 run and any requested native pixel comparison pass. CPU results are not an
 automatic pass/fail performance threshold. No physical display is opened.
 
-Real opaque image fixtures with explicit CC0 provenance are available in
-[`bench/fixtures/`](bench/fixtures/README.md). They are not embedded in the
-renderer, and are not yet timed by the synthetic workload graph.
+The separate real-image workload uses the CC0 photographs in
+[`bench/fixtures/`](bench/fixtures/README.md):
+
+```sh
+zig build bench -Doptimize=ReleaseFast -Dcpu=native -Dbench-workloads=wallpaper
+```
+
+It measures a 3840x2560 photograph cropped to 3840x2160 and reduced to
+1920x1080, and a 1920x1280 photograph cropped to 1920x1080 and enlarged to
+3840x2160. The controller verifies compressed fixture hashes and uses
+ImageMagick only in this optional preparation step, outside both benchmark
+processes and timed intervals. It retains exact native-endian decoded XRGB
+inputs with hashes and preparation metadata. Both implementations receive
+those same bytes. The native path uses borrowed PixelView/Target; the SDL
+reference uses temporary surface views and SDL_BlitSurfaceScaled, as
+Wayspot does. Neither benchmark includes window presentation or the
+product's actual decoder. `-Dbench-workloads=all` selects all six cases.
+The ordinary build and synthetic benchmark do not require ImageMagick.
+Run identity schema v2 records per-workload extents and wallpaper inputs.
 
 ## Provenance and licenses
 

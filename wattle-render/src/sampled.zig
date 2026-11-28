@@ -98,23 +98,27 @@ comptime {
     std.debug.assert(255 * 255 * @as(u64, weight_one) * weight_one <= std.math.maxInt(u64));
 }
 
-fn loadPixel(row: []const u8, x: usize, tint: render.Rgb, comptime format: render.PixelFormat) [4]u8 {
+fn tintChannels(tint: render.Rgb) LinearChannels {
+    return .{ tint.red, tint.green, tint.blue, 0 };
+}
+
+fn loadPixel(row: []const u8, x: usize, tint: LinearChannels, comptime format: render.PixelFormat) LinearChannels {
     return switch (format) {
-        .alpha8 => .{ tint.red, tint.green, tint.blue, row[x] },
-        .rgba8 => row[x * 4 ..][0..4].*,
+        .alpha8 => .{ tint[0], tint[1], tint[2], row[x] },
+        .rgba8 => @intCast(@as(@Vector(4, u8), row[x * 4 ..][0..4].*)),
         .xrgb8888 => blk: {
             const word = std.mem.readInt(u32, row[x * 4 ..][0..4], endian);
-            break :blk .{ @truncate(word >> 16), @truncate(word >> 8), @truncate(word), 255 };
+            break :blk .{ (word >> 16) & 255, (word >> 8) & 255, word & 255, 255 };
         },
     };
 }
 
 fn loadChannels(row: []const u8, x: u32, comptime format: render.PixelFormat) LinearChannels {
     comptime std.debug.assert(format != .alpha8);
-    const rgba = loadPixel(row, x, .{ .red = 0, .green = 0, .blue = 0 }, format);
+    const rgba = loadPixel(row, x, @splat(0), format);
     if (format == .xrgb8888) return .{ rgba[0], rgba[1], rgba[2], 0 };
     const alpha: u32 = rgba[3];
-    return .{ @as(u32, rgba[0]) * alpha, @as(u32, rgba[1]) * alpha, @as(u32, rgba[2]) * alpha, alpha };
+    return .{ rgba[0] * alpha, rgba[1] * alpha, rgba[2] * alpha, alpha };
 }
 
 fn horizontalRow(comptime format: render.PixelFormat, output: []Horizontal(format), source: render.PixelView, crop: render.Rect, row_index: u32, positions: []const Axis.Pair) void {
@@ -138,7 +142,7 @@ fn horizontalRow(comptime format: render.PixelFormat, output: []Horizontal(forma
     }
 }
 
-fn blendLinear(comptime format: render.PixelFormat, pixel: *[4]u8, top: Horizontal(format), bottom: Horizontal(format), fraction: u32, opacity: u8, tint: render.Rgb, comptime full_opacity: bool) void {
+fn blendLinear(comptime format: render.PixelFormat, pixel: *[4]u8, top: Horizontal(format), bottom: Horizontal(format), fraction: u32, opacity: u8, tint: LinearChannels, comptime full_opacity: bool) void {
     const denominator: u32 = if (full_opacity) 255 else 255 * 255;
     const wide_denominator = @as(u64, denominator) * weight_one * weight_one;
 
@@ -178,7 +182,7 @@ fn blendLinear(comptime format: render.PixelFormat, pixel: *[4]u8, top: Horizont
         // magnitude is bounded by 255*65025*2^32 + D/2 < 2^57.
         const SignedChannels = @Vector(4, i32);
         const SignedWide = @Vector(4, i64);
-        const ink: SignedChannels = .{ tint.red, tint.green, tint.blue, 0 };
+        const ink: SignedChannels = @intCast(tint);
         const delta = ink - @as(SignedChannels, @intCast(prior));
         const correction = @as(SignedWide, delta) * @as(SignedWide, @splat(@as(i64, @intCast(contribution)))) +
             @as(SignedWide, @splat(@as(i64, @intCast(wide_denominator / 2))));
@@ -203,7 +207,7 @@ fn blendLinear(comptime format: render.PixelFormat, pixel: *[4]u8, top: Horizont
     std.mem.writeInt(u32, pixel, result[0] << 16 | result[1] << 8 | result[2], endian);
 }
 
-fn paintLinear(target: render.Target, viewport: render.Viewport, source: render.PixelView, crop: render.Rect, destination: render.FractionalRect, visible: render.Rect, opacity: u8, tint: render.Rgb, comptime format: render.PixelFormat, comptime full_opacity: bool) void {
+fn paintLinear(target: render.Target, viewport: render.Viewport, source: render.PixelView, crop: render.Rect, destination: render.FractionalRect, visible: render.Rect, opacity: u8, tint: LinearChannels, comptime format: render.PixelFormat, comptime full_opacity: bool) void {
     const mapping = Mapping.init(viewport, destination, crop);
     const horizontal = mapping.horizontal;
     const vertical = mapping.vertical;
@@ -258,19 +262,24 @@ fn paintLinear(target: render.Target, viewport: render.Viewport, source: render.
 // is exact in binary64; the subsequent ratio has < 0.5 Q16 unit error even
 // at the maximum admitted source extent. Both filters therefore select the
 // same texel with unit weight.
-fn alignedOrigin(viewport: render.Viewport, destination: render.FractionalRect, crop: render.Rect) ?[2]i32 {
+fn integerOrigin(viewport: render.Viewport, destination: render.FractionalRect) ?[2]i32 {
     if (viewport.logical.width != viewport.physical.width or
         viewport.logical.height != viewport.physical.height) return null;
     if (viewport.logical.width > (1 << 26) or viewport.logical.height > (1 << 26)) return null;
     if (@trunc(destination.x) != destination.x or @trunc(destination.y) != destination.y) return null;
-    if (destination.width != @as(f64, @floatFromInt(crop.width)) or
-        destination.height != @as(f64, @floatFromInt(crop.height))) return null;
     return .{ @intFromFloat(destination.x), @intFromFloat(destination.y) };
 }
 
-fn blendDirect(pixel: *[4]u8, rgba: [4]u8, opacity: u8, comptime full_opacity: bool) void {
+fn alignedOrigin(viewport: render.Viewport, destination: render.FractionalRect, crop: render.Rect) ?[2]i32 {
+    const origin = integerOrigin(viewport, destination) orelse return null;
+    if (destination.width != @as(f64, @floatFromInt(crop.width)) or
+        destination.height != @as(f64, @floatFromInt(crop.height))) return null;
+    return origin;
+}
+
+fn blendDirect(pixel: *[4]u8, rgba: LinearChannels, opacity: u8, comptime full_opacity: bool) void {
     const denominator: u32 = if (full_opacity) 255 else 255 * 255;
-    const contribution: u32 = if (full_opacity) rgba[3] else @as(u32, rgba[3]) * opacity;
+    const contribution: u32 = if (full_opacity) rgba[3] else rgba[3] * opacity;
     if (contribution == 0) return;
     std.debug.assert(contribution <= denominator);
     const background = std.mem.readInt(u32, pixel, endian);
@@ -287,16 +296,16 @@ fn blendDirect(pixel: *[4]u8, rgba: [4]u8, opacity: u8, comptime full_opacity: b
     std.mem.writeInt(u32, pixel, blended[0] << 16 | blended[1] << 8 | blended[2], endian);
 }
 
-fn paintPixel(pixel: *[4]u8, rgba: [4]u8, opacity: u8, comptime format: render.PixelFormat, comptime full_opacity: bool) void {
+fn paintPixel(pixel: *[4]u8, rgba: LinearChannels, opacity: u8, comptime format: render.PixelFormat, comptime full_opacity: bool) void {
     if (format == .xrgb8888 and full_opacity) {
-        const word = @as(u32, rgba[0]) << 16 | @as(u32, rgba[1]) << 8 | rgba[2];
+        const word = rgba[0] << 16 | rgba[1] << 8 | rgba[2];
         std.mem.writeInt(u32, pixel, word, endian);
     } else {
         blendDirect(pixel, rgba, opacity, full_opacity);
     }
 }
 
-fn paintAligned(target: render.Target, viewport: render.Viewport, source: render.PixelView, crop: render.Rect, origin: [2]i32, visible: render.Rect, opacity: u8, tint: render.Rgb, comptime format: render.PixelFormat, comptime full_opacity: bool) void {
+fn paintAligned(target: render.Target, viewport: render.Viewport, source: render.PixelView, crop: render.Rect, origin: [2]i32, visible: render.Rect, opacity: u8, tint: LinearChannels, comptime format: render.PixelFormat, comptime full_opacity: bool) void {
     const bytes_per_pixel: usize = if (format == .alpha8) 1 else 4;
     const source_left: usize = @intCast(@as(i64, visible.x) - viewport.physical.x - origin[0]);
     const source_top: usize = @intCast(@as(i64, visible.y) - viewport.physical.y - origin[1]);
@@ -318,7 +327,7 @@ fn paintAligned(target: render.Target, viewport: render.Viewport, source: render
     }
 }
 
-fn paintNearest(target: render.Target, viewport: render.Viewport, source: render.PixelView, crop: render.Rect, destination: render.FractionalRect, visible: render.Rect, opacity: u8, tint: render.Rgb, comptime format: render.PixelFormat, comptime full_opacity: bool) void {
+fn paintNearest(target: render.Target, viewport: render.Viewport, source: render.PixelView, crop: render.Rect, destination: render.FractionalRect, visible: render.Rect, opacity: u8, tint: LinearChannels, comptime format: render.PixelFormat, comptime full_opacity: bool) void {
     const mapping = Mapping.init(viewport, destination, crop);
     const bytes_per_pixel: usize = if (format == .alpha8) 1 else 4;
     const source_left = @as(usize, @intCast(crop.x)) * bytes_per_pixel;
@@ -342,27 +351,105 @@ fn paintNearest(target: render.Target, viewport: render.Viewport, source: render
     }
 }
 
+// At integral reduction ratios the pixel centre is either exactly a texel
+// centre (odd factor), or halfway between two centres (even factor).
+// The Q16 coordinate is exact for the same conservative binary64 bound
+// used by aligned sampling. No new filtering or rounding policy.
+const Reduction = struct {
+    origin: [2]i32,
+    factor_x: u32,
+    factor_y: u32,
+};
+
+fn integerReduction(viewport: render.Viewport, destination: render.FractionalRect, crop: render.Rect) ?Reduction {
+    const origin = integerOrigin(viewport, destination) orelse return null;
+    if (destination.width < 1 or destination.height < 1 or
+        @trunc(destination.width) != destination.width or @trunc(destination.height) != destination.height) return null;
+    const width: u32 = @intFromFloat(destination.width);
+    const height: u32 = @intFromFloat(destination.height);
+    if (crop.width % width != 0 or crop.height % height != 0) return null;
+    return .{
+        .origin = origin,
+        .factor_x = crop.width / width,
+        .factor_y = crop.height / height,
+    };
+}
+
+fn averageOpaque(a: u32, b: u32, c: u32, d: u32) u32 {
+    // Separate R/B and G lanes so the four eight-bit values never carry
+    // into neighbouring channels. Duplicate a tap on odd reduction axes.
+    const red_blue: u32 = 0x00ff00ff;
+    const green: u32 = 0x0000ff00;
+    const rb_sum = (a & red_blue) + (b & red_blue) + (c & red_blue) + (d & red_blue);
+    const g_sum = (a & green) + (b & green) + (c & green) + (d & green);
+    return ((rb_sum + 0x00020002) >> 2 & red_blue) | ((g_sum + 0x00000200) >> 2 & green);
+}
+
+fn paintReduction(target: render.Target, viewport: render.Viewport, source: render.PixelView, crop: render.Rect, reduction: Reduction, visible: render.Rect) void {
+    const first_x: usize = (reduction.factor_x - 1) / 2;
+    const first_y: usize = (reduction.factor_y - 1) / 2;
+    const second_x: usize = reduction.factor_x / 2;
+    const second_y: usize = reduction.factor_y / 2;
+    const relative_x: usize = @intCast(@as(i64, visible.x) - viewport.physical.x - reduction.origin[0]);
+    const relative_y: usize = @intCast(@as(i64, visible.y) - viewport.physical.y - reduction.origin[1]);
+    const source_left = @as(usize, @intCast(crop.x)) * 4;
+    const source_top: usize = @intCast(crop.y);
+    const target_left = @as(usize, @intCast(visible.x)) * 4;
+    const target_top: usize = @intCast(visible.y);
+    std.debug.assert((relative_x + visible.width) * reduction.factor_x <= crop.width);
+    std.debug.assert((relative_y + visible.height) * reduction.factor_y <= crop.height);
+
+    for (0..visible.height) |row| {
+        const source_y = source_top + (relative_y + row) * reduction.factor_y;
+        const top_offset = (source_y + first_y) * source.stride_bytes + source_left;
+        const bottom_offset = (source_y + second_y) * source.stride_bytes + source_left;
+        const top_row = source.pixels[top_offset..][0 .. @as(usize, crop.width) * 4];
+        const bottom_row = source.pixels[bottom_offset..][0 .. @as(usize, crop.width) * 4];
+        const target_offset = (target_top + row) * target.stride_bytes + target_left;
+        const target_row = target.pixels[target_offset..][0 .. @as(usize, visible.width) * 4];
+        for (0..visible.width) |column| {
+            const source_x = (relative_x + column) * reduction.factor_x;
+            const left = (source_x + first_x) * 4;
+            const right = (source_x + second_x) * 4;
+            const a = std.mem.readInt(u32, top_row[left..][0..4], endian);
+            const b = std.mem.readInt(u32, top_row[right..][0..4], endian);
+            const c = std.mem.readInt(u32, bottom_row[left..][0..4], endian);
+            const d = std.mem.readInt(u32, bottom_row[right..][0..4], endian);
+            std.mem.writeInt(u32, target_row[column * 4 ..][0..4], averageOpaque(a, b, c, d), endian);
+        }
+    }
+}
+
 /// Paint only validated visible pixels while mapping against the full original
 /// destination. Format and filter dispatch occur outside the pixel loops.
 pub fn paint(target: render.Target, viewport: render.Viewport, source: render.PixelView, crop: render.Rect, destination: render.FractionalRect, visible: render.Rect, opacity: u8, tint: render.Rgb, comptime format: render.PixelFormat, comptime filter: render.Filter) void {
+    // Pass uniform colour by value, rather than through an aggregate
+    // reference that may alias destination memory in the hot loop.
+    const ink = tintChannels(tint);
     if (alignedOrigin(viewport, destination, crop)) |origin| {
         if (opacity == 255) {
-            paintAligned(target, viewport, source, crop, origin, visible, opacity, tint, format, true);
+            paintAligned(target, viewport, source, crop, origin, visible, opacity, ink, format, true);
         } else {
-            paintAligned(target, viewport, source, crop, origin, visible, opacity, tint, format, false);
+            paintAligned(target, viewport, source, crop, origin, visible, opacity, ink, format, false);
         }
         return;
     }
+    if (format == .xrgb8888 and filter == .linear and opacity == 255) {
+        if (integerReduction(viewport, destination, crop)) |reduction| {
+            paintReduction(target, viewport, source, crop, reduction, visible);
+            return;
+        }
+    }
     if (filter == .linear) {
         if (opacity == 255) {
-            paintLinear(target, viewport, source, crop, destination, visible, opacity, tint, format, true);
+            paintLinear(target, viewport, source, crop, destination, visible, opacity, ink, format, true);
         } else {
-            paintLinear(target, viewport, source, crop, destination, visible, opacity, tint, format, false);
+            paintLinear(target, viewport, source, crop, destination, visible, opacity, ink, format, false);
         }
     } else if (opacity == 255) {
-        paintNearest(target, viewport, source, crop, destination, visible, opacity, tint, format, true);
+        paintNearest(target, viewport, source, crop, destination, visible, opacity, ink, format, true);
     } else {
-        paintNearest(target, viewport, source, crop, destination, visible, opacity, tint, format, false);
+        paintNearest(target, viewport, source, crop, destination, visible, opacity, ink, format, false);
     }
 }
 
@@ -408,9 +495,9 @@ test "direct source-over equals exact integer oracle across all alpha and opacit
             const background: u32 = 0x7f315baf;
             var pixel = std.mem.toBytes(background);
             if (o == 255) {
-                blendDirect(&pixel, rgba, @intCast(o), true);
+                blendDirect(&pixel, @intCast(@as(@Vector(4, u8), rgba)), @intCast(o), true);
             } else {
-                blendDirect(&pixel, rgba, @intCast(o), false);
+                blendDirect(&pixel, @intCast(@as(@Vector(4, u8), rgba)), @intCast(o), false);
             }
             const contribution = @as(u64, a) * o;
             const expected: u32 = if (contribution == 0) background else blk: {
@@ -501,9 +588,9 @@ test "scaled uniform tint correction matches integer source-over for all alpha a
             const background: u32 = 0x7f315baf;
             var pixel = std.mem.toBytes(background);
             if (opacity == 255) {
-                blendLinear(.alpha8, &pixel, top, bottom, fraction, @intCast(opacity), ink, true);
+                blendLinear(.alpha8, &pixel, top, bottom, fraction, @intCast(opacity), tintChannels(ink), true);
             } else {
-                blendLinear(.alpha8, &pixel, top, bottom, fraction, @intCast(opacity), ink, false);
+                blendLinear(.alpha8, &pixel, top, bottom, fraction, @intCast(opacity), tintChannels(ink), false);
             }
             const coverage = (@as(u64, top) * (weight_one - fraction) + @as(u64, bottom) * fraction) * opacity;
             const expected: u32 = if (coverage == 0) background else blk: {
@@ -520,4 +607,43 @@ test "scaled uniform tint correction matches integer source-over for all alpha a
             try std.testing.expectEqual(expected, std.mem.readInt(u32, &pixel, endian));
         }
     }
+}
+
+test "integer opaque reduction matches general Q16 filtering for odd and even axes" {
+    const tint: render.Rgb = .{ .red = 255, .green = 255, .blue = 255 };
+    const viewport: render.Viewport = .{
+        .logical = .{ .width = 9, .height = 7 },
+        .physical = .{ .x = 1, .y = 1, .width = 9, .height = 7 },
+    };
+    const destination: render.FractionalRect = .{ .x = -1, .y = -1, .width = 7, .height = 5 };
+    const visible: render.Rect = .{ .x = 2, .y = 1, .width = 5, .height = 4 };
+    var bytes: [43 * 149]u8 = undefined;
+    for (&bytes, 0..) |*byte, index| byte.* = @truncate(index * 53 + 17);
+    const source = try render.PixelView.init(&bytes, .{
+        .extent = .{ .width = 37, .height = 43 },
+        .stride_bytes = 149,
+        .max_bytes = bytes.len,
+        .format = .xrgb8888,
+    });
+    const options: render.Target.Options = .{ .width_px = 11, .height_px = 9, .stride_bytes = 47, .max_bytes = 423 };
+    for (1..6) |factor_x| {
+        for (1..6) |factor_y| {
+            const crop: render.Rect = .{
+                .x = 1,
+                .y = 2,
+                .width = @intCast(7 * factor_x),
+                .height = @intCast(5 * factor_y),
+            };
+            var expected: [430]u8 = @splat(0x5a);
+            var actual = expected;
+            paintLinear(try render.Target.init(&expected, options), viewport, source, crop, destination, visible, 255, tintChannels(tint), .xrgb8888, true);
+            const reduction = integerReduction(viewport, destination, crop).?;
+            paintReduction(try render.Target.init(&actual, options), viewport, source, crop, reduction, visible);
+            try std.testing.expectEqualSlices(u8, &expected, &actual);
+        }
+    }
+    var fractional = destination;
+    fractional.x += 0.25;
+    try std.testing.expect(integerReduction(viewport, fractional, .{ .x = 1, .y = 2, .width = 14, .height = 10 }) == null);
+    try std.testing.expect(integerReduction(viewport, destination, .{ .x = 1, .y = 2, .width = 15, .height = 10 }) == null);
 }

@@ -12,13 +12,71 @@ import select
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 
 from summarize import summarize
 
-SCENARIOS = {"solid": (b"s", 800), "glyph": (b"g", 400), "image": (b"i", 80), "glyph_fractional": (b"f", 400)}
-FRAME_BYTES = 720 * 520 * 4
+SCENARIOS = {
+    "solid": (b"s", 800), "glyph": (b"g", 400),
+    "image": (b"i", 80), "glyph_fractional": (b"f", 400),
+    "wallpaper_down": (b"d", 40), "wallpaper_up": (b"u", 20),
+}
+WALLPAPERS = {
+    "wallpaper_down": {
+        "fixture": "lake-mountain.jpg",
+        "sha256": "851d845b2be14f006dae46799dd28be86c923f885292a5feb950c3f66b8bb1d8",
+        "source_extent": [3840, 2560], "target_extent": [1920, 1080],
+        "crop": [0, 200, 3840, 2160],
+    },
+    "wallpaper_up": {
+        "fixture": "suttle-sunset.png",
+        "sha256": "2f84f63c2ae04ec723d9b41943fe2f15aa93eab3d70bb080b3c2fc7fc9d61540",
+        "source_extent": [1920, 1280], "target_extent": [3840, 2160],
+        "crop": [0, 100, 1920, 1080],
+    },
+}
+
+
+def target_extent(scenario):
+    return WALLPAPERS.get(scenario, {}).get("target_extent", [720, 520])
+
+
+def prepare_wallpapers(output, scenarios):
+    # Preparation is outside both benchmark processes and timed intervals.
+    # Both receive the same native-endian opaque words, not separate decodes.
+    selected = [name for name in scenarios if name in WALLPAPERS]
+    if not selected:
+        return {}
+    require(shutil.which("magick") is not None, "wallpaper preparation requires ImageMagick")
+    version = subprocess.check_output(["magick", "-version"], text=True, timeout=10).splitlines()[0]
+    folder = output / "inputs"
+    folder.mkdir()
+    fixtures = Path(__file__).resolve().parent / "fixtures"
+    result = {}
+    for name in selected:
+        entry = WALLPAPERS[name].copy()
+        fixture = fixtures / entry["fixture"]
+        require(digest(fixture) == entry["sha256"], f"fixture hash changed: {fixture}")
+        width, height = entry["source_extent"]
+        command = ["magick", str(fixture), "-alpha", "off", "-colorspace", "sRGB", "-depth", "8", "RGB:-"]
+        start = time.monotonic_ns()
+        rgb = subprocess.check_output(command, timeout=60)
+        require(len(rgb) == width * height * 3, f"unexpected decoded extent: {name}")
+        words = bytearray(width * height * 4)
+        if sys.byteorder == "little":
+            words[0::4], words[1::4], words[2::4] = rgb[2::3], rgb[1::3], rgb[0::3]
+        else:
+            words[1::4], words[2::4], words[3::4] = rgb[0::3], rgb[1::3], rgb[2::3]
+        path = folder / f"{name}.xrgb"
+        path.write_bytes(words)
+        entry.update({"decoded_sha256": digest(path), "decoded_bytes": len(words),
+                      "byteorder": sys.byteorder, "decoder": version,
+                      "preparation_wall_ns": time.monotonic_ns() - start,
+                      "command": command, "input": str(path.relative_to(output))})
+        result[name] = entry
+    return result
 FIELDS = ("live_bytes", "peak_bytes", "allocations", "frees", "payload_bytes", "sdl_allocations")
 
 
@@ -118,9 +176,22 @@ def run(binary, backend, scenario, cpu, memory, output):
         pipe = Pipe(process)
         stages, active = {}, []
 
+        input_fd = process.stdin.fileno()
+        os.set_blocking(input_fd, False)
+
         def send(data):
-            process.stdin.write(data)
-            process.stdin.flush()
+            deadline = time.monotonic() + 60
+            remaining = memoryview(data)
+            while remaining:
+                timeout = deadline - time.monotonic()
+                if timeout <= 0 or not select.select([], [input_fd], [], timeout)[1]:
+                    raise TimeoutError("benchmark input deadline")
+                try:
+                    written = os.write(input_fd, remaining[:65536])
+                except BlockingIOError:
+                    continue
+                require(written > 0, "benchmark input closed")
+                remaining = remaining[written:]
 
         def stage(name):
             fields = pipe.line()
@@ -133,6 +204,8 @@ def run(binary, backend, scenario, cpu, memory, output):
         try:
             stage("cold")
             send(SCENARIOS[scenario][0])
+            if scenario in WALLPAPERS:
+                send((output / "inputs" / f"{scenario}.xrgb").read_bytes())
             stage("ready")
             send(b"w")
             stage("warm")
@@ -159,7 +232,8 @@ def run(binary, backend, scenario, cpu, memory, output):
             require(cpu_ns > 0 and wall_ns > 0, "invalid timing")
             stage("post")
             send(b"p")
-            frame = pipe.exact(FRAME_BYTES)
+            width, height = target_extent(scenario)
+            frame = pipe.exact(width * height * 4)
             send(b"d")
             stage("released")
             send(b"q")
@@ -222,7 +296,7 @@ def parse_args():
     parser.add_argument("--cpu", type=int)
     parser.add_argument("--controller-cpu", type=int)
     parser.add_argument("--baseline-native", type=Path)
-    parser.add_argument("--workloads", choices=("all", "core", "fractional"), default="all")
+    parser.add_argument("--workloads", choices=("all", "synthetic", "core", "fractional", "wallpaper"), default="synthetic")
     args = parser.parse_args()
     if not 1 <= args.repeats <= 20:
         parser.error("repeats must be in 1..20")
@@ -234,9 +308,13 @@ def main():
     require(platform.system() == "Linux", "benchmark requires Linux /proc")
     require(shutil.which("taskset") is not None, "taskset is required")
     allowed, cpu, controller = choose_affinity(args)
-    scenarios = tuple(name for name in SCENARIOS if
-                      args.workloads == "all" or
-                      (args.workloads == "fractional") == (name == "glyph_fractional"))
+    scenarios = {
+        "all": tuple(SCENARIOS),
+        "synthetic": tuple(name for name in SCENARIOS if name not in WALLPAPERS),
+        "core": ("solid", "glyph", "image"),
+        "fractional": ("glyph_fractional",),
+        "wallpaper": tuple(WALLPAPERS),
+    }[args.workloads]
     binaries = {"native": args.native.resolve(strict=True), "sdl": args.sdl.resolve(strict=True)}
     if args.baseline_native:
         binaries["baseline"] = args.baseline_native.resolve(strict=True)
@@ -265,7 +343,7 @@ def main():
         binaries[name] = frozen
         identities[name] = {"sha256": expected, "bytes": frozen.stat().st_size, "source": str(original)}
     identity = {
-        "schema": "wattle.bench/v1", "complete": False, "platform": platform.platform(),
+        "schema": "wattle.bench/v2", "complete": False, "platform": platform.platform(),
         "zig_version": subprocess.check_output([str(args.zig), "version"], text=True, timeout=10).strip(),
         "zig_sha256": digest(args.zig.resolve(strict=True)),
         "codegen": "llvm", "linker": "zig", "optimization": args.optimize,
@@ -276,7 +354,9 @@ def main():
         "controller_core": cpu_core(controller), "clock_ticks_per_second": os.sysconf("SC_CLK_TCK"),
         "page_size_bytes": os.sysconf("SC_PAGE_SIZE"), "repeats": args.repeats,
         "workloads": {name: SCENARIOS[name][1] for name in scenarios},
-        "target_extent": [720, 520], "idle_seconds": 1, "active_sample_interval_seconds": 0.05,
+        "target_extents": {name: target_extent(name) for name in scenarios},
+        "wallpaper_inputs": prepare_wallpapers(output, scenarios),
+        "idle_seconds": 1, "active_sample_interval_seconds": 0.05,
     }
     try:
         identity["host_cpu_pressure_before"] = Path("/proc/pressure/cpu").read_text()
@@ -300,7 +380,7 @@ def main():
             result = run(binaries[backend], backend, scenario, cpu, True, output)
             runs.append(result)
             write_json(output / "raw.json", runs)
-    summary = summarize(output, runs, names, args.repeats, scenarios)
+    summary = summarize(output, runs, names, args.repeats, identity["target_extents"])
     write_json(output / "summary.json", summary)
     if "baseline" in names:
         for scenario in scenarios:

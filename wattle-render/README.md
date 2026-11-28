@@ -58,6 +58,14 @@ weighted sums. Both remove the Q32 weight factor only after adding the
 rounding term, and share the final channel division. No cache survives
 a draw, no heap storage is added, and the original Q16 weights and final
 rounding are preserved.
+Opaque full-opacity linear reduction at integral source/destination
+ratios can bypass general interpolation: at identity viewport scale
+and integral destination origin, an odd reduction factor samples a texel
+centre and an even factor samples two equal-weight neighbours. Combining
+those exact taps in separate packed RGB lanes and rounding once preserves
+the Q16 result, including clipped crops and the zero unused output byte.
+Nonintegral ratios, mapped viewports and partial opacity keep the general
+sampled path. This is bilinear sampling, not a new area-resampling policy.
 The old scalar implementation is compiled only into tests as an
 equivalence reference.
 
