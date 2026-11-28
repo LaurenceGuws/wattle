@@ -80,7 +80,8 @@ def summarize(output, runs, names, repeats, target_extents):
             print(f"{scenario:5s} {backend:8s}: {data[backend]['cpu_us']['median']:.3f} us CPU/frame, "
                   f"{phases['post']['smaps_kib_medians']['Pss_kib']} KiB PSS post, "
                   f"{phases['released']['smaps_kib_medians']['Pss_kib']} KiB PSS released", flush=True)
-        data["pixels"] = pixel_difference(output, scenario, "native", "sdl", width * height)
+        if "reference" in names:
+            data["pixels"] = pixel_difference(output, scenario, "native", "reference", width * height)
         if "baseline" in names:
             data["pixels_vs_baseline"] = pixel_difference(output, scenario, "native", "baseline", width * height)
     return result

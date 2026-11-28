@@ -6,7 +6,6 @@
     .dependencies = .{
         .wattle_image = .{ .path = "wattle-image" },
         .wattle_ui = .{ .path = "wattle-ui" },
-        .sdl = .{ .path = "vendor/sdl", .lazy = true },
     },
     .paths = .{
         ".zigversion",
@@ -14,14 +13,13 @@
         "LICENSE",
         "README.md",
         "AGENTS.md",
+        "decisionlog.md",
         "build.zig",
         "build.zig.zon",
-        "legacy",
         "bench",
         "wattle-render",
         "wattle-ui",
         "wattle-image",
-        "vendor/sdl",
         "vendor/howl-text",
     },
 }

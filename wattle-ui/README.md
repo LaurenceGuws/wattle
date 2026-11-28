@@ -4,8 +4,7 @@ Native immediate-mode UI composition over the exact wattle-render module.
 Uses the pinned Howl Text font engine (FreeType/HarfBuzz) and embedded Noto
 Sans. No SDL or window dependency. Build from this package root in the
 complete Wattle distribution, or import wattle_ui from Wattle's root.
-The font asset and its unchanged license are owned here; the staged legacy
-reference borrows that same build-owned asset and Howl Text module.
+The font asset and its unchanged license are owned here.
 
 The renderer's Canvas, Rect, FractionalRect and Rgb are the UI's exact
 types. There is no additional clip or drawing adapter. Layout bounds are
@@ -57,9 +56,9 @@ glyphs, retaining font state. Deinit retires textures then font/shape/state.
 A composite draw can partially paint before a later error; aborting a
 frame does not roll back writes. The presenter controls publication.
 
-The standalone check composes the renderer gates. Root-owned comparison
-tests preserve exact legacy width and caret geometry across six densities;
-the native tests verify clipped pixels, direct mask equivalence, actual
+The standalone check composes the renderer gates. Native tests verify
+exact shared renderer type identity, six-density width and caret geometry,
+clipped pixels, direct mask equivalence, actual
 font rendering, wrap/caret/row semantics, cache eviction, budget refusal,
 wrong-owner/stale frames and Zig allocation failure cleanup. The optional
 root `-Dbench-workloads=ui` comparison measures a real shaped-text scene

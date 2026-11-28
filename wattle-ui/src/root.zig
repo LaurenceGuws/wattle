@@ -38,3 +38,12 @@ test {
     // reason: Collect committed and composition text proofs.
     _ = @import("text_field.zig");
 }
+
+test "UI and renderer share exact drawing and geometry types" {
+    comptime {
+        @import("std").debug.assert(Canvas == render.Canvas);
+        @import("std").debug.assert(Rect == render.Rect);
+        @import("std").debug.assert(FractionalRect == render.FractionalRect);
+        @import("std").debug.assert(Rgb == render.Rgb);
+    }
+}

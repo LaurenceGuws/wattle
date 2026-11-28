@@ -12,7 +12,6 @@ pub fn build(b: *std.Build) void {
     const render = b.dependency("wattle_render", .{ .target = target, .optimize = optimize, .backends = backends });
     const text = b.dependency("howl_text", .{ .target = target, .optimize = optimize });
     const font = b.path("assets/fonts/NotoSans-Regular.ttf");
-    b.addNamedLazyPath("default_font", font);
 
     const module = b.addModule("wattle_ui", .{
         .root_source_file = b.path("src/root.zig"),
@@ -23,7 +22,6 @@ pub fn build(b: *std.Build) void {
     module.addImport("howl_text", text.module("howl_text"));
     module.addAnonymousImport("NotoSans-Regular.ttf", .{ .root_source_file = font });
     forward(b, "wattle_render", render.module("wattle_render"));
-    forward(b, "howl_text", text.module("howl_text"));
 
     const icons = b.addModule("wattle_icons", .{
         .root_source_file = b.path("src/icons.zig"),

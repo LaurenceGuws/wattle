@@ -1,7 +1,7 @@
 const std = @import("std");
 const ui_build = @import("wattle_ui");
 
-/// Export the native UI/render modules and preserved SDL migration reference.
+/// Export the exact native UI, render, icons and image modules.
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = optimizeOption(b);
@@ -18,13 +18,12 @@ pub fn build(b: *std.Build) void {
     // zig-audit: acknowledge panic
     // reason: Build configuration cannot recover from allocation failure.
     b.modules.put(b.allocator, "wattle_image", image.module("wattle_image")) catch @panic("OOM");
-    const legacy_reference = b.option(bool, "legacy-reference", "Include the preserved SDL reference module and comparison tests (default: true)") orelse true;
-    const test_step = b.step("test", "Run selected UI, renderer and image tests");
+    const test_step = b.step("test", "Run native UI, renderer and image tests");
     const audit = b.step("audit", "Audit owned Zig source");
     const audit_command = b.addSystemCommand(&.{ "zig-audit", "check" });
     audit_command.setCwd(b.path("."));
     audit.dependOn(&audit_command.step);
-    const format = b.addFmt(.{ .paths = &.{ b.path("legacy/sdl-ui"), b.path("bench"), b.path("build.zig"), b.path("build.zig.zon") }, .check = true });
+    const format = b.addFmt(.{ .paths = &.{ b.path("bench"), b.path("build.zig"), b.path("build.zig.zon") }, .check = true });
     const check = b.step("check", "Check formatting, audit, and test");
     check.dependOn(&format.step);
     check.dependOn(audit);
@@ -37,73 +36,11 @@ pub fn build(b: *std.Build) void {
     audit.dependOn(&image.builder.top_level_steps.get("audit").?.step);
     check.dependOn(&image.builder.top_level_steps.get("check").?.step);
     b.default_step = test_step;
-    if (!legacy_reference) return;
-    // Only the reference graph can request the vendored SDL dependency.
-    const sdl = b.dependencyLazy("sdl", .{
-        .target = target,
-        .optimize = optimize,
-        .preferred_linkage = .static,
-        // Wattle only needs SDL surfaces, image decoding and the software
-        // rasterizer. No video subsystem or accelerated renderer is available.
-        .build_config_h_overrides = @as([]const []const u8, &.{
-            "-DSDL_VIDEO_DISABLED=1",
-            "-DSDL_GPU_DISABLED=1",
-            "-USDL_VIDEO_DRIVER_DUMMY",
-            "-USDL_VIDEO_DRIVER_OFFSCREEN",
-            "-USDL_VIDEO_DRIVER_WAYLAND",
-            "-USDL_VIDEO_DRIVER_X11",
-            "-USDL_VIDEO_DRIVER_KMSDRM",
-            "-USDL_VIDEO_RENDER_GPU",
-            "-USDL_VIDEO_RENDER_VULKAN",
-            "-USDL_VIDEO_RENDER_OGL",
-            "-USDL_VIDEO_RENDER_OGL_ES2",
-            "-USDL_VIDEO_OPENGL",
-            "-USDL_VIDEO_OPENGL_ES",
-            "-USDL_VIDEO_OPENGL_ES2",
-            "-USDL_VIDEO_OPENGL_GLX",
-            "-USDL_VIDEO_OPENGL_EGL",
-            "-USDL_VIDEO_VULKAN",
-        }),
-    }) catch return;
-    const headers = b.addWriteFiles();
-    const sdl_header = headers.add(
-        "wattle-sdl.h",
-        "#include <SDL3/SDL.h>\n",
-    );
-    const sdl_translate = b.addTranslateC(.{
-        .root_source_file = sdl_header,
-        .target = target,
-        .optimize = optimize,
-    });
-    sdl_translate.addIncludePath(sdl.path("include"));
-    const sdl_c = sdl_translate.createModule();
-
-    const module = b.addModule("wattle", .{
-        .root_source_file = b.path("legacy/sdl-ui/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    module.addAnonymousImport("NotoSans-Regular.ttf", .{
-        .root_source_file = ui.namedLazyPath("default_font"),
-    });
-    module.addImport("sdl_c", sdl_c);
-    module.addImport("howl_text", ui.module("howl_text"));
-    module.linkLibrary(sdl.artifact("SDL3"));
-
-    const tests = b.addTest(.{ .root_module = module, .use_llvm = true, .use_lld = false });
-    test_step.dependOn(&b.addRunArtifact(tests).step);
-    const comparison = b.createModule(.{ .root_source_file = b.path("bench/ui_reference_tests.zig"), .target = target, .optimize = optimize });
-    comparison.addImport("wattle", module);
-    comparison.addImport("wattle_ui", ui.module("wattle_ui"));
-    comparison.addImport("wattle_render", ui.module("wattle_render"));
-    const reference_tests = b.addTest(.{ .root_module = comparison, .use_llvm = true, .use_lld = false });
-    test_step.dependOn(&b.addRunArtifact(reference_tests).step);
     // Host-side /proc measurement is deliberately opt-in, not a test gate.
     if (target.result.os.tag == .linux and b.graph.host.result.os.tag == .linux and
         target.result.cpu.arch == b.graph.host.result.cpu.arch)
     {
-        addBenchmarks(b, target, optimize, ui.module("wattle_render"), ui.module("wattle_ui"), module, sdl.artifact("SDL3"));
+        addBenchmarks(b, target, optimize, ui.module("wattle_render"), ui.module("wattle_ui"));
     }
 }
 
@@ -113,42 +50,29 @@ fn addBenchmarks(
     optimize: std.builtin.OptimizeMode,
     native_module: *std.Build.Module,
     ui_module: *std.Build.Module,
-    legacy_module: *std.Build.Module,
-    sdl_archive: *std.Build.Step.Compile,
 ) void {
     const workloads = b.option(enum { all, synthetic, core, fractional, wallpaper, ui }, "bench-workloads", "Benchmark workload subset (default: synthetic)") orelse .synthetic;
-    const compile = b.step("bench-build", "Compile both LLVM benchmark executables");
+    const compile = b.step("bench-build", "Compile the selected native LLVM benchmark executable");
     const runner = b.addSystemCommand(&.{ "python3", "-B" });
     runner.addFileArg(b.path("bench/measure.py"));
     runner.setCwd(b.path("."));
     runner.has_side_effects = true;
-    for ([_]bool{ true, false }) |native| {
-        const options = b.addOptions();
-        options.addOption(bool, "native", native);
-        const root = b.createModule(.{
-            .root_source_file = b.path(if (workloads == .ui) "bench/ui.zig" else "bench/main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .strip = true,
-        });
-        root.addOptions("bench_options", options);
-        if (native) {
-            root.addImport("wattle_render", native_module);
-            if (workloads == .ui) root.addImport("wattle_ui", ui_module);
-        } else {
-            root.addImport("wattle", legacy_module);
-        }
-        const exe = b.addExecutable(.{
-            .name = if (native) "native-bench" else "sdl-bench",
-            .root_module = root,
-            .use_llvm = true,
-            .use_lld = false,
-        });
-        compile.dependOn(&exe.step);
-        runner.addArtifactArg2(exe, .{});
-    }
-    runner.addArg("--sdl-archive");
-    runner.addArtifactArg2(sdl_archive, .{});
+    const root = b.createModule(.{
+        .root_source_file = b.path(if (workloads == .ui) "bench/ui.zig" else "bench/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = true,
+    });
+    root.addImport("wattle_render", native_module);
+    if (workloads == .ui) root.addImport("wattle_ui", ui_module);
+    const exe = b.addExecutable(.{
+        .name = "native-bench",
+        .root_module = root,
+        .use_llvm = true,
+        .use_lld = false,
+    });
+    compile.dependOn(&exe.step);
+    runner.addArtifactArg2(exe, .{});
     runner.addArgs(&.{ "--zig", b.graph.zig_exe, "--optimize", @tagName(optimize) });
     // zig-audit: acknowledge panic
     // reason: Build configuration cannot recover from allocation failure.
@@ -173,7 +97,10 @@ fn addBenchmarks(
     if (b.option([]const u8, "bench-baseline", "Frozen native benchmark executable for exact-pixel A/B")) |baseline| {
         runner.addArgs(&.{ "--baseline-native", baseline });
     }
-    const bench = b.step("bench", "Measure CPU, full RAM accounting and pixels against pinned SDL");
+    if (b.option([]const u8, "bench-reference", "Frozen comparison executable; report pixel differences without requiring equality")) |reference| {
+        runner.addArgs(&.{ "--reference", reference });
+    }
+    const bench = b.step("bench", "Measure native CPU, full RAM accounting and pixels");
     bench.dependOn(compile);
     bench.dependOn(&runner.step);
 }

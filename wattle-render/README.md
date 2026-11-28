@@ -135,8 +135,7 @@ No pretend Vulkan implementation or dynamic dispatch is introduced.
 
 Shared-edge coverage and alpha-aware filtering intentionally differ from
 legacy SDL behavior. Offscreen renderable textures and GPU synchronization
-are not implemented. The legacy Wattle UI is unchanged until qualified
-migration.
+are not implemented.
 
 Run `zig build check` with pinned Zig 0.17.0 and zig-audit. The test graph
 uses LLVM code generation and Zig's linker. Consumer executables choose

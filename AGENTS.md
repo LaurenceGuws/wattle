@@ -1,6 +1,9 @@
 # Wattle agent guide
 
-Read README.md and the source-local contracts and tests first. Wattle owns
+Read README.md and the source-local contracts and tests first.
+Read decisionlog.md for the operator's historical decisions; append dated
+entries in the operator's words, never rewrite earlier entries or assign
+mutable status to them. Wattle owns
 borrowed CPU drawing, text presentation and concrete UI components, never
 application state, Wayland presentation, D-Bus, input injection, or a resident.
 
@@ -12,22 +15,21 @@ fast paths, abandoned experiments, misleading names or follow-up cleanup
 obligations. A test-only independent oracle is evidence, not a runtime
 fallback. Resolve debt in the affected scope before acceptance; if a known
 material defect cannot be resolved, hold that checkpoint and record why.
-Unimplemented future capabilities and explicitly staged migration references
-are scope boundaries, not permission to leave broken behavior. Do not claim
+Unimplemented future capabilities are scope boundaries, not permission
+to leave broken behavior. Do not claim
 the whole repository is proven debt-free merely because its gates pass.
 
 Prefer direct Zig values, checked bounds, explicit lifetimes and real pixel
 proofs. No mandatory retained tree, per-widget backing store, generic event
 system or speculative interfaces. A new abstraction needs a real consumer.
-Preserve the CPU-only SDL configuration and the single shared SDL binding.
-The independently versioned wattle-render child owns the staged native
+The independently versioned wattle-render child owns the native
 physical-pixel renderer; it has no SDL/font/window dependency. The native
 wattle-ui child uses its exact Canvas and geometry, owns density-specific
 Painter and concrete UI, and preserves pinned Howl Text/FreeType/HarfBuzz
 and one licensed Noto Sans asset. No second clip engine or runtime font
-engine. Preserve `legacy/sdl-ui/` and its existing `wattle` module export as an explicit
-staged reference until
-qualified migration. The distribution root owns build/test/benchmark
+engine. The qualified native implementation is the sole maintained
+rendering path; do not restore retired SDL source or build options.
+The distribution root owns build/test/benchmark
 coordination, not new runtime implementation. Root gates forward child module identity and compose
 child check/test/audit; do not duplicate owned source coverage. Image
 decoding belongs to the independent wattle-image package, not
@@ -40,13 +42,13 @@ With pinned Zig 0.17.0, qualify runtime artifacts with LLVM code generation
 and the Zig linker on the current Linux host. Consumers choose their final
 executable codegen; require LLVM for production performance qualification.
 Keep native rendering, allocation and resource ownership in Zig. Avoid C
-interop where Zig-owned mechanisms suffice; existing pinned SDL comparison
-and font-native dependencies, plus the explicitly selected STB decoder
+interop where Zig-owned mechanisms suffice; existing font-native dependencies, plus the explicitly selected STB decoder
 boundary, are not authorization to add other C glue.
 Measure matching CPU time and the full memory spectrum (RSS/PSS, private/
 shared, anonymous/file/shmem, virtual/peak/swap, allocation and idle state)
 before promoting a runtime change.
-The root-owned opt-in bench graph is the comparative CPU/RAM harness.
+The root-owned opt-in bench graph measures native CPU/RAM and accepts
+explicit frozen executable references.
 Preserve workload and pixel semantics across candidate comparisons; keep
 frozen run evidence under the active workstream, not in tracked source.
 Run bench with explicit ReleaseFast/native flags and a fresh evidence

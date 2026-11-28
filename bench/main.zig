@@ -1,8 +1,7 @@
 const std = @import("std");
 const harness = @import("harness.zig");
 const Tracker = harness.Tracker;
-const native = @import("bench_options").native;
-const render = if (native) @import("wattle_render") else @import("wattle").sdl;
+const render = @import("wattle_render");
 const width = 720;
 const height = 520;
 const glyph_count = 192;
@@ -12,7 +11,7 @@ const image_w = 256;
 const image_h = 144;
 const image_bytes = image_w * image_h * 4;
 const target_bytes = width * height * 4;
-const Texture = if (native) render.Texture else *render.SDL_Texture;
+const Texture = render.Texture;
 const Scenario = enum {
     solid,
     glyph,
@@ -32,9 +31,6 @@ const Scenario = enum {
 const fractional_logical_width = 576;
 const fractional_logical_height = 416;
 const fractional_scale: f32 = 1.25;
-fn check(ok: bool) !void {
-    if (!ok) return error.Sdl;
-}
 const Cpu = struct {
     renderer: *render.Renderer,
     target: render.Target,
@@ -86,74 +82,6 @@ const Cpu = struct {
     }
     fn deinit(self: *Cpu) void {
         self.renderer.deinit();
-    }
-};
-const Sdl = struct {
-    renderer: *render.SDL_Renderer,
-    surface: *render.SDL_Surface,
-    textures: [glyph_count]Texture = undefined,
-    count: usize = 0,
-    stored: usize = 0,
-    fn init(_: std.mem.Allocator, bytes: []u8, _: usize, scenario: Scenario) !Sdl {
-        if (render.SDL_GetVersion() != 3004012) return error.Version;
-        const surface = render.SDL_CreateSurfaceFrom(width, height, render.SDL_PIXELFORMAT_XRGB8888, bytes.ptr, width * 4) orelse return error.Surface;
-        errdefer render.SDL_DestroySurface(surface);
-        const renderer = render.SDL_CreateSoftwareRenderer(surface) orelse return error.Renderer;
-        errdefer render.SDL_DestroyRenderer(renderer);
-        if (scenario == .glyph_fractional) {
-            try check(render.SDL_SetRenderLogicalPresentation(renderer, fractional_logical_width, fractional_logical_height, render.SDL_LOGICAL_PRESENTATION_LETTERBOX));
-        }
-        return .{ .renderer = renderer, .surface = surface };
-    }
-    fn upload(self: *Sdl, bytes: []u8, w: u32, h: u32, mask: bool) !void {
-        var expanded: [15 * 25 * 4]u8 = undefined;
-        const rgba = if (mask) blk: {
-            for (bytes, 0..) |alpha, i| expanded[i * 4 ..][0..4].* = .{ 255, 255, 255, alpha };
-            break :blk expanded[0 .. bytes.len * 4];
-        } else bytes;
-        const surface = render.SDL_CreateSurfaceFrom(@intCast(w), @intCast(h), render.SDL_PIXELFORMAT_RGBA32, rgba.ptr, @intCast(w * 4)) orelse return error.Source;
-        defer render.SDL_DestroySurface(surface);
-        const tex = render.SDL_CreateTextureFromSurface(self.renderer, surface) orelse return error.Texture;
-        errdefer render.SDL_DestroyTexture(tex);
-        try check(render.SDL_SetTextureBlendMode(tex, render.SDL_BLENDMODE_BLEND));
-        try check(render.SDL_SetTextureScaleMode(tex, render.SDL_SCALEMODE_LINEAR));
-        self.textures[self.count] = tex;
-        self.count += 1;
-        self.stored += rgba.len;
-    }
-    fn payload(self: *Sdl) usize {
-        return self.stored;
-    }
-    fn draw(self: *Sdl, scenario: Scenario, iteration: usize) !void {
-        try check(render.SDL_SetRenderDrawColor(self.renderer, 32, 64, 96, 255));
-        try check(render.SDL_RenderClear(self.renderer));
-        switch (scenario) {
-            .solid => for (0..96) |i| {
-                const r = solidRect(i);
-                const c = tint(i, iteration);
-                try check(render.SDL_SetRenderDrawColor(self.renderer, c[0], c[1], c[2], 255));
-                const rect: render.SDL_FRect = .{ .x = @floatFromInt(r[0]), .y = @floatFromInt(r[1]), .w = @floatFromInt(r[2]), .h = @floatFromInt(r[3]) };
-                try check(render.SDL_RenderFillRect(self.renderer, &rect));
-            },
-            .glyph, .glyph_fractional => for (0..480) |i| {
-                const r = glyphDestination(scenario, i);
-                const c = tint(i, iteration);
-                const tex = self.textures[i % glyph_count];
-                try check(render.SDL_SetTextureColorMod(tex, c[0], c[1], c[2]));
-                const rect: render.SDL_FRect = .{ .x = r.x, .y = r.y, .w = r.width, .h = r.height };
-                try check(render.SDL_RenderTexture(self.renderer, tex, null, &rect));
-            },
-            .image => {
-                const rect: render.SDL_FRect = .{ .x = 0, .y = 50, .w = width, .h = 405 };
-                try check(render.SDL_RenderTexture(self.renderer, self.textures[0], null, &rect));
-            },
-        }
-        try check(render.SDL_FlushRenderer(self.renderer));
-    }
-    fn deinit(self: *Sdl) void {
-        for (self.textures[0..self.count]) |tex| render.SDL_DestroyTexture(tex);
-        render.SDL_DestroyRenderer(self.renderer);
-        render.SDL_DestroySurface(self.surface);
     }
 };
 fn solidRect(i: usize) [4]u32 {
@@ -220,43 +148,28 @@ const Wallpaper = struct {
         /// Execute the product-equivalent scale operation.
         pub fn draw(self: Drawing, _: usize) !void {
             const config = self.config;
-            if (native) {
-                const source = try render.PixelView.init(self.source, .{
-                    .extent = .{ .width = config.source_width, .height = config.source_height },
-                    .stride_bytes = @as(usize, config.source_width) * 4,
-                    .max_bytes = self.source.len,
-                    .format = .xrgb8888,
-                });
-                const target = try render.Target.init(self.target, .{
-                    .width_px = config.target_width,
-                    .height_px = config.target_height,
-                    .stride_bytes = @as(usize, config.target_width) * 4,
-                    .max_bytes = self.target.len,
-                });
-                const canvas = try render.Canvas.root(target);
-                try canvas.drawImage(source, .{
-                    .source = .{ .x = 0, .y = @intCast(config.crop_y), .width = config.source_width, .height = config.crop_height },
-                    .destination = .{ .x = 0, .y = 0, .width = @floatFromInt(config.target_width), .height = @floatFromInt(config.target_height) },
-                    .filter = .linear,
-                });
-            } else {
-                // Match Wayspot's real Source.scale path: temporary surface
-                // views of caller-owned XRGB storage, one scaled crop blit.
-                const source = render.SDL_CreateSurfaceFrom(@intCast(config.source_width), @intCast(config.source_height), render.SDL_PIXELFORMAT_XRGB8888, self.source.ptr, @intCast(config.source_width * 4)) orelse return error.Surface;
-                defer render.SDL_DestroySurface(source);
-                const target = render.SDL_CreateSurfaceFrom(@intCast(config.target_width), @intCast(config.target_height), render.SDL_PIXELFORMAT_XRGB8888, self.target.ptr, @intCast(config.target_width * 4)) orelse return error.Surface;
-                defer render.SDL_DestroySurface(target);
-                const crop: render.SDL_Rect = .{ .x = 0, .y = @intCast(config.crop_y), .w = @intCast(config.source_width), .h = @intCast(config.crop_height) };
-                const destination: render.SDL_Rect = .{ .x = 0, .y = 0, .w = @intCast(config.target_width), .h = @intCast(config.target_height) };
-                try check(render.SDL_BlitSurfaceScaled(source, &crop, target, &destination, render.SDL_SCALEMODE_LINEAR));
-            }
+            const source = try render.PixelView.init(self.source, .{
+                .extent = .{ .width = config.source_width, .height = config.source_height },
+                .stride_bytes = @as(usize, config.source_width) * 4,
+                .max_bytes = self.source.len,
+                .format = .xrgb8888,
+            });
+            const target = try render.Target.init(self.target, .{
+                .width_px = config.target_width,
+                .height_px = config.target_height,
+                .stride_bytes = @as(usize, config.target_width) * 4,
+                .max_bytes = self.target.len,
+            });
+            const canvas = try render.Canvas.root(target);
+            try canvas.drawImage(source, .{
+                .source = .{ .x = 0, .y = @intCast(config.crop_y), .width = config.source_width, .height = config.crop_height },
+                .destination = .{ .x = 0, .y = 0, .width = @floatFromInt(config.target_width), .height = @floatFromInt(config.target_height) },
+                .filter = .linear,
+            });
         }
     };
 
     fn exercise(self: Wallpaper, tracker: *Tracker, allocator: std.mem.Allocator) !void {
-        if (!native) {
-            if (render.SDL_GetVersion() != 3004012) return error.Version;
-        }
         const source = try allocator.alloc(u8, @as(usize, self.source_width) * self.source_height * 4);
         defer allocator.free(source);
         try harness.readAll(source);
@@ -268,7 +181,7 @@ const Wallpaper = struct {
 };
 
 const SyntheticDrawing = struct {
-    backend: *(if (native) Cpu else Sdl),
+    backend: *Cpu,
     scenario: Scenario,
 
     /// Retained payload for this synthetic scene.
@@ -314,7 +227,7 @@ fn exercise(tracker: *Tracker, allocator: std.mem.Allocator, scenario: Scenario)
     const bytes = try allocator.alloc(u8, target_bytes);
     defer allocator.free(bytes);
     @memset(bytes, 0);
-    var backend = try (if (native) Cpu else Sdl).init(allocator, bytes, count, scenario);
+    var backend = try Cpu.init(allocator, bytes, count, scenario);
     defer backend.deinit();
     if (scenario.glyphs()) {
         var glyph: [15 * 25]u8 = undefined;

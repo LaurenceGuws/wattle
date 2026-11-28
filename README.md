@@ -5,10 +5,9 @@ Wattle gives applications their visual vocabulary.
 A small Zig 0.17 drawing and UI composition library, extracted from
 Wayspot's actual picker and notification renderer. Wattle is a source
 distribution, not a process, compositor, desktop shell, or retained widget
-framework. The native renderer and native UI are independent package roots;
-the original SDL-backed module resides under `legacy/sdl-ui/` as a staged
-migration reference. The root coordinates the distribution and build graph;
-new runtime implementation belongs in the independent child packages.
+framework. Renderer, UI and image decoding have independent package roots.
+The distribution root forwards their exact modules and composes their gates.
+New runtime implementation belongs in the child that owns it.
 
 - `Canvas`: borrowed local coordinates and inherited clipping over one renderer.
 - `Painter`: bounded UTF-8 shaping, wrapping and renderer-local glyph textures.
@@ -19,41 +18,46 @@ new runtime implementation belongs in the independent child packages.
 The application owns data, editing, input routing, invalidation, surfaces and
 presentation. Children allocate no buffers or retained command lists. The
 presenter can use immediate painting or choose a separately qualified partial
-repaint policy. Wattle does not initialize SDL video or open any display.
+repaint policy. Wattle does not open any display.
 
 ## Build
 
 Requires Zig 0.17.0, Linux and development libraries for FreeType and HarfBuzz.
-The existing SDL 3.4.12 snapshot is built statically with video and accelerated
-renderers disabled. Howl Text is pinned to the exact previously qualified
-snapshot; system FreeType and HarfBuzz remain its native dependencies.
+Howl Text is pinned to the exact qualified snapshot; system FreeType and
+HarfBuzz remain its native dependencies. The render-only package needs
+only Zig's standard library.
 
 ```sh
 zig build test
 zig build check # also requires zig-audit
 ```
 
-The ordinary build installs no executable. Consumers import the `wattle` module from a pinned
-Zig package dependency, passing their target and optimization mode.
+The ordinary build installs no executable. Consumers select modules from
+an exact pinned package dependency, passing their target and optimization.
 
 ```zig
 const wattle = b.dependency("wattle", .{ .target = target, .optimize = optimize });
-app.addImport("wattle", wattle.module("wattle"));
+app.addImport("wattle_render", wattle.module("wattle_render"));
+app.addImport("wattle_ui", wattle.module("wattle_ui"));
 ```
 
 ```zig
-const wattle = @import("wattle");
-const sdl = wattle.sdl;
+const render = @import("wattle_render");
+const ui = @import("wattle_ui");
 
-// renderer is the caller's existing CPU software renderer.
-const root = try wattle.Canvas.root(renderer, 720, 520);
-const panel = try root.child(.{ .x = 8, .y = 8, .w = 704, .h = 30 });
-try panel.fill(.{ 29, 33, 43 });
-try panel.text(&painter, "Wattle", .{ 235, 235, 240 }, 12, 5);
+// renderer, target and resource budgets are caller-owned.
+const painter = try ui.Painter.init(allocator, renderer, .{ .font_size = 16 });
+defer painter.deinit();
+const frame = try renderer.begin(target, null);
+errdefer frame.abort() catch |err| std.log.err("frame abort: {t}", .{err});
+const panel = try (try frame.canvas()).child(.{ .x = 8, .y = 8, .width = 704, .height = 30 });
+try panel.fill(.{ .red = 29, .green = 33, .blue = 43 });
+try painter.draw(panel, "Wattle", .{ .red = 235, .green = 235, .blue = 240 }, 12, 5);
+try frame.end();
 ```
 
 The caller creates a `Painter` for its renderer and density, destroys it
-before the renderer, and controls flush and submission. Current concrete
+before the renderer, and controls frame completion and submission. Current concrete
 components retain the qualified styling from Wayspot; configurable styling,
 font selection, additional widgets, and retained rendering are deliberate
 future decisions, not promises of the initial API. Standalone tests do not
@@ -68,8 +72,7 @@ synchronous frame leases. Import
 `wattle_render` from the root dependency (or build the child directly).
 The child owns its own version, tests and source audit; the root forwards
 its exact module and composes its gates. No SDL, font or window dependency
-is required by this child. The existing `wattle` module remains available until the
-consumer migration is qualified.
+is required by this child.
 
 ## Bounded image decoding
 
@@ -103,27 +106,9 @@ owns renderer, frame, state, input, resource budgets and presentation.
 FreeType and HarfBuzz remain the existing native font dependencies; no SDL
 or new C glue is required by native UI.
 
-```zig
-const wattle = b.dependency("wattle", .{ .target = target, .optimize = optimize });
-app.addImport("wattle_render", wattle.module("wattle_render"));
-app.addImport("wattle_ui", wattle.module("wattle_ui"));
-```
-
 The child can also be built directly within the complete distribution.
 Root forwards the same module objects and composes each child-owned
-test/check/audit gate. The Noto Sans asset resides once in wattle-ui; the
-legacy reference uses the same font and Howl Text dependency.
-
-## Native-only distribution selection
-
-Native consumers can pass `.@"legacy-reference" = false` to the Wattle root
-dependency. This retains the exact native UI, render, optional icon and
-image module identities and native test graph, without requesting the
-vendored SDL dependency, exporting the legacy `wattle` module or creating
-the SDL comparison targets. For a standalone native-only gate use
-`zig build check -Dlegacy-reference=false`. The default remains true
-for existing reference consumers and the comparative benchmark commands.
-This is a build selection, not a runtime renderer fallback.
+test/check/audit gate. The Noto Sans asset resides once in wattle-ui.
 
 ## Renderer benchmark
 
@@ -135,8 +120,9 @@ zig build bench-build -Doptimize=ReleaseFast -Dcpu=native
 zig build bench -Doptimize=ReleaseFast -Dcpu=native
 ```
 
-The benchmark builds separate LLVM executables from the same native and
-pinned SDL module graph, using the requested optimization and CPU target.
+The benchmark builds one native LLVM executable with the requested
+optimization and CPU target. It can measure alone or compare explicitly
+supplied frozen executables using the same workload protocol.
 The normal test/check steps never run timing workloads. The benchmark source
 is included in the ordinary formatting and owned-source audit. Neither the
 native renderer nor the production UI acquires a dependency on the sampler.
@@ -148,7 +134,12 @@ directory is rejected rather than overwritten. Options include
 `-Dbench-controller-cpu=N` (otherwise chosen from allowed affinity).
 `-Dbench-baseline=/path/to/native-bench` adds a frozen native executable
 using the same workload protocol, with exact native frame equality required.
-The run saves all exact executable copies in `bin/` for future comparison.
+`-Dbench-reference=/path/to/reference-bench` adds a frozen comparison
+executable without requiring identical pixels. Historical SDL results can
+be reproduced from commit `066be72db300a734c5b0a9a45d787634b81f9143`
+or measured using its frozen executable; no SDL source or module remains
+in the current build. Both comparison options may be supplied together.
+The run saves exact executable copies in `bin/` for future comparison.
 
 The 720x520 synthetic workloads cover solid fills, retained alpha glyph masks,
 scaled straight-RGBA images, and density-matched 15x25 glyph masks in a
@@ -161,8 +152,9 @@ must support every selected workload. Timing uses process CPU and monotonic wall
 interleaved fresh processes. Separate memory runs retain cold, ready, warm,
 post-render, released and idle observations, sampled active peaks, Linux
 RSS/PSS/private/shared/anonymous/file/shmem/virtual/swap/page-table facts and
-Zig-owned allocation accounting. SDL internal allocation counts may be
-unavailable. Output includes `identity.json`, `raw.json`, `summary.json`,
+Zig-owned allocation accounting. The external allocator counter is kept
+in the finite wire protocol for historical executable compatibility;
+native reports it unavailable (-1). Output includes `identity.json`, `raw.json`, `summary.json`,
 frame captures and stderr; a complete identity is written only after the
 run and any requested native pixel comparison pass. CPU results are not an
 automatic pass/fail performance threshold. No physical display is opened.
@@ -177,19 +169,18 @@ zig build bench -Doptimize=ReleaseFast -Dcpu=native -Dbench-workloads=wallpaper
 It measures a 3840x2560 photograph cropped to 3840x2160 and reduced to
 1920x1080, and a 1920x1280 photograph cropped to 1920x1080 and enlarged to
 3840x2160. The controller verifies compressed fixture hashes and uses
-ImageMagick only in this optional preparation step, outside both benchmark
+ImageMagick only in this optional preparation step, outside benchmark
 processes and timed intervals. It retains exact native-endian decoded XRGB
-inputs with hashes and preparation metadata. Both implementations receive
-those same bytes. The native path uses borrowed PixelView/Target; the SDL
-reference uses temporary surface views and SDL_BlitSurfaceScaled, as
-Wayspot does. Neither benchmark includes window presentation or the
-product's actual decoder. `-Dbench-workloads=all` selects all six cases.
+inputs with hashes and preparation metadata. Every selected executable
+receives those same bytes. The native path uses borrowed PixelView/Target.
+These workloads do not include window presentation or the product's
+actual decoder. `-Dbench-workloads=all` selects all six cases.
 The ordinary build and synthetic benchmark do not require ImageMagick.
-Run identity schema v2 records per-workload extents and wallpaper inputs.
+Run identity schema v3 records per-workload extents and wallpaper inputs.
 
 The independent shaped-text UI benchmark uses the same measurement
-protocol and separate executable pair, so the renderer-only native
-benchmark remains font/SDL/libc-independent:
+protocol with a separate native UI executable, so the renderer-only
+benchmark remains font/libc-independent:
 
 ```sh
 zig build bench -Doptimize=ReleaseFast -Dcpu=native -Dbench-workloads=ui
@@ -198,17 +189,19 @@ zig build bench -Doptimize=ReleaseFast -Dcpu=native -Dbench-workloads=ui
 It paints the same header, search preedit, fourteen menu rows and wrapped
 footer at 1x and 1.25x. It measures warm shaped text and drawing together,
 with separate cold/ready/warm/post/released snapshots. Exact native
-glyph payload is recorded; SDL internal payload/count unavailable (-1).
+glyph payload is recorded.
 No actual application discovery, decoder, Wayland or input cost is included.
 `all` still means all six renderer workloads, not the separately linked UI
-suite. Native-vs-legacy pixels can differ from the chosen raster contract;
-geometry equivalence is tested separately.
+suite. External references can differ from the chosen raster contract;
+the native baseline option requires exact frame equality.
 
 ## Provenance and licenses
 
 The initial UI source and embedded Noto Sans asset come from Wayspot at
 `7b16355`. MIT copyright and redistribution terms are preserved in `LICENSE`.
-SDL's source and notices are in `vendor/sdl`, Howl Text's source and notices
-in `vendor/howl-text`, and the font license in `wattle-ui/assets/fonts/LICENSE`.
+Howl Text's source and notices are in `vendor/howl-text`, the font license
+in `wattle-ui/assets/fonts/LICENSE`, and decoder and icon provenance in
+their owning packages. Historical operator decisions are recorded in
+[decisionlog.md](decisionlog.md).
 Vendor snapshots retain the previously accepted source; update deliberately
 against exact upstream revisions and real consumer qualification.

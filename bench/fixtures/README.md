@@ -6,7 +6,7 @@ not embedded production resources. No privately collected wallpaper or
 unknown-license artwork belongs here. The opt-in root
 `zig build bench -Doptimize=ReleaseFast -Dcpu=native -Dbench-workloads=wallpaper`
 workload decodes these exact fixtures once outside the timed interval,
-then compares native XRGB sampling with SDL_BlitSurfaceScaled.
+then measures native XRGB sampling and any explicitly supplied frozen reference.
 
 Both photographs are by Bonnie Moreland and are published under
 CC0-1.0. The complete legal text is in LICENSE-CC0.txt, obtained from

@@ -1,8 +1,6 @@
 //! Shared bounded benchmark transport, lifecycle accounting and clocks.
 const std = @import("std");
 const linux = std.os.linux;
-const native = @import("bench_options").native;
-const sdl = if (native) void else @import("wattle").sdl;
 
 /// Track requested Zig allocation bytes, excluding native-library heaps.
 pub const Tracker = struct {
@@ -75,9 +73,11 @@ fn clock(id: linux.clockid_t) !u64 {
 /// Report a blocked lifecycle checkpoint.
 pub fn stage(name: []const u8, tracker: *const Tracker, payload: ?usize) !void {
     var line: [512]u8 = undefined;
-    const sdl_allocs: i32 = if (native) -1 else sdl.SDL_GetNumAllocations();
+    // Preserve the last v2 wire field for frozen reference executables.
+    // Native has no separate external allocator counter.
+    const external_allocations: i32 = -1;
     const payload_bytes: i64 = if (payload) |bytes| @intCast(bytes) else -1;
-    try writeAll(try std.fmt.bufPrint(&line, "{s} {d} {d} {d} {d} {d} {d}\n", .{ name, tracker.live, tracker.peak, tracker.allocations, tracker.frees, payload_bytes, sdl_allocs }));
+    try writeAll(try std.fmt.bufPrint(&line, "{s} {d} {d} {d} {d} {d} {d}\n", .{ name, tracker.live, tracker.peak, tracker.allocations, tracker.frees, payload_bytes, external_allocations }));
 }
 
 /// Measure an owned finite drawing workload using the shared sampler protocol.

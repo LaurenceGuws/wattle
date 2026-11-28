@@ -81,7 +81,7 @@ def prepare_wallpapers(output, scenarios):
                       "command": command, "input": str(path.relative_to(output))})
         result[name] = entry
     return result
-FIELDS = ("live_bytes", "peak_bytes", "allocations", "frees", "payload_bytes", "sdl_allocations")
+FIELDS = ("live_bytes", "peak_bytes", "allocations", "frees", "payload_bytes", "external_allocations")
 
 
 def require(condition, message):
@@ -288,8 +288,7 @@ def choose_affinity(args):
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("native", type=Path)
-    parser.add_argument("sdl", type=Path)
-    parser.add_argument("--sdl-archive", type=Path, required=True)
+    parser.add_argument("--reference", type=Path, help="Frozen executable using the same workload protocol; report pixel differences")
     parser.add_argument("--zig", type=Path, required=True)
     parser.add_argument("--optimize", required=True)
     parser.add_argument("--target", required=True)
@@ -320,7 +319,9 @@ def main():
         "wallpaper": tuple(WALLPAPERS),
         "ui": tuple(UI_EXTENTS),
     }[args.workloads]
-    binaries = {"native": args.native.resolve(strict=True), "sdl": args.sdl.resolve(strict=True)}
+    binaries = {"native": args.native.resolve(strict=True)}
+    if args.reference:
+        binaries["reference"] = args.reference.resolve(strict=True)
     if args.baseline_native:
         binaries["baseline"] = args.baseline_native.resolve(strict=True)
     for binary in binaries.values():
@@ -348,12 +349,11 @@ def main():
         binaries[name] = frozen
         identities[name] = {"sha256": expected, "bytes": frozen.stat().st_size, "source": str(original)}
     identity = {
-        "schema": "wattle.bench/v2", "complete": False, "platform": platform.platform(),
+        "schema": "wattle.bench/v3", "complete": False, "platform": platform.platform(),
         "zig_version": subprocess.check_output([str(args.zig), "version"], text=True, timeout=10).strip(),
         "zig_sha256": digest(args.zig.resolve(strict=True)),
         "codegen": "llvm", "linker": "zig", "optimization": args.optimize,
         "target_query": args.target, "cpu_query": args.cpu_query, "cpu_model": args.cpu_model,
-        "sdl_archive_sha256": digest(args.sdl_archive),
         "binaries": identities, "affinity_allowed": allowed, "benchmark_cpu": cpu,
         "controller_cpu": controller, "cpu_core": cpu_core(cpu),
         "controller_core": cpu_core(controller), "clock_ticks_per_second": os.sysconf("SC_CLK_TCK"),
@@ -371,7 +371,7 @@ def main():
     runs = []
     names = list(binaries)
     for rep in range(args.repeats):
-        # Rotate order across three-way A/B; reverse for the original pair.
+        # Rotate the explicitly supplied executable order.
         order = names[rep % len(names):] + names[:rep % len(names)]
         for scenario in scenarios:
             for backend in order:

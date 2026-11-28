@@ -1,28 +1,28 @@
 //! Native CPU drawing with checked logical mapping. All storage is borrowed from the caller.
 const std = @import("std");
-const sampled = @import("sampled.zig");
-const owner = @import("owner.zig");
+const sampling = @import("sampling.zig");
+const renderer = @import("renderer.zig");
 
-/// Opaque rendering and retained resource owner.
-pub const Renderer = owner.Renderer;
+/// Opaque rendering and retained resource renderer.
+pub const Renderer = renderer.Renderer;
 /// One synchronous drawing lease.
-pub const Frame = owner.Frame;
+pub const Frame = renderer.Frame;
 /// Exact renderer-scoped retained resource identity.
-pub const Texture = owner.Texture;
+pub const Texture = renderer.Texture;
 /// Runtime backend identity.
-pub const Backend = owner.Backend;
+pub const Backend = renderer.Backend;
 /// Runtime backend selection.
-pub const BackendChoice = owner.BackendChoice;
+pub const BackendChoice = renderer.BackendChoice;
 /// Renderer creation options.
-pub const RendererOptions = owner.Options;
+pub const RendererOptions = renderer.Options;
 /// Retained resource admission limits.
-pub const Limits = owner.Limits;
+pub const Limits = renderer.Limits;
 /// Retained payload accounting.
-pub const Usage = owner.Usage;
+pub const Usage = renderer.Usage;
 /// Pixel origin for partial texture updates.
-pub const Offset = owner.Offset;
+pub const Offset = renderer.Offset;
 /// Backends actually included in this build.
-pub const availableBackends = owner.availableBackends;
+pub const availableBackends = renderer.availableBackends;
 
 /// Explicit target admission and geometry failures.
 pub const Error = error{
@@ -59,7 +59,7 @@ pub const Rgb = struct {
     }
 };
 
-/// Half-open integer geometry in the coordinate space of its owner.
+/// Half-open integer geometry in the coordinate space of its renderer.
 pub const Rect = struct {
     x: i32,
     y: i32,
@@ -113,7 +113,7 @@ pub const Rect = struct {
     }
 };
 
-/// Positive two-dimensional extent, in the coordinate space of its owner.
+/// Positive two-dimensional extent, in the coordinate space of its renderer.
 pub const Extent = struct {
     width: u32,
     height: u32,
@@ -359,7 +359,7 @@ pub fn resizeRgba(source: PixelView, output: []u8, extent: Extent, stride_bytes:
     if (span > max_bytes) return error.TargetTooLarge;
     if (span > output.len) return error.InvalidStorage;
     if (spansOverlap(source.pixels, output)) return error.AliasedStorage;
-    sampled.resizeRgba(source, output, extent, stride_bytes);
+    sampling.resizeRgba(source, output, extent, stride_bytes);
 }
 
 /// Nearest texel or alpha-aware bilinear filtering, clamped to the source region.
@@ -479,7 +479,7 @@ pub const Canvas = struct {
 
     /// Construct a managed view from the exact live frame mapping.
     pub fn fromFrame(frame: Frame) Error!Canvas {
-        const active = try owner.resolveFrame(frame);
+        const active = try renderer.resolveFrame(frame);
         const viewport = active.viewport;
         const bounds = viewport.logical.bounds();
         return .{ .backing = .{ .managed = frame }, .viewport = viewport, .bounds = bounds, .clip = bounds };
@@ -489,7 +489,7 @@ pub const Canvas = struct {
         const target = switch (self.backing) {
             .borrowed => |target| target,
             .managed => |frame| blk: {
-                const active = try owner.resolveFrame(frame);
+                const active = try renderer.resolveFrame(frame);
                 if (!std.meta.eql(active.viewport, self.viewport)) return error.InvalidGeometry;
                 break :blk active.target;
             },
@@ -577,7 +577,7 @@ pub const Canvas = struct {
     fn textureView(self: Canvas, texture: Texture) Error!PixelView {
         return switch (self.backing) {
             .borrowed => error.FrameRequired,
-            .managed => |frame| owner.resolveTexture(frame, texture),
+            .managed => |frame| renderer.resolveTexture(frame, texture),
         };
     }
 
@@ -594,8 +594,8 @@ pub const Canvas = struct {
         const visible = self.viewport.projectClipped(absolute, clip) orelse return;
         if (options.opacity == 0) return;
         switch (options.filter) {
-            .nearest => sampled.paint(target, self.viewport, source, crop, absolute, visible, options.opacity, tint, format, .nearest),
-            .linear => sampled.paint(target, self.viewport, source, crop, absolute, visible, options.opacity, tint, format, .linear),
+            .nearest => sampling.paint(target, self.viewport, source, crop, absolute, visible, options.opacity, tint, format, .nearest),
+            .linear => sampling.paint(target, self.viewport, source, crop, absolute, visible, options.opacity, tint, format, .linear),
         }
     }
 
@@ -617,13 +617,13 @@ test "pixel centre edge mapping remains exact at admitted extreme extents" {
 test {
     // zig-audit: acknowledge discard
     // reason: Discover the separate native pixel proof root, not a runtime value.
-    _ = @import("tests.zig");
+    _ = @import("drawing_tests.zig");
     // zig-audit: acknowledge discard
     // reason: Include internal sampling-kernel equivalence proofs.
-    _ = sampled;
+    _ = sampling;
     // zig-audit: acknowledge discard
     // reason: Discover the independent public ownership and lifetime proofs.
-    _ = @import("owner_tests.zig");
+    _ = @import("renderer_tests.zig");
 }
 
 test "RGBA resize exact independent rational alpha oracle and padded output" {
