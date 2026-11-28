@@ -21,9 +21,15 @@ immediately; later failure is not a rollback. Row padding and trailing bytes
 remain untouched. XRGB8888 words are native endian with the unused byte set
 to zero on writes.
 
-Sampled drawing borrows a checked PixelView over alpha8 coverage or straight
-RGBA8 bytes (red, green, blue, alpha). Source regions are nonempty and fully
-contained. Canvas.drawMask applies a tint; Canvas.drawImage composites RGBA.
+Sampled drawing borrows a checked PixelView over alpha8 coverage, straight
+RGBA8 bytes (red, green, blue, alpha), or native-endian XRGB8888 words.
+Source regions are nonempty and fully contained. Canvas.drawMask applies
+a tint; Canvas.drawImage composites RGBA or XRGB. An XRGB source ignores
+the unused high byte. Full-opacity XRGB draws overwrite the destination
+without reading it; partial opacity is exact source-over. Filtering
+interpolates opaque encoded RGB directly with the same Q16 coordinates
+and one final round-half-up. No alpha scan, format conversion or copy is
+required for a borrowed wallpaper image.
 Both use the same unclipped fractional destination and nearest or bilinear
 filtering, plus explicit opacity. Inherited clipping limits writes without
 changing sampling coordinates. Source coordinates are rounded half-up to
@@ -45,7 +51,7 @@ integral destination origins at identity-scale viewports within the
 documented binary64 bound. Nearest and aligned draws share direct
 source-over arithmetic. General linear sampling reuses two exact horizontal
 source rows in 128-pixel tiles (5,632 bytes of stack-local array storage
-for RGBA, 2,560 for alpha masks, plus small local values). A uniform mask
+for RGBA or XRGB, 2,560 for alpha masks, plus small local values). A uniform mask
 tint is applied only after interpolation of coverage. Its source-over
 operation uses an exact signed colour correction; RGBA uses unsigned
 weighted sums. Both remove the Q32 weight factor only after adding the
@@ -59,7 +65,7 @@ equivalence reference.
 
 Renderer.init selects the qualified CPU backend and allocates a bounded slot
 table. The caller supplies texture-count, per-texture and aggregate payload
-limits. createTexture copies admitted alpha8 or RGBA8 pixels into tight owned
+limits. createTexture copies admitted alpha8, RGBA8 or XRGB8888 pixels into tight owned
 storage; padding is not retained. updateTexture replaces a contained region
 without changing format or identity; destroyTexture immediately retires the
 allocation. All operations are serialized by the caller. Upload can allocate;

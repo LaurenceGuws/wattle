@@ -607,3 +607,117 @@ test "mapped nearest positions follow independent Q16 rational oracle" {
         }
     }
 }
+
+test "opaque XRGB ignores unused bytes and matches independent bilinear colour expectations" {
+    const endian = @import("builtin").cpu.arch.endian();
+    var input: [19]u8 = @splat(0x5a);
+    const words = [_]u32{ 0xff102030, 0x00405060, 0x7f708090, 0x01a0b0c0 };
+    for (words, 0..) |word, index| {
+        const offset = index / 2 * 9 + index % 2 * 4;
+        std.mem.writeInt(u32, input[offset..][0..4], word, endian);
+    }
+    const source = try render.PixelView.init(input[0..18], .{
+        .extent = .{ .width = 2, .height = 2 },
+        .stride_bytes = 9,
+        .max_bytes = 18,
+        .format = .xrgb8888,
+    });
+    var output: [9]u8 = @splat(0x5a);
+    const target = try Target.init(&output, .{ .width_px = 1, .height_px = 1, .stride_bytes = 7, .max_bytes = 7 });
+    const canvas = try Canvas.root(target);
+    const rect: render.FractionalRect = .{ .x = 0, .y = 0, .width = 1, .height = 1 };
+    try canvas.drawImage(source, .{ .destination = rect, .filter = .linear });
+    // Average four independent RGB texels, round only at output.
+    try std.testing.expectEqual(@as(u32, 0x00586878), std.mem.readInt(u32, output[0..4], endian));
+    try std.testing.expectEqualSlices(u8, &(@as([5]u8, @splat(0x5a))), output[4..]);
+    try canvas.drawImage(source, .{ .destination = rect, .filter = .nearest });
+    try std.testing.expectEqual(@as(u32, 0x00a0b0c0), std.mem.readInt(u32, output[0..4], endian));
+    const before = output;
+    try canvas.drawImage(source, .{ .destination = rect, .filter = .linear, .opacity = 0 });
+    try std.testing.expectEqualSlices(u8, &before, &output);
+    try std.testing.expectError(error.FormatMismatch, canvas.drawMask(source, .{ .destination = rect, .filter = .nearest }, ink));
+    try std.testing.expectEqualSlices(u8, &before, &output);
+    try std.testing.expectError(error.InvalidSourceRegion, canvas.drawImage(source, .{ .source = .{ .x = 1, .y = 1, .width = 2, .height = 1 }, .destination = rect, .filter = .linear }));
+    var invalid = source;
+    invalid.stride_bytes = 7;
+    try std.testing.expectError(error.InvalidStride, canvas.drawImage(invalid, .{ .destination = rect, .filter = .linear }));
+    const aliased = try render.PixelView.init(output[0..7], .{ .extent = .{ .width = 1, .height = 1 }, .stride_bytes = 7, .max_bytes = 7, .format = .xrgb8888 });
+    try std.testing.expectError(error.AliasedStorage, canvas.drawImage(aliased, .{ .destination = rect, .filter = .linear, .opacity = 0 }));
+    try std.testing.expectEqualSlices(u8, &before, &output);
+}
+
+test "opaque XRGB matches fully opaque RGBA across mapped crops, opacity and padding" {
+    const endian = @import("builtin").cpu.arch.endian();
+    const source_width = 17;
+    const source_height = 11;
+    const source_stride = source_width * 4 + 3;
+    var xrgb: [source_stride * source_height]u8 = @splat(0x5a);
+    var rgba: [source_stride * source_height]u8 = @splat(0x5a);
+    for (0..source_height) |y| {
+        for (0..source_width) |x| {
+            const offset = y * source_stride + x * 4;
+            const color: [4]u8 = .{ @truncate(x * 31 + y * 11), @truncate(y * 73 + x * 17), @truncate(x * 53 + y * 23), 255 };
+            rgba[offset..][0..4].* = color;
+            const word: u32 = @as(u32, @as(u8, @truncate(x * 13 + y * 29))) << 24 |
+                @as(u32, color[0]) << 16 | @as(u32, color[1]) << 8 | color[2];
+            std.mem.writeInt(u32, xrgb[offset..][0..4], word, endian);
+        }
+    }
+    var source_options: render.PixelView.Options = .{
+        .extent = .{ .width = source_width, .height = source_height },
+        .stride_bytes = source_stride,
+        .max_bytes = xrgb.len,
+        .format = .xrgb8888,
+    };
+    const opaque_source = try render.PixelView.init(&xrgb, source_options);
+    source_options.format = .rgba8;
+    const straight = try render.PixelView.init(&rgba, source_options);
+    const pitch = 269 * 4 + 1;
+    var actual: [pitch * 31 + 7]u8 = undefined;
+    var expected: [actual.len]u8 = undefined;
+    const options: Target.Options = .{ .width_px = 269, .height_px = 31, .stride_bytes = pitch, .max_bytes = pitch * 31 };
+    const mapping: render.Viewport = .{ .logical = .{ .width = 177, .height = 20 }, .physical = .{ .x = 1, .y = 1, .width = 267, .height = 29 } };
+    const cases = [_]render.FractionalRect{
+        .{ .x = -1.25, .y = -0.5, .width = 178.5, .height = 20.25 },
+        .{ .x = 1, .y = 1, .width = 13, .height = 9 },
+        .{ .x = 3.25, .y = 2.5, .width = 4.5, .height = 3.25 },
+    };
+    for (cases) |destination| {
+        for ([_]render.Filter{ .nearest, .linear }) |filter| {
+            for ([_]u8{ 0, 1, 17, 127, 128, 254, 255 }) |opacity| {
+                for (&expected, 0..) |*byte, index| byte.* = @truncate(index * 29 + 71);
+                actual = expected;
+                const a = try (try Canvas.rootMapped(try Target.init(&actual, options), mapping)).child(.{ .x = 1, .y = 1, .width = 175, .height = 18 });
+                const b = try (try Canvas.rootMapped(try Target.init(&expected, options), mapping)).child(.{ .x = 1, .y = 1, .width = 175, .height = 18 });
+                const sample: render.Sample = .{ .source = .{ .x = 2, .y = 1, .width = 13, .height = 9 }, .destination = destination, .filter = filter, .opacity = opacity };
+                try a.drawImage(opaque_source, sample);
+                try b.drawImage(straight, sample);
+                try std.testing.expectEqualSlices(u8, &expected, &actual);
+            }
+        }
+    }
+}
+
+test "retained opaque texture uses the same ownership and admission rules" {
+    const endian = @import("builtin").cpu.arch.endian();
+    var bytes = std.mem.toBytes(@as(u32, 0xaf102030));
+    const source = try render.PixelView.init(&bytes, .{ .extent = .{ .width = 1, .height = 1 }, .stride_bytes = 4, .max_bytes = 4, .format = .xrgb8888 });
+    const renderer = try render.Renderer.init(std.testing.allocator, .{ .limits = .{ .max_textures = 1, .max_texture_bytes = 4, .max_total_texture_bytes = 4 } });
+    defer renderer.deinit();
+    const texture = try renderer.createTexture(source);
+    @memset(&bytes, 0);
+    var output: [4]u8 = @splat(0x5a);
+    const target = try Target.init(&output, .{ .width_px = 1, .height_px = 1, .stride_bytes = 4, .max_bytes = 4 });
+    const frame = try renderer.begin(target, null);
+    const canvas = try frame.canvas();
+    const sample: render.Sample = .{ .destination = .{ .x = 0, .y = 0, .width = 1, .height = 1 }, .filter = .linear };
+    try canvas.drawTexture(texture, sample);
+    try std.testing.expectEqual(@as(u32, 0x00102030), std.mem.readInt(u32, &output, endian));
+    bytes = std.mem.toBytes(@as(u32, 0x00506070));
+    try renderer.updateTexture(texture, .{ .x = 0, .y = 0 }, source);
+    try canvas.drawTexture(texture, sample);
+    try std.testing.expectEqual(@as(u32, 0x00506070), std.mem.readInt(u32, &output, endian));
+    try renderer.destroyTexture(texture);
+    try std.testing.expectError(error.StaleTexture, canvas.drawTexture(texture, sample));
+    try frame.end();
+}

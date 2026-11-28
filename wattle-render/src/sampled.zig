@@ -99,14 +99,20 @@ comptime {
 }
 
 fn loadPixel(row: []const u8, x: usize, tint: render.Rgb, comptime format: render.PixelFormat) [4]u8 {
-    return if (format == .alpha8)
-        .{ tint.red, tint.green, tint.blue, row[x] }
-    else
-        row[x * 4 ..][0..4].*;
+    return switch (format) {
+        .alpha8 => .{ tint.red, tint.green, tint.blue, row[x] },
+        .rgba8 => row[x * 4 ..][0..4].*,
+        .xrgb8888 => blk: {
+            const word = std.mem.readInt(u32, row[x * 4 ..][0..4], endian);
+            break :blk .{ @truncate(word >> 16), @truncate(word >> 8), @truncate(word), 255 };
+        },
+    };
 }
 
-fn loadPremultiplied(row: []const u8, x: u32) LinearChannels {
-    const rgba = row[@as(usize, x) * 4 ..][0..4].*;
+fn loadChannels(row: []const u8, x: u32, comptime format: render.PixelFormat) LinearChannels {
+    comptime std.debug.assert(format != .alpha8);
+    const rgba = loadPixel(row, x, .{ .red = 0, .green = 0, .blue = 0 }, format);
+    if (format == .xrgb8888) return .{ rgba[0], rgba[1], rgba[2], 0 };
     const alpha: u32 = rgba[3];
     return .{ @as(u32, rgba[0]) * alpha, @as(u32, rgba[1]) * alpha, @as(u32, rgba[2]) * alpha, alpha };
 }
@@ -124,8 +130,8 @@ fn horizontalRow(comptime format: render.PixelFormat, output: []Horizontal(forma
             const second: u32 = source_row[position.second];
             result.* = first * (weight_one - position.fraction) + second * position.fraction;
         } else {
-            const first = loadPremultiplied(source_row, position.first);
-            const second = loadPremultiplied(source_row, position.second);
+            const first = loadChannels(source_row, position.first, format);
+            const second = loadChannels(source_row, position.second, format);
             result.* = first * @as(LinearChannels, @splat(weight_one - position.fraction)) +
                 second * @as(LinearChannels, @splat(position.fraction));
         }
@@ -141,6 +147,23 @@ fn blendLinear(comptime format: render.PixelFormat, pixel: *[4]u8, top: Horizont
         break :blk @splat(coverage);
     } else @as(WeightedChannels, top) * @as(WeightedChannels, @splat(weight_one - fraction)) +
         @as(WeightedChannels, bottom) * @as(WeightedChannels, @splat(fraction));
+    if (format == .xrgb8888) {
+        const weight_sum: u64 = @as(u64, weight_one) * weight_one;
+        const result: LinearChannels = if (full_opacity)
+            @intCast((filtered + @as(WeightedChannels, @splat(weight_sum / 2))) >> @as(@Vector(4, u6), @splat(32)))
+        else blk: {
+            if (opacity == 0) return;
+            const background = std.mem.readInt(u32, pixel, endian);
+            const prior: WeightedChannels = .{ (background >> 16) & 255, (background >> 8) & 255, background & 255, 0 };
+            const rounded = filtered * @as(WeightedChannels, @splat(opacity)) +
+                prior * @as(WeightedChannels, @splat(@as(u64, 255 - opacity) * weight_sum)) +
+                @as(WeightedChannels, @splat(255 * weight_sum / 2));
+            const reduced: @Vector(4, u16) = @intCast(rounded >> @as(@Vector(4, u6), @splat(32)));
+            break :blk @intCast(reduced / @as(@Vector(4, u16), @splat(255)));
+        };
+        std.mem.writeInt(u32, pixel, result[0] << 16 | result[1] << 8 | result[2], endian);
+        return;
+    }
     const weighted = if (full_opacity) filtered else filtered * @as(WeightedChannels, @splat(opacity));
     const contribution = weighted[3];
     if (contribution == 0) return;
@@ -264,6 +287,15 @@ fn blendDirect(pixel: *[4]u8, rgba: [4]u8, opacity: u8, comptime full_opacity: b
     std.mem.writeInt(u32, pixel, blended[0] << 16 | blended[1] << 8 | blended[2], endian);
 }
 
+fn paintPixel(pixel: *[4]u8, rgba: [4]u8, opacity: u8, comptime format: render.PixelFormat, comptime full_opacity: bool) void {
+    if (format == .xrgb8888 and full_opacity) {
+        const word = @as(u32, rgba[0]) << 16 | @as(u32, rgba[1]) << 8 | rgba[2];
+        std.mem.writeInt(u32, pixel, word, endian);
+    } else {
+        blendDirect(pixel, rgba, opacity, full_opacity);
+    }
+}
+
 fn paintAligned(target: render.Target, viewport: render.Viewport, source: render.PixelView, crop: render.Rect, origin: [2]i32, visible: render.Rect, opacity: u8, tint: render.Rgb, comptime format: render.PixelFormat, comptime full_opacity: bool) void {
     const bytes_per_pixel: usize = if (format == .alpha8) 1 else 4;
     const source_left: usize = @intCast(@as(i64, visible.x) - viewport.physical.x - origin[0]);
@@ -281,7 +313,7 @@ fn paintAligned(target: render.Target, viewport: render.Viewport, source: render
         const target_row = target.pixels[target_offset..][0 .. @as(usize, visible.width) * 4];
         for (0..visible.width) |column| {
             const rgba = loadPixel(source_row, column, tint, format);
-            blendDirect(target_row[column * 4 ..][0..4], rgba, opacity, full_opacity);
+            paintPixel(target_row[column * 4 ..][0..4], rgba, opacity, format, full_opacity);
         }
     }
 }
@@ -305,7 +337,7 @@ fn paintNearest(target: render.Target, viewport: render.Viewport, source: render
         const target_row = target.pixels[target_offset..][0 .. @as(usize, visible.width) * 4];
         for (0..visible.width) |column| {
             const source_x = mapping.horizontal.nearest(relative_x + @as(u32, @intCast(column)));
-            blendDirect(target_row[column * 4 ..][0..4], loadPixel(source_row, source_x, tint, format), opacity, full_opacity);
+            paintPixel(target_row[column * 4 ..][0..4], loadPixel(source_row, source_x, tint, format), opacity, format, full_opacity);
         }
     }
 }

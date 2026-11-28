@@ -279,22 +279,25 @@ fn storageSpan(extent: Extent, stride_bytes: usize, bytes_per_pixel: usize) Erro
     return std.math.mul(usize, stride_bytes, extent.height) catch error.ArithmeticOverflow;
 }
 
-/// Read-only sampled pixel representation, distinct from the native XRGB target.
+/// Read-only sampled pixel representation.
 pub const PixelFormat = enum {
     alpha8,
     rgba8,
+    /// Native-endian 0xXXRRGGBB; X is ignored, every sample is opaque.
+    xrgb8888,
 
     /// Byte size of one source pixel.
     pub fn bytesPerPixel(self: PixelFormat) usize {
         return switch (self) {
             .alpha8 => 1,
-            .rgba8 => 4,
+            .rgba8, .xrgb8888 => 4,
         };
     }
 };
 
-/// Borrowed alpha coverage or straight RGBA bytes. The caller retains storage
-/// ownership and must not mutate or retire the view during a synchronous draw.
+/// Borrowed coverage, straight RGBA bytes or native-endian XRGB words.
+/// The caller retains storage ownership and must not mutate or retire the
+/// view during a synchronous draw.
 /// Source and target must not alias, including through different mappings of
 /// the same storage. Draw admission rejects overlapping virtual address spans.
 pub const PixelView = struct {
@@ -526,12 +529,16 @@ pub const Canvas = struct {
         try self.drawSampled(source, options, tint, .alpha8);
     }
 
-    /// Draw straight RGBA bytes with alpha-aware filtering and source-over.
+    /// Draw straight RGBA or opaque XRGB with filtering and source-over.
     pub fn drawImage(self: Canvas, source: PixelView, options: Sample) Error!void {
-        try self.drawSampled(source, options, .{ .red = 255, .green = 255, .blue = 255 }, .rgba8);
+        const white: Rgb = .{ .red = 255, .green = 255, .blue = 255 };
+        switch (source.format) {
+            .alpha8, .rgba8 => try self.drawSampled(source, options, white, .rgba8),
+            .xrgb8888 => try self.drawSampled(source, options, white, .xrgb8888),
+        }
     }
 
-    /// Draw a renderer-owned RGBA texture through a live managed canvas.
+    /// Draw a renderer-owned colour texture through a live managed canvas.
     pub fn drawTexture(self: Canvas, texture: Texture, options: Sample) Error!void {
         const source = try self.textureView(texture);
         try self.drawImage(source, options);
