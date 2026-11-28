@@ -1,0 +1,40 @@
+//! Concrete native UI composition. Application state and presentation belong
+//! to the caller. Drawing uses the renderer's exact Canvas, not an adapter.
+const render = @import("wattle_render");
+
+/// The renderer's borrowed, clipped canvas.
+pub const Canvas = render.Canvas;
+/// Half-open logical rectangle.
+pub const Rect = render.Rect;
+/// Fractional logical drawing geometry.
+pub const FractionalRect = render.FractionalRect;
+/// Opaque colour.
+pub const Rgb = render.Rgb;
+/// Density-specific shaped text and retained Alpha8 glyph owner.
+pub const Painter = @import("text.zig").Painter;
+/// Maximum cached glyph occurrences per painter.
+pub const glyph_cache_capacity = @import("text.zig").glyph_cache_capacity;
+/// Maximum bytes in one text operation.
+pub const max_text_bytes = @import("text.zig").max_text_bytes;
+
+/// Fixed row geometry and hit testing.
+pub const RowLayout = @import("row_layout.zig").RowLayout;
+/// Concrete menu navigation and drawing.
+pub const Menu = @import("menu.zig").Menu;
+/// Committed and preedit text presentation.
+pub const TextField = @import("text_field.zig").TextField;
+
+test {
+    // zig-audit: acknowledge discard
+    // reason: Collect text ownership and raster proofs.
+    _ = @import("text.zig");
+    // zig-audit: acknowledge discard
+    // reason: Collect shared row geometry proofs.
+    _ = @import("row_layout.zig");
+    // zig-audit: acknowledge discard
+    // reason: Collect menu proofs.
+    _ = @import("menu.zig");
+    // zig-audit: acknowledge discard
+    // reason: Collect committed and composition text proofs.
+    _ = @import("text_field.zig");
+}

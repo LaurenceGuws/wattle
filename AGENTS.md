@@ -21,9 +21,15 @@ proofs. No mandatory retained tree, per-widget backing store, generic event
 system or speculative interfaces. A new abstraction needs a real consumer.
 Preserve the CPU-only SDL configuration and the single shared SDL binding.
 The independently versioned wattle-render child owns the staged native
-physical-pixel renderer; it has no SDL/font/window dependency. Preserve the
-legacy UI until qualified migration. Root gates forward child module identity
-and compose child check/test/audit; do not duplicate owned source coverage.
+physical-pixel renderer; it has no SDL/font/window dependency. The native
+wattle-ui child uses its exact Canvas and geometry, owns density-specific
+Painter and concrete UI, and preserves pinned Howl Text/FreeType/HarfBuzz
+and one licensed Noto Sans asset. No second clip engine or runtime font
+engine. Preserve the legacy SDL UI as an explicit staged reference until
+qualified migration. Root gates forward child module identity and compose
+child check/test/audit; do not duplicate owned source coverage. Image
+decoding belongs to the separately planned wattle-image package, not
+rendering or UI. Shared icon assets stay optional and outside render.
 Do not silently update vendor snapshots or lose their license notices.
 
 With pinned Zig 0.17.0, qualify runtime artifacts with LLVM code generation

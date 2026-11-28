@@ -1,5 +1,6 @@
 const std = @import("std");
-const linux = std.os.linux;
+const harness = @import("harness.zig");
+const Tracker = harness.Tracker;
 const native = @import("bench_options").native;
 const render = if (native) @import("wattle_render") else @import("wattle").sdl;
 const width = 720;
@@ -31,74 +32,6 @@ const Scenario = enum {
 const fractional_logical_width = 576;
 const fractional_logical_height = 416;
 const fractional_scale: f32 = 1.25;
-const Tracker = struct {
-    live: usize = 0,
-    peak: usize = 0,
-    allocations: usize = 0,
-    frees: usize = 0,
-    fn allocator(self: *Tracker) std.mem.Allocator {
-        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .free = free, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap } };
-    }
-    // zig-audit: acknowledge anyopaque
-    // reason: Zig allocator callbacks recover the exact live Tracker context.
-    fn alloc(ctx: *anyopaque, n: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
-        // zig-audit: acknowledge ptr_cast
-        // reason: This allocator vtable is used only with its owning Tracker.
-        // zig-audit: acknowledge align_cast
-        // reason: The original Tracker pointer provides the required alignment.
-        const self: *Tracker = @ptrCast(@alignCast(ctx));
-        const result = std.heap.smp_allocator.rawAlloc(n, alignment, ra) orelse return null;
-        self.live += n;
-        self.peak = @max(self.peak, self.live);
-        self.allocations += 1;
-        return result;
-    }
-    // zig-audit: acknowledge anyopaque
-    // reason: Zig allocator callbacks recover the exact live Tracker context.
-    fn free(ctx: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, ra: usize) void {
-        // zig-audit: acknowledge ptr_cast
-        // reason: This allocator vtable is used only with its owning Tracker.
-        // zig-audit: acknowledge align_cast
-        // reason: The original Tracker pointer provides the required alignment.
-        const self: *Tracker = @ptrCast(@alignCast(ctx));
-        self.live -= bytes.len;
-        self.frees += 1;
-        std.heap.smp_allocator.rawFree(bytes, alignment, ra);
-    }
-};
-fn writeAll(bytes: []const u8) !void {
-    var left = bytes;
-    while (left.len > 0) {
-        const n = linux.write(1, left.ptr, left.len);
-        if (linux.errno(n) == .INTR) continue;
-        if (linux.errno(n) != .SUCCESS or n == 0) return error.Write;
-        left = left[n..];
-    }
-}
-fn readAll(bytes: []u8) !void {
-    var remaining = bytes;
-    while (remaining.len > 0) {
-        const n = linux.read(0, remaining.ptr, remaining.len);
-        if (linux.errno(n) == .INTR) continue;
-        if (linux.errno(n) != .SUCCESS or n == 0) return error.Read;
-        remaining = remaining[n..];
-    }
-}
-fn readByte() !u8 {
-    var byte: [1]u8 = undefined;
-    try readAll(&byte);
-    return byte[0];
-}
-fn clock(id: linux.clockid_t) !u64 {
-    var ts: linux.timespec = undefined;
-    if (linux.errno(linux.clock_gettime(id, &ts)) != .SUCCESS) return error.Clock;
-    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
-}
-fn stage(name: []const u8, tracker: *const Tracker, payload: usize) !void {
-    var line: [512]u8 = undefined;
-    const sdl_allocs: i32 = if (native) -1 else render.SDL_GetNumAllocations();
-    try writeAll(try std.fmt.bufPrint(&line, "{s} {d} {d} {d} {d} {d} {d}\n", .{ name, tracker.live, tracker.peak, tracker.allocations, tracker.frees, payload, sdl_allocs }));
-}
 fn check(ok: bool) !void {
     if (!ok) return error.Sdl;
 }
@@ -279,7 +212,13 @@ const Wallpaper = struct {
         source: []u8,
         target: []u8,
 
-        fn draw(self: Drawing, _: usize) !void {
+        /// Borrowed wallpaper has no retained texture payload.
+        pub fn payload(_: Drawing) ?usize {
+            return 0;
+        }
+
+        /// Execute the product-equivalent scale operation.
+        pub fn draw(self: Drawing, _: usize) !void {
             const config = self.config;
             if (native) {
                 const source = try render.PixelView.init(self.source, .{
@@ -320,11 +259,11 @@ const Wallpaper = struct {
         }
         const source = try allocator.alloc(u8, @as(usize, self.source_width) * self.source_height * 4);
         defer allocator.free(source);
-        try readAll(source);
+        try harness.readAll(source);
         const target = try allocator.alloc(u8, @as(usize, self.target_width) * self.target_height * 4);
         defer allocator.free(target);
         @memset(target, 0);
-        try measure(Drawing, tracker, 0, target, self.rounds, .{ .config = self, .source = source, .target = target });
+        try harness.measure(Drawing, tracker, target, self.rounds, .{ .config = self, .source = source, .target = target });
     }
 };
 
@@ -332,7 +271,13 @@ const SyntheticDrawing = struct {
     backend: *(if (native) Cpu else Sdl),
     scenario: Scenario,
 
-    fn draw(self: SyntheticDrawing, iteration: usize) !void {
+    /// Retained payload for this synthetic scene.
+    pub fn payload(self: SyntheticDrawing) ?usize {
+        return self.backend.payload();
+    }
+
+    /// Draw a synthetic frame.
+    pub fn draw(self: SyntheticDrawing, iteration: usize) !void {
         try self.backend.draw(self.scenario, iteration);
     }
 };
@@ -341,8 +286,8 @@ const SyntheticDrawing = struct {
 pub fn main() !void {
     var tracker: Tracker = .{};
     const allocator = tracker.allocator();
-    try stage("cold", &tracker, 0);
-    switch (try readByte()) {
+    try harness.stage("cold", &tracker, 0);
+    switch (try harness.readByte()) {
         's' => try exercise(&tracker, allocator, .solid),
         'g' => try exercise(&tracker, allocator, .glyph),
         'i' => try exercise(&tracker, allocator, .image),
@@ -351,8 +296,8 @@ pub fn main() !void {
         'u' => try Wallpaper.up.exercise(&tracker, allocator),
         else => return error.Scenario,
     }
-    try stage("released", &tracker, 0);
-    if (try readByte() != 'q') return error.Protocol;
+    try harness.stage("released", &tracker, 0);
+    if (try harness.readByte() != 'q') return error.Protocol;
 }
 
 fn exercise(tracker: *Tracker, allocator: std.mem.Allocator, scenario: Scenario) !void {
@@ -386,24 +331,5 @@ fn exercise(tracker: *Tracker, allocator: std.mem.Allocator, scenario: Scenario)
         for (0..image_w * image_h) |i| image[i * 4 ..][0..4].* = .{ @truncate(i * 7), @truncate(i / 13), @truncate(i * 3), @truncate(i * 19) };
         try backend.upload(image, image_w, image_h, false);
     }
-    try measure(SyntheticDrawing, tracker, backend.payload(), bytes, rounds, .{ .backend = &backend, .scenario = scenario });
-}
-
-fn measure(comptime Drawing: type, tracker: *Tracker, payload: usize, bytes: []const u8, rounds: usize, drawing: Drawing) !void {
-    try stage("ready", tracker, payload);
-    if (try readByte() != 'w') return error.Protocol;
-    for (0..10) |i| try drawing.draw(i);
-    try stage("warm", tracker, payload);
-    if (try readByte() != 'r') return error.Protocol;
-    const wall = try clock(.MONOTONIC);
-    const cpu = try clock(.PROCESS_CPUTIME_ID);
-    for (0..rounds) |i| try drawing.draw(i);
-    const cpu_ns = try clock(.PROCESS_CPUTIME_ID) - cpu;
-    const wall_ns = try clock(.MONOTONIC) - wall;
-    var line: [256]u8 = undefined;
-    try writeAll(try std.fmt.bufPrint(&line, "timing {d} {d} {d}\n", .{ rounds, cpu_ns, wall_ns }));
-    try stage("post", tracker, payload);
-    if (try readByte() != 'p') return error.Protocol;
-    try writeAll(bytes);
-    if (try readByte() != 'd') return error.Protocol;
+    try harness.measure(SyntheticDrawing, tracker, bytes, rounds, .{ .backend = &backend, .scenario = scenario });
 }

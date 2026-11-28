@@ -1,16 +1,18 @@
 const std = @import("std");
-const render_build = @import("wattle_render");
+const ui_build = @import("wattle_ui");
 
-/// Export the native renderer and preserved SDL-backed UI modules.
+/// Export the native UI/render modules and preserved SDL migration reference.
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = optimizeOption(b);
-    const backends = b.option(render_build.BackendSet, "backends", "Included renderer backends (default: all qualified, currently cpu)") orelse .all;
-    const render = b.dependency("wattle_render", .{ .target = target, .optimize = optimize, .backends = backends });
-    std.debug.assert(!b.modules.contains("wattle_render"));
-    // zig-audit: acknowledge panic
-    // reason: Build configuration cannot recover from allocation failure.
-    b.modules.put(b.allocator, "wattle_render", render.module("wattle_render")) catch @panic("OOM");
+    const backends = b.option(ui_build.BackendSet, "backends", "Included renderer backends (default: all qualified, currently cpu)") orelse .all;
+    const ui = b.dependency("wattle_ui", .{ .target = target, .optimize = optimize, .backends = backends });
+    for ([_][]const u8{ "wattle_ui", "wattle_render" }) |name| {
+        std.debug.assert(!b.modules.contains(name));
+        // zig-audit: acknowledge panic
+        // reason: Build configuration cannot recover from allocation failure.
+        b.modules.put(b.allocator, name, ui.module(name)) catch @panic("OOM");
+    }
     const sdl = b.dependency("sdl", .{
         .target = target,
         .optimize = optimize,
@@ -37,7 +39,6 @@ pub fn build(b: *std.Build) void {
             "-USDL_VIDEO_VULKAN",
         }),
     });
-    const howl_text = b.dependency("howl_text", .{ .target = target, .optimize = optimize });
     const headers = b.addWriteFiles();
     const sdl_header = headers.add(
         "wattle-sdl.h",
@@ -58,15 +59,21 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     module.addAnonymousImport("NotoSans-Regular.ttf", .{
-        .root_source_file = b.path("assets/fonts/NotoSans-Regular.ttf"),
+        .root_source_file = ui.namedLazyPath("default_font"),
     });
     module.addImport("sdl_c", sdl_c);
-    module.addImport("howl_text", howl_text.module("howl_text"));
+    module.addImport("howl_text", ui.module("howl_text"));
     module.linkLibrary(sdl.artifact("SDL3"));
 
     const tests = b.addTest(.{ .root_module = module, .use_llvm = true, .use_lld = false });
     const test_step = b.step("test", "Run independent UI geometry and CPU pixel tests");
     test_step.dependOn(&b.addRunArtifact(tests).step);
+    const comparison = b.createModule(.{ .root_source_file = b.path("bench/ui_reference_tests.zig"), .target = target, .optimize = optimize });
+    comparison.addImport("wattle", module);
+    comparison.addImport("wattle_ui", ui.module("wattle_ui"));
+    comparison.addImport("wattle_render", ui.module("wattle_render"));
+    const reference_tests = b.addTest(.{ .root_module = comparison, .use_llvm = true, .use_lld = false });
+    test_step.dependOn(&b.addRunArtifact(reference_tests).step);
     const audit = b.step("audit", "Audit owned Zig source");
     const audit_command = b.addSystemCommand(&.{ "zig-audit", "check" });
     audit_command.setCwd(b.path("."));
@@ -77,14 +84,14 @@ pub fn build(b: *std.Build) void {
     check.dependOn(audit);
     check.dependOn(test_step);
     // Child-owned gates retain the exact module and proof identities.
-    test_step.dependOn(&render.builder.top_level_steps.get("test").?.step);
-    audit.dependOn(&render.builder.top_level_steps.get("audit").?.step);
-    check.dependOn(&render.builder.top_level_steps.get("check").?.step);
+    test_step.dependOn(&ui.builder.top_level_steps.get("test").?.step);
+    audit.dependOn(&ui.builder.top_level_steps.get("audit").?.step);
+    check.dependOn(&ui.builder.top_level_steps.get("check").?.step);
     // Host-side /proc measurement is deliberately opt-in, not a test gate.
     if (target.result.os.tag == .linux and b.graph.host.result.os.tag == .linux and
         target.result.cpu.arch == b.graph.host.result.cpu.arch)
     {
-        addBenchmarks(b, target, optimize, render.module("wattle_render"), module, sdl.artifact("SDL3"));
+        addBenchmarks(b, target, optimize, ui.module("wattle_render"), ui.module("wattle_ui"), module, sdl.artifact("SDL3"));
     }
     b.default_step = test_step;
 }
@@ -94,10 +101,12 @@ fn addBenchmarks(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     native_module: *std.Build.Module,
+    ui_module: *std.Build.Module,
     legacy_module: *std.Build.Module,
     sdl_archive: *std.Build.Step.Compile,
 ) void {
-    const compile = b.step("bench-build", "Compile both LLVM renderer benchmark executables");
+    const workloads = b.option(enum { all, synthetic, core, fractional, wallpaper, ui }, "bench-workloads", "Benchmark workload subset (default: synthetic)") orelse .synthetic;
+    const compile = b.step("bench-build", "Compile both LLVM benchmark executables");
     const runner = b.addSystemCommand(&.{ "python3", "-B" });
     runner.addFileArg(b.path("bench/measure.py"));
     runner.setCwd(b.path("."));
@@ -106,7 +115,7 @@ fn addBenchmarks(
         const options = b.addOptions();
         options.addOption(bool, "native", native);
         const root = b.createModule(.{
-            .root_source_file = b.path("bench/main.zig"),
+            .root_source_file = b.path(if (workloads == .ui) "bench/ui.zig" else "bench/main.zig"),
             .target = target,
             .optimize = optimize,
             .strip = true,
@@ -114,6 +123,7 @@ fn addBenchmarks(
         root.addOptions("bench_options", options);
         if (native) {
             root.addImport("wattle_render", native_module);
+            if (workloads == .ui) root.addImport("wattle_ui", ui_module);
         } else {
             root.addImport("wattle", legacy_module);
         }
@@ -139,7 +149,7 @@ fn addBenchmarks(
     if (b.option([]const u8, "bench-out", "Fresh evidence directory (default: unique zig-out/bench run)")) |out| {
         runner.addArgs(&.{ "--out", out });
     }
-    const workloads = b.option(enum { all, synthetic, core, fractional, wallpaper }, "bench-workloads", "Benchmark workload subset (default: synthetic)") orelse .synthetic;
+
     runner.addArgs(&.{ "--workloads", @tagName(workloads) });
     const repeats = b.option(u32, "bench-repeats", "Timing repetitions per workload/backend (1..20, default 5)") orelse 5;
     runner.addArgs(&.{ "--repeats", b.fmt("{d}", .{repeats}) });

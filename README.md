@@ -2,9 +2,11 @@
 
 Wattle gives applications their visual vocabulary.
 
-A small Zig 0.17 CPU drawing and UI composition library, extracted from
-Wayspot's actual picker and notification renderer. Wattle is a source module,
-not a process, compositor, desktop shell, or retained widget framework.
+A small Zig 0.17 drawing and UI composition library, extracted from
+Wayspot's actual picker and notification renderer. Wattle is a source
+distribution, not a process, compositor, desktop shell, or retained widget
+framework. The native renderer and native UI are independent package roots;
+the original SDL-backed module remains a staged migration reference.
 
 - `Canvas`: borrowed local coordinates and inherited clipping over one renderer.
 - `Painter`: bounded UTF-8 shaping, wrapping and renderer-local glyph textures.
@@ -64,8 +66,29 @@ synchronous frame leases. Import
 `wattle_render` from the root dependency (or build the child directly).
 The child owns its own version, tests and source audit; the root forwards
 its exact module and composes its gates. No SDL, font or window dependency
-is required by this child. The existing `wattle` module and SDL-backed UI
-remain unchanged until the consumer migration is qualified.
+is required by this child. The existing `wattle` module remains available until the
+consumer migration is qualified.
+
+## Native UI
+
+The independent [`wattle-ui/`](wattle-ui/README.md) package consumes that
+exact renderer module. It exports the renderer's Canvas and geometry
+types, a density-specific Painter using retained Alpha8 masks and the
+unchanged pinned Howl Text engine, RowLayout, Menu and TextField. The caller
+owns renderer, frame, state, input, resource budgets and presentation.
+FreeType and HarfBuzz remain the existing native font dependencies; no SDL
+or new C glue is required by native UI.
+
+```zig
+const wattle = b.dependency("wattle", .{ .target = target, .optimize = optimize });
+app.addImport("wattle_render", wattle.module("wattle_render"));
+app.addImport("wattle_ui", wattle.module("wattle_ui"));
+```
+
+The child can also be built directly within the complete distribution.
+Root forwards the same module objects and composes each child-owned
+test/check/audit gate. The Noto Sans asset resides once in wattle-ui; the
+legacy reference uses the same font and Howl Text dependency.
 
 ## Renderer benchmark
 
@@ -129,11 +152,28 @@ product's actual decoder. `-Dbench-workloads=all` selects all six cases.
 The ordinary build and synthetic benchmark do not require ImageMagick.
 Run identity schema v2 records per-workload extents and wallpaper inputs.
 
+The independent shaped-text UI benchmark uses the same measurement
+protocol and separate executable pair, so the renderer-only native
+benchmark remains font/SDL/libc-independent:
+
+```sh
+zig build bench -Doptimize=ReleaseFast -Dcpu=native -Dbench-workloads=ui
+```
+
+It paints the same header, search preedit, fourteen menu rows and wrapped
+footer at 1x and 1.25x. It measures warm shaped text and drawing together,
+with separate cold/ready/warm/post/released snapshots. Exact native
+glyph payload is recorded; SDL internal payload/count unavailable (-1).
+No actual application discovery, decoder, Wayland or input cost is included.
+`all` still means all six renderer workloads, not the separately linked UI
+suite. Native-vs-legacy pixels can differ from the chosen raster contract;
+geometry equivalence is tested separately.
+
 ## Provenance and licenses
 
 The initial UI source and embedded Noto Sans asset come from Wayspot at
 `7b16355`. MIT copyright and redistribution terms are preserved in `LICENSE`.
 SDL's source and notices are in `vendor/sdl`, Howl Text's source and notices
-in `vendor/howl-text`, and the font license in `assets/fonts/LICENSE`.
+in `vendor/howl-text`, and the font license in `wattle-ui/assets/fonts/LICENSE`.
 Vendor snapshots retain the previously accepted source; update deliberately
 against exact upstream revisions and real consumer qualification.

@@ -1,0 +1,11 @@
+.{
+    .name = .wattle_ui,
+    .version = "0.1.0-dev",
+    .fingerprint = 0xb7e201c7fa610289,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .wattle_render = .{ .path = "../wattle-render" },
+        .howl_text = .{ .path = "../vendor/howl-text" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", ".zig-audit.json", "README.md", "LICENSE", "assets", "src" },
+}

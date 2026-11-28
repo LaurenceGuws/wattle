@@ -74,7 +74,8 @@ pub const Rect = struct {
         return @as(i64, self.y) + self.height;
     }
 
-    fn validate(self: Rect) Error!void {
+    /// Check the shared signed-edge and nonnegative extent contract.
+    pub fn validate(self: Rect) Error!void {
         const maximum = std.math.maxInt(i32);
         if (self.width > maximum or self.height > maximum or
             self.right() > maximum or self.bottom() > maximum) return error.InvalidGeometry;
@@ -487,6 +488,13 @@ pub const Canvas = struct {
                 !self.viewport.logical.bounds().containsRect(clip)) return error.InvalidGeometry;
         }
         return target;
+    }
+
+    /// Check geometry and the exact target lease without drawing or allocating.
+    pub fn validate(self: Canvas) Error!void {
+        // zig-audit: acknowledge discard
+        // reason: A validation-only caller does not borrow the underlying pixels.
+        _ = try self.validatedTarget();
     }
 
     /// Compose a child coordinate space without allocation or mutable clip state.

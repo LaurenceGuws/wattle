@@ -22,6 +22,7 @@ SCENARIOS = {
     "solid": (b"s", 800), "glyph": (b"g", 400),
     "image": (b"i", 80), "glyph_fractional": (b"f", 400),
     "wallpaper_down": (b"d", 40), "wallpaper_up": (b"u", 20),
+    "ui_1x": (b"t", 200), "ui_1_25x": (b"v", 200),
 }
 WALLPAPERS = {
     "wallpaper_down": {
@@ -39,8 +40,11 @@ WALLPAPERS = {
 }
 
 
+UI_EXTENTS = {"ui_1x": [720, 520], "ui_1_25x": [900, 650]}
+
+
 def target_extent(scenario):
-    return WALLPAPERS.get(scenario, {}).get("target_extent", [720, 520])
+    return WALLPAPERS.get(scenario, {}).get("target_extent", UI_EXTENTS.get(scenario, [720, 520]))
 
 
 def prepare_wallpapers(output, scenarios):
@@ -296,7 +300,7 @@ def parse_args():
     parser.add_argument("--cpu", type=int)
     parser.add_argument("--controller-cpu", type=int)
     parser.add_argument("--baseline-native", type=Path)
-    parser.add_argument("--workloads", choices=("all", "synthetic", "core", "fractional", "wallpaper"), default="synthetic")
+    parser.add_argument("--workloads", choices=("all", "synthetic", "core", "fractional", "wallpaper", "ui"), default="synthetic")
     args = parser.parse_args()
     if not 1 <= args.repeats <= 20:
         parser.error("repeats must be in 1..20")
@@ -309,11 +313,12 @@ def main():
     require(shutil.which("taskset") is not None, "taskset is required")
     allowed, cpu, controller = choose_affinity(args)
     scenarios = {
-        "all": tuple(SCENARIOS),
-        "synthetic": tuple(name for name in SCENARIOS if name not in WALLPAPERS),
+        "all": tuple(name for name in SCENARIOS if name not in UI_EXTENTS),
+        "synthetic": tuple(name for name in SCENARIOS if name not in WALLPAPERS and name not in UI_EXTENTS),
         "core": ("solid", "glyph", "image"),
         "fractional": ("glyph_fractional",),
         "wallpaper": tuple(WALLPAPERS),
+        "ui": tuple(UI_EXTENTS),
     }[args.workloads]
     binaries = {"native": args.native.resolve(strict=True), "sdl": args.sdl.resolve(strict=True)}
     if args.baseline_native:
