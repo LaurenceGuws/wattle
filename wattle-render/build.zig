@@ -40,9 +40,10 @@ pub fn build(b: *std.Build) void {
         gpu.addImport("vulkan_abi", abi.createModule());
         gpu.linkSystemLibrary("vulkan", .{});
         const bench = b.step("vulkan-bench-build", "Build matched CPU and Vulkan sampling benchmarks");
-        for ([_][]const u8{ "sampled.vert", "opaque.frag", "composite.frag" }) |name| {
+        for ([_][]const u8{ "sampled.vert", "opaque.frag", "composite.frag", "mapped-opaque.frag", "mapped-composite.frag" }) |name| {
             const compile = b.addSystemCommand(&.{ "glslangValidator", "-V", "--target-env", "vulkan1.1" });
-            const composite = std.mem.eql(u8, name, "composite.frag");
+            const composite = std.mem.endsWith(u8, name, "composite.frag");
+            if (std.mem.startsWith(u8, name, "mapped-")) compile.addArg("-DWATTLE_MAPPED=1");
             if (composite) compile.addArg("-DWATTLE_COMPOSITE=1");
             compile.addFileArg(b.path(b.fmt("src/shaders/{s}", .{if (std.mem.eql(u8, name, "sampled.vert")) name else "sampled.frag"})));
             compile.addArg("-o");
@@ -53,13 +54,6 @@ pub fn build(b: *std.Build) void {
             test_step.dependOn(&validate.step);
             bench.dependOn(&validate.step);
         }
-        const proof = b.createModule(.{
-            .root_source_file = b.path("src/vulkan_tests.zig"),
-            .target = target,
-            .optimize = optimize,
-        });
-        proof.addImport("wattle_render", module);
-        proof.addImport("vulkan", gpu);
         const run_bench = b.step("vulkan-bench", "Measure matched opaque and alpha-aware sampling and uploads");
         const runner = benchmark.measurementCommand(b, target, optimize, b.path("bench"));
         runner.addArgs(&.{ "--workloads", "sampled", "--repeats", "3", "--require-reference-match" });
@@ -87,10 +81,22 @@ pub fn build(b: *std.Build) void {
             if (use_gpu) runner.addArg("--reference");
             runner.addArtifactArg2(executable, .{});
         }
-        const gpu_tests = b.addTest(.{ .root_module = proof, .use_llvm = true, .use_lld = false });
-        const gpu_run = b.addRunArtifact(gpu_tests);
-        gpu_run.has_side_effects = true;
-        test_step.dependOn(&gpu_run.step);
+        // Independent hardware suites have distinct process lifetimes.
+        // Repeated instance creation in one NVIDIA process has a finite
+        // observed limit; keep that evidence separate from shader proofs.
+        for ([_][]const u8{ "vulkan_tests", "vulkan_fractional_tests" }) |name| {
+            const proof = b.createModule(.{
+                .root_source_file = b.path(b.fmt("src/{s}.zig", .{name})),
+                .target = target,
+                .optimize = optimize,
+            });
+            proof.addImport("wattle_render", module);
+            proof.addImport("vulkan", gpu);
+            const gpu_tests = b.addTest(.{ .name = name, .root_module = proof, .use_llvm = true, .use_lld = false });
+            const gpu_run = b.addRunArtifact(gpu_tests);
+            gpu_run.has_side_effects = true;
+            test_step.dependOn(&gpu_run.step);
+        }
     }
 
     const audit_command = b.addSystemCommand(&.{ "zig-audit", "check" });

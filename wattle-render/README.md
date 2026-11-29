@@ -130,15 +130,15 @@ share the owner/slot/generation registry. Allocate a texture identity before
 its first complete upload; partial updates and draws require initialization.
 A timeout leaves the exact upload identity known and prevents mutation or
 retirement until the fence completes. The owner reserves a reusable transfer
-allocation sized to the larger of the target and the admitted per-texture
-payload limit. Each texture has one dedicated image allocation and descriptor
+allocation sized to the largest of the target, admitted per-texture
+payload limit and admitted coordinate table. Each texture has one dedicated image allocation and descriptor
 set; the device, pipeline, sampler, descriptor pool and transfer buffer
 are shared. Actual aggregate Vulkan allocations are bounded separately
 from logical retained pixel bytes. Fill-only owners do not create a sampling
 pipeline or descriptor pool. Draw lists are validated before recording;
 capture is a separate diagnostic transfer.
 
-The shader samples opaque nearest and bilinear crops with integer physical
+The shader samples nearest and bilinear crops with integer physical
 geometry, bounded to 8192 pixels per side. Rational inverse mapping matches
 the CPU Q16 rule within those bounds; bilinear uses exact two-axis integer
 weights and one final round-half-up, without requiring shaderInt64. Both
@@ -153,7 +153,23 @@ prior-pixel contribution use integer limbs with one final rounding.
 Transparent contributions leave the prior pixel unchanged. The opaque-only
 owner does not acquire the input attachment or composite shader variant.
 
-General fractional sampling and asynchronous submission remain outside
+Logical sampling is an explicitly admitted mode. Geometry retains the
+original translated fractional destination and exact visible coverage.
+CPU and GPU share binary64 inverse mapping; the GPU consumes Q16 axis
+tables (one entry per visible row or column, not per pixel). Tables are
+built into the existing coherent transfer allocation before recording.
+A bounded total coordinate count and prepared-command capacity are
+admitted before changing the target. The shader bounds its table accesses;
+no float64/int64 GPU feature or additional image is required. Physical
+integer commands keep their rational shader mapping. One owner selects
+one pipeline variant from the common shader source. No separate maintained
+fractional renderer or implicit CPU rasterization.
+
+The hardware proof suites have independent process lifetimes. On the
+qualified NVIDIA driver a minimal instance-only create/destroy probe
+fails at the 27th consecutive instance creation in one process; unlimited
+owner recreation is not qualified. Arbitrarily interleaved solid and
+sampled commands, asynchronous submission and presentation remain outside
 this slice. No public Vulkan backend, window
 connection, implicit CPU fallback or presentation claim.
 

@@ -1,14 +1,7 @@
 const std = @import("std");
 const render = @import("wattle_render");
 const vulkan = @import("vulkan");
-
-fn retire(owner: *vulkan.Offscreen) void {
-    owner.deinit() catch |err| {
-        // zig-audit: acknowledge panic
-        // reason: Fail the test rather than hide an unretired GPU owner.
-        @panic(@errorName(err));
-    };
-}
+const retire = @import("vulkan_test_support.zig").retire;
 
 test "real GPU clear and clipped overlapping fills match CPU pixels and preserve padding" {
     const width = 257;
@@ -287,11 +280,11 @@ test "retained opaque texture upload and clipped mixed-filter sampling match CPU
     const background: render.Rgb = .{ .red = 13, .green = 59, .blue = 87 };
     const fills = [_]vulkan.Fill{.{ .rect = .{ .x = 0, .y = 0, .width = 53, .height = 8 }, .color = .{ .red = 41, .green = 96, .blue = 127 } }};
     var samples = [_]vulkan.Sample{
-        .{ .texture = gpu_texture, .source = .{ .x = 0, .y = 0, .width = 19, .height = 13 }, .destination = .{ .x = -3, .y = 1, .width = 32, .height = 24 } },
-        .{ .texture = gpu_texture, .source = .{ .x = 2, .y = 3, .width = 13, .height = 8 }, .destination = .{ .x = 18, .y = 12, .width = 15, .height = 7 } },
-        .{ .texture = gpu_texture, .source = .{ .x = 1, .y = 1, .width = 17, .height = 11 }, .destination = .{ .x = 28, .y = 22, .width = 37, .height = 27 }, .clip = .{ .x = 34, .y = 24, .width = 16, .height = 14 } },
-        .{ .texture = gpu_texture, .source = .{ .x = 5, .y = 4, .width = 3, .height = 4 }, .destination = .{ .x = 7, .y = 34, .width = 3, .height = 4 } },
-        .{ .texture = gpu_texture, .source = .{ .x = 0, .y = 0, .width = 1, .height = 1 }, .destination = .{ .x = 500, .y = 0, .width = 2, .height = 2 } },
+        .{ .texture = gpu_texture, .source = .{ .x = 0, .y = 0, .width = 19, .height = 13 }, .destination = .{ .physical = .{ .x = -3, .y = 1, .width = 32, .height = 24 } } },
+        .{ .texture = gpu_texture, .source = .{ .x = 2, .y = 3, .width = 13, .height = 8 }, .destination = .{ .physical = .{ .x = 18, .y = 12, .width = 15, .height = 7 } } },
+        .{ .texture = gpu_texture, .source = .{ .x = 1, .y = 1, .width = 17, .height = 11 }, .destination = .{ .physical = .{ .x = 28, .y = 22, .width = 37, .height = 27 } }, .clip = .{ .x = 34, .y = 24, .width = 16, .height = 14 } },
+        .{ .texture = gpu_texture, .source = .{ .x = 5, .y = 4, .width = 3, .height = 4 }, .destination = .{ .physical = .{ .x = 7, .y = 34, .width = 3, .height = 4 } } },
+        .{ .texture = gpu_texture, .source = .{ .x = 0, .y = 0, .width = 1, .height = 1 }, .destination = .{ .physical = .{ .x = 500, .y = 0, .width = 2, .height = 2 } } },
     };
     try std.testing.expectError(error.TextureUnavailable, owner.drawSampled(background, &fills, &samples));
     const patch_extent: render.Extent = .{ .width = 7, .height = 5 };
@@ -326,7 +319,7 @@ test "retained opaque texture upload and clipped mixed-filter sampling match CPU
         for (fills) |fill| try root.fillRect(fill.rect, fill.color);
         for (samples) |sample| {
             var canvas = root;
-            var destination = sample.destination;
+            var destination = sample.destination.physical;
             if (sample.clip) |clip| {
                 canvas = try root.child(clip);
                 destination.x -= clip.x;
@@ -343,7 +336,7 @@ test "retained opaque texture upload and clipped mixed-filter sampling match CPU
     invalid[4].source.width = 20;
     try std.testing.expectError(error.InvalidSourceRegion, owner.drawSampled(background, &fills, &invalid));
     invalid = samples;
-    invalid[4].destination.width = 8193;
+    invalid[4].destination.physical.width = 8193;
     try std.testing.expectError(error.InvalidGeometry, owner.drawSampled(background, &fills, &invalid));
     try std.testing.expectError(error.InvalidSourceRegion, owner.updateTexture(gpu_texture, .{ .x = 19, .y = 0 }, patch_view));
     var wrong = patch_view;
@@ -381,7 +374,7 @@ test "retained texture actual allocation admission and absent texture" {
     try std.testing.expectEqual(@as(u64, 0), bare.info().texture_bytes);
     try std.testing.expectError(error.TextureLimit, bare.allocateTexture(texture_extent, .xrgb8888));
     const ink: render.Rgb = .{ .red = 1, .green = 2, .blue = 3 };
-    const sample: vulkan.Sample = .{ .texture = handle, .source = .{ .x = 0, .y = 0, .width = 1, .height = 1 }, .destination = .{ .x = 0, .y = 0, .width = 1, .height = 1 } };
+    const sample: vulkan.Sample = .{ .texture = handle, .source = .{ .x = 0, .y = 0, .width = 1, .height = 1 }, .destination = .{ .physical = .{ .x = 0, .y = 0, .width = 1, .height = 1 } } };
     try std.testing.expectError(error.WrongOwner, bare.drawSampled(ink, &.{}, &.{sample}));
     try std.testing.expectError(error.CommandBudget, bare.drawSampled(ink, &.{}, &.{ sample, sample }));
 }
@@ -446,7 +439,7 @@ test "opaque bilinear seeded crops preserve exact Q16 edges and rounding" {
         try owner.drawSampled(background, &.{}, &.{.{
             .texture = gpu_texture,
             .source = crop,
-            .destination = destination,
+            .destination = .{ .physical = destination },
             .clip = if (clipped) clip else null,
             .filter = .linear,
         }});
@@ -490,7 +483,7 @@ test "opaque bilinear maximum admitted width and independently known midpoint" {
         const destination: render.Rect = .{ .x = 0, .y = 0, .width = width, .height = 1 };
         try expected.clear(background);
         try canvas.drawImage(source, .{ .source = pair, .destination = render.FractionalRect.fromRect(destination), .filter = .linear });
-        try owner.drawSampled(background, &.{}, &.{.{ .texture = gpu_texture, .source = pair, .destination = destination, .filter = .linear }});
+        try owner.drawSampled(background, &.{}, &.{.{ .texture = gpu_texture, .source = pair, .destination = .{ .physical = destination }, .filter = .linear }});
         try owner.readback(actual);
         try std.testing.expectEqualSlices(u8, &cpu, &gpu);
         if (width == 8191) try std.testing.expectEqualSlices(u8, &.{ 128, 128, 128, 0 }, gpu[4095 * 4 ..][0..4]);
@@ -502,7 +495,7 @@ test "opaque bilinear maximum admitted width and independently known midpoint" {
         const destination: render.Rect = .{ .x = 0, .y = 0, .width = width, .height = 1 };
         try expected.clear(background);
         try canvas.drawImage(source, .{ .destination = render.FractionalRect.fromRect(destination), .filter = .linear });
-        try owner.drawSampled(background, &.{}, &.{.{ .texture = gpu_texture, .source = extent.bounds(), .destination = destination, .filter = .linear }});
+        try owner.drawSampled(background, &.{}, &.{.{ .texture = gpu_texture, .source = extent.bounds(), .destination = .{ .physical = destination }, .filter = .linear }});
         try owner.readback(actual);
         try std.testing.expectEqualSlices(u8, &cpu, &gpu);
     }
@@ -549,7 +542,7 @@ test "GPU exact direct source-over for every alpha and opacity byte" {
             sample.* = .{
                 .texture = gpu_texture,
                 .source = texture_extent.bounds(),
-                .destination = .{ .x = 0, .y = @intCast(index), .width = 256, .height = 1 },
+                .destination = .{ .physical = .{ .x = 0, .y = @intCast(index), .width = 256, .height = 1 } },
                 .opacity = opacity,
                 .tint = .{ .red = opacity ^ 193, .green = 255 - opacity, .blue = opacity ^ 71 },
             };
@@ -659,13 +652,13 @@ test "GPU exact alpha-aware bilinear preserves overlapping draws and partial upd
                 sample.* = .{
                     .texture = gpu_texture,
                     .source = .{ .x = @intCast(x), .y = @intCast(y), .width = random.intRangeAtMost(u32, 1, texture_extent.width - x), .height = random.intRangeAtMost(u32, 1, texture_extent.height - y) },
-                    .destination = .{ .x = random.intRangeAtMost(i32, -19, 61), .y = random.intRangeAtMost(i32, -13, 43), .width = random.intRangeAtMost(u32, 1, 85), .height = random.intRangeAtMost(u32, 1, 64) },
+                    .destination = .{ .physical = .{ .x = random.intRangeAtMost(i32, -19, 61), .y = random.intRangeAtMost(i32, -13, 43), .width = random.intRangeAtMost(u32, 1, 85), .height = random.intRangeAtMost(u32, 1, 64) } },
                     .filter = if ((index + iteration) % 2 == 0) .linear else .nearest,
                     .opacity = if (index < 3) ([_]u8{ 0, 1, 255 })[index] else random.int(u8),
                     .tint = .{ .red = random.int(u8), .green = random.int(u8), .blue = random.int(u8) },
                 };
                 var canvas = root;
-                var local = sample.destination;
+                var local = sample.destination.physical;
                 if (index % 3 == 0) {
                     const clip: render.Rect = .{ .x = 7, .y = 9, .width = 63, .height = 37 };
                     sample.clip = clip;
@@ -718,7 +711,7 @@ test "GPU bilinear ignores transparent colour and reads the prior rounded pixel"
     var bytes: [4]u8 = undefined;
     const target = try render.Target.init(&bytes, .{ .width_px = 1, .height_px = 1, .stride_bytes = 4, .max_bytes = 4 });
     const background: render.Rgb = .{ .red = 0, .green = 100, .blue = 0 };
-    const sample: vulkan.Sample = .{ .texture = gpu_texture, .source = source.extent.bounds(), .destination = extent.bounds(), .filter = .linear };
+    const sample: vulkan.Sample = .{ .texture = gpu_texture, .source = source.extent.bounds(), .destination = .{ .physical = extent.bounds() }, .filter = .linear };
     try owner.drawSampled(background, &.{}, &.{sample});
     try owner.readback(target);
     try std.testing.expectEqualSlices(u8, &.{ 0, 50, 128, 0 }, &bytes);
@@ -752,11 +745,11 @@ test "composite grouping orders an overlap with any earlier draw in the group" {
     const left: vulkan.Sample = .{
         .texture = gpu_texture,
         .source = texture_extent.bounds(),
-        .destination = .{ .x = 0, .y = 0, .width = 1, .height = 1 },
+        .destination = .{ .physical = .{ .x = 0, .y = 0, .width = 1, .height = 1 } },
         .tint = white,
     };
     var right = left;
-    right.destination.x = 3;
+    right.destination.physical.x = 3;
     var invisible = left;
     invisible.opacity = 0;
     // The first two visible draws are disjoint; the last overlaps only the
@@ -846,7 +839,7 @@ test "mixed retained textures share a device and preserve exact painter order th
             try std.testing.expectEqual(stale.slot, handles[index].slot);
             try std.testing.expect(stale.generation != handles[index].generation);
             try std.testing.expectError(error.StaleTexture, owner.updateTexture(stale, .{ .x = 0, .y = 0 }, views[index]));
-            const uninitialized: vulkan.Sample = .{ .texture = handles[index], .source = texture_extent.bounds(), .destination = extent.bounds() };
+            const uninitialized: vulkan.Sample = .{ .texture = handles[index], .source = texture_extent.bounds(), .destination = .{ .physical = extent.bounds() } };
             try std.testing.expectError(error.TextureUnavailable, owner.drawSampled(ink, &.{}, &.{uninitialized}));
             random.bytes(&storage[index]);
             try owner.updateTexture(handles[index], .{ .x = 0, .y = 0 }, views[index]);
@@ -868,7 +861,7 @@ test "mixed retained textures share a device and preserve exact painter order th
             sample.* = .{
                 .texture = handles[resource],
                 .source = texture_extent.bounds(),
-                .destination = destination,
+                .destination = .{ .physical = destination },
                 .filter = if (index % 2 == 0) .linear else .nearest,
                 .opacity = random.int(u8),
                 .tint = tint,
@@ -938,9 +931,9 @@ test "glyph-sized texture capacity and aggregate budget retire and reuse exactly
         sample.* = .{
             .texture = handle.*,
             .source = .{ .x = 0, .y = 0, .width = 1, .height = 1 },
-            .destination = .{ .x = @intCast(index % 16), .y = @intCast(index / 16), .width = 1, .height = 1 },
+            .destination = .{ .physical = .{ .x = @intCast(index % 16), .y = @intCast(index / 16), .width = 1, .height = 1 } },
         };
-        if (index >= 192) sample.destination.y = 99;
+        if (index >= 192) sample.destination.physical.y = 99;
     }
     try std.testing.expectEqual(@as(u32, count), owner.info().texture_count);
     try std.testing.expectError(error.TextureLimit, owner.allocateTexture(extent, .alpha8));

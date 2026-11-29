@@ -11,6 +11,11 @@ layout(push_constant) uniform Mapping {
 #endif
 } mapping;
 layout(location = 0) out vec4 pixel;
+#ifdef WATTLE_MAPPED
+layout(std430, set = 0, binding = 2) readonly buffer Coordinates {
+    uint edge[];
+} coordinates;
+#endif
 #ifdef WATTLE_COMPOSITE
 layout(input_attachment_index = 0, set = 0, binding = 1) uniform subpassInput prior_image;
 #define Channels uvec4
@@ -20,13 +25,12 @@ layout(input_attachment_index = 0, set = 0, binding = 1) uniform subpassInput pr
 
 // The admitted source/destination sides are <=8192. Rational inverse
 // mapping has denominator <=16384, with no half-Q16 tie. Round the
-// remainder separately to avoid overflowing 32 bits. Subtract half a
-// texel and clamp to the source crop, not the surrounding texture.
-uvec2 linearPosition(uvec2 numerator, uvec2 denominator, uvec2 extent) {
+// remainder separately to avoid overflowing 32 bits. Both paths then
+// clamp to the source crop, not the surrounding texture.
+uvec2 rationalEdge(uvec2 numerator, uvec2 denominator) {
     uvec2 whole = numerator / denominator;
     uvec2 remainder = numerator - whole * denominator;
-    uvec2 edge = whole * 65536u + (remainder * 65536u + denominator / 2u) / denominator;
-    return min(max(edge, uvec2(32768u)) - 32768u, (extent - 1u) * 65536u);
+    return whole * 65536u + (remainder * 65536u + denominator / 2u) / denominator;
 }
 
 Channels bytesAt(ivec2 position) {
@@ -77,26 +81,46 @@ uvec3 sourceOver(uvec4 high, uvec4 low) {
 #endif
 
 void main() {
+#ifdef WATTLE_MAPPED
+    if (gl_HelperInvocation) return;
+#endif
     uvec2 extent = uvec2(mapping.source.zw);
     uvec2 position = uvec2(ivec2(gl_FragCoord.xy) - mapping.destination.xy);
     uvec2 numerator = (2u * position + 1u) * extent;
     uvec2 denominator = 2u * uvec2(mapping.destination.zw);
-
-    // Nearest agrees with rounded Q16 within the same bounded domain.
-    if (mapping.linear_filter == 0u) {
+    bool linear = (mapping.linear_filter & 1u) != 0u;
+    uvec2 edge;
+    uvec2 nearest;
+#ifdef WATTLE_MAPPED
+    if ((mapping.linear_filter & 2u) != 0u) {
+        uint packed_extent = uint(mapping.destination.z);
+        uvec2 visible = uvec2(packed_extent & 65535u, packed_extent >> 16u);
+        if (any(greaterThanEqual(position, visible))) discard;
+        uint offset = uint(mapping.destination.w);
+        edge = uvec2(coordinates.edge[offset + position.x],
+            coordinates.edge[offset + visible.x + position.y]);
+        nearest = min(edge >> 16u, extent - 1u);
+    } else
+#endif
+    {
+        // Integer physical nearest is exactly equivalent to rounded Q16.
+        if (linear) edge = rationalEdge(numerator, denominator);
+        else nearest = numerator / denominator;
+    }
+    if (!linear) {
 #ifdef WATTLE_COMPOSITE
-        uvec4 weighted = bytesAt(ivec2(numerator / denominator)) * mapping.opacity;
+        uvec4 weighted = bytesAt(ivec2(nearest)) * mapping.opacity;
         if (weighted.a == 0u) discard;
         uvec3 rgb = (weighted.rgb + priorBytes() * (65025u - weighted.a) + 32512u) / 65025u;
         pixel = vec4(vec3(rgb) / 255.0, 0.0);
 #else
-        vec3 rgb = texelFetch(source_image, mapping.source.xy + ivec2(numerator / denominator), 0).rgb;
+        vec3 rgb = texelFetch(source_image, mapping.source.xy + ivec2(nearest), 0).rgb;
         pixel = vec4(rgb, 0.0);
 #endif
         return;
     }
 
-    uvec2 q = linearPosition(numerator, denominator, extent);
+    uvec2 q = min(max(edge, uvec2(32768u)) - 32768u, (extent - 1u) * 65536u);
     ivec2 first = ivec2(q >> 16u);
     ivec2 second = min(first + 1, mapping.source.zw - 1);
     uvec2 fraction = q & 65535u;

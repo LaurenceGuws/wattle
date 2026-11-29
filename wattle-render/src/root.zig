@@ -11,6 +11,8 @@ pub const Frame = renderer.Frame;
 pub const Texture = texture_registry.Texture;
 /// Backend-internal identity machinery; not an application resource API.
 pub const texture_registry = @import("texture_registry.zig");
+/// Backend-internal exact inverse sampling coordinates.
+pub const sampling_mapping = @import("sampling_mapping.zig");
 /// Runtime backend identity.
 pub const Backend = renderer.Backend;
 /// Runtime backend selection.
@@ -335,9 +337,26 @@ pub const Geometry = struct {
         return self.projectAbsolute(try local.translated(self.bounds));
     }
 
+    /// Preserve the complete translated destination and its visible coverage.
+    /// Sampling must not reconstruct the destination from the clipped pixels.
+    pub fn samplingProjection(self: Geometry, extent: Extent, local: FractionalRect) Error!?SamplingProjection {
+        try extent.validate();
+        try self.validateBounds(extent.bounds());
+        const absolute = try local.translated(self.bounds);
+        const visible = self.projectAbsolute(absolute) orelse return null;
+        return .{ .viewport = self.viewport, .absolute = absolute, .visible = visible };
+    }
+
     fn projectAbsolute(self: Geometry, absolute: FractionalRect) ?Rect {
         return self.viewport.projectClipped(absolute, self.clip orelse return null);
     }
+};
+
+/// Exact geometry for a visible sampled destination.
+pub const SamplingProjection = struct {
+    viewport: Viewport,
+    absolute: FractionalRect,
+    visible: Rect,
 };
 
 fn storageSpan(extent: Extent, stride_bytes: usize, bytes_per_pixel: usize) Error!usize {

@@ -6,78 +6,8 @@ const render = @import("root.zig");
 const weight_one: u32 = 65536;
 const endian = @import("builtin").cpu.arch.endian();
 
-const Axis = struct {
-    logical_extent: f64,
-    physical_extent: f64,
-    destination_origin: f64,
-    destination_span: f64,
-    source_extent: u32,
-
-    // Both filters consume the same Q16 texel-edge coordinate. Rounding
-    // before choosing a texel prevents ordinary inverse-mapping roundoff
-    // from selecting the wrong side of an exact integer texel boundary.
-    fn coordinate(self: Axis, pixel: u32) u64 {
-        std.debug.assert(self.destination_span > 0);
-        std.debug.assert(self.source_extent > 0);
-        const centre = (@as(f64, @floatFromInt(pixel)) + 0.5) *
-            self.logical_extent / self.physical_extent;
-        const unit = @min(1.0, @max(0.0, (centre - self.destination_origin) / self.destination_span));
-        const limit = @as(u64, self.source_extent) * weight_one;
-        const coordinate_q16: u64 = @intFromFloat(@floor(unit * @as(f64, @floatFromInt(limit)) + 0.5));
-        std.debug.assert(coordinate_q16 <= limit);
-        return coordinate_q16;
-    }
-
-    fn nearest(self: Axis, pixel: u32) u32 {
-        return @min(self.source_extent - 1, @as(u32, @intCast(self.coordinate(pixel) / weight_one)));
-    }
-
-    const Pair = struct {
-        first: u32,
-        second: u32,
-        fraction: u32,
-    };
-
-    fn linear(self: Axis, pixel: u32) Pair {
-        const position = @min(
-            @as(u64, self.source_extent - 1) * weight_one,
-            self.coordinate(pixel) -| (weight_one / 2),
-        );
-        const first: u32 = @intCast(position / weight_one);
-        const fraction: u32 = @intCast(position % weight_one);
-        std.debug.assert(first < self.source_extent);
-        std.debug.assert(fraction < weight_one);
-        return .{
-            .first = first,
-            .second = @min(first + 1, self.source_extent - 1),
-            .fraction = fraction,
-        };
-    }
-};
-
-const Mapping = struct {
-    horizontal: Axis,
-    vertical: Axis,
-
-    fn init(viewport: render.Viewport, destination: render.FractionalRect, crop: render.Rect) Mapping {
-        return .{
-            .horizontal = .{
-                .logical_extent = @floatFromInt(viewport.logical.width),
-                .physical_extent = @floatFromInt(viewport.physical.width),
-                .destination_origin = destination.x,
-                .destination_span = (destination.x + destination.width) - destination.x,
-                .source_extent = crop.width,
-            },
-            .vertical = .{
-                .logical_extent = @floatFromInt(viewport.logical.height),
-                .physical_extent = @floatFromInt(viewport.physical.height),
-                .destination_origin = destination.y,
-                .destination_span = (destination.y + destination.height) - destination.y,
-                .source_extent = crop.height,
-            },
-        };
-    }
-};
+const Axis = render.sampling_mapping.Axis;
+const Mapping = render.sampling_mapping.Mapping;
 
 const LinearChannels = @Vector(4, u32);
 const WeightedChannels = @Vector(4, u64);
