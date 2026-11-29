@@ -124,14 +124,19 @@ Requires the Vulkan loader, a Vulkan 1.1+ graphics device with the admitted
 image and memory types, glslangValidator and spirv-val. Pinned headers
 and compiled/validated SPIR-V are acquired only for this opt-in graph.
 
-The private offscreen owner supports opaque physical fills and one optional
-fixed-size retained XRGB, RGBA8 or alpha8 texture. Full initialization precedes sampling or
-partial replacement. Both directions reuse a coherent transfer allocation
-sized to the larger raster. GPU allocation admission counts the actual
-target, texture and transfer allocation requirements. A fill-only owner
-does not allocate a texture or sampling pipeline. Draw lists are bounded,
-validated before recording, and complete on an exact fence. A pending
-submission retains its resources; capture is a separate diagnostic transfer.
+The private offscreen owner supports opaque physical fills and bounded
+retained XRGB, RGBA8 and alpha8 images in one ordered draw list. CPU and GPU
+share the owner/slot/generation registry. Allocate a texture identity before
+its first complete upload; partial updates and draws require initialization.
+A timeout leaves the exact upload identity known and prevents mutation or
+retirement until the fence completes. The owner reserves a reusable transfer
+allocation sized to the larger of the target and the admitted per-texture
+payload limit. Each texture has one dedicated image allocation and descriptor
+set; the device, pipeline, sampler, descriptor pool and transfer buffer
+are shared. Actual aggregate Vulkan allocations are bounded separately
+from logical retained pixel bytes. Fill-only owners do not create a sampling
+pipeline or descriptor pool. Draw lists are validated before recording;
+capture is a separate diagnostic transfer.
 
 The shader samples opaque nearest and bilinear crops with integer physical
 geometry, bounded to 8192 pixels per side. Rational inverse mapping matches
@@ -148,8 +153,8 @@ prior-pixel contribution use integer limbs with one final rounding.
 Transparent contributions leave the prior pixel unchanged. The opaque-only
 owner does not acquire the input attachment or composite shader variant.
 
-General fractional sampling, multiple texture identities and asynchronous
-submission remain outside this slice. No public Vulkan backend, window
+General fractional sampling and asynchronous submission remain outside
+this slice. No public Vulkan backend, window
 connection, implicit CPU fallback or presentation claim.
 
 Build with `zig build check` or consume `wattle_render` from the distribution.

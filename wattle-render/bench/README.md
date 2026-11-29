@@ -54,7 +54,7 @@ From the distribution root:
 The child also owns this step (omit the package selector in the child).
 The built executables are wattle-sampled-cpu and wattle-sampled-vulkan.
 The measurement controller accepts --workloads opaque, linear, rgba, mask
-or composite for focused runs.
+mixed or composite for focused runs.
 The built executables are wattle-sampled-cpu and wattle-sampled-vulkan.
 The measurement controller accepts --workloads opaque, linear, rgba, mask
 or composite for focused runs.
@@ -63,7 +63,10 @@ The same 320x180 XRGB texture is scaled to 720x520 and 3840x2160, either
 retained or fully updated every frame. Both lanes use identical input
 generation, clears and nearest/bilinear sampling. RGBA cases exercise
 alpha-aware bilinear with opacity 211. Alpha8 cases draw 64 or 1024
-tinted masks respectively, including overlapping writes. Three alternating timing pairs and
+tinted masks respectively, including overlapping writes. Mixed workloads
+retain a 320x180 RGBA stream, a 32x32 XRGB sprite and 192 8x12 alpha8
+textures, updating the stream and drawing 64 or 1024 additional samples
+per frame. Three alternating timing pairs and
 separate memory trials require byte-identical final captures. Vulkan times
 include its exact fence waits and, in the update workload, a separate upload
 submission. Readback is outside timed work. No display or GPU-timestamp claim.

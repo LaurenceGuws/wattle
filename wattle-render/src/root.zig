@@ -8,7 +8,9 @@ pub const Renderer = renderer.Renderer;
 /// One synchronous drawing lease.
 pub const Frame = renderer.Frame;
 /// Exact renderer-scoped retained resource identity.
-pub const Texture = renderer.Texture;
+pub const Texture = texture_registry.Texture;
+/// Backend-internal identity machinery; not an application resource API.
+pub const texture_registry = @import("texture_registry.zig");
 /// Runtime backend identity.
 pub const Backend = renderer.Backend;
 /// Runtime backend selection.

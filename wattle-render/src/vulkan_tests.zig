@@ -274,22 +274,24 @@ test "retained opaque texture upload and clipped mixed-filter sampling match CPU
     const allocator = std.testing.allocator;
     const owner = try vulkan.Offscreen.init(allocator, .{
         .extent = extent,
-        .texture_extent = texture_extent,
+        .max_textures = 1,
+        .max_texture_bytes = texture_extent.width * texture_extent.height * 4,
         .max_allocation_bytes = 4 * 1024 * 1024,
         .max_commands = 8,
     });
     defer retire(owner);
+    const gpu_texture = try owner.allocateTexture(texture_extent, .xrgb8888);
     const info = owner.info();
     try std.testing.expect(info.texture_bytes >= texture_extent.width * texture_extent.height * 4);
     try std.testing.expect(info.image_bytes + info.texture_bytes + info.transfer_bytes <= 4 * 1024 * 1024);
     const background: render.Rgb = .{ .red = 13, .green = 59, .blue = 87 };
     const fills = [_]vulkan.Fill{.{ .rect = .{ .x = 0, .y = 0, .width = 53, .height = 8 }, .color = .{ .red = 41, .green = 96, .blue = 127 } }};
     var samples = [_]vulkan.Sample{
-        .{ .source = .{ .x = 0, .y = 0, .width = 19, .height = 13 }, .destination = .{ .x = -3, .y = 1, .width = 32, .height = 24 } },
-        .{ .source = .{ .x = 2, .y = 3, .width = 13, .height = 8 }, .destination = .{ .x = 18, .y = 12, .width = 15, .height = 7 } },
-        .{ .source = .{ .x = 1, .y = 1, .width = 17, .height = 11 }, .destination = .{ .x = 28, .y = 22, .width = 37, .height = 27 }, .clip = .{ .x = 34, .y = 24, .width = 16, .height = 14 } },
-        .{ .source = .{ .x = 5, .y = 4, .width = 3, .height = 4 }, .destination = .{ .x = 7, .y = 34, .width = 3, .height = 4 } },
-        .{ .source = .{ .x = 0, .y = 0, .width = 1, .height = 1 }, .destination = .{ .x = 500, .y = 0, .width = 2, .height = 2 } },
+        .{ .texture = gpu_texture, .source = .{ .x = 0, .y = 0, .width = 19, .height = 13 }, .destination = .{ .x = -3, .y = 1, .width = 32, .height = 24 } },
+        .{ .texture = gpu_texture, .source = .{ .x = 2, .y = 3, .width = 13, .height = 8 }, .destination = .{ .x = 18, .y = 12, .width = 15, .height = 7 } },
+        .{ .texture = gpu_texture, .source = .{ .x = 1, .y = 1, .width = 17, .height = 11 }, .destination = .{ .x = 28, .y = 22, .width = 37, .height = 27 }, .clip = .{ .x = 34, .y = 24, .width = 16, .height = 14 } },
+        .{ .texture = gpu_texture, .source = .{ .x = 5, .y = 4, .width = 3, .height = 4 }, .destination = .{ .x = 7, .y = 34, .width = 3, .height = 4 } },
+        .{ .texture = gpu_texture, .source = .{ .x = 0, .y = 0, .width = 1, .height = 1 }, .destination = .{ .x = 500, .y = 0, .width = 2, .height = 2 } },
     };
     try std.testing.expectError(error.TextureUnavailable, owner.drawSampled(background, &fills, &samples));
     const patch_extent: render.Extent = .{ .width = 7, .height = 5 };
@@ -302,8 +304,8 @@ test "retained opaque texture upload and clipped mixed-filter sampling match CPU
         .max_bytes = patch.len,
         .format = .xrgb8888,
     });
-    try std.testing.expectError(error.TextureUnavailable, owner.updateTexture(.{ .x = 1, .y = 1 }, patch_view));
-    try owner.updateTexture(.{ .x = 0, .y = 0 }, source);
+    try std.testing.expectError(error.TextureUnavailable, owner.updateTexture(gpu_texture, .{ .x = 1, .y = 1 }, patch_view));
+    try owner.updateTexture(gpu_texture, .{ .x = 0, .y = 0 }, source);
     const cpu_owner = try render.Renderer.init(allocator, .{
         .limits = .{ .max_textures = 1, .max_texture_bytes = 4096, .max_total_texture_bytes = 4096 },
     });
@@ -313,7 +315,7 @@ test "retained opaque texture upload and clipped mixed-filter sampling match CPU
     for (0..5) |iteration| {
         for (&samples, 0..) |*sample, index| sample.filter = if (iteration == 0) .nearest else if (iteration == 1 or iteration == 2 or (index + iteration) % 2 == 0) .linear else .nearest;
         if (iteration == 1) {
-            try owner.updateTexture(.{ .x = 4, .y = 5 }, patch_view);
+            try owner.updateTexture(gpu_texture, .{ .x = 4, .y = 5 }, patch_view);
             try cpu_owner.updateTexture(texture, .{ .x = 4, .y = 5 }, patch_view);
             @memset(&patch, 0x42);
         }
@@ -343,10 +345,10 @@ test "retained opaque texture upload and clipped mixed-filter sampling match CPU
     invalid = samples;
     invalid[4].destination.width = 8193;
     try std.testing.expectError(error.InvalidGeometry, owner.drawSampled(background, &fills, &invalid));
-    try std.testing.expectError(error.InvalidSourceRegion, owner.updateTexture(.{ .x = 19, .y = 0 }, patch_view));
+    try std.testing.expectError(error.InvalidSourceRegion, owner.updateTexture(gpu_texture, .{ .x = 19, .y = 0 }, patch_view));
     var wrong = patch_view;
     wrong.format = .rgba8;
-    try std.testing.expectError(error.FormatMismatch, owner.updateTexture(.{ .x = 0, .y = 0 }, wrong));
+    try std.testing.expectError(error.FormatMismatch, owner.updateTexture(gpu_texture, .{ .x = 0, .y = 0 }, wrong));
     try owner.readback(actual);
     try std.testing.expectEqualSlices(u8, &cpu, &gpu);
 }
@@ -355,32 +357,32 @@ test "retained texture actual allocation admission and absent texture" {
     const extent: render.Extent = .{ .width = 32, .height = 32 };
     const texture_extent: render.Extent = .{ .width = 71, .height = 39 };
     const allocator = std.testing.allocator;
-    const owner = try vulkan.Offscreen.init(allocator, .{
+    const options: vulkan.Options = .{
         .extent = extent,
-        .texture_extent = texture_extent,
+        .max_textures = 1,
+        .max_texture_bytes = texture_extent.width * texture_extent.height * 4,
         .max_allocation_bytes = 4 * 1024 * 1024,
         .max_commands = 1,
-    });
+    };
+    const owner = try vulkan.Offscreen.init(allocator, options);
+    const handle = try owner.allocateTexture(texture_extent, .xrgb8888);
     const info = owner.info();
     try owner.deinit();
-    try std.testing.expectError(error.MemoryBudget, vulkan.Offscreen.init(allocator, .{
-        .extent = extent,
-        .texture_extent = texture_extent,
-        .max_allocation_bytes = info.image_bytes + info.texture_bytes + info.transfer_bytes - 1,
-        .max_commands = 1,
-    }));
-    try std.testing.expectError(error.InvalidExtent, vulkan.Offscreen.init(allocator, .{
-        .extent = extent,
-        .texture_extent = .{ .width = 8193, .height = 1 },
-        .max_allocation_bytes = 4 * 1024 * 1024,
-        .max_commands = 1,
-    }));
+    var tight_options = options;
+    tight_options.max_allocation_bytes = info.image_bytes + info.texture_bytes + info.transfer_bytes - 1;
+    const tight = try vulkan.Offscreen.init(allocator, tight_options);
+    defer retire(tight);
+    try std.testing.expectError(error.MemoryBudget, tight.allocateTexture(texture_extent, .xrgb8888));
+    try std.testing.expectEqual(@as(u32, 0), tight.info().texture_count);
+    try std.testing.expectError(error.InvalidExtent, tight.allocateTexture(.{ .width = 8193, .height = 1 }, .xrgb8888));
+    try std.testing.expectError(error.TextureBudget, tight.allocateTexture(.{ .width = 100, .height = 100 }, .xrgb8888));
     const bare = try vulkan.Offscreen.init(allocator, .{ .extent = extent, .max_allocation_bytes = 1024 * 1024, .max_commands = 1 });
     defer retire(bare);
     try std.testing.expectEqual(@as(u64, 0), bare.info().texture_bytes);
+    try std.testing.expectError(error.TextureLimit, bare.allocateTexture(texture_extent, .xrgb8888));
     const ink: render.Rgb = .{ .red = 1, .green = 2, .blue = 3 };
-    const sample: vulkan.Sample = .{ .source = .{ .x = 0, .y = 0, .width = 1, .height = 1 }, .destination = .{ .x = 0, .y = 0, .width = 1, .height = 1 } };
-    try std.testing.expectError(error.TextureUnavailable, bare.drawSampled(ink, &.{}, &.{sample}));
+    const sample: vulkan.Sample = .{ .texture = handle, .source = .{ .x = 0, .y = 0, .width = 1, .height = 1 }, .destination = .{ .x = 0, .y = 0, .width = 1, .height = 1 } };
+    try std.testing.expectError(error.WrongOwner, bare.drawSampled(ink, &.{}, &.{sample}));
     try std.testing.expectError(error.CommandBudget, bare.drawSampled(ink, &.{}, &.{ sample, sample }));
 }
 
@@ -395,11 +397,13 @@ test "opaque bilinear seeded crops preserve exact Q16 edges and rounding" {
     const actual = try render.Target.init(&gpu, opts);
     const owner = try vulkan.Offscreen.init(std.testing.allocator, .{
         .extent = extent,
-        .texture_extent = texture_extent,
+        .max_textures = 1,
+        .max_texture_bytes = texture_extent.width * texture_extent.height * 4,
         .max_allocation_bytes = 4 * 1024 * 1024,
         .max_commands = 1,
     });
     defer retire(owner);
+    const gpu_texture = try owner.allocateTexture(texture_extent, .xrgb8888);
     var prng = std.Random.DefaultPrng.init(0x62756c6c66696e63);
     const random = prng.random();
     var source: [texture_extent.width * texture_extent.height * 4]u8 = undefined;
@@ -410,7 +414,7 @@ test "opaque bilinear seeded crops preserve exact Q16 edges and rounding" {
         .max_bytes = source.len,
         .format = .xrgb8888,
     });
-    try owner.updateTexture(.{ .x = 0, .y = 0 }, view);
+    try owner.updateTexture(gpu_texture, .{ .x = 0, .y = 0 }, view);
     const root = try render.Canvas.root(expected);
     const background: render.Rgb = .{ .red = 11, .green = 89, .blue = 173 };
     for (0..128) |index| {
@@ -440,6 +444,7 @@ test "opaque bilinear seeded crops preserve exact Q16 edges and rounding" {
         }
         try canvas.drawImage(view, .{ .source = crop, .destination = render.FractionalRect.fromRect(local), .filter = .linear });
         try owner.drawSampled(background, &.{}, &.{.{
+            .texture = gpu_texture,
             .source = crop,
             .destination = destination,
             .clip = if (clipped) clip else null,
@@ -456,11 +461,13 @@ test "opaque bilinear maximum admitted width and independently known midpoint" {
     const background: render.Rgb = .{ .red = 0, .green = 0, .blue = 0 };
     const owner = try vulkan.Offscreen.init(std.testing.allocator, .{
         .extent = extent,
-        .texture_extent = extent,
+        .max_textures = 1,
+        .max_texture_bytes = extent.width * 4,
         .max_allocation_bytes = 4 * 1024 * 1024,
         .max_commands = 1,
     });
     defer retire(owner);
+    const gpu_texture = try owner.allocateTexture(extent, .xrgb8888);
     var source_bytes: [8192 * 4]u8 = undefined;
     for (&source_bytes, 0..) |*byte, index| byte.* = @truncate(index * 73 + 11);
     source_bytes[0..8].* = .{ 0, 1, 0, 0xff, 255, 254, 255, 0x11 };
@@ -470,7 +477,7 @@ test "opaque bilinear maximum admitted width and independently known midpoint" {
         .max_bytes = source_bytes.len,
         .format = .xrgb8888,
     });
-    try owner.updateTexture(.{ .x = 0, .y = 0 }, source);
+    try owner.updateTexture(gpu_texture, .{ .x = 0, .y = 0 }, source);
     var cpu: [8192 * 4]u8 = undefined;
     var gpu: [8192 * 4]u8 = undefined;
     const opts: render.Target.Options = .{ .width_px = extent.width, .height_px = 1, .stride_bytes = extent.width * 4, .max_bytes = cpu.len };
@@ -483,7 +490,7 @@ test "opaque bilinear maximum admitted width and independently known midpoint" {
         const destination: render.Rect = .{ .x = 0, .y = 0, .width = width, .height = 1 };
         try expected.clear(background);
         try canvas.drawImage(source, .{ .source = pair, .destination = render.FractionalRect.fromRect(destination), .filter = .linear });
-        try owner.drawSampled(background, &.{}, &.{.{ .source = pair, .destination = destination, .filter = .linear }});
+        try owner.drawSampled(background, &.{}, &.{.{ .texture = gpu_texture, .source = pair, .destination = destination, .filter = .linear }});
         try owner.readback(actual);
         try std.testing.expectEqualSlices(u8, &cpu, &gpu);
         if (width == 8191) try std.testing.expectEqualSlices(u8, &.{ 128, 128, 128, 0 }, gpu[4095 * 4 ..][0..4]);
@@ -495,7 +502,7 @@ test "opaque bilinear maximum admitted width and independently known midpoint" {
         const destination: render.Rect = .{ .x = 0, .y = 0, .width = width, .height = 1 };
         try expected.clear(background);
         try canvas.drawImage(source, .{ .destination = render.FractionalRect.fromRect(destination), .filter = .linear });
-        try owner.drawSampled(background, &.{}, &.{.{ .source = extent.bounds(), .destination = destination, .filter = .linear }});
+        try owner.drawSampled(background, &.{}, &.{.{ .texture = gpu_texture, .source = extent.bounds(), .destination = destination, .filter = .linear }});
         try owner.readback(actual);
         try std.testing.expectEqualSlices(u8, &cpu, &gpu);
     }
@@ -526,25 +533,28 @@ test "GPU exact direct source-over for every alpha and opacity byte" {
         coverage[index] = alpha;
         rgba[index * 4 ..][0..4].* = .{ alpha ^ 83, 255 - alpha, alpha ^ 197, alpha };
     }
-    for (&samples, 0..) |*sample, index| {
-        const opacity: u8 = @intCast(index);
-        sample.* = .{
-            .source = texture_extent.bounds(),
-            .destination = .{ .x = 0, .y = @intCast(index), .width = 256, .height = 1 },
-            .opacity = opacity,
-            .tint = .{ .red = opacity ^ 193, .green = 255 - opacity, .blue = opacity ^ 71 },
-        };
-    }
     for ([_]render.PixelFormat{ .rgba8, .alpha8 }) |format_| {
         const owner = try vulkan.Offscreen.init(allocator, .{
             .extent = extent,
-            .texture_extent = texture_extent,
-            .texture_format = format_,
+            .max_textures = 1,
+            .max_texture_bytes = texture_extent.width * format_.bytesPerPixel(),
             .composite = true,
             .max_allocation_bytes = 4 * 1024 * 1024,
             .max_commands = samples.len,
         });
         defer retire(owner);
+        const gpu_texture = try owner.allocateTexture(texture_extent, format_);
+        for (&samples, 0..) |*sample, index| {
+            const opacity: u8 = @intCast(index);
+            sample.* = .{
+                .texture = gpu_texture,
+                .source = texture_extent.bounds(),
+                .destination = .{ .x = 0, .y = @intCast(index), .width = 256, .height = 1 },
+                .opacity = opacity,
+                .tint = .{ .red = opacity ^ 193, .green = 255 - opacity, .blue = opacity ^ 71 },
+            };
+        }
+
         const source: []const u8 = if (format_ == .rgba8) &rgba else &coverage;
         const view = try render.PixelView.init(source, .{
             .extent = texture_extent,
@@ -552,7 +562,7 @@ test "GPU exact direct source-over for every alpha and opacity byte" {
             .max_bytes = source.len,
             .format = format_,
         });
-        try owner.updateTexture(.{ .x = 0, .y = 0 }, view);
+        try owner.updateTexture(gpu_texture, .{ .x = 0, .y = 0 }, view);
         try owner.drawSampled(background, &.{}, &samples);
         try owner.readback(target);
         for (samples, 0..) |sample, row| {
@@ -612,14 +622,15 @@ test "GPU exact alpha-aware bilinear preserves overlapping draws and partial upd
         });
         const owner = try vulkan.Offscreen.init(std.testing.allocator, .{
             .extent = extent,
-            .texture_extent = texture_extent,
-            .texture_format = format_,
+            .max_textures = 1,
+            .max_texture_bytes = texture_extent.width * texture_extent.height * bpp,
             .composite = true,
             .max_allocation_bytes = 4 * 1024 * 1024,
             .max_commands = 18,
         });
         defer retire(owner);
-        try owner.updateTexture(.{ .x = 0, .y = 0 }, view);
+        const gpu_texture = try owner.allocateTexture(texture_extent, format_);
+        try owner.updateTexture(gpu_texture, .{ .x = 0, .y = 0 }, view);
         var samples: [16]vulkan.Sample = undefined;
         for (0..32) |iteration| {
             if (iteration == 8) {
@@ -633,7 +644,7 @@ test "GPU exact alpha-aware bilinear preserves overlapping draws and partial upd
                     .max_bytes = patch.len,
                     .format = format_,
                 });
-                try owner.updateTexture(.{ .x = 3, .y = 4 }, update);
+                try owner.updateTexture(gpu_texture, .{ .x = 3, .y = 4 }, update);
                 for (0..patch_extent.height) |row| {
                     const offset = (4 + row) * source_pitch + 3 * bpp;
                     @memcpy(source[offset..][0 .. patch_extent.width * bpp], patch[row * patch_pitch ..][0 .. patch_extent.width * bpp]);
@@ -646,6 +657,7 @@ test "GPU exact alpha-aware bilinear preserves overlapping draws and partial upd
                 const x = random.intRangeAtMost(u32, 0, texture_extent.width - 1);
                 const y = random.intRangeAtMost(u32, 0, texture_extent.height - 1);
                 sample.* = .{
+                    .texture = gpu_texture,
                     .source = .{ .x = @intCast(x), .y = @intCast(y), .width = random.intRangeAtMost(u32, 1, texture_extent.width - x), .height = random.intRangeAtMost(u32, 1, texture_extent.height - y) },
                     .destination = .{ .x = random.intRangeAtMost(i32, -19, 61), .y = random.intRangeAtMost(i32, -13, 43), .width = random.intRangeAtMost(u32, 1, 85), .height = random.intRangeAtMost(u32, 1, 64) },
                     .filter = if ((index + iteration) % 2 == 0) .linear else .nearest,
@@ -675,7 +687,7 @@ test "GPU exact alpha-aware bilinear preserves overlapping draws and partial upd
         invalid[15].opacity = 0;
         invalid[15].source.width = 18;
         try std.testing.expectError(error.InvalidSourceRegion, owner.drawSampled(background, &fills, &invalid));
-        try std.testing.expectError(error.InvalidSourceRegion, owner.updateTexture(.{ .x = 1, .y = 0 }, view));
+        try std.testing.expectError(error.InvalidSourceRegion, owner.updateTexture(gpu_texture, .{ .x = 1, .y = 0 }, view));
         try owner.readback(actual);
         try std.testing.expectEqualSlices(u8, &cpu, &gpu);
         try owner.drawSampled(background, &fills, &samples);
@@ -688,24 +700,25 @@ test "GPU bilinear ignores transparent colour and reads the prior rounded pixel"
     const extent: render.Extent = .{ .width = 1, .height = 1 };
     const owner = try vulkan.Offscreen.init(std.testing.allocator, .{
         .extent = extent,
-        .texture_extent = .{ .width = 2, .height = 1 },
-        .texture_format = .rgba8,
+        .max_textures = 1,
+        .max_texture_bytes = 8,
         .composite = true,
         .max_allocation_bytes = 1024 * 1024,
         .max_commands = 2,
     });
     defer retire(owner);
+    const gpu_texture = try owner.allocateTexture(.{ .width = 2, .height = 1 }, .rgba8);
     const source = try render.PixelView.init(&.{ 255, 0, 0, 255, 0, 255, 255, 0 }, .{
         .extent = .{ .width = 2, .height = 1 },
         .stride_bytes = 8,
         .max_bytes = 8,
         .format = .rgba8,
     });
-    try owner.updateTexture(.{ .x = 0, .y = 0 }, source);
+    try owner.updateTexture(gpu_texture, .{ .x = 0, .y = 0 }, source);
     var bytes: [4]u8 = undefined;
     const target = try render.Target.init(&bytes, .{ .width_px = 1, .height_px = 1, .stride_bytes = 4, .max_bytes = 4 });
     const background: render.Rgb = .{ .red = 0, .green = 100, .blue = 0 };
-    const sample: vulkan.Sample = .{ .source = source.extent.bounds(), .destination = extent.bounds(), .filter = .linear };
+    const sample: vulkan.Sample = .{ .texture = gpu_texture, .source = source.extent.bounds(), .destination = extent.bounds(), .filter = .linear };
     try owner.drawSampled(background, &.{}, &.{sample});
     try owner.readback(target);
     try std.testing.expectEqualSlices(u8, &.{ 0, 50, 128, 0 }, &bytes);
@@ -719,23 +732,25 @@ test "composite grouping orders an overlap with any earlier draw in the group" {
     const texture_extent: render.Extent = .{ .width = 1, .height = 1 };
     const owner = try vulkan.Offscreen.init(std.testing.allocator, .{
         .extent = extent,
-        .texture_extent = texture_extent,
-        .texture_format = .alpha8,
+        .max_textures = 1,
+        .max_texture_bytes = 1,
         .composite = true,
         .max_allocation_bytes = 1024 * 1024,
         .max_commands = 4,
     });
     defer retire(owner);
+    const gpu_texture = try owner.allocateTexture(texture_extent, .alpha8);
     const source = try render.PixelView.init(&.{128}, .{
         .extent = texture_extent,
         .stride_bytes = 1,
         .max_bytes = 1,
         .format = .alpha8,
     });
-    try owner.updateTexture(.{ .x = 0, .y = 0 }, source);
+    try owner.updateTexture(gpu_texture, .{ .x = 0, .y = 0 }, source);
     const background: render.Rgb = .{ .red = 0, .green = 0, .blue = 0 };
     const white: render.Rgb = .{ .red = 255, .green = 255, .blue = 255 };
     const left: vulkan.Sample = .{
+        .texture = gpu_texture,
         .source = texture_extent.bounds(),
         .destination = .{ .x = 0, .y = 0, .width = 1, .height = 1 },
         .tint = white,
@@ -752,11 +767,227 @@ test "composite grouping orders an overlap with any earlier draw in the group" {
     try owner.readback(target);
     try std.testing.expectEqualSlices(u8, &.{ 192, 192, 192, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 0 }, &bytes);
 
-    try std.testing.expectError(error.CompositeUnavailable, vulkan.Offscreen.init(std.testing.allocator, .{
+    const opaque_owner = try vulkan.Offscreen.init(std.testing.allocator, .{
         .extent = extent,
-        .texture_extent = texture_extent,
-        .texture_format = .alpha8,
+        .max_textures = 1,
+        .max_texture_bytes = 4,
         .max_allocation_bytes = 1024 * 1024,
         .max_commands = 4,
-    }));
+    });
+    defer retire(opaque_owner);
+    try std.testing.expectError(error.CompositeUnavailable, opaque_owner.allocateTexture(texture_extent, .alpha8));
+}
+
+test "mixed retained textures share a device and preserve exact painter order through replacement" {
+    const allocator = std.testing.allocator;
+    const extent: render.Extent = .{ .width = 73, .height = 49 };
+    const texture_extent: render.Extent = .{ .width = 11, .height = 7 };
+    const pitch = extent.width * 4 + 3;
+    const formats = [_]render.PixelFormat{ .xrgb8888, .rgba8, .alpha8 };
+    var cpu: [pitch * extent.height + 5]u8 = @splat(0x5a);
+    var gpu = cpu;
+    const opts: render.Target.Options = .{ .width_px = extent.width, .height_px = extent.height, .stride_bytes = pitch, .max_bytes = pitch * extent.height };
+    const expected = try render.Target.init(&cpu, opts);
+    const actual = try render.Target.init(&gpu, opts);
+    const options: vulkan.Options = .{
+        .extent = extent,
+        .max_textures = 3,
+        .max_texture_bytes = 4096,
+        .composite = true,
+        .max_allocation_bytes = 4 * 1024 * 1024,
+        .max_commands = 32,
+    };
+    const owner = try vulkan.Offscreen.init(allocator, options);
+    defer retire(owner);
+    const cpu_owner = try render.Renderer.init(allocator, .{
+        .limits = .{ .max_textures = 3, .max_texture_bytes = 4096, .max_total_texture_bytes = 12288 },
+    });
+    defer cpu_owner.deinit();
+
+    const seed: u64 = 0x6d697865642d7235;
+    var prng = std.Random.DefaultPrng.init(seed);
+    const random = prng.random();
+    var handles: [3]render.Texture = undefined;
+    var cpu_handles: [3]render.Texture = undefined;
+    var storage: [3][(11 * 4 + 3) * 7]u8 = undefined;
+    var views: [3]render.PixelView = undefined;
+    for (formats, 0..) |pixel_format, index| {
+        const source_pitch = texture_extent.width * pixel_format.bytesPerPixel() + 3;
+        const bytes = storage[index][0 .. source_pitch * texture_extent.height];
+        random.bytes(bytes);
+        views[index] = try render.PixelView.init(bytes, .{
+            .extent = texture_extent,
+            .stride_bytes = source_pitch,
+            .max_bytes = bytes.len,
+            .format = pixel_format,
+        });
+        handles[index] = try owner.allocateTexture(texture_extent, pixel_format);
+        try owner.updateTexture(handles[index], .{ .x = 0, .y = 0 }, views[index]);
+        cpu_handles[index] = try cpu_owner.createTexture(views[index]);
+    }
+    const admitted = owner.info();
+    try std.testing.expectEqual(@as(u32, 3), admitted.texture_count);
+    try std.testing.expectEqual(@as(usize, 11 * 7 * 9), admitted.texture_payload_bytes);
+    try std.testing.expectError(error.TextureLimit, owner.allocateTexture(texture_extent, .alpha8));
+    try std.testing.expectError(error.WrongOwner, owner.updateTexture(cpu_handles[0], .{ .x = 0, .y = 0 }, views[0]));
+    try std.testing.expectError(error.WrongOwner, cpu_owner.destroyTexture(handles[0]));
+    const ink: render.Rgb = .{ .red = 19, .green = 53, .blue = 97 };
+    var samples: [32]vulkan.Sample = undefined;
+    for (0..24) |iteration| {
+        // Churn one allocation without disturbing either of the other
+        // two descriptors or images. Reuse the same slot, not generation.
+        if (iteration % 4 == 1) {
+            const index = (iteration / 4) % formats.len;
+            const stale = handles[index];
+            try owner.destroyTexture(stale);
+            try cpu_owner.destroyTexture(cpu_handles[index]);
+            try std.testing.expectError(error.StaleTexture, owner.destroyTexture(stale));
+            handles[index] = try owner.allocateTexture(texture_extent, formats[index]);
+            try std.testing.expectEqual(stale.slot, handles[index].slot);
+            try std.testing.expect(stale.generation != handles[index].generation);
+            try std.testing.expectError(error.StaleTexture, owner.updateTexture(stale, .{ .x = 0, .y = 0 }, views[index]));
+            const uninitialized: vulkan.Sample = .{ .texture = handles[index], .source = texture_extent.bounds(), .destination = extent.bounds() };
+            try std.testing.expectError(error.TextureUnavailable, owner.drawSampled(ink, &.{}, &.{uninitialized}));
+            random.bytes(&storage[index]);
+            try owner.updateTexture(handles[index], .{ .x = 0, .y = 0 }, views[index]);
+            cpu_handles[index] = try cpu_owner.createTexture(views[index]);
+        }
+        const frame = try cpu_owner.begin(expected, null);
+        errdefer frame.abort() catch |err| std.debug.panic("frame retirement: {t}", .{err});
+        try frame.clear(ink);
+        const canvas = try frame.canvas();
+        for (&samples, 0..) |*sample, index| {
+            const resource = (index + iteration) % formats.len;
+            const destination: render.Rect = .{
+                .x = random.intRangeAtMost(i32, -8, 62),
+                .y = random.intRangeAtMost(i32, -5, 41),
+                .width = random.intRangeAtMost(u32, 1, 37),
+                .height = random.intRangeAtMost(u32, 1, 25),
+            };
+            const tint: render.Rgb = .{ .red = random.int(u8), .green = random.int(u8), .blue = random.int(u8) };
+            sample.* = .{
+                .texture = handles[resource],
+                .source = texture_extent.bounds(),
+                .destination = destination,
+                .filter = if (index % 2 == 0) .linear else .nearest,
+                .opacity = random.int(u8),
+                .tint = tint,
+            };
+            const sampling: render.Sample = .{
+                .destination = render.FractionalRect.fromRect(destination),
+                .filter = sample.filter,
+                .opacity = sample.opacity,
+            };
+            if (formats[resource] == .alpha8)
+                try canvas.drawTextureMask(cpu_handles[resource], sampling, tint)
+            else
+                try canvas.drawTexture(cpu_handles[resource], sampling);
+        }
+        try frame.end();
+        try owner.drawSampled(ink, &.{}, &samples);
+        try owner.readback(actual);
+        errdefer std.debug.print("mixed resource replay seed={x} frame={d}\n", .{ seed, iteration });
+        try std.testing.expectEqualSlices(u8, &cpu, &gpu);
+        var invalid = samples;
+        invalid[31].opacity = 0;
+        invalid[31].texture = cpu_handles[0];
+        try std.testing.expectError(error.WrongOwner, owner.drawSampled(ink, &.{}, &invalid));
+        invalid[31].texture = handles[0];
+        invalid[31].texture.slot = 3;
+        try std.testing.expectError(error.StaleTexture, owner.drawSampled(ink, &.{}, &invalid));
+        try owner.readback(actual);
+        try std.testing.expectEqualSlices(u8, &cpu, &gpu);
+        try std.testing.expectEqual(admitted.texture_bytes, owner.info().texture_bytes);
+    }
+    for (handles) |handle| try owner.destroyTexture(handle);
+    const retired = owner.info();
+    try std.testing.expectEqual(@as(u32, 0), retired.texture_count);
+    try std.testing.expectEqual(@as(u64, 0), retired.texture_bytes);
+    try std.testing.expectEqual(@as(usize, 0), retired.texture_payload_bytes);
+    try std.testing.expectEqual(admitted.image_bytes, retired.image_bytes);
+    try std.testing.expectEqual(admitted.transfer_bytes, retired.transfer_bytes);
+}
+
+test "glyph-sized texture capacity and aggregate budget retire and reuse exactly" {
+    const allocator = std.testing.allocator;
+    const count = 194;
+    const extent: render.Extent = .{ .width = 16, .height = 12 };
+    const options: vulkan.Options = .{
+        .extent = extent,
+        .max_textures = count,
+        .max_texture_bytes = 4096,
+        .composite = true,
+        .max_allocation_bytes = 64 * 1024 * 1024,
+        .max_commands = count,
+    };
+    const owner = try vulkan.Offscreen.init(allocator, options);
+    defer retire(owner);
+    var handles: [count]render.Texture = undefined;
+    var samples: [count]vulkan.Sample = undefined;
+    var coverage: [16 * 12]u8 = @splat(128);
+    const source = try render.PixelView.init(&coverage, .{
+        .extent = extent,
+        .stride_bytes = 16,
+        .max_bytes = coverage.len,
+        .format = .alpha8,
+    });
+    for (&handles, &samples, 0..) |*handle, *sample, index| {
+        coverage[0] = @truncate(index);
+        handle.* = try owner.allocateTexture(extent, .alpha8);
+        try owner.updateTexture(handle.*, .{ .x = 0, .y = 0 }, source);
+        sample.* = .{
+            .texture = handle.*,
+            .source = .{ .x = 0, .y = 0, .width = 1, .height = 1 },
+            .destination = .{ .x = @intCast(index % 16), .y = @intCast(index / 16), .width = 1, .height = 1 },
+        };
+        if (index >= 192) sample.destination.y = 99;
+    }
+    try std.testing.expectEqual(@as(u32, count), owner.info().texture_count);
+    try std.testing.expectError(error.TextureLimit, owner.allocateTexture(extent, .alpha8));
+    const ink: render.Rgb = .{ .red = 0, .green = 0, .blue = 0 };
+    var bytes: [16 * 12 * 4]u8 = undefined;
+    const target = try render.Target.init(&bytes, .{ .width_px = 16, .height_px = 12, .stride_bytes = 64, .max_bytes = bytes.len });
+    try owner.drawSampled(ink, &.{}, &samples);
+    try owner.readback(target);
+    for (0..192) |index| {
+        const value: u8 = @intCast(index);
+        try std.testing.expectEqualSlices(u8, &.{ value, value, value, 0 }, bytes[index * 4 ..][0..4]);
+    }
+    const info = owner.info();
+    for (handles) |handle| try owner.destroyTexture(handle);
+    try std.testing.expectEqual(@as(u64, 0), owner.info().texture_bytes);
+    // Admit two exact images, then refuse the next actual requirement;
+    // freeing one permits replacement without changing other identities.
+    var tight_options = options;
+    tight_options.max_textures = 3;
+    const per_image = info.texture_bytes / count;
+    try std.testing.expectEqual(@as(u64, 0), info.texture_bytes % count);
+    tight_options.max_allocation_bytes = info.image_bytes + info.transfer_bytes + per_image * 2;
+    const tight = try vulkan.Offscreen.init(allocator, tight_options);
+    defer retire(tight);
+    const a = try tight.allocateTexture(extent, .alpha8);
+    const b = try tight.allocateTexture(extent, .alpha8);
+    try std.testing.expectError(error.MemoryBudget, tight.allocateTexture(extent, .alpha8));
+    try std.testing.expectEqual(@as(u32, 2), tight.info().texture_count);
+    try tight.destroyTexture(a);
+    const c = try tight.allocateTexture(extent, .alpha8);
+    try std.testing.expectEqual(a.slot, c.slot);
+    try std.testing.expect(a.generation != c.generation);
+    try tight.destroyTexture(b);
+    try tight.destroyTexture(c);
+    try std.testing.expectEqual(@as(u64, 0), tight.info().texture_bytes);
+    try std.testing.expectError(error.WrongOwner, tight.destroyTexture(handles[0]));
+}
+
+test "GPU registry constructor rollback covers both Zig allocations" {
+    for (0..2) |index| {
+        var allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = index });
+        try std.testing.expectError(error.OutOfMemory, vulkan.Offscreen.init(allocator.allocator(), .{
+            .extent = .{ .width = 16, .height = 16 },
+            .max_textures = 3,
+            .max_texture_bytes = 4096,
+            .max_allocation_bytes = 1024 * 1024,
+            .max_commands = 1,
+        }));
+    }
 }

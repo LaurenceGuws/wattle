@@ -26,12 +26,7 @@ pub const Usage = struct {
     texture_bytes: usize,
 };
 
-/// A non-owning handle to one exact allocation in a renderer occurrence.
-pub const Texture = struct {
-    owner_identity: u64,
-    slot: u32,
-    generation: u64,
-};
+const Texture = render.Texture;
 
 /// Pixel origin for a texture subregion update.
 pub const Offset = struct { x: u32, y: u32 };
@@ -60,19 +55,6 @@ const Resource = struct {
     }
 };
 
-// Not a renderer singleton. A nonrecycled process-local occurrence namespace
-// also distinguishes owners whose allocation addresses have been reused.
-var next_owner_identity: std.atomic.Value(u64) = .init(1);
-
-fn allocateIdentity() render.Error!u64 {
-    var identity = next_owner_identity.load(.monotonic);
-    for (0..64) |_| {
-        if (identity == std.math.maxInt(u64)) return error.IdentityExhausted;
-        identity = next_owner_identity.cmpxchgStrong(identity, identity + 1, .monotonic, .monotonic) orelse return identity;
-    }
-    return error.IdentityBusy;
-}
-
 const Active = struct {
     serial: u64,
     target: render.Target,
@@ -81,30 +63,11 @@ const Active = struct {
 
 const State = struct {
     allocator: std.mem.Allocator,
-    identity: u64,
     limits: Limits,
-    slots: []?Resource,
+    resources: render.texture_registry.Table(Resource),
     usage: Usage = .{ .textures = 0, .texture_bytes = 0 },
-    next_texture: u64 = 1,
     next_frame: u64 = 1,
     active: ?Active = null,
-
-    fn lookup(self: *State, texture: Texture) render.Error!*Resource {
-        if (texture.owner_identity != self.identity) return error.WrongOwner;
-        if (texture.slot >= self.slots.len) return error.StaleTexture;
-        const slot = &self.slots[texture.slot];
-        if (slot.*) |*resource| {
-            if (resource.generation == texture.generation) return resource;
-        }
-        return error.StaleTexture;
-    }
-
-    fn findFree(self: *const State) render.Error!u32 {
-        for (self.slots, 0..) |slot, index| {
-            if (slot == null) return @intCast(index);
-        }
-        return error.TextureLimit;
-    }
 };
 
 /// A caller-serialized CPU rendering owner with explicit retained storage.
@@ -126,16 +89,13 @@ pub const Renderer = opaque {
             .auto, .cpu => {},
             .vulkan => return error.BackendUnavailable,
         }
-        const identity = try allocateIdentity();
         const self = try allocator.create(State);
         errdefer allocator.destroy(self);
-        const slots = try allocator.alloc(?Resource, options.limits.max_textures);
-        @memset(slots, null);
+        const resources = try render.texture_registry.Table(Resource).init(allocator, options.limits.max_textures);
         self.* = .{
             .allocator = allocator,
-            .identity = identity,
             .limits = options.limits,
-            .slots = slots,
+            .resources = resources,
         };
         // zig-audit: acknowledge ptr_cast
         // reason: Hide the aligned allocation and its mutable state from public callers.
@@ -147,10 +107,10 @@ pub const Renderer = opaque {
     pub fn deinit(self: *Renderer) void {
         const impl = self.state();
         const allocator = impl.allocator;
-        for (impl.slots) |slot| {
+        for (impl.resources.slots) |slot| {
             if (slot) |resource| allocator.free(resource.bytes);
         }
-        allocator.free(impl.slots);
+        impl.resources.deinit(allocator);
         allocator.destroy(impl);
     }
 
@@ -169,35 +129,32 @@ pub const Renderer = opaque {
     pub fn createTexture(self: *Renderer, source: render.PixelView) (render.Error || std.mem.Allocator.Error)!Texture {
         const impl = self.state();
         try source.validate();
-        const slot = try impl.findFree();
+        const handle = try impl.resources.next();
         const stride_bytes = @as(usize, source.extent.width) * source.format.bytesPerPixel();
         const size_bytes = stride_bytes * source.extent.height;
         if (size_bytes > impl.limits.max_texture_bytes or
             size_bytes > impl.limits.max_total_texture_bytes - impl.usage.texture_bytes) return error.TextureBudget;
-        if (impl.next_texture == std.math.maxInt(u64)) return error.IdentityExhausted;
 
         const bytes = try impl.allocator.alloc(u8, size_bytes);
         for (0..source.extent.height) |row| {
             @memcpy(bytes[row * stride_bytes ..][0..stride_bytes], source.pixels[row * source.stride_bytes ..][0..stride_bytes]);
         }
-        const generation = impl.next_texture;
-        impl.next_texture += 1;
-        impl.slots[slot] = .{
-            .generation = generation,
+        impl.resources.insert(handle, .{
+            .generation = handle.generation,
             .extent = source.extent,
             .format = source.format,
             .bytes = bytes,
             .stride_bytes = stride_bytes,
-        };
+        });
         impl.usage.textures += 1;
         impl.usage.texture_bytes += size_bytes;
-        return .{ .owner_identity = impl.identity, .slot = slot, .generation = generation };
+        return handle;
     }
 
     /// Replace a contained subregion without changing format, extent or identity.
     /// Validate the entire update before writing; no allocation.
     pub fn updateTexture(self: *Renderer, texture: Texture, origin: Offset, source: render.PixelView) render.Error!void {
-        const resource = try self.state().lookup(texture);
+        const resource = try self.state().resources.lookup(texture);
         try source.validate();
         if (source.format != resource.format) return error.FormatMismatch;
         if (@as(u64, origin.x) + source.extent.width > resource.extent.width or
@@ -216,13 +173,13 @@ pub const Renderer = opaque {
     /// Retire one exact allocation. CPU draws have completed before returning.
     pub fn destroyTexture(self: *Renderer, texture: Texture) render.Error!void {
         const impl = self.state();
-        const resource = try impl.lookup(texture);
+        const resource = try impl.resources.lookup(texture);
         const bytes = resource.bytes;
         std.debug.assert(impl.usage.textures > 0);
         std.debug.assert(impl.usage.texture_bytes >= bytes.len);
         impl.usage.textures -= 1;
         impl.usage.texture_bytes -= bytes.len;
-        impl.slots[texture.slot] = null;
+        impl.resources.slots[texture.slot] = null;
         impl.allocator.free(bytes);
     }
 
@@ -236,7 +193,7 @@ pub const Renderer = opaque {
         const serial = impl.next_frame;
         impl.next_frame += 1;
         impl.active = .{ .serial = serial, .target = target, .viewport = root.viewport };
-        return .{ .owner = self, .owner_identity = impl.identity, .serial = serial };
+        return .{ .owner = self, .owner_identity = impl.resources.identity, .serial = serial };
     }
 };
 
@@ -276,7 +233,7 @@ pub const Frame = struct {
 
 fn liveState(frame: Frame) render.Error!*State {
     const impl = frame.owner.state();
-    if (impl.identity != frame.owner_identity) return error.WrongOwner;
+    if (impl.resources.identity != frame.owner_identity) return error.WrongOwner;
     const active = impl.active orelse return error.StaleFrame;
     if (active.serial != frame.serial) return error.StaleFrame;
     return impl;
@@ -289,7 +246,7 @@ pub fn resolveFrame(frame: Frame) render.Error!Active {
 
 /// Internal bridge: resolve texture storage only for a live frame and owner.
 pub fn resolveTexture(frame: Frame, texture: Texture) render.Error!render.PixelView {
-    return (try (try liveState(frame)).lookup(texture)).view();
+    return (try (try liveState(frame)).resources.lookup(texture)).view();
 }
 
 test "resource and frame sequences reject exhaustion without changing admitted state" {
@@ -304,7 +261,7 @@ test "resource and frame sequences reject exhaustion without changing admitted s
         .format = .alpha8,
     });
     const impl = renderer.state();
-    impl.next_texture = std.math.maxInt(u64) - 1;
+    impl.resources.next_generation = std.math.maxInt(u64) - 1;
     const texture = try renderer.createTexture(source);
     try std.testing.expectEqual(@as(u64, std.math.maxInt(u64) - 1), texture.generation);
     try renderer.destroyTexture(texture);
@@ -334,7 +291,7 @@ test "retained update rejects overlapping source span before mutation" {
         .format = .alpha8,
     });
     const texture = try renderer.createTexture(source);
-    const resource = try renderer.state().lookup(texture);
+    const resource = try renderer.state().resources.lookup(texture);
     var overlap = resource.view();
     overlap.pixels = overlap.pixels[0..2];
     overlap.extent.width = 2;

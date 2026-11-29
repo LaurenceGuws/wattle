@@ -8,18 +8,26 @@ const vulkan = if (use_gpu) @import("vulkan") else struct {};
 const texture_extent: render.Extent = .{ .width = 320, .height = 180 };
 const Owner = if (use_gpu) *vulkan.Offscreen else *render.Renderer;
 const Sample = if (use_gpu) vulkan.Sample else struct {
+    texture: render.Texture,
     source: render.Rect,
     destination: render.Rect,
     filter: render.Filter,
     opacity: u8,
     tint: render.Rgb,
 };
-const max_samples = 1024;
+const max_samples = 1025;
+const glyph_count = 192;
+const mixed_count = glyph_count + 2;
+const Resource = struct {
+    handle: render.Texture,
+    extent: render.Extent,
+    format: render.PixelFormat,
+};
 const ink: render.Rgb = .{ .red = 16, .green = 32, .blue = 64 };
 
 const Drawing = struct {
     owner: Owner,
-    texture: if (use_gpu) void else render.Texture,
+    resources: []const Resource,
     target: render.Target,
     source: []u32,
     update: bool,
@@ -29,18 +37,18 @@ const Drawing = struct {
 
     /// Identical retained logical texture payload in both lanes.
     pub fn payload(self: Drawing) ?usize {
-        return texture_extent.width * texture_extent.height * self.format.bytesPerPixel();
+        var bytes: usize = 0;
+        for (self.resources) |resource| {
+            bytes += @as(usize, resource.extent.width) * resource.extent.height * resource.format.bytesPerPixel();
+        }
+        return bytes;
     }
 
     /// One complete synchronous frame, with optional full texture update.
     pub fn draw(self: Drawing, iteration: usize) !void {
         if (self.update) {
             generate(self.source, iteration);
-            if (use_gpu) {
-                try self.owner.updateTexture(.{ .x = 0, .y = 0 }, try sourceView(self.source, self.format));
-            } else {
-                try self.owner.updateTexture(self.texture, .{ .x = 0, .y = 0 }, try sourceView(self.source, self.format));
-            }
+            try self.owner.updateTexture(self.resources[0].handle, .{ .x = 0, .y = 0 }, try sourceView(self.source, self.format));
         }
         const extent: render.Extent = .{ .width = self.target.width_px, .height = self.target.height_px };
         // Both lanes construct exactly the same finite scene. Mask cells
@@ -48,8 +56,9 @@ const Drawing = struct {
         // shifted onto the preceding cell to exercise overlapping writes.
         var samples: [max_samples]Sample = undefined;
         for (samples[0..self.dose], 0..) |*sample, index| {
-            if (self.format != .alpha8) {
+            if (self.format != .alpha8 and (self.resources.len == 1 or index == 0)) {
                 sample.* = .{
+                    .texture = self.resources[0].handle,
                     .source = texture_extent.bounds(),
                     .destination = extent.bounds(),
                     .filter = self.filter,
@@ -60,13 +69,16 @@ const Drawing = struct {
                 const columns = @max(1, extent.width / 18);
                 const rows = @max(1, extent.height / 26);
                 const cell: u32 = @intCast((index - @intFromBool(index % 4 == 3) + iteration) % (@as(usize, columns) * rows));
+                const resource = if (self.resources.len == 1) self.resources[0] else self.resources[if (index % 9 == 0) 1 else 2 + (index + iteration) % glyph_count];
+                const crop: render.Rect = if (self.resources.len == 1) .{
+                    .x = @intCast(index * 13 % (texture_extent.width - 8)),
+                    .y = @intCast(index * 17 % (texture_extent.height - 12)),
+                    .width = 8,
+                    .height = 12,
+                } else resource.extent.bounds();
                 sample.* = .{
-                    .source = .{
-                        .x = @intCast(index * 13 % (texture_extent.width - 8)),
-                        .y = @intCast(index * 17 % (texture_extent.height - 12)),
-                        .width = 8,
-                        .height = 12,
-                    },
+                    .texture = resource.handle,
+                    .source = crop,
                     .destination = .{ .x = @intCast(cell % columns * 18), .y = @intCast(cell / columns * 26), .width = 16, .height = 24 },
                     .filter = self.filter,
                     .opacity = @intCast(96 + index % 160),
@@ -88,7 +100,10 @@ const Drawing = struct {
                     .filter = sample.filter,
                     .opacity = sample.opacity,
                 };
-                if (self.format == .alpha8) try canvas.drawTextureMask(self.texture, options, sample.tint) else try canvas.drawTexture(self.texture, options);
+                // This diagnostic constructs its resources in slot order.
+                const resource = self.resources[sample.texture.slot];
+                std.debug.assert(std.meta.eql(resource.handle, sample.texture));
+                if (resource.format == .alpha8) try canvas.drawTextureMask(sample.texture, options, sample.tint) else try canvas.drawTexture(sample.texture, options);
             }
             try frame.end();
         }
@@ -123,18 +138,23 @@ pub fn main() !void {
     try harness.stage("cold", &tracker, 0);
     const command = try harness.readByte();
     const extent: render.Extent = switch (command) {
-        'n', 'u', 'l', 'b', 'a', 'v', 'm' => .{ .width = 720, .height = 520 },
-        'N', 'U', 'L', 'B', 'A', 'V', 'M' => .{ .width = 3840, .height = 2160 },
+        'n', 'u', 'l', 'b', 'a', 'v', 'm', 't' => .{ .width = 720, .height = 520 },
+        'N', 'U', 'L', 'B', 'A', 'V', 'M', 'T' => .{ .width = 3840, .height = 2160 },
         else => return error.Workload,
     };
+    const mixed = command == 't' or command == 'T';
     const rounds: usize = if (extent.width == 720) 100 else 30;
-    const update = command == 'u' or command == 'U' or command == 'b' or command == 'B' or command == 'v' or command == 'V';
+    const update = mixed or command == 'u' or command == 'U' or command == 'b' or command == 'B' or command == 'v' or command == 'V';
     const format: render.PixelFormat = switch (command) {
-        'a', 'A', 'v', 'V' => .rgba8,
+        'a', 'A', 'v', 'V', 't', 'T' => .rgba8,
         'm', 'M' => .alpha8,
         else => .xrgb8888,
     };
-    const dose: u32 = if (format == .alpha8) (if (extent.width == 720) @as(u32, 64) else 1024) else 1;
+    const dose: u32 = if (format == .alpha8 or mixed)
+        (if (extent.width == 720) @as(u32, 64) else 1024) + @intFromBool(mixed)
+    else
+        1;
+    const resource_count: u32 = if (mixed) mixed_count else 1;
     const filter: render.Filter = if (format != .xrgb8888 or command == 'l' or command == 'L' or command == 'b' or command == 'B') .linear else .nearest;
     {
         const allocator = tracker.allocator();
@@ -148,28 +168,55 @@ pub fn main() !void {
         const owner = if (use_gpu)
             try vulkan.Offscreen.init(allocator, .{
                 .extent = extent,
-                .texture_extent = texture_extent,
-                .texture_format = format,
+                .max_textures = resource_count,
+                .max_texture_bytes = texture_extent.width * texture_extent.height * format.bytesPerPixel(),
                 .composite = format != .xrgb8888,
                 .max_allocation_bytes = 128 * 1024 * 1024,
                 .max_commands = dose,
             })
         else
             try render.Renderer.init(allocator, .{ .limits = .{
-                .max_textures = 1,
+                .max_textures = resource_count,
                 .max_texture_bytes = texture_extent.width * texture_extent.height * format.bytesPerPixel(),
-                .max_total_texture_bytes = texture_extent.width * texture_extent.height * format.bytesPerPixel(),
+                .max_total_texture_bytes = texture_extent.width * texture_extent.height * format.bytesPerPixel() + (if (mixed) @as(usize, 32 * 32 * 4 + glyph_count * 8 * 12) else 0),
             } });
         defer if (use_gpu) owner.deinit() catch |err| std.debug.panic("GPU retirement: {t}", .{err}) else owner.deinit();
-        const texture = if (use_gpu) blk: {
-            try owner.updateTexture(.{ .x = 0, .y = 0 }, try sourceView(source, format));
+        var resources: [mixed_count]Resource = undefined;
+        for (resources[0..resource_count], 0..) |*resource, index| {
+            const resource_extent: render.Extent = if (index == 0) texture_extent else if (index == 1)
+                .{ .width = 32, .height = 32 }
+            else
+                .{ .width = 8, .height = 12 };
+            const resource_format: render.PixelFormat = if (index == 0) format else if (index == 1) .xrgb8888 else .alpha8;
+            var scratch: [32 * 32 * 4]u8 = undefined;
+            const view = if (index == 0) try sourceView(source, format) else blk: {
+                const row_bytes = @as(usize, resource_extent.width) * resource_format.bytesPerPixel();
+                const len = row_bytes * resource_extent.height;
+                for (scratch[0..len], 0..) |*byte, offset| byte.* = @truncate(offset *% 71 +% index *% 53);
+                break :blk try render.PixelView.init(scratch[0..len], .{
+                    .extent = resource_extent,
+                    .stride_bytes = row_bytes,
+                    .max_bytes = len,
+                    .format = resource_format,
+                });
+            };
+            const handle = if (use_gpu) blk: {
+                const texture = try owner.allocateTexture(resource_extent, resource_format);
+                try owner.updateTexture(texture, .{ .x = 0, .y = 0 }, view);
+                break :blk texture;
+            } else try owner.createTexture(view);
+            std.debug.assert(handle.slot == index);
+            resource.* = .{ .handle = handle, .extent = resource_extent, .format = resource_format };
+        }
+        if (use_gpu) {
             const info = owner.info();
-            std.debug.print("Vulkan allocations target={d} texture={d} transfer={d}\n", .{ info.image_bytes, info.texture_bytes, info.transfer_bytes });
-            break :blk {};
-        } else try owner.createTexture(try sourceView(source, format));
+            std.debug.print("Vulkan allocations target={d} texture={d} transfer={d} textures={d} payload={d}\n", .{
+                info.image_bytes, info.texture_bytes, info.transfer_bytes, info.texture_count, info.texture_payload_bytes,
+            });
+        }
         try harness.measure(Drawing, &tracker, pixels, rounds, .{
             .owner = owner,
-            .texture = texture,
+            .resources = resources[0..resource_count],
             .target = target,
             .source = source,
             .update = update,
