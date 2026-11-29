@@ -32,3 +32,8 @@ Recorded in AGENTS.md by commit `5a9f114` on 28 November 2026.
 ## Recorded 2026-11-29T18:09:58Z
 
 > now I want us to again, spend another round cleaning up builds, docs, and utils topologie so we dont stumble into rendering only scope thinking again, I absolutely hate when repo docs become walls of infinate duplicate and contradicting text sprinkled in randomly everywhere, you did good on your first round but we can  do much much better
+
+## Recorded 2026-11-29T19:18:34Z
+
+> ok we can put python on ice.
+> lets bring vulkan forward, we were wating for a v2 to v3 protocol bump in snowman right?
