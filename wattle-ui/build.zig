@@ -12,8 +12,8 @@ pub fn build(b: *std.Build) void {
     const vulkan_tests = b.option(bool, "vulkan-tests", "Run actual offscreen Vulkan renderer tests") orelse false;
     const render = b.dependency("wattle_render", .{ .target = target, .optimize = optimize, .backends = backends, .@"vulkan-tests" = vulkan_tests });
     if (vulkan_tests) {
-        b.step("vulkan-bench-build", "Build renderer opaque sampling benchmarks").dependOn(&render.builder.top_level_steps.get("vulkan-bench-build").?.step);
-        b.step("vulkan-bench", "Measure matched CPU and Vulkan opaque sampling").dependOn(&render.builder.top_level_steps.get("vulkan-bench").?.step);
+        b.step("vulkan-bench-build", "Build renderer sampling benchmarks").dependOn(&render.builder.top_level_steps.get("vulkan-bench-build").?.step);
+        b.step("vulkan-bench", "Measure matched CPU and Vulkan sampling").dependOn(&render.builder.top_level_steps.get("vulkan-bench").?.step);
     }
     const text = b.dependency("howl_text", .{ .target = target, .optimize = optimize });
     const font = b.path("assets/fonts/NotoSans-Regular.ttf");

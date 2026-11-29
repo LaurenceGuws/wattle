@@ -76,8 +76,8 @@ fn compose(b: *std.Build, child: *std.Build.Dependency, test_step: *std.Build.St
         b.modules.put(b.allocator, entry.key_ptr.*, entry.value_ptr.*) catch @panic("OOM");
     }
     if (child.builder.top_level_steps.get("vulkan-bench-build")) |bench| {
-        b.step("vulkan-bench-build", "Build matched CPU and Vulkan opaque sampling benchmarks").dependOn(&bench.step);
-        b.step("vulkan-bench", "Measure matched CPU and Vulkan opaque sampling").dependOn(&child.builder.top_level_steps.get("vulkan-bench").?.step);
+        b.step("vulkan-bench-build", "Build matched CPU and Vulkan sampling benchmarks").dependOn(&bench.step);
+        b.step("vulkan-bench", "Measure matched CPU and Vulkan sampling").dependOn(&child.builder.top_level_steps.get("vulkan-bench").?.step);
     }
     test_step.dependOn(&child.builder.top_level_steps.get("test").?.step);
     audit.dependOn(&child.builder.top_level_steps.get("audit").?.step);

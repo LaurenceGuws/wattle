@@ -45,17 +45,25 @@ Historical SDL comparisons use the frozen executable or source commit
 `066be72db300a734c5b0a9a45d787634b81f9143`, not an active SDL backend.
 
 
-## Vulkan opaque sampling comparison
+## Vulkan sampling comparison
 
 From the distribution root:
 
     zig build vulkan-bench -Dvulkan-tests=true -Dpackages=render -Doptimize=ReleaseFast
 
 The child also owns this step (omit the package selector in the child).
+The built executables are wattle-sampled-cpu and wattle-sampled-vulkan.
+The measurement controller accepts --workloads opaque, linear, rgba, mask
+or composite for focused runs.
+The built executables are wattle-sampled-cpu and wattle-sampled-vulkan.
+The measurement controller accepts --workloads opaque, linear, rgba, mask
+or composite for focused runs.
 `vulkan-bench-build` builds the two matched executables without measuring.
 The same 320x180 XRGB texture is scaled to 720x520 and 3840x2160, either
 retained or fully updated every frame. Both lanes use identical input
-generation, clears and nearest/bilinear sampling. Three alternating timing pairs and
+generation, clears and nearest/bilinear sampling. RGBA cases exercise
+alpha-aware bilinear with opacity 211. Alpha8 cases draw 64 or 1024
+tinted masks respectively, including overlapping writes. Three alternating timing pairs and
 separate memory trials require byte-identical final captures. Vulkan times
 include its exact fence waits and, in the update workload, a separate upload
 submission. Readback is outside timed work. No display or GPU-timestamp claim.

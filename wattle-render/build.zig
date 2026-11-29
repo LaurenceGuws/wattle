@@ -39,10 +39,12 @@ pub fn build(b: *std.Build) void {
         gpu.addImport("wattle_render", module);
         gpu.addImport("vulkan_abi", abi.createModule());
         gpu.linkSystemLibrary("vulkan", .{});
-        const bench = b.step("vulkan-bench-build", "Build matched CPU and Vulkan opaque sampling benchmarks");
-        for ([_][]const u8{ "opaque.vert", "opaque.frag" }) |name| {
+        const bench = b.step("vulkan-bench-build", "Build matched CPU and Vulkan sampling benchmarks");
+        for ([_][]const u8{ "sampled.vert", "opaque.frag", "composite.frag" }) |name| {
             const compile = b.addSystemCommand(&.{ "glslangValidator", "-V", "--target-env", "vulkan1.1" });
-            compile.addFileArg(b.path(b.fmt("src/shaders/{s}", .{name})));
+            const composite = std.mem.eql(u8, name, "composite.frag");
+            if (composite) compile.addArg("-DWATTLE_COMPOSITE=1");
+            compile.addFileArg(b.path(b.fmt("src/shaders/{s}", .{if (std.mem.eql(u8, name, "sampled.vert")) name else "sampled.frag"})));
             compile.addArg("-o");
             const spv = compile.addOutputFileArg(b.fmt("{s}.spv", .{name}));
             const validate = b.addSystemCommand(&.{ "spirv-val", "--target-env", "vulkan1.1" });
@@ -58,14 +60,14 @@ pub fn build(b: *std.Build) void {
         });
         proof.addImport("wattle_render", module);
         proof.addImport("vulkan", gpu);
-        const run_bench = b.step("vulkan-bench", "Measure matched opaque sampling and full texture uploads");
+        const run_bench = b.step("vulkan-bench", "Measure matched opaque and alpha-aware sampling and uploads");
         const runner = benchmark.measurementCommand(b, target, optimize, b.path("bench"));
         runner.addArgs(&.{ "--workloads", "sampled", "--repeats", "3", "--require-reference-match" });
         run_bench.dependOn(bench);
         run_bench.dependOn(&runner.step);
         for ([_]bool{ false, true }) |use_gpu| {
             const root = b.createModule(.{
-                .root_source_file = b.path("bench/opaque.zig"),
+                .root_source_file = b.path("bench/sampled.zig"),
                 .target = target,
                 .optimize = optimize,
             });
@@ -76,7 +78,7 @@ pub fn build(b: *std.Build) void {
             root.addImport("harness", b.createModule(.{ .root_source_file = utils_dir.path(b, "harness.zig"), .target = target, .optimize = optimize }));
             if (use_gpu) root.addImport("vulkan", gpu);
             const executable = b.addExecutable(.{
-                .name = if (use_gpu) "wattle-opaque-vulkan" else "wattle-opaque-cpu",
+                .name = if (use_gpu) "wattle-sampled-vulkan" else "wattle-sampled-cpu",
                 .root_module = root,
                 .use_llvm = true,
                 .use_lld = false,

@@ -125,7 +125,7 @@ image and memory types, glslangValidator and spirv-val. Pinned headers
 and compiled/validated SPIR-V are acquired only for this opt-in graph.
 
 The private offscreen owner supports opaque physical fills and one optional
-fixed-size retained XRGB texture. Full initialization precedes sampling or
+fixed-size retained XRGB, RGBA8 or alpha8 texture. Full initialization precedes sampling or
 partial replacement. Both directions reuse a coherent transfer allocation
 sized to the larger raster. GPU allocation admission counts the actual
 target, texture and transfer allocation requirements. A fill-only owner
@@ -137,12 +137,20 @@ The shader samples opaque nearest and bilinear crops with integer physical
 geometry, bounded to 8192 pixels per side. Rational inverse mapping matches
 the CPU Q16 rule within those bounds; bilinear uses exact two-axis integer
 weights and one final round-half-up, without requiring shaderInt64. Both
-filters share one graphics pipeline. Source padding and the unused XRGB
+filters share one sampling implementation. Source padding and the unused XRGB
 byte are not sampled; clipping does not change the sampling mapping.
-Alpha blending, general fractional sampling, multiple texture identities
-and asynchronous submission remain
-outside this slice. No public Vulkan backend, window connection, implicit
-CPU fallback or presentation claim.
+Exact source-over compositing is an explicit owner mode. The target is
+also an input attachment, in GENERAL layout; framebuffer-local
+dependencies order overlapping draws without another target image.
+Consecutive clipped draws with disjoint conservative bounds may share
+one dependency group. Source premultiplication, opacity, filtering and
+prior-pixel contribution use integer limbs with one final rounding.
+Transparent contributions leave the prior pixel unchanged. The opaque-only
+owner does not acquire the input attachment or composite shader variant.
+
+General fractional sampling, multiple texture identities and asynchronous
+submission remain outside this slice. No public Vulkan backend, window
+connection, implicit CPU fallback or presentation claim.
 
 Build with `zig build check` or consume `wattle_render` from the distribution.
 See [drawing benchmarks](bench/README.md) for isolated measurements.

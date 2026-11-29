@@ -500,3 +500,263 @@ test "opaque bilinear maximum admitted width and independently known midpoint" {
         try std.testing.expectEqualSlices(u8, &cpu, &gpu);
     }
 }
+
+// Exercise every alpha/opacity byte pair on the physical GPU. Each row is
+// a distinct opacity and tint; all output channels have independent integer
+// expectations, rather than relying solely on a second implementation.
+test "GPU exact direct source-over for every alpha and opacity byte" {
+    const extent: render.Extent = .{ .width = 256, .height = 256 };
+    const texture_extent: render.Extent = .{ .width = 256, .height = 1 };
+    const allocator = std.testing.allocator;
+    const bytes = try allocator.alloc(u8, 256 * 256 * 4);
+    defer allocator.free(bytes);
+    const target = try render.Target.init(bytes, .{
+        .width_px = 256,
+        .height_px = 256,
+        .stride_bytes = 1024,
+        .max_bytes = bytes.len,
+    });
+    const background: render.Rgb = .{ .red = 17, .green = 149, .blue = 239 };
+    const prior = [_]u32{ background.blue, background.green, background.red };
+    var samples: [256]vulkan.Sample = undefined;
+    var rgba: [256 * 4]u8 = undefined;
+    var coverage: [256]u8 = undefined;
+    for (0..256) |index| {
+        const alpha: u8 = @intCast(index);
+        coverage[index] = alpha;
+        rgba[index * 4 ..][0..4].* = .{ alpha ^ 83, 255 - alpha, alpha ^ 197, alpha };
+    }
+    for (&samples, 0..) |*sample, index| {
+        const opacity: u8 = @intCast(index);
+        sample.* = .{
+            .source = texture_extent.bounds(),
+            .destination = .{ .x = 0, .y = @intCast(index), .width = 256, .height = 1 },
+            .opacity = opacity,
+            .tint = .{ .red = opacity ^ 193, .green = 255 - opacity, .blue = opacity ^ 71 },
+        };
+    }
+    for ([_]render.PixelFormat{ .rgba8, .alpha8 }) |format_| {
+        const owner = try vulkan.Offscreen.init(allocator, .{
+            .extent = extent,
+            .texture_extent = texture_extent,
+            .texture_format = format_,
+            .composite = true,
+            .max_allocation_bytes = 4 * 1024 * 1024,
+            .max_commands = samples.len,
+        });
+        defer retire(owner);
+        const source: []const u8 = if (format_ == .rgba8) &rgba else &coverage;
+        const view = try render.PixelView.init(source, .{
+            .extent = texture_extent,
+            .stride_bytes = source.len,
+            .max_bytes = source.len,
+            .format = format_,
+        });
+        try owner.updateTexture(.{ .x = 0, .y = 0 }, view);
+        try owner.drawSampled(background, &.{}, &samples);
+        try owner.readback(target);
+        for (samples, 0..) |sample, row| {
+            for (0..256) |column| {
+                const contribution = @as(u32, @intCast(column)) * sample.opacity;
+                const foreground: [3]u32 = if (format_ == .rgba8)
+                    .{ rgba[column * 4 + 2], rgba[column * 4 + 1], rgba[column * 4] }
+                else
+                    .{ sample.tint.blue, sample.tint.green, sample.tint.red };
+                var expected: [4]u8 = @splat(0);
+                for (0..3) |channel| {
+                    expected[channel] = @intCast((foreground[channel] * contribution + prior[channel] * (65025 - contribution) + 32512) / 65025);
+                }
+                errdefer std.debug.print("source-over replay format={t} alpha={d} opacity={d}\n", .{ format_, column, row });
+                try std.testing.expectEqualSlices(u8, &expected, bytes[(row * 256 + column) * 4 ..][0..4]);
+            }
+        }
+    }
+}
+
+test "GPU exact alpha-aware bilinear preserves overlapping draws and partial updates" {
+    const extent: render.Extent = .{ .width = 79, .height = 53 };
+    const texture_extent: render.Extent = .{ .width = 17, .height = 13 };
+    const pitch = extent.width * 4 + 5;
+    var cpu: [pitch * extent.height + 7]u8 = @splat(0x51);
+    var gpu = cpu;
+    const opts: render.Target.Options = .{ .width_px = extent.width, .height_px = extent.height, .stride_bytes = pitch, .max_bytes = pitch * extent.height };
+    const expected = try render.Target.init(&cpu, opts);
+    const actual = try render.Target.init(&gpu, opts);
+    const root = try render.Canvas.root(expected);
+    const background: render.Rgb = .{ .red = 31, .green = 89, .blue = 173 };
+    const fills = [_]vulkan.Fill{
+        .{ .rect = .{ .x = 3, .y = 6, .width = 51, .height = 25 }, .color = .{ .red = 189, .green = 12, .blue = 76 } },
+        .{ .rect = .{ .x = 15, .y = 14, .width = 61, .height = 33 }, .color = .{ .red = 4, .green = 252, .blue = 18 } },
+    };
+    const seed: u64 = 0x616c7068612d7131;
+    var prng = std.Random.DefaultPrng.init(seed);
+    const random = prng.random();
+    for ([_]render.PixelFormat{ .xrgb8888, .rgba8, .alpha8 }) |format_| {
+        const bpp = format_.bytesPerPixel();
+        const source_pitch = texture_extent.width * bpp + 3;
+        var storage: [(17 * 4 + 3) * 13]u8 = undefined;
+        const source = storage[0 .. source_pitch * texture_extent.height];
+        random.bytes(source);
+        // Include zero-coverage and fully covered texels beside arbitrary
+        // saturated colour, including in the source region boundary.
+        for (0..texture_extent.height) |row| {
+            const alpha_index: usize = if (format_ == .alpha8) 0 else 3;
+            source[row * source_pitch + alpha_index] = 0;
+            source[row * source_pitch + bpp + alpha_index] = 255;
+        }
+        const view = try render.PixelView.init(source, .{
+            .extent = texture_extent,
+            .stride_bytes = source_pitch,
+            .max_bytes = source.len,
+            .format = format_,
+        });
+        const owner = try vulkan.Offscreen.init(std.testing.allocator, .{
+            .extent = extent,
+            .texture_extent = texture_extent,
+            .texture_format = format_,
+            .composite = true,
+            .max_allocation_bytes = 4 * 1024 * 1024,
+            .max_commands = 18,
+        });
+        defer retire(owner);
+        try owner.updateTexture(.{ .x = 0, .y = 0 }, view);
+        var samples: [16]vulkan.Sample = undefined;
+        for (0..32) |iteration| {
+            if (iteration == 8) {
+                const patch_extent: render.Extent = .{ .width = 7, .height = 3 };
+                const patch_pitch = patch_extent.width * bpp + 1;
+                var patch: [85 * 3]u8 = undefined;
+                random.bytes(patch[0 .. patch_pitch * patch_extent.height]);
+                const update = try render.PixelView.init(&patch, .{
+                    .extent = patch_extent,
+                    .stride_bytes = patch_pitch,
+                    .max_bytes = patch.len,
+                    .format = format_,
+                });
+                try owner.updateTexture(.{ .x = 3, .y = 4 }, update);
+                for (0..patch_extent.height) |row| {
+                    const offset = (4 + row) * source_pitch + 3 * bpp;
+                    @memcpy(source[offset..][0 .. patch_extent.width * bpp], patch[row * patch_pitch ..][0 .. patch_extent.width * bpp]);
+                }
+                @memset(&patch, 0x42);
+            }
+            try expected.clear(background);
+            for (fills) |fill| try root.fillRect(fill.rect, fill.color);
+            for (&samples, 0..) |*sample, index| {
+                const x = random.intRangeAtMost(u32, 0, texture_extent.width - 1);
+                const y = random.intRangeAtMost(u32, 0, texture_extent.height - 1);
+                sample.* = .{
+                    .source = .{ .x = @intCast(x), .y = @intCast(y), .width = random.intRangeAtMost(u32, 1, texture_extent.width - x), .height = random.intRangeAtMost(u32, 1, texture_extent.height - y) },
+                    .destination = .{ .x = random.intRangeAtMost(i32, -19, 61), .y = random.intRangeAtMost(i32, -13, 43), .width = random.intRangeAtMost(u32, 1, 85), .height = random.intRangeAtMost(u32, 1, 64) },
+                    .filter = if ((index + iteration) % 2 == 0) .linear else .nearest,
+                    .opacity = if (index < 3) ([_]u8{ 0, 1, 255 })[index] else random.int(u8),
+                    .tint = .{ .red = random.int(u8), .green = random.int(u8), .blue = random.int(u8) },
+                };
+                var canvas = root;
+                var local = sample.destination;
+                if (index % 3 == 0) {
+                    const clip: render.Rect = .{ .x = 7, .y = 9, .width = 63, .height = 37 };
+                    sample.clip = clip;
+                    canvas = try root.child(clip);
+                    local.x -= clip.x;
+                    local.y -= clip.y;
+                }
+                const options: render.Sample = .{ .source = sample.source, .destination = render.FractionalRect.fromRect(local), .filter = sample.filter, .opacity = sample.opacity };
+                if (format_ == .alpha8) try canvas.drawMask(view, options, sample.tint) else try canvas.drawImage(view, options);
+            }
+            try owner.drawSampled(background, &fills, &samples);
+            try owner.readback(actual);
+            errdefer std.debug.print("alpha replay seed={x} format={t} frame={d}\n", .{ seed, format_, iteration });
+            try std.testing.expectEqualSlices(u8, &cpu, &gpu);
+        }
+        // Invalid final commands, including invisible/zero-opacity commands,
+        // must not modify the last complete image or texture.
+        var invalid = samples;
+        invalid[15].opacity = 0;
+        invalid[15].source.width = 18;
+        try std.testing.expectError(error.InvalidSourceRegion, owner.drawSampled(background, &fills, &invalid));
+        try std.testing.expectError(error.InvalidSourceRegion, owner.updateTexture(.{ .x = 1, .y = 0 }, view));
+        try owner.readback(actual);
+        try std.testing.expectEqualSlices(u8, &cpu, &gpu);
+        try owner.drawSampled(background, &fills, &samples);
+        try owner.readback(actual);
+        try std.testing.expectEqualSlices(u8, &cpu, &gpu);
+    }
+}
+
+test "GPU bilinear ignores transparent colour and reads the prior rounded pixel" {
+    const extent: render.Extent = .{ .width = 1, .height = 1 };
+    const owner = try vulkan.Offscreen.init(std.testing.allocator, .{
+        .extent = extent,
+        .texture_extent = .{ .width = 2, .height = 1 },
+        .texture_format = .rgba8,
+        .composite = true,
+        .max_allocation_bytes = 1024 * 1024,
+        .max_commands = 2,
+    });
+    defer retire(owner);
+    const source = try render.PixelView.init(&.{ 255, 0, 0, 255, 0, 255, 255, 0 }, .{
+        .extent = .{ .width = 2, .height = 1 },
+        .stride_bytes = 8,
+        .max_bytes = 8,
+        .format = .rgba8,
+    });
+    try owner.updateTexture(.{ .x = 0, .y = 0 }, source);
+    var bytes: [4]u8 = undefined;
+    const target = try render.Target.init(&bytes, .{ .width_px = 1, .height_px = 1, .stride_bytes = 4, .max_bytes = 4 });
+    const background: render.Rgb = .{ .red = 0, .green = 100, .blue = 0 };
+    const sample: vulkan.Sample = .{ .source = source.extent.bounds(), .destination = extent.bounds(), .filter = .linear };
+    try owner.drawSampled(background, &.{}, &.{sample});
+    try owner.readback(target);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 50, 128, 0 }, &bytes);
+    try owner.drawSampled(background, &.{}, &.{ sample, sample });
+    try owner.readback(target);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 25, 192, 0 }, &bytes);
+}
+
+test "composite grouping orders an overlap with any earlier draw in the group" {
+    const extent: render.Extent = .{ .width = 4, .height = 1 };
+    const texture_extent: render.Extent = .{ .width = 1, .height = 1 };
+    const owner = try vulkan.Offscreen.init(std.testing.allocator, .{
+        .extent = extent,
+        .texture_extent = texture_extent,
+        .texture_format = .alpha8,
+        .composite = true,
+        .max_allocation_bytes = 1024 * 1024,
+        .max_commands = 4,
+    });
+    defer retire(owner);
+    const source = try render.PixelView.init(&.{128}, .{
+        .extent = texture_extent,
+        .stride_bytes = 1,
+        .max_bytes = 1,
+        .format = .alpha8,
+    });
+    try owner.updateTexture(.{ .x = 0, .y = 0 }, source);
+    const background: render.Rgb = .{ .red = 0, .green = 0, .blue = 0 };
+    const white: render.Rgb = .{ .red = 255, .green = 255, .blue = 255 };
+    const left: vulkan.Sample = .{
+        .source = texture_extent.bounds(),
+        .destination = .{ .x = 0, .y = 0, .width = 1, .height = 1 },
+        .tint = white,
+    };
+    var right = left;
+    right.destination.x = 3;
+    var invisible = left;
+    invisible.opacity = 0;
+    // The first two visible draws are disjoint; the last overlaps only the
+    // first. A zero-opacity command must not reset the dependency region.
+    try owner.drawSampled(background, &.{}, &.{ left, right, invisible, left });
+    var bytes: [16]u8 = undefined;
+    const target = try render.Target.init(&bytes, .{ .width_px = 4, .height_px = 1, .stride_bytes = 16, .max_bytes = bytes.len });
+    try owner.readback(target);
+    try std.testing.expectEqualSlices(u8, &.{ 192, 192, 192, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 0 }, &bytes);
+
+    try std.testing.expectError(error.CompositeUnavailable, vulkan.Offscreen.init(std.testing.allocator, .{
+        .extent = extent,
+        .texture_extent = texture_extent,
+        .texture_format = .alpha8,
+        .max_allocation_bytes = 1024 * 1024,
+        .max_commands = 4,
+    }));
+}

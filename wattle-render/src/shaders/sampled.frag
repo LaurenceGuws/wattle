@@ -1,0 +1,121 @@
+#version 450
+layout(set = 0, binding = 0) uniform sampler2D source_image;
+layout(push_constant) uniform Mapping {
+    ivec4 source;
+    ivec4 destination;
+    uint linear_filter;
+#ifdef WATTLE_COMPOSITE
+    uint source_format;
+    uint opacity;
+    uint tint;
+#endif
+} mapping;
+layout(location = 0) out vec4 pixel;
+#ifdef WATTLE_COMPOSITE
+layout(input_attachment_index = 0, set = 0, binding = 1) uniform subpassInput prior_image;
+#define Channels uvec4
+#else
+#define Channels uvec3
+#endif
+
+// The admitted source/destination sides are <=8192. Rational inverse
+// mapping has denominator <=16384, with no half-Q16 tie. Round the
+// remainder separately to avoid overflowing 32 bits. Subtract half a
+// texel and clamp to the source crop, not the surrounding texture.
+uvec2 linearPosition(uvec2 numerator, uvec2 denominator, uvec2 extent) {
+    uvec2 whole = numerator / denominator;
+    uvec2 remainder = numerator - whole * denominator;
+    uvec2 edge = whole * 65536u + (remainder * 65536u + denominator / 2u) / denominator;
+    return min(max(edge, uvec2(32768u)) - 32768u, (extent - 1u) * 65536u);
+}
+
+Channels bytesAt(ivec2 position) {
+    // UNORM conversion error is far below half a byte.
+    vec4 texel = texelFetch(source_image, mapping.source.xy + position, 0);
+#ifdef WATTLE_COMPOSITE
+    uvec4 rgba = uvec4(round(texel * 255.0));
+    if (mapping.source_format == 0u) {
+        rgba.a = 255u;
+    } else if (mapping.source_format == 2u) {
+        rgba.a = rgba.r;
+        rgba.rgb = uvec3(mapping.tint >> 16u, (mapping.tint >> 8u) & 255u, mapping.tint & 255u);
+    }
+    return uvec4(rgba.rgb * rgba.a, rgba.a);
+#else
+    return uvec3(round(texel.rgb * 255.0));
+#endif
+}
+
+#ifdef WATTLE_COMPOSITE
+uvec3 priorBytes() {
+    return uvec3(round(subpassLoad(prior_image).rgb * 255.0));
+}
+
+// Weighted premultiplied colour and coverage are Q32 integers split into
+// two limbs. Always use denominator 255*255, including opacity 255;
+// cancelling the common factor gives the same single round-half-up.
+uvec3 sourceOver(uvec4 high, uvec4 low) {
+    uvec4 carry, weighted_low;
+    umulExtended(low, uvec4(mapping.opacity), carry, weighted_low);
+    uvec4 weighted_high = high * mapping.opacity + carry;
+    if ((weighted_high.a | weighted_low.a) == 0u) discard;
+
+    // Background contribution: D - alpha, where D = 65025 * 2^32.
+    uint remaining_low = 0u - weighted_low.a;
+    uint remaining_high = 65025u - weighted_high.a - uint(weighted_low.a != 0u);
+    uvec3 prior = priorBytes();
+    uvec3 prior_high, prior_low;
+    umulExtended(prior, uvec3(remaining_low), prior_high, prior_low);
+    prior_high += prior * remaining_high;
+
+    uvec3 combined_low = prior_low + weighted_low.rgb;
+    uvec3 combined_high = prior_high + weighted_high.rgb + uvec3(lessThan(combined_low, prior_low));
+    // Add D/2 = 32512 * 2^32 + 2^31 before discarding the low limb.
+    combined_high += 32512u + (combined_low >> 31u);
+    return combined_high / 65025u;
+}
+#endif
+
+void main() {
+    uvec2 extent = uvec2(mapping.source.zw);
+    uvec2 position = uvec2(ivec2(gl_FragCoord.xy) - mapping.destination.xy);
+    uvec2 numerator = (2u * position + 1u) * extent;
+    uvec2 denominator = 2u * uvec2(mapping.destination.zw);
+
+    // Nearest agrees with rounded Q16 within the same bounded domain.
+    if (mapping.linear_filter == 0u) {
+#ifdef WATTLE_COMPOSITE
+        uvec4 weighted = bytesAt(ivec2(numerator / denominator)) * mapping.opacity;
+        if (weighted.a == 0u) discard;
+        uvec3 rgb = (weighted.rgb + priorBytes() * (65025u - weighted.a) + 32512u) / 65025u;
+        pixel = vec4(vec3(rgb) / 255.0, 0.0);
+#else
+        vec3 rgb = texelFetch(source_image, mapping.source.xy + ivec2(numerator / denominator), 0).rgb;
+        pixel = vec4(rgb, 0.0);
+#endif
+        return;
+    }
+
+    uvec2 q = linearPosition(numerator, denominator, extent);
+    ivec2 first = ivec2(q >> 16u);
+    ivec2 second = min(first + 1, mapping.source.zw - 1);
+    uvec2 fraction = q & 65535u;
+    Channels top = bytesAt(first) * (65536u - fraction.x) +
+        bytesAt(ivec2(second.x, first.y)) * fraction.x;
+    Channels bottom = bytesAt(ivec2(first.x, second.y)) * (65536u - fraction.x) +
+        bytesAt(second) * fraction.x;
+
+    // Horizontal sums fit u32 even for premultiplied 255*255 channels.
+    // Vertical sums are Q32; retain both limbs until final rounding.
+    Channels top_hi, top_lo, bottom_hi, bottom_lo;
+    umulExtended(top, Channels(65536u - fraction.y), top_hi, top_lo);
+    umulExtended(bottom, Channels(fraction.y), bottom_hi, bottom_lo);
+    Channels low = top_lo + bottom_lo;
+    Channels high = top_hi + bottom_hi + Channels(lessThan(low, top_lo));
+#ifdef WATTLE_COMPOSITE
+    pixel = vec4(vec3(sourceOver(high, low)) / 255.0, 0.0);
+#else
+    high += low >> 31u;
+    pixel = vec4(vec3(high) / 255.0, 0.0);
+#endif
+}

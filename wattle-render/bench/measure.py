@@ -30,6 +30,9 @@ SCENARIOS = {
     "opaque_4k": (b"N", 30), "upload_4k": (b"U", 30),
     "linear_720": (b"l", 100), "linear_upload_720": (b"b", 100),
     "linear_4k": (b"L", 30), "linear_upload_4k": (b"B", 30),
+    "rgba_720": (b"a", 100), "rgba_upload_720": (b"v", 100),
+    "rgba_4k": (b"A", 30), "rgba_upload_4k": (b"V", 30),
+    "mask_720": (b"m", 100), "mask_4k": (b"M", 30),
 }
 WALLPAPERS = {
     "wallpaper_down": {
@@ -57,11 +60,17 @@ LINEAR_EXTENTS = {
     "linear_4k": [3840, 2160], "linear_upload_4k": [3840, 2160],
 }
 
+COMPOSITE_EXTENTS = {
+    "rgba_720": [720, 520], "rgba_upload_720": [720, 520],
+    "rgba_4k": [3840, 2160], "rgba_upload_4k": [3840, 2160],
+    "mask_720": [720, 520], "mask_4k": [3840, 2160],
+}
+
 UI_EXTENTS = {"ui_1x": [720, 520], "ui_1_25x": [900, 650]}
 
 
 def target_extent(scenario):
-    return WALLPAPERS.get(scenario, {}).get("target_extent", UI_EXTENTS.get(scenario, OPAQUE_EXTENTS.get(scenario, LINEAR_EXTENTS.get(scenario, [720, 520]))))
+    return WALLPAPERS.get(scenario, {}).get("target_extent", UI_EXTENTS.get(scenario, OPAQUE_EXTENTS.get(scenario, LINEAR_EXTENTS.get(scenario, COMPOSITE_EXTENTS.get(scenario, [720, 520])))))
 
 
 def prepare_wallpapers(output, scenarios):
@@ -123,7 +132,7 @@ def parse_args():
     parser.add_argument("--cpu", type=int)
     parser.add_argument("--controller-cpu", type=int)
     parser.add_argument("--baseline-native", type=Path)
-    parser.add_argument("--workloads", choices=("all", "synthetic", "core", "fractional", "wallpaper", "ui", "opaque", "linear", "sampled"), default="synthetic")
+    parser.add_argument("--workloads", choices=("all", "synthetic", "core", "fractional", "wallpaper", "ui", "opaque", "linear", "composite", "rgba", "mask", "sampled"), default="synthetic")
     args = parser.parse_args()
     if not 1 <= args.repeats <= 20:
         parser.error("repeats must be in 1..20")
@@ -138,15 +147,18 @@ def main():
     require(shutil.which("taskset") is not None, "taskset is required")
     allowed, cpu, controller = choose_affinity(args)
     scenarios = {
-        "all": tuple(name for name in SCENARIOS if name not in UI_EXTENTS and name not in OPAQUE_EXTENTS and name not in LINEAR_EXTENTS),
-        "synthetic": tuple(name for name in SCENARIOS if name not in WALLPAPERS and name not in UI_EXTENTS and name not in OPAQUE_EXTENTS and name not in LINEAR_EXTENTS),
+        "all": tuple(name for name in SCENARIOS if name not in UI_EXTENTS and name not in OPAQUE_EXTENTS and name not in LINEAR_EXTENTS and name not in COMPOSITE_EXTENTS),
+        "synthetic": tuple(name for name in SCENARIOS if name not in WALLPAPERS and name not in UI_EXTENTS and name not in OPAQUE_EXTENTS and name not in LINEAR_EXTENTS and name not in COMPOSITE_EXTENTS),
         "core": ("solid", "glyph", "image"),
         "fractional": ("glyph_fractional",),
         "wallpaper": tuple(WALLPAPERS),
         "ui": tuple(UI_EXTENTS),
         "opaque": tuple(OPAQUE_EXTENTS),
         "linear": tuple(LINEAR_EXTENTS),
-        "sampled": tuple(OPAQUE_EXTENTS) + tuple(LINEAR_EXTENTS),
+        "composite": tuple(COMPOSITE_EXTENTS),
+        "rgba": tuple(name for name in COMPOSITE_EXTENTS if name.startswith("rgba_")),
+        "mask": tuple(name for name in COMPOSITE_EXTENTS if name.startswith("mask_")),
+        "sampled": tuple(OPAQUE_EXTENTS) + tuple(LINEAR_EXTENTS) + tuple(COMPOSITE_EXTENTS),
     }[args.workloads]
     binaries = {"native": args.native.resolve(strict=True)}
     if args.reference:

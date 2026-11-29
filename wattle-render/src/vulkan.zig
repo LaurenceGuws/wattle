@@ -1,11 +1,11 @@
-//! Bounded, synchronous offscreen GPU image ownership and opaque sampling.
+//! Bounded, synchronous offscreen GPU image ownership and exact sampling.
 //! Readback is explicit; no display or CPU drawing fallback.
 const std = @import("std");
 const render = @import("wattle_render");
 const vk = @import("vulkan_abi");
 
 const format = vk.VK_FORMAT_B8G8R8A8_UNORM;
-const image_usage = vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+const image_usage: vk.VkImageUsageFlags = vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 const timeout_ns = 5 * std.time.ns_per_s;
 const max_devices = 16;
 const max_queues = 64;
@@ -28,6 +28,7 @@ pub const Error = render.Error || std.mem.Allocator.Error || error{
     GpuBusy,
     ImageUnavailable,
     TextureUnavailable,
+    CompositeUnavailable,
     BackendFailed,
 };
 
@@ -37,11 +38,14 @@ pub const Error = render.Error || std.mem.Allocator.Error || error{
 pub const Options = struct {
     extent: render.Extent,
     max_allocation_bytes: u64,
-    /// Maximum total physical fills and opaque samples per submission.
+    /// Maximum total physical fills and sampled draws per submission.
     max_commands: usize,
-    /// Optional fixed-size retained opaque XRGB texture. No sampling
-    /// pipeline or additional image is created when absent.
+    /// Optional fixed-size retained texture. No sampling pipeline when absent.
     texture_extent: ?render.Extent = null,
+    texture_format: render.PixelFormat = .xrgb8888,
+    /// Admit exact source-over and input-attachment access. The opaque-only
+    /// owner does not acquire the extra descriptor or composite pipeline.
+    composite: bool = false,
     device_index: u32 = 0,
 };
 
@@ -52,13 +56,16 @@ pub const Fill = struct {
     color: render.Rgb,
 };
 
-/// An opaque physical sampled crop, clipped to target and optional
+/// A physical sampled crop, clipped to target and optional
 /// caller-projected region without changing the original sampling mapping.
 pub const Sample = struct {
     source: render.Rect,
     destination: render.Rect,
     clip: ?render.Rect = null,
     filter: render.Filter = .nearest,
+    opacity: u8 = 255,
+    /// Tint for alpha8 coverage; ignored by colour textures.
+    tint: render.Rgb = .{ .red = 255, .green = 255, .blue = 255 },
 };
 
 /// Selected device identity and actual Vulkan allocation sizes.
@@ -166,6 +173,14 @@ const Device = struct {
     }
 };
 
+const ImageKind = union(enum) {
+    target: bool,
+    texture: render.PixelFormat,
+};
+
+const composite_stages: vk.VkPipelineStageFlags = vk.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | vk.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+const composite_access: vk.VkAccessFlags = vk.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | vk.VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
+
 const Image = struct {
     handle: vk.VkImage = null,
     memory: vk.VkDeviceMemory = null,
@@ -174,14 +189,26 @@ const Image = struct {
     framebuffer: vk.VkFramebuffer = null,
     bytes: u64 = 0,
 
-    fn init(device: *const Device, extent: render.Extent, budget: u64, target: bool) Error!Image {
-        const usage: vk.VkImageUsageFlags = if (target) image_usage else vk.VK_IMAGE_USAGE_SAMPLED_BIT | vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    fn init(device: *const Device, extent: render.Extent, budget: u64, kind: ImageKind) Error!Image {
+        const target = kind == .target;
+        const usage: vk.VkImageUsageFlags = switch (kind) {
+            .target => |composite| image_usage | (if (composite) @as(vk.VkImageUsageFlags, vk.VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) else 0),
+            .texture => vk.VK_IMAGE_USAGE_SAMPLED_BIT | vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        };
+        const image_format: vk.VkFormat = switch (kind) {
+            .target => format,
+            .texture => |pixel_format| switch (pixel_format) {
+                .xrgb8888 => format,
+                .rgba8 => vk.VK_FORMAT_R8G8B8A8_UNORM,
+                .alpha8 => vk.VK_FORMAT_R8_UNORM,
+            },
+        };
         var self: Image = .{};
         errdefer self.deinit(device.logical);
         var properties: vk.VkImageFormatProperties = undefined;
         const support = vk.vkGetPhysicalDeviceImageFormatProperties(
             device.physical,
-            format,
+            image_format,
             vk.VK_IMAGE_TYPE_2D,
             vk.VK_IMAGE_TILING_OPTIMAL,
             usage,
@@ -196,7 +223,7 @@ const Image = struct {
         const info: vk.VkImageCreateInfo = .{
             .sType = vk.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
             .imageType = vk.VK_IMAGE_TYPE_2D,
-            .format = format,
+            .format = image_format,
             .extent = .{ .width = extent.width, .height = extent.height, .depth = 1 },
             .mipLevels = 1,
             .arrayLayers = 1,
@@ -234,17 +261,17 @@ const Image = struct {
             .sType = vk.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
             .image = self.handle,
             .viewType = vk.VK_IMAGE_VIEW_TYPE_2D,
-            .format = format,
+            .format = image_format,
             .subresourceRange = .{ .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1 },
         };
         var view: vk.VkImageView = null;
         try checked(vk.vkCreateImageView(device.logical, &view_info, null, &view));
         self.view = view;
-        if (target) try self.createPass(device.logical, extent);
+        if (kind == .target) try self.createPass(device.logical, extent, kind.target);
         return self;
     }
 
-    fn createPass(self: *Image, device: vk.VkDevice, extent: render.Extent) Error!void {
+    fn createPass(self: *Image, device: vk.VkDevice, extent: render.Extent, composite: bool) Error!void {
         const attachment: vk.VkAttachmentDescription = .{
             .format = format,
             .samples = vk.VK_SAMPLE_COUNT_1_BIT,
@@ -255,9 +282,11 @@ const Image = struct {
             .initialLayout = vk.VK_IMAGE_LAYOUT_UNDEFINED,
             .finalLayout = vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
         };
-        const reference: vk.VkAttachmentReference = .{ .attachment = 0, .layout = vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+        const reference: vk.VkAttachmentReference = .{ .attachment = 0, .layout = if (composite) vk.VK_IMAGE_LAYOUT_GENERAL else vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
         const subpass: vk.VkSubpassDescription = .{
             .pipelineBindPoint = vk.VK_PIPELINE_BIND_POINT_GRAPHICS,
+            .inputAttachmentCount = if (composite) 1 else 0,
+            .pInputAttachments = if (composite) &reference else null,
             .colorAttachmentCount = 1,
             .pColorAttachments = &reference,
         };
@@ -266,16 +295,25 @@ const Image = struct {
                 .srcSubpass = vk.VK_SUBPASS_EXTERNAL,
                 .dstSubpass = 0,
                 .srcStageMask = vk.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                .dstStageMask = vk.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                .dstAccessMask = vk.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                .dstStageMask = if (composite) composite_stages else vk.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                .dstAccessMask = if (composite) composite_access else vk.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
             },
             .{
                 .srcSubpass = 0,
                 .dstSubpass = vk.VK_SUBPASS_EXTERNAL,
-                .srcStageMask = vk.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                .srcStageMask = if (composite) composite_stages else vk.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                 .dstStageMask = vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
-                .srcAccessMask = vk.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                .srcAccessMask = if (composite) composite_access else vk.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                 .dstAccessMask = vk.VK_ACCESS_TRANSFER_READ_BIT,
+            },
+            .{
+                .srcSubpass = 0,
+                .dstSubpass = 0,
+                .srcStageMask = composite_stages,
+                .dstStageMask = composite_stages,
+                .srcAccessMask = composite_access,
+                .dstAccessMask = composite_access,
+                .dependencyFlags = vk.VK_DEPENDENCY_BY_REGION_BIT,
             },
         };
         const info: vk.VkRenderPassCreateInfo = .{
@@ -284,7 +322,7 @@ const Image = struct {
             .pAttachments = &attachment,
             .subpassCount = 1,
             .pSubpasses = &subpass,
-            .dependencyCount = dependencies.len,
+            .dependencyCount = if (composite) dependencies.len else dependencies.len - 1,
             .pDependencies = &dependencies,
         };
         var pass: vk.VkRenderPass = null;
@@ -367,7 +405,7 @@ const Sampling = struct {
     layout: vk.VkPipelineLayout = null,
     pipeline: vk.VkPipeline = null,
 
-    fn init(device: vk.VkDevice, pass: vk.VkRenderPass, view: vk.VkImageView) Error!Sampling {
+    fn init(device: vk.VkDevice, pass: vk.VkRenderPass, view: vk.VkImageView, prior: ?vk.VkImageView) Error!Sampling {
         var self: Sampling = .{};
         errdefer self.deinit(device);
         const sampler_info: vk.VkSamplerCreateInfo = .{
@@ -382,26 +420,27 @@ const Sampling = struct {
         var sampler: vk.VkSampler = null;
         try checked(vk.vkCreateSampler(device, &sampler_info, null, &sampler));
         self.sampler = sampler;
-        const binding: vk.VkDescriptorSetLayoutBinding = .{
-            .binding = 0,
-            .descriptorType = vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            .descriptorCount = 1,
-            .stageFlags = vk.VK_SHADER_STAGE_FRAGMENT_BIT,
+        const bindings = [_]vk.VkDescriptorSetLayoutBinding{
+            .{ .binding = 0, .descriptorType = vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1, .stageFlags = vk.VK_SHADER_STAGE_FRAGMENT_BIT },
+            .{ .binding = 1, .descriptorType = vk.VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, .descriptorCount = 1, .stageFlags = vk.VK_SHADER_STAGE_FRAGMENT_BIT },
         };
         const set_info: vk.VkDescriptorSetLayoutCreateInfo = .{
             .sType = vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-            .bindingCount = 1,
-            .pBindings = &binding,
+            .bindingCount = if (prior != null) 2 else 1,
+            .pBindings = &bindings,
         };
         var set_layout: vk.VkDescriptorSetLayout = null;
         try checked(vk.vkCreateDescriptorSetLayout(device, &set_info, null, &set_layout));
         self.set_layout = set_layout;
-        const size: vk.VkDescriptorPoolSize = .{ .type = vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1 };
+        const sizes = [_]vk.VkDescriptorPoolSize{
+            .{ .type = vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1 },
+            .{ .type = vk.VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, .descriptorCount = 1 },
+        };
         const pool_info: vk.VkDescriptorPoolCreateInfo = .{
             .sType = vk.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
             .maxSets = 1,
-            .poolSizeCount = 1,
-            .pPoolSizes = &size,
+            .poolSizeCount = if (prior != null) 2 else 1,
+            .pPoolSizes = &sizes,
         };
         var pool: vk.VkDescriptorPool = null;
         try checked(vk.vkCreateDescriptorPool(device, &pool_info, null, &pool));
@@ -418,19 +457,19 @@ const Sampling = struct {
             .imageView = view,
             .imageLayout = vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
         };
-        const write: vk.VkWriteDescriptorSet = .{
-            .sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstSet = self.set,
-            .dstBinding = 0,
-            .descriptorCount = 1,
-            .descriptorType = vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            .pImageInfo = &image_info,
+        const prior_info: vk.VkDescriptorImageInfo = .{
+            .imageView = prior orelse null,
+            .imageLayout = vk.VK_IMAGE_LAYOUT_GENERAL,
         };
-        vk.vkUpdateDescriptorSets(device, 1, &write, 0, null);
+        const writes = [_]vk.VkWriteDescriptorSet{
+            .{ .sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = self.set, .dstBinding = 0, .descriptorCount = 1, .descriptorType = vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &image_info },
+            .{ .sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = self.set, .dstBinding = 1, .descriptorCount = 1, .descriptorType = vk.VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, .pImageInfo = &prior_info },
+        };
+        vk.vkUpdateDescriptorSets(device, if (prior != null) 2 else 1, &writes, 0, null);
         const range: vk.VkPushConstantRange = .{
             .stageFlags = vk.VK_SHADER_STAGE_FRAGMENT_BIT,
             .offset = 0,
-            .size = @sizeOf(Mapping),
+            .size = if (prior != null) @sizeOf(Mapping) else opaque_mapping_bytes,
         };
         const layout_info: vk.VkPipelineLayoutCreateInfo = .{
             .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
@@ -442,7 +481,7 @@ const Sampling = struct {
         var layout: vk.VkPipelineLayout = null;
         try checked(vk.vkCreatePipelineLayout(device, &layout_info, null, &layout));
         self.layout = layout;
-        self.pipeline = try createPipeline(device, pass, layout);
+        self.pipeline = try createPipeline(device, pass, layout, prior != null);
         return self;
     }
 
@@ -450,14 +489,21 @@ const Sampling = struct {
         source: [4]i32,
         destination: [4]i32,
         linear_filter: u32,
+        source_format: u32,
+        opacity: u32,
+        tint: u32,
     };
+    const opaque_mapping_bytes = @offsetOf(Mapping, "source_format");
 
     comptime {
         // Matches the GLSL push-constant block's two ivec4 members and uint.
         std.debug.assert(@offsetOf(Mapping, "source") == 0);
         std.debug.assert(@offsetOf(Mapping, "destination") == 16);
         std.debug.assert(@offsetOf(Mapping, "linear_filter") == 32);
-        std.debug.assert(@sizeOf(Mapping) == 36);
+        std.debug.assert(opaque_mapping_bytes == 36);
+        std.debug.assert(@offsetOf(Mapping, "opacity") == 40);
+        std.debug.assert(@offsetOf(Mapping, "tint") == 44);
+        std.debug.assert(@sizeOf(Mapping) == 48);
     }
 
     fn createShader(device: vk.VkDevice, comptime bytes: []const u8) Error!vk.VkShaderModule {
@@ -481,10 +527,10 @@ const Sampling = struct {
         return module;
     }
 
-    fn createPipeline(device: vk.VkDevice, pass: vk.VkRenderPass, layout: vk.VkPipelineLayout) Error!vk.VkPipeline {
-        const vertex = try createShader(device, @embedFile("opaque.vert.spv"));
+    fn createPipeline(device: vk.VkDevice, pass: vk.VkRenderPass, layout: vk.VkPipelineLayout, composite: bool) Error!vk.VkPipeline {
+        const vertex = try createShader(device, @embedFile("sampled.vert.spv"));
         defer vk.vkDestroyShaderModule(device, vertex, null);
-        const fragment = try createShader(device, @embedFile("opaque.frag.spv"));
+        const fragment = if (composite) try createShader(device, @embedFile("composite.frag.spv")) else try createShader(device, @embedFile("opaque.frag.spv"));
         defer vk.vkDestroyShaderModule(device, fragment, null);
         const stages = [_]vk.VkPipelineShaderStageCreateInfo{
             .{ .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = vk.VK_SHADER_STAGE_VERTEX_BIT, .module = vertex, .pName = "main" },
@@ -557,13 +603,16 @@ const Sampling = struct {
         if (self.sampler != null) vk.vkDestroySampler(device, self.sampler, null);
     }
 
-    fn record(self: *const Sampling, command: vk.VkCommandBuffer, extent: render.Extent, samples: []const Sample) void {
+    fn record(self: *const Sampling, command: vk.VkCommandBuffer, options: Options, samples: []const Sample) void {
+        const extent = options.extent;
         if (samples.len == 0) return;
         vk.vkCmdBindPipeline(command, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, self.pipeline);
         vk.vkCmdBindDescriptorSets(command, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, self.layout, 0, 1, &self.set, 0, null);
         const viewport: vk.VkViewport = .{ .width = @floatFromInt(extent.width), .height = @floatFromInt(extent.height), .maxDepth = 1 };
         vk.vkCmdSetViewport(command, 0, 1, &viewport);
+        var unsynchronized: ?render.Rect = null;
         for (samples) |sample| {
+            if (sample.opacity == 0) continue;
             var rect = sample.destination.intersect(extent.bounds()) orelse continue;
             if (sample.clip) |clip| rect = rect.intersect(clip) orelse continue;
             const scissor: vk.VkRect2D = .{
@@ -574,9 +623,39 @@ const Sampling = struct {
                 .source = .{ sample.source.x, sample.source.y, @intCast(sample.source.width), @intCast(sample.source.height) },
                 .destination = .{ sample.destination.x, sample.destination.y, @intCast(sample.destination.width), @intCast(sample.destination.height) },
                 .linear_filter = @intFromBool(sample.filter == .linear),
+                .source_format = switch (options.texture_format) {
+                    .xrgb8888 => 0,
+                    .rgba8 => 1,
+                    .alpha8 => 2,
+                },
+                .opacity = sample.opacity,
+                .tint = @as(u32, sample.tint.red) << 16 | @as(u32, sample.tint.green) << 8 | sample.tint.blue,
             };
+            if (options.composite) {
+                // One fragment accesses only its own pixel. A conservative
+                // bounding rectangle covers every draw since the last
+                // barrier. Disjoint draws need no dependency between them;
+                // overlapping bounds require a framebuffer-local barrier.
+                const needs_barrier = if (unsynchronized) |region| region.intersect(rect) != null else true;
+                if (needs_barrier) {
+                    const barrier: vk.VkMemoryBarrier = .{
+                        .sType = vk.VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                        .srcAccessMask = composite_access,
+                        .dstAccessMask = composite_access,
+                    };
+                    vk.vkCmdPipelineBarrier(command, composite_stages, composite_stages, vk.VK_DEPENDENCY_BY_REGION_BIT, 1, &barrier, 0, null, 0, null);
+                    unsynchronized = rect;
+                } else {
+                    const region = unsynchronized.?;
+                    const left = @min(rect.x, region.x);
+                    const top = @min(rect.y, region.y);
+                    const right = @max(rect.x + @as(i32, @intCast(rect.width)), region.x + @as(i32, @intCast(region.width)));
+                    const bottom = @max(rect.y + @as(i32, @intCast(rect.height)), region.y + @as(i32, @intCast(region.height)));
+                    unsynchronized = .{ .x = left, .y = top, .width = @intCast(right - left), .height = @intCast(bottom - top) };
+                }
+            }
             vk.vkCmdSetScissor(command, 0, 1, &scissor);
-            vk.vkCmdPushConstants(command, self.layout, vk.VK_SHADER_STAGE_FRAGMENT_BIT, 0, @sizeOf(Mapping), &mapping);
+            vk.vkCmdPushConstants(command, self.layout, vk.VK_SHADER_STAGE_FRAGMENT_BIT, 0, if (options.composite) @sizeOf(Mapping) else opaque_mapping_bytes, &mapping);
             vk.vkCmdDraw(command, 3, 1, 0, 0);
         }
     }
@@ -687,12 +766,14 @@ pub const Offscreen = opaque {
         try extent.validate();
         const pixels = std.math.mul(usize, extent.width, extent.height) catch return error.ArithmeticOverflow;
         const bytes = std.math.mul(usize, pixels, 4) catch return error.ArithmeticOverflow;
+        if (!options.composite and options.texture_format != .xrgb8888) return error.CompositeUnavailable;
+        if (options.composite and options.texture_extent == null) return error.TextureUnavailable;
         var transfer_bytes = bytes;
         if (options.texture_extent) |texture_extent| {
             try texture_extent.validate();
             if (texture_extent.width > max_sample_side or texture_extent.height > max_sample_side or
                 extent.width > max_sample_side or extent.height > max_sample_side) return error.InvalidExtent;
-            const texture_bytes = @as(usize, texture_extent.width) * texture_extent.height * 4;
+            const texture_bytes = @as(usize, texture_extent.width) * texture_extent.height * options.texture_format.bytesPerPixel();
             transfer_bytes = @max(transfer_bytes, texture_bytes);
             if (@as(u64, bytes) + texture_bytes + transfer_bytes > options.max_allocation_bytes) return error.MemoryBudget;
         } else if (bytes > options.max_allocation_bytes / 2) return error.MemoryBudget;
@@ -705,12 +786,12 @@ pub const Offscreen = opaque {
             break :blk allocation;
         };
         errdefer impl.deinit();
-        impl.image = try Image.init(&impl.device, extent, options.max_allocation_bytes, true);
+        impl.image = try Image.init(&impl.device, extent, options.max_allocation_bytes, .{ .target = options.composite });
         var budget = options.max_allocation_bytes - impl.image.bytes;
         if (options.texture_extent) |texture_extent| {
-            impl.texture = try Image.init(&impl.device, texture_extent, budget, false);
+            impl.texture = try Image.init(&impl.device, texture_extent, budget, .{ .texture = options.texture_format });
             budget -= impl.texture.bytes;
-            impl.sampling = try Sampling.init(impl.device.logical, impl.image.pass, impl.texture.view);
+            impl.sampling = try Sampling.init(impl.device.logical, impl.image.pass, impl.texture.view, if (options.composite) impl.image.view else null);
         }
         impl.transfer = try Transfer.init(&impl.device, transfer_bytes, budget);
         const pool_info: vk.VkCommandPoolCreateInfo = .{
@@ -768,7 +849,7 @@ pub const Offscreen = opaque {
         try self.state().wait();
     }
 
-    /// Replace a contained region of the configured retained XRGB texture.
+    /// Replace a contained region of the configured retained texture.
     /// The first upload must initialize the entire image. Source padding
     /// is not copied. The reusable staging buffer remains owner-controlled.
     pub fn updateTexture(self: *Offscreen, origin: render.Offset, source: render.PixelView) Error!void {
@@ -777,13 +858,13 @@ pub const Offscreen = opaque {
         if (impl.pending != .none) return error.GpuBusy;
         const extent = impl.options.texture_extent orelse return error.TextureUnavailable;
         try source.validate();
-        if (source.format != .xrgb8888) return error.FormatMismatch;
+        if (source.format != impl.options.texture_format) return error.FormatMismatch;
         if (@as(u64, origin.x) + source.extent.width > extent.width or
             @as(u64, origin.y) + source.extent.height > extent.height) return error.InvalidSourceRegion;
         if (!impl.texture_ready and (origin.x != 0 or origin.y != 0 or
             !std.meta.eql(extent, source.extent))) return error.TextureUnavailable;
 
-        const row_bytes = @as(usize, source.extent.width) * 4;
+        const row_bytes = @as(usize, source.extent.width) * source.format.bytesPerPixel();
         const size = row_bytes * source.extent.height;
         {
             // zig-audit: acknowledge anyopaque
@@ -836,7 +917,7 @@ pub const Offscreen = opaque {
         return self.drawSampled(background, fills, &.{});
     }
 
-    /// Clear, draw the physical fills, then sample the configured opaque
+    /// Clear, draw the physical fills, then sample the configured
     /// texture in list order. Admit every command before changing the target.
     pub fn drawSampled(self: *Offscreen, background: render.Rgb, fills: []const Fill, samples: []const Sample) Error!void {
         const impl = self.state();
@@ -849,6 +930,7 @@ pub const Offscreen = opaque {
             const texture_extent = impl.options.texture_extent orelse return error.TextureUnavailable;
             if (!impl.texture_ready) return error.TextureUnavailable;
             for (samples) |sample| {
+                if (!impl.options.composite and sample.opacity != 255) return error.CompositeUnavailable;
                 try sample.source.validate();
                 try sample.destination.validate();
                 if (sample.clip) |clip| try clip.validate();
@@ -886,7 +968,7 @@ pub const Offscreen = opaque {
             };
             vk.vkCmdClearAttachments(impl.command, 1, &attachment, 1, &area);
         }
-        impl.sampling.record(impl.command, extent, samples);
+        impl.sampling.record(impl.command, impl.options, samples);
         vk.vkCmdEndRenderPass(impl.command);
         try impl.submit(.draw);
     }
