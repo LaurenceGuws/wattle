@@ -1,4 +1,4 @@
-//! Matched retained and full-update opaque nearest workloads. Only the
+//! Matched retained and full-update opaque sampled workloads. Only the
 //! backend differs; final GPU capture is outside measured work.
 const std = @import("std");
 const render = @import("wattle_render");
@@ -15,6 +15,7 @@ const Drawing = struct {
     target: render.Target,
     source: []u32,
     update: bool,
+    filter: render.Filter,
 
     /// Identical retained logical texture payload in both lanes.
     pub fn payload(_: Drawing) ?usize {
@@ -33,14 +34,14 @@ const Drawing = struct {
         }
         const destination: render.Rect = .{ .x = 0, .y = 0, .width = self.target.width_px, .height = self.target.height_px };
         if (use_gpu) {
-            try self.owner.drawSampled(ink, &.{}, &.{.{ .source = texture_extent.bounds(), .destination = destination }});
+            try self.owner.drawSampled(ink, &.{}, &.{.{ .source = texture_extent.bounds(), .destination = destination, .filter = self.filter }});
         } else {
             const frame = try self.owner.begin(self.target, null);
             errdefer frame.abort() catch |err| std.debug.panic("frame retirement: {t}", .{err});
             try frame.clear(ink);
             try (try frame.canvas()).drawTexture(self.texture, .{
                 .destination = render.FractionalRect.fromRect(destination),
-                .filter = .nearest,
+                .filter = self.filter,
             });
             try frame.end();
         }
@@ -75,12 +76,13 @@ pub fn main() !void {
     try harness.stage("cold", &tracker, 0);
     const command = try harness.readByte();
     const extent: render.Extent = switch (command) {
-        'n', 'u' => .{ .width = 720, .height = 520 },
-        'N', 'U' => .{ .width = 3840, .height = 2160 },
+        'n', 'u', 'l', 'b' => .{ .width = 720, .height = 520 },
+        'N', 'U', 'L', 'B' => .{ .width = 3840, .height = 2160 },
         else => return error.Workload,
     };
     const rounds: usize = if (extent.width == 720) 100 else 30;
-    const update = command == 'u' or command == 'U';
+    const update = command == 'u' or command == 'U' or command == 'b' or command == 'B';
+    const filter: render.Filter = if (command == 'l' or command == 'L' or command == 'b' or command == 'B') .linear else .nearest;
     {
         const allocator = tracker.allocator();
         const pixels = try allocator.alloc(u8, @as(usize, extent.width) * extent.height * 4);
@@ -116,6 +118,7 @@ pub fn main() !void {
             .target = target,
             .source = source,
             .update = update,
+            .filter = filter,
         });
     }
     try harness.stage("released", &tracker, 0);

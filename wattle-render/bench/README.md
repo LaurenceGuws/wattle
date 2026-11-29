@@ -55,7 +55,7 @@ The child also owns this step (omit the package selector in the child).
 `vulkan-bench-build` builds the two matched executables without measuring.
 The same 320x180 XRGB texture is scaled to 720x520 and 3840x2160, either
 retained or fully updated every frame. Both lanes use identical input
-generation, clears and nearest sampling. Three alternating timing pairs and
+generation, clears and nearest/bilinear sampling. Three alternating timing pairs and
 separate memory trials require byte-identical final captures. Vulkan times
 include its exact fence waits and, in the update workload, a separate upload
 submission. Readback is outside timed work. No display or GPU-timestamp claim.

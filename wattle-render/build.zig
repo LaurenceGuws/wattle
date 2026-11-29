@@ -60,7 +60,7 @@ pub fn build(b: *std.Build) void {
         proof.addImport("vulkan", gpu);
         const run_bench = b.step("vulkan-bench", "Measure matched opaque sampling and full texture uploads");
         const runner = benchmark.measurementCommand(b, target, optimize, b.path("bench"));
-        runner.addArgs(&.{ "--workloads", "opaque", "--repeats", "3", "--require-reference-match" });
+        runner.addArgs(&.{ "--workloads", "sampled", "--repeats", "3", "--require-reference-match" });
         run_bench.dependOn(bench);
         run_bench.dependOn(&runner.step);
         for ([_]bool{ false, true }) |use_gpu| {

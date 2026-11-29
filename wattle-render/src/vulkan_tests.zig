@@ -253,7 +253,7 @@ test "GPU projection preserves adjacent binary64 values around a pixel centre" {
     try owner.readback(target);
     try std.testing.expectEqualSlices(u8, &.{ 3, 0x55, 0xaa, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, &bytes);
 }
-test "retained opaque texture upload and clipped nearest sampling match CPU pixels" {
+test "retained opaque texture upload and clipped mixed-filter sampling match CPU pixels" {
     const extent: render.Extent = .{ .width = 53, .height = 41 };
     const texture_extent: render.Extent = .{ .width = 19, .height = 13 };
     const pitch = extent.width * 4 + 5;
@@ -284,7 +284,7 @@ test "retained opaque texture upload and clipped nearest sampling match CPU pixe
     try std.testing.expect(info.image_bytes + info.texture_bytes + info.transfer_bytes <= 4 * 1024 * 1024);
     const background: render.Rgb = .{ .red = 13, .green = 59, .blue = 87 };
     const fills = [_]vulkan.Fill{.{ .rect = .{ .x = 0, .y = 0, .width = 53, .height = 8 }, .color = .{ .red = 41, .green = 96, .blue = 127 } }};
-    const samples = [_]vulkan.Sample{
+    var samples = [_]vulkan.Sample{
         .{ .source = .{ .x = 0, .y = 0, .width = 19, .height = 13 }, .destination = .{ .x = -3, .y = 1, .width = 32, .height = 24 } },
         .{ .source = .{ .x = 2, .y = 3, .width = 13, .height = 8 }, .destination = .{ .x = 18, .y = 12, .width = 15, .height = 7 } },
         .{ .source = .{ .x = 1, .y = 1, .width = 17, .height = 11 }, .destination = .{ .x = 28, .y = 22, .width = 37, .height = 27 }, .clip = .{ .x = 34, .y = 24, .width = 16, .height = 14 } },
@@ -310,7 +310,8 @@ test "retained opaque texture upload and clipped nearest sampling match CPU pixe
     defer cpu_owner.deinit();
     const texture = try cpu_owner.createTexture(source);
     @memset(&source_bytes, 0x1f);
-    for (0..3) |iteration| {
+    for (0..5) |iteration| {
+        for (&samples, 0..) |*sample, index| sample.filter = if (iteration == 0) .nearest else if (iteration == 1 or iteration == 2 or (index + iteration) % 2 == 0) .linear else .nearest;
         if (iteration == 1) {
             try owner.updateTexture(.{ .x = 4, .y = 5 }, patch_view);
             try cpu_owner.updateTexture(texture, .{ .x = 4, .y = 5 }, patch_view);
@@ -329,7 +330,7 @@ test "retained opaque texture upload and clipped nearest sampling match CPU pixe
                 destination.x -= clip.x;
                 destination.y -= clip.y;
             }
-            try canvas.drawTexture(texture, .{ .source = sample.source, .destination = render.FractionalRect.fromRect(destination), .filter = .nearest });
+            try canvas.drawTexture(texture, .{ .source = sample.source, .destination = render.FractionalRect.fromRect(destination), .filter = sample.filter });
         }
         try frame.end();
         try owner.drawSampled(background, &fills, &samples);
@@ -381,4 +382,121 @@ test "retained texture actual allocation admission and absent texture" {
     const sample: vulkan.Sample = .{ .source = .{ .x = 0, .y = 0, .width = 1, .height = 1 }, .destination = .{ .x = 0, .y = 0, .width = 1, .height = 1 } };
     try std.testing.expectError(error.TextureUnavailable, bare.drawSampled(ink, &.{}, &.{sample}));
     try std.testing.expectError(error.CommandBudget, bare.drawSampled(ink, &.{}, &.{ sample, sample }));
+}
+
+test "opaque bilinear seeded crops preserve exact Q16 edges and rounding" {
+    const extent: render.Extent = .{ .width = 101, .height = 73 };
+    const texture_extent: render.Extent = .{ .width = 31, .height = 29 };
+    const pitch = extent.width * 4 + 7;
+    var cpu: [pitch * extent.height]u8 = @splat(0x6b);
+    var gpu = cpu;
+    const opts: render.Target.Options = .{ .width_px = extent.width, .height_px = extent.height, .stride_bytes = pitch, .max_bytes = cpu.len };
+    const expected = try render.Target.init(&cpu, opts);
+    const actual = try render.Target.init(&gpu, opts);
+    const owner = try vulkan.Offscreen.init(std.testing.allocator, .{
+        .extent = extent,
+        .texture_extent = texture_extent,
+        .max_allocation_bytes = 4 * 1024 * 1024,
+        .max_commands = 1,
+    });
+    defer retire(owner);
+    var prng = std.Random.DefaultPrng.init(0x62756c6c66696e63);
+    const random = prng.random();
+    var source: [texture_extent.width * texture_extent.height * 4]u8 = undefined;
+    random.bytes(&source);
+    const view = try render.PixelView.init(&source, .{
+        .extent = texture_extent,
+        .stride_bytes = texture_extent.width * 4,
+        .max_bytes = source.len,
+        .format = .xrgb8888,
+    });
+    try owner.updateTexture(.{ .x = 0, .y = 0 }, view);
+    const root = try render.Canvas.root(expected);
+    const background: render.Rgb = .{ .red = 11, .green = 89, .blue = 173 };
+    for (0..128) |index| {
+        const x = random.intRangeAtMost(u32, 0, texture_extent.width - 1);
+        const y = random.intRangeAtMost(u32, 0, texture_extent.height - 1);
+        const crop: render.Rect = .{
+            .x = @intCast(x),
+            .y = @intCast(y),
+            .width = random.intRangeAtMost(u32, 1, texture_extent.width - x),
+            .height = random.intRangeAtMost(u32, 1, texture_extent.height - y),
+        };
+        const destination: render.Rect = .{
+            .x = random.intRangeAtMost(i32, -30, 90),
+            .y = random.intRangeAtMost(i32, -20, 65),
+            .width = random.intRangeAtMost(u32, 1, 137),
+            .height = random.intRangeAtMost(u32, 1, 113),
+        };
+        const clip: render.Rect = .{ .x = 7, .y = 11, .width = 87, .height = 53 };
+        const clipped = index % 2 == 0;
+        try expected.clear(background);
+        var canvas = root;
+        var local = destination;
+        if (clipped) {
+            canvas = try root.child(clip);
+            local.x -= clip.x;
+            local.y -= clip.y;
+        }
+        try canvas.drawImage(view, .{ .source = crop, .destination = render.FractionalRect.fromRect(local), .filter = .linear });
+        try owner.drawSampled(background, &.{}, &.{.{
+            .source = crop,
+            .destination = destination,
+            .clip = if (clipped) clip else null,
+            .filter = .linear,
+        }});
+        try owner.readback(actual);
+        errdefer std.debug.print("bilinear replay seed=0x62756c6c66696e63 case={d} crop={any} destination={any}\n", .{ index, crop, destination });
+        try std.testing.expectEqualSlices(u8, &cpu, &gpu);
+    }
+}
+
+test "opaque bilinear maximum admitted width and independently known midpoint" {
+    const extent: render.Extent = .{ .width = 8192, .height = 1 };
+    const background: render.Rgb = .{ .red = 0, .green = 0, .blue = 0 };
+    const owner = try vulkan.Offscreen.init(std.testing.allocator, .{
+        .extent = extent,
+        .texture_extent = extent,
+        .max_allocation_bytes = 4 * 1024 * 1024,
+        .max_commands = 1,
+    });
+    defer retire(owner);
+    var source_bytes: [8192 * 4]u8 = undefined;
+    for (&source_bytes, 0..) |*byte, index| byte.* = @truncate(index * 73 + 11);
+    source_bytes[0..8].* = .{ 0, 1, 0, 0xff, 255, 254, 255, 0x11 };
+    const source = try render.PixelView.init(&source_bytes, .{
+        .extent = extent,
+        .stride_bytes = extent.width * 4,
+        .max_bytes = source_bytes.len,
+        .format = .xrgb8888,
+    });
+    try owner.updateTexture(.{ .x = 0, .y = 0 }, source);
+    var cpu: [8192 * 4]u8 = undefined;
+    var gpu: [8192 * 4]u8 = undefined;
+    const opts: render.Target.Options = .{ .width_px = extent.width, .height_px = 1, .stride_bytes = extent.width * 4, .max_bytes = cpu.len };
+    const expected = try render.Target.init(&cpu, opts);
+    const actual = try render.Target.init(&gpu, opts);
+    const canvas = try render.Canvas.root(expected);
+    const pair: render.Rect = .{ .x = 0, .y = 0, .width = 2, .height = 1 };
+    // Odd destination width gives an exact 0.5 fraction at its centre.
+    for ([_]u32{ 8191, 8192 }) |width| {
+        const destination: render.Rect = .{ .x = 0, .y = 0, .width = width, .height = 1 };
+        try expected.clear(background);
+        try canvas.drawImage(source, .{ .source = pair, .destination = render.FractionalRect.fromRect(destination), .filter = .linear });
+        try owner.drawSampled(background, &.{}, &.{.{ .source = pair, .destination = destination, .filter = .linear }});
+        try owner.readback(actual);
+        try std.testing.expectEqualSlices(u8, &cpu, &gpu);
+        if (width == 8191) try std.testing.expectEqualSlices(u8, &.{ 128, 128, 128, 0 }, gpu[4095 * 4 ..][0..4]);
+    }
+
+    // Exercise the maximum numerator as well as denominator, and a
+    // nonintegral reduction of the widest admitted texture.
+    for ([_]u32{ 8192, 8191, 4097, 3, 1 }) |width| {
+        const destination: render.Rect = .{ .x = 0, .y = 0, .width = width, .height = 1 };
+        try expected.clear(background);
+        try canvas.drawImage(source, .{ .destination = render.FractionalRect.fromRect(destination), .filter = .linear });
+        try owner.drawSampled(background, &.{}, &.{.{ .source = extent.bounds(), .destination = destination, .filter = .linear }});
+        try owner.readback(actual);
+        try std.testing.expectEqualSlices(u8, &cpu, &gpu);
+    }
 }

@@ -133,12 +133,14 @@ does not allocate a texture or sampling pipeline. Draw lists are bounded,
 validated before recording, and complete on an exact fence. A pending
 submission retains its resources; capture is a separate diagnostic transfer.
 
-The initial shader samples opaque nearest crops with integer physical
-geometry, bounded to 8192 pixels per side. Its rational texel selection
-matches the CPU Q16 nearest rule within those bounds. Source padding and
-the unused XRGB byte are not sampled; clipping does not change the
-sampling mapping. Alpha blending, bilinear filtering, general fractional
-sampling, multiple texture identities and asynchronous submission remain
+The shader samples opaque nearest and bilinear crops with integer physical
+geometry, bounded to 8192 pixels per side. Rational inverse mapping matches
+the CPU Q16 rule within those bounds; bilinear uses exact two-axis integer
+weights and one final round-half-up, without requiring shaderInt64. Both
+filters share one graphics pipeline. Source padding and the unused XRGB
+byte are not sampled; clipping does not change the sampling mapping.
+Alpha blending, general fractional sampling, multiple texture identities
+and asynchronous submission remain
 outside this slice. No public Vulkan backend, window connection, implicit
 CPU fallback or presentation claim.
 

@@ -52,12 +52,13 @@ pub const Fill = struct {
     color: render.Rgb,
 };
 
-/// An opaque physical nearest-sampled crop, clipped to target and optional
+/// An opaque physical sampled crop, clipped to target and optional
 /// caller-projected region without changing the original sampling mapping.
 pub const Sample = struct {
     source: render.Rect,
     destination: render.Rect,
     clip: ?render.Rect = null,
+    filter: render.Filter = .nearest,
 };
 
 /// Selected device identity and actual Vulkan allocation sizes.
@@ -448,11 +449,22 @@ const Sampling = struct {
     const Mapping = extern struct {
         source: [4]i32,
         destination: [4]i32,
+        linear_filter: u32,
     };
+
+    comptime {
+        // Matches the GLSL push-constant block's two ivec4 members and uint.
+        std.debug.assert(@offsetOf(Mapping, "source") == 0);
+        std.debug.assert(@offsetOf(Mapping, "destination") == 16);
+        std.debug.assert(@offsetOf(Mapping, "linear_filter") == 32);
+        std.debug.assert(@sizeOf(Mapping) == 36);
+    }
 
     fn createShader(device: vk.VkDevice, comptime bytes: []const u8) Error!vk.VkShaderModule {
         comptime std.debug.assert(bytes.len % 4 == 0);
         const words = comptime blk: {
+            // Bound compile-time decoding work by the actual embedded module.
+            @setEvalBranchQuota(1000 + bytes.len * 2);
             var result: [bytes.len / 4]u32 = undefined;
             for (&result, 0..) |*word, index| {
                 word.* = std.mem.readInt(u32, bytes[index * 4 ..][0..4], .little);
@@ -561,6 +573,7 @@ const Sampling = struct {
             const mapping: Mapping = .{
                 .source = .{ sample.source.x, sample.source.y, @intCast(sample.source.width), @intCast(sample.source.height) },
                 .destination = .{ sample.destination.x, sample.destination.y, @intCast(sample.destination.width), @intCast(sample.destination.height) },
+                .linear_filter = @intFromBool(sample.filter == .linear),
             };
             vk.vkCmdSetScissor(command, 0, 1, &scissor);
             vk.vkCmdPushConstants(command, self.layout, vk.VK_SHADER_STAGE_FRAGMENT_BIT, 0, @sizeOf(Mapping), &mapping);
