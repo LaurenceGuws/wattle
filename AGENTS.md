@@ -70,3 +70,6 @@ Use `zig build check` for formatting, source audit and tests. Requalify real
 consumers after changes to drawing, geometry or resource lifetimes. Use
 exact pinned dependencies; never make a consumer resolve to a sibling checkout
 as its shipped configuration. Keep unrelated work and live desktops untouched.
+
+Use RELEASES.md for source distribution and independent artifact tag streams.
+Never publish an unqualified release or rewrite an existing tag.

@@ -239,3 +239,8 @@ their owning packages. Historical operator decisions are recorded in
 [decisionlog.md](decisionlog.md).
 Vendor snapshots retain the previously accepted source; update deliberately
 against exact upstream revisions and real consumer qualification.
+
+## Releases
+
+See [release operations](RELEASES.md) for independent package tags,
+source archive preparation and exact downstream pin qualification.
