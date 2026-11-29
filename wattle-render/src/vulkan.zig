@@ -1,5 +1,5 @@
-//! Bounded, synchronous offscreen GPU image ownership. Opaque physical
-//! clear/fill only. Readback is explicit; no display or CPU drawing fallback.
+//! Bounded, synchronous offscreen GPU image ownership. Opaque physical fills.
+//! Readback is explicit; no display or CPU drawing fallback.
 const std = @import("std");
 const render = @import("wattle_render");
 const vk = @import("vulkan_abi");
@@ -38,7 +38,8 @@ pub const Options = struct {
     device_index: u32 = 0,
 };
 
-/// Opaque solid fill in physical target coordinates, clipped to the image.
+/// Opaque physical fill. Logical callers project through render.Geometry
+/// before submitting; the executor clips against the admitted image.
 pub const Fill = struct {
     rect: render.Rect,
     color: render.Rgb,
@@ -419,18 +420,6 @@ fn clearColor(color: render.Rgb) vk.VkClearValue {
     } } };
 }
 
-fn clipped(rect: render.Rect, extent: render.Extent) ?vk.VkRect2D {
-    const left = @max(rect.x, 0);
-    const top = @max(rect.y, 0);
-    const right = @min(@as(i64, rect.x) + rect.width, extent.width);
-    const bottom = @min(@as(i64, rect.y) + rect.height, extent.height);
-    if (right <= left or bottom <= top) return null;
-    return .{
-        .offset = .{ .x = left, .y = top },
-        .extent = .{ .width = @intCast(right - left), .height = @intCast(bottom - top) },
-    };
-}
-
 /// Own one offscreen image and explicit transfer buffer. Caller serializes
 /// operations. A timeout retains ownership until the fence can be retired.
 // zig-audit: acknowledge opaque_type
@@ -448,8 +437,7 @@ pub const Offscreen = opaque {
     pub fn init(allocator: std.mem.Allocator, options: Options) Error!*Offscreen {
         if (@import("builtin").cpu.arch.endian() != .little) return error.BackendUnavailable;
         const extent = options.extent;
-        if (extent.width == 0 or extent.height == 0 or extent.width > std.math.maxInt(i32) or extent.height > std.math.maxInt(i32))
-            return error.InvalidExtent;
+        try extent.validate();
         const pixels = std.math.mul(usize, extent.width, extent.height) catch return error.ArithmeticOverflow;
         const bytes = std.math.mul(usize, pixels, 4) catch return error.ArithmeticOverflow;
         if (bytes > options.max_allocation_bytes / 2) return error.MemoryBudget;
@@ -538,13 +526,16 @@ pub const Offscreen = opaque {
         };
         vk.vkCmdBeginRenderPass(impl.command, &begin, vk.VK_SUBPASS_CONTENTS_INLINE);
         for (fills) |fill| {
-            const rect = clipped(fill.rect, extent) orelse continue;
+            const rect = fill.rect.intersect(extent.bounds()) orelse continue;
             const attachment: vk.VkClearAttachment = .{
                 .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT,
                 .colorAttachment = 0,
                 .clearValue = clearColor(fill.color),
             };
-            const area: vk.VkClearRect = .{ .rect = rect, .layerCount = 1 };
+            const area: vk.VkClearRect = .{
+                .rect = .{ .offset = .{ .x = rect.x, .y = rect.y }, .extent = .{ .width = rect.width, .height = rect.height } },
+                .layerCount = 1,
+            };
             vk.vkCmdClearAttachments(impl.command, 1, &attachment, 1, &area);
         }
         vk.vkCmdEndRenderPass(impl.command);

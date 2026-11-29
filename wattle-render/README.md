@@ -15,6 +15,8 @@ do not introduce gaps or double coverage. Fractional geometry is finite,
 checked binary64; the represented edges are projected exactly rather than
 rounded independently as position and width. There is no antialiasing here.
 Target clear still covers the whole target, including any viewport bars.
+`Geometry` exposes this mapping and nested clipping without borrowing pixel
+storage. Project to a compact physical rectangle before issuing GPU fills.
 
 A rejected operation does not write pixels. Successful CPU operations write
 immediately; later failure is not a rollback. Row padding and trailing bytes
@@ -121,8 +123,8 @@ tests (also from the distribution root with render or UI selected).
 Requires the Vulkan loader and a Vulkan 1.1+ graphics device with the
 admitted image and memory types. Pinned headers are acquired only for
 this graph. The private foundation owns a bounded GPU image, command
-buffer and fence; opaque physical clear/fill and separate diagnostic
-readback are tested against CPU pixels. No public Vulkan backend,
+buffer and fence; opaque physical clear/fill, shared logical projection,
+and separate diagnostic readback are tested against CPU pixels. No public Vulkan backend,
 window connection, implicit CPU fallback or presentation claim.
 
 Build with `zig build check` or consume `wattle_render` from the distribution.

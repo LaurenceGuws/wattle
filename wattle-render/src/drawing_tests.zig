@@ -721,3 +721,27 @@ test "retained opaque texture uses the same ownership and admission rules" {
     try std.testing.expectError(error.StaleTexture, canvas.drawTexture(texture, sample));
     try frame.end();
 }
+
+test "storage-independent geometry projects exact coverage and rejects forged regions" {
+    const extent: render.Extent = .{ .width = 32, .height = 26 };
+    const root = try render.Geometry.root(extent, .{
+        .logical = .{ .width = 20, .height = 12 },
+        .physical = .{ .x = 0, .y = 3, .width = 32, .height = 19 },
+    });
+    const parent = try root.child(extent, .{ .x = 4, .y = 3, .width = 3, .height = 2 });
+    const child = try parent.child(extent, .{ .x = -2, .y = -1, .width = 6, .height = 5 });
+    const local: render.FractionalRect = .{ .x = 0.5, .y = 0.25, .width = 6.75, .height = 4.5 };
+    try std.testing.expectEqual(@as(?render.Rect, .{ .x = 6, .y = 8, .width = 5, .height = 3 }), try child.project(extent, local));
+    const outside = try root.child(extent, .{ .x = 50, .y = 50, .width = 2, .height = 2 });
+    const back = try outside.child(extent, .{ .x = -50, .y = -50, .width = 6, .height = 5 });
+    try std.testing.expectEqual(@as(?render.Rect, null), try back.project(extent, local));
+    var invalid = local;
+    invalid.width = std.math.nan(f64);
+    try std.testing.expectError(error.InvalidGeometry, back.project(extent, invalid));
+    var forged = child;
+    forged.clip = .{ .x = -1, .y = 0, .width = 1, .height = 1 };
+    try std.testing.expectError(error.InvalidGeometry, forged.project(extent, local));
+    try std.testing.expectError(error.InvalidGeometry, forged.child(extent, .{ .x = 0, .y = 0, .width = 1, .height = 1 }));
+    try std.testing.expectError(error.InvalidGeometry, child.project(.{ .width = 31, .height = 26 }, local));
+    try std.testing.expectError(error.InvalidExtent, render.Geometry.root(.{ .width = 0, .height = 1 }, null));
+}

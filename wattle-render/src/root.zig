@@ -93,7 +93,9 @@ pub const Rect = struct {
         return result;
     }
 
-    fn intersect(a: Rect, b: Rect) ?Rect {
+    /// Half-open intersection. Validate rectangles at admission; this
+    /// arithmetic is bounded even for empty or unadmitted rectangles.
+    pub fn intersect(a: Rect, b: Rect) ?Rect {
         const left = @max(a.x, b.x);
         const top = @max(a.y, b.y);
         const right_edge = @min(a.right(), b.right());
@@ -118,13 +120,15 @@ pub const Extent = struct {
     width: u32,
     height: u32,
 
-    fn validate(self: Extent) Error!void {
+    /// Check a positive, representable physical or logical extent.
+    pub fn validate(self: Extent) Error!void {
         const maximum = std.math.maxInt(i32);
         if (self.width == 0 or self.height == 0 or
             self.width > maximum or self.height > maximum) return error.InvalidExtent;
     }
 
-    fn bounds(self: Extent) Rect {
+    /// Return origin-relative bounds; validate the extent before admission.
+    pub fn bounds(self: Extent) Rect {
         return .{ .x = 0, .y = 0, .width = self.width, .height = self.height };
     }
 };
@@ -137,7 +141,8 @@ pub const FractionalRect = struct {
     width: f64,
     height: f64,
 
-    fn fromRect(rect: Rect) FractionalRect {
+    /// Represent integer geometry exactly; conversion alone does not admit it.
+    pub fn fromRect(rect: Rect) FractionalRect {
         return .{
             .x = @floatFromInt(rect.x),
             .y = @floatFromInt(rect.y),
@@ -270,6 +275,66 @@ pub const Viewport = struct {
         };
         std.debug.assert(self.physical.containsRect(result));
         return result;
+    }
+};
+
+/// Storage-independent logical coordinates and inherited clipping.
+/// The same admitted geometry projects CPU and GPU drawing to physical pixels.
+pub const Geometry = struct {
+    viewport: Viewport,
+    bounds: Rect,
+    clip: ?Rect,
+
+    /// Admit an identity or explicit viewport within the target extent.
+    pub fn root(extent: Extent, viewport: ?Viewport) Error!Geometry {
+        try extent.validate();
+        const mapping = viewport orelse Viewport{ .logical = extent, .physical = extent.bounds() };
+        try mapping.validate(extent.bounds());
+        return rootValidated(mapping);
+    }
+
+    fn rootValidated(viewport: Viewport) Geometry {
+        const bounds = viewport.logical.bounds();
+        return .{ .viewport = viewport, .bounds = bounds, .clip = bounds };
+    }
+
+    fn validateBounds(self: Geometry, target_bounds: Rect) Error!void {
+        try self.viewport.validate(target_bounds);
+        try self.bounds.validate();
+        if (self.clip) |clip| {
+            try clip.validate();
+            if (clip.width == 0 or clip.height == 0 or
+                !self.bounds.containsRect(clip) or
+                !self.viewport.logical.bounds().containsRect(clip)) return error.InvalidGeometry;
+        }
+    }
+
+    /// Derive a child without changing its requested origin or escaping the clip.
+    pub fn child(self: Geometry, extent: Extent, local: Rect) Error!Geometry {
+        try extent.validate();
+        try self.validateBounds(extent.bounds());
+        return self.childValidated(local);
+    }
+
+    fn childValidated(self: Geometry, local: Rect) Error!Geometry {
+        const bounds = try local.translated(self.bounds);
+        return .{
+            .viewport = self.viewport,
+            .bounds = bounds,
+            .clip = if (self.clip) |clip| clip.intersect(bounds) else null,
+        };
+    }
+
+    /// Check the complete mapping and local destination, including invisible
+    /// geometry, then return the exact half-open physical coverage.
+    pub fn project(self: Geometry, extent: Extent, local: FractionalRect) Error!?Rect {
+        try extent.validate();
+        try self.validateBounds(extent.bounds());
+        return self.projectAbsolute(try local.translated(self.bounds));
+    }
+
+    fn projectAbsolute(self: Geometry, absolute: FractionalRect) ?Rect {
+        return self.viewport.projectClipped(absolute, self.clip orelse return null);
     }
 };
 
@@ -472,17 +537,15 @@ pub const Canvas = struct {
     /// Borrow a target through an explicit logical-to-physical viewport.
     pub fn rootMapped(target: Target, viewport: Viewport) Error!Canvas {
         try target.validate();
-        try viewport.validate(target.bounds());
-        const bounds = viewport.logical.bounds();
-        return .{ .backing = .{ .borrowed = target }, .viewport = viewport, .bounds = bounds, .clip = bounds };
+        const mapping = try Geometry.root(.{ .width = target.width_px, .height = target.height_px }, viewport);
+        return .{ .backing = .{ .borrowed = target }, .viewport = mapping.viewport, .bounds = mapping.bounds, .clip = mapping.clip };
     }
 
     /// Construct a managed view from the exact live frame mapping.
     pub fn fromFrame(frame: Frame) Error!Canvas {
         const active = try renderer.resolveFrame(frame);
-        const viewport = active.viewport;
-        const bounds = viewport.logical.bounds();
-        return .{ .backing = .{ .managed = frame }, .viewport = viewport, .bounds = bounds, .clip = bounds };
+        const mapping = Geometry.rootValidated(active.viewport);
+        return .{ .backing = .{ .managed = frame }, .viewport = mapping.viewport, .bounds = mapping.bounds, .clip = mapping.clip };
     }
 
     fn validatedTarget(self: Canvas) Error!Target {
@@ -495,15 +558,12 @@ pub const Canvas = struct {
             },
         };
         try target.validate();
-        try self.viewport.validate(target.bounds());
-        try self.bounds.validate();
-        if (self.clip) |clip| {
-            try clip.validate();
-            if (clip.width == 0 or clip.height == 0 or
-                !self.bounds.containsRect(clip) or
-                !self.viewport.logical.bounds().containsRect(clip)) return error.InvalidGeometry;
-        }
+        try self.geometry().validateBounds(target.bounds());
         return target;
+    }
+
+    fn geometry(self: Canvas) Geometry {
+        return .{ .viewport = self.viewport, .bounds = self.bounds, .clip = self.clip };
     }
 
     /// Check geometry and the exact target lease without drawing or allocating.
@@ -518,13 +578,8 @@ pub const Canvas = struct {
         // zig-audit: acknowledge discard
         // reason: Child admission must check the live target but does not retain its raw storage.
         _ = try self.validatedTarget();
-        const bounds = try local.translated(self.bounds);
-        return .{
-            .backing = self.backing,
-            .viewport = self.viewport,
-            .bounds = bounds,
-            .clip = if (self.clip) |clip| clip.intersect(bounds) else null,
-        };
+        const mapping = try self.geometry().childValidated(local);
+        return .{ .backing = self.backing, .viewport = mapping.viewport, .bounds = mapping.bounds, .clip = mapping.clip };
     }
 
     /// Fill only the visible portion of this view.
@@ -590,8 +645,7 @@ pub const Canvas = struct {
         const target_size = target.stride_bytes * target.height_px;
         const source_size = source.stride_bytes * source.extent.height;
         if (spansOverlap(target.pixels[0..target_size], source.pixels[0..source_size])) return error.AliasedStorage;
-        const clip = self.clip orelse return;
-        const visible = self.viewport.projectClipped(absolute, clip) orelse return;
+        const visible = self.geometry().projectAbsolute(absolute) orelse return;
         if (options.opacity == 0) return;
         switch (options.filter) {
             .nearest => sampling.paint(target, self.viewport, source, crop, absolute, visible, options.opacity, tint, format, .nearest),
@@ -600,8 +654,7 @@ pub const Canvas = struct {
     }
 
     fn paintLogical(self: Canvas, target: Target, absolute: FractionalRect, color: Rgb) void {
-        const clip = self.clip orelse return;
-        if (self.viewport.projectClipped(absolute, clip)) |visible| target.paint(visible, color);
+        if (self.geometry().projectAbsolute(absolute)) |visible| target.paint(visible, color);
     }
 };
 

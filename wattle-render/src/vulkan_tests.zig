@@ -139,3 +139,117 @@ test "owner admission refuses allocation failure without hiding an owner" {
         .max_fills = 1,
     }));
 }
+fn mappedFill(geometry: render.Geometry, extent: render.Extent, local: render.FractionalRect, color: render.Rgb) !vulkan.Fill {
+    const physical = try geometry.project(extent, local);
+    // Empty physical coverage is a legal no-op in the compact fill list.
+    return .{ .rect = physical orelse .{ .x = 0, .y = 0, .width = 0, .height = 0 }, .color = color };
+}
+
+test "GPU and CPU share fractional viewport edges and inherited clipping" {
+    const logical: render.Extent = .{ .width = 20, .height = 12 };
+    const cases = [_]struct { extent: render.Extent, physical: render.Rect }{
+        .{ .extent = .{ .width = 20, .height = 12 }, .physical = .{ .x = 0, .y = 0, .width = 20, .height = 12 } },
+        .{ .extent = .{ .width = 25, .height = 15 }, .physical = .{ .x = 0, .y = 0, .width = 25, .height = 15 } },
+        .{ .extent = .{ .width = 30, .height = 18 }, .physical = .{ .x = 0, .y = 0, .width = 30, .height = 18 } },
+        .{ .extent = .{ .width = 32, .height = 19 }, .physical = .{ .x = 0, .y = 0, .width = 31, .height = 19 } },
+        .{ .extent = .{ .width = 35, .height = 21 }, .physical = .{ .x = 0, .y = 0, .width = 35, .height = 21 } },
+        .{ .extent = .{ .width = 40, .height = 24 }, .physical = .{ .x = 0, .y = 0, .width = 40, .height = 24 } },
+        .{ .extent = .{ .width = 32, .height = 26 }, .physical = .{ .x = 0, .y = 3, .width = 32, .height = 19 } },
+    };
+    const background: render.Rgb = .{ .red = 17, .green = 34, .blue = 51 };
+    const red: render.Rgb = .{ .red = 255, .green = 0, .blue = 0 };
+    const green: render.Rgb = .{ .red = 0, .green = 255, .blue = 0 };
+    const blue: render.Rgb = .{ .red = 0, .green = 0, .blue = 255 };
+    const parent_bounds: render.Rect = .{ .x = 4, .y = 3, .width = 3, .height = 2 };
+    const child_bounds: render.Rect = .{ .x = -2, .y = -1, .width = 6, .height = 5 };
+    const outside_bounds: render.Rect = .{ .x = 50, .y = 40, .width = 2, .height = 2 };
+    const back_bounds: render.Rect = .{ .x = -50, .y = -40, .width = 3, .height = 3 };
+    const nested: render.FractionalRect = .{ .x = 0.5, .y = 0.25, .width = 6.75, .height = 4.5 };
+    const thin: render.FractionalRect = .{ .x = 10.5, .y = 1.5, .width = 0.5, .height = 3.25 };
+    for (cases) |case| {
+        const extent = case.extent;
+        const pitch = extent.width * 4 + 3;
+        var cpu: [40 * 4 * 26 + 3 * 26 + 7]u8 = @splat(0x5a);
+        var gpu = cpu;
+        const opts: render.Target.Options = .{
+            .width_px = extent.width,
+            .height_px = extent.height,
+            .stride_bytes = pitch,
+            .max_bytes = pitch * extent.height,
+        };
+        const expected = try render.Target.init(&cpu, opts);
+        const actual = try render.Target.init(&gpu, opts);
+        const viewport: render.Viewport = .{ .logical = logical, .physical = case.physical };
+        const root = try render.Canvas.rootMapped(expected, viewport);
+        const parent = try root.child(parent_bounds);
+        const child = try parent.child(child_bounds);
+        const outside = try root.child(outside_bounds);
+        const back = try outside.child(back_bounds);
+        const geometry = try render.Geometry.root(extent, viewport);
+        const parent_geometry = try geometry.child(extent, parent_bounds);
+        const child_geometry = try parent_geometry.child(extent, child_bounds);
+        const outside_geometry = try geometry.child(extent, outside_bounds);
+        const back_geometry = try outside_geometry.child(extent, back_bounds);
+        try std.testing.expectEqual(child.bounds, child_geometry.bounds);
+        try std.testing.expectEqual(child.clip, child_geometry.clip);
+        try std.testing.expectEqual(@as(?render.Rect, null), back_geometry.clip);
+        var fills: [7]vulkan.Fill = undefined;
+        try expected.clear(background);
+        for ([_]render.Rgb{ red, green, blue, red }, 0..) |color, index| {
+            const rect: render.Rect = .{ .x = @intCast(index), .y = 0, .width = 1, .height = 2 };
+            try root.fillRect(rect, color);
+            fills[index] = try mappedFill(geometry, extent, render.FractionalRect.fromRect(rect), color);
+        }
+        try child.fillFractionalRect(nested, blue);
+        fills[4] = try mappedFill(child_geometry, extent, nested, blue);
+        try root.fillFractionalRect(thin, green);
+        fills[5] = try mappedFill(geometry, extent, thin, green);
+        try back.fill(red);
+        fills[6] = try mappedFill(back_geometry, extent, .{ .x = 0, .y = 0, .width = 3, .height = 3 }, red);
+
+        const owner = try vulkan.Offscreen.init(std.testing.allocator, .{ .extent = extent, .max_allocation_bytes = 1024 * 1024, .max_fills = fills.len });
+        defer retire(owner);
+        try owner.draw(background, &fills);
+        try owner.readback(actual);
+        try std.testing.expectEqualSlices(u8, &cpu, &gpu);
+
+        // Reject malformed geometry even when the requested region is
+        // clipped; do not submit a partially admitted physical list.
+        var forged = child_geometry;
+        forged.clip = .{ .x = -1, .y = 0, .width = 1, .height = 1 };
+        try std.testing.expectError(error.InvalidGeometry, mappedFill(forged, extent, nested, red));
+        var invalid = nested;
+        invalid.x = std.math.nan(f64);
+        try std.testing.expectError(error.InvalidGeometry, mappedFill(back_geometry, extent, invalid, red));
+        forged = geometry;
+        forged.viewport.physical.width = extent.width + 1;
+        try std.testing.expectError(error.InvalidGeometry, mappedFill(forged, extent, nested, red));
+        var invalid_list = fills;
+        invalid_list[6].rect = .{ .x = std.math.maxInt(i32), .y = 0, .width = 2, .height = 1 };
+        try std.testing.expectError(error.InvalidGeometry, owner.draw(red, &invalid_list));
+        try owner.readback(actual);
+        try std.testing.expectEqualSlices(u8, &cpu, &gpu);
+    }
+}
+
+test "GPU projection preserves adjacent binary64 values around a pixel centre" {
+    const extent: render.Extent = .{ .width = 3, .height = 1 };
+    const geometry = try render.Geometry.root(extent, .{
+        .logical = .{ .width = 2, .height = 1 },
+        .physical = .{ .x = 0, .y = 0, .width = 3, .height = 1 },
+    });
+    const owner = try vulkan.Offscreen.init(std.testing.allocator, .{ .extent = extent, .max_allocation_bytes = 1024 * 1024, .max_fills = 1 });
+    defer retire(owner);
+    var bytes: [12]u8 = @splat(0x5a);
+    const target = try render.Target.init(&bytes, .{ .width_px = 3, .height_px = 1, .stride_bytes = 12, .max_bytes = 12 });
+    const background: render.Rgb = .{ .red = 0, .green = 0, .blue = 0 };
+    const ink: render.Rgb = .{ .red = 0xaa, .green = 0x55, .blue = 3 };
+    var local: render.FractionalRect = .{ .x = 0, .y = 0, .width = 0.3333333333333333, .height = 1 };
+    try owner.draw(background, &.{try mappedFill(geometry, extent, local, ink)});
+    try owner.readback(target);
+    try std.testing.expectEqualSlices(u8, &(@as([12]u8, @splat(0))), &bytes);
+    local.width = 0.33333333333333337;
+    try owner.draw(background, &.{try mappedFill(geometry, extent, local, ink)});
+    try owner.readback(target);
+    try std.testing.expectEqualSlices(u8, &.{ 3, 0x55, 0xaa, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, &bytes);
+}
