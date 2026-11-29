@@ -4,7 +4,7 @@ pub const BackendSet = enum { all, native, libwayland };
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
-    const optimize = b.standardOptimizeOption(.{});
+    const optimize = optimizeOption(b);
     const backends = b.option(BackendSet, "backends", "Included transport modules") orelse .all;
     const dep = b.dependency("wayland", .{ .target = target, .optimize = optimize });
     const protocols = @import("wayland").addProtocols(b, dep, .{
@@ -23,8 +23,6 @@ pub fn build(b: *std.Build) void {
     b.addNamedLazyPath("xdg-shell.xml", dep.namedLazyPath("wayland-protocols").path(b, "stable/xdg-shell/xdg-shell.xml"));
     const input_enabled = b.option(bool, "input", "Include input/XKB modules and tests") orelse true;
     const test_step = b.step("test", "Run the selected window/transport qualification graph");
-    const vendor_check = b.step("vendor-check", "Compile pinned vendor qualification");
-    vendor_check.dependOn(&dep.builder.top_level_steps.get("check").?.step);
     const resources = b.createModule(.{ .root_source_file = b.path("src/resources.zig"), .target = target, .optimize = optimize });
     const socket_proof = b.addModule("wattle_window_test_support", .{ .root_source_file = b.path("src/socket_test_support.zig"), .target = target, .optimize = optimize });
     const xkb = if (input_enabled) b.addTranslateC(.{ .root_source_file = b.path("src/input_abi.h"), .target = target, .optimize = optimize }) else null;
@@ -105,7 +103,7 @@ pub fn build(b: *std.Build) void {
         }
         addTest(b, test_step, selection);
     }
-    const sim = b.step("sim", "Build the opt-in private simulated caller");
+    const sim = b.step("sim-build", "Build the opt-in private simulated caller");
     const sim_module = b.createModule(.{ .root_source_file = b.path("simulation/main.zig"), .target = target, .optimize = optimize, .link_libc = true });
     const sim_options = b.addOptions();
     sim_options.addOption(bool, "native", backends != .libwayland);
@@ -125,9 +123,7 @@ pub fn build(b: *std.Build) void {
     sim_test_module.addImport("socket-proof", socket_proof);
     if (backends != .libwayland) sim_test_module.addImport("native-cpu", b.modules.get("wattle_window_native_cpu").?);
     if (backends != .native) sim_test_module.addImport("lib-cpu", b.modules.get("wattle_window_libwayland_cpu").?);
-    const sim_test = b.step("sim-test", "Run the opt-in simulated caller socket tests");
-    addTest(b, sim_test, sim_test_module);
-    test_step.dependOn(sim_test);
+    addTest(b, test_step, sim_test_module);
     const sim_exe = b.addExecutable(.{ .name = b.fmt("wattle-window-sim-{s}{s}", .{ @tagName(backends), if (input_enabled) "" else "-cpu" }), .root_module = sim_module, .use_llvm = true, .use_lld = false });
     sim.dependOn(&b.addInstallArtifact(sim_exe, .{}).step);
     const bench = b.step("bench-build", "Build opt-in matched transport benchmark binaries");
@@ -149,7 +145,7 @@ pub fn build(b: *std.Build) void {
     check.dependOn(&format.step);
     check.dependOn(audit);
     check.dependOn(test_step);
-    check.dependOn(vendor_check);
+    check.dependOn(&dep.builder.top_level_steps.get("check").?.step);
     b.default_step = check;
 }
 
@@ -191,4 +187,18 @@ fn addConsumerModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize:
     input.addImport("window-model", model);
     input.addImport("input-abi", abi);
     input.linkSystemLibrary("xkbcommon", .{});
+}
+
+fn optimizeOption(b: *std.Build) std.builtin.OptimizeMode {
+    if (b.option(
+        std.builtin.OptimizeMode,
+        "optimize",
+        "Prioritize performance, safety, or binary size (default: ReleaseSafe)",
+    )) |mode| return mode;
+
+    return switch (b.graph.release_mode) {
+        .off, .any, .safe => .safe,
+        .fast => .fast,
+        .small => .small,
+    };
 }

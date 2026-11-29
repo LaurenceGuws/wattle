@@ -1,12 +1,5 @@
 # Release operations
 
-One Wattle repository, separate versioned child packages. Git is the
-checkpoint history, not the deployment mechanism. Commit and push coherent
-qualified changes as they are completed; scratch contains experiments and
-raw proof, not the maintained implementation. Do not rewrite old checkpoints
-or release tags to simulate history. The root distribution is a tested source
-combination, not a requirement to select every child at runtime.
-
 ## Independent release identities
 
 The version in each package's `build.zig.zon` is authoritative. A release tag
@@ -40,10 +33,7 @@ external dependencies needed by the selected modules.
 
 ## Admission and publication
 
-1. Confirm exact clean source and pinned compiler. Run affected child gates
-   and default root `zig build check` in ReleaseSafe and ReleaseFast, with
-   selected negative/exclusion proofs. Runtime changes also need actual
-   consumer qualification and matched measurements where appropriate.
+1. Qualify the source according to AGENTS.md.
 2. Commit the coherent checkpoint, verify the intended remote ref, and
    prepare source artifacts at that commit. Check reproducibility in distinct
    output directories. Verify fresh Zig acquisition against the exact source
@@ -57,6 +47,4 @@ external dependencies needed by the selected modules.
    are separate gates. Qualify the actual product against its final exact
    pin. Keep evidence and rollback identities outside tracked source.
 
-This initial preparation tool is not an automated CI/CD or deployment
-pipeline. Do not infer release acceptance from successfully creating an
-archive. No platform or GPU capability is published ahead of its own proof.
+Archive preparation is not release acceptance.

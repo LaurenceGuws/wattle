@@ -17,23 +17,8 @@ fallback or live transport switch.
 - Explicit CPU-only and input-enabled module selections. The native-only
   link graph excludes libwayland-client; CPU-only excludes XKB runtime.
 
-This is a pre-release API. Qualified CPU paths do not establish a complete
-Wayland protocol implementation, Vulkan WSI interop or direct GPU presentation.
-The vendored transport includes reference mechanisms outside the maintained
-CPU scope. Do not infer GPU support from protocol metadata or vendor build
-checks. No proper migrated libwayland application consumer is claimed;
-its real private compositor simulator exercises the qualified caller paths.
-
-## Source layout
-
-`src/` owns implementation, private ABI headers and colocated Zig tests.
-`protocols/` owns the exact generated C metadata, its XML input and notices.
-`simulation/` owns opt-in caller scenarios and their shared benchmark harness;
-it is never part of a production module. `vendor/` retains the pinned transport
-fork and its provenance. Like the other Wattle children, the package root
-contains build configuration, documentation and the independent package manifest.
-The default child check includes the socket caller tests and vendor compile
-check; the root composes that exact graph.
+Pre-release CPU API. GPU presentation, standard Vulkan WSI and a complete
+Wayland protocol implementation are outside the current contract.
 
 ## Build and consume
 
@@ -51,9 +36,8 @@ zig build check -Doptimize=ReleaseFast
 zig build test -Dbackends=native -Dinput=false
 ```
 
-Run source audit from a Git checkout (zig-audit 0.4.2 or compatible schema-2
-checker, minimum ruleset 3). Consumer builds from content-addressed source
-use the selected test graph; a fetched source cache is not a Git checkout.
+Run `check` from the source Git checkout; fetched dependency consumers
+use `test`, not Git-scoped audits.
 
 Use an exact commit and Zig package hash in the consumer's dependency
 manifest. Example module selection from such a pinned dependency:
@@ -87,5 +71,4 @@ No physical desktop is needed for the normal source/test gates.
 MIT-licensed package. See [LICENSE](LICENSE), [modified transport provenance](vendor/zig-wayland-native/UPSTREAM.md),
 [upstream MIT license](vendor/zig-wayland-native/LICENSES/MIT.txt), and
 [generated protocol notices](protocols/NOTICE.txt). The pinned vendor is a
-qualified local fork, not a byte-identical upstream snapshot. No SDL or
-renderer dependency is included.
+qualified local fork, not a byte-identical upstream snapshot.

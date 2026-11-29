@@ -3,10 +3,7 @@
 Two real, opaque landscape photographs selected for wallpaper-scale
 sampling and image-decoder qualification. They are test/benchmark assets,
 not embedded production resources. No privately collected wallpaper or
-unknown-license artwork belongs here. The opt-in root
-`zig build bench -Doptimize=ReleaseFast -Dcpu=native -Dbench-workloads=wallpaper`
-workload decodes these exact fixtures once outside the timed interval,
-then measures native XRGB sampling and any explicitly supplied frozen reference.
+unknown-license artwork belongs here. See the [drawing benchmark](../README.md) for the wallpaper workload.
 
 Both photographs are by Bonnie Moreland and are published under
 CC0-1.0. The complete legal text is in LICENSE-CC0.txt, obtained from

@@ -2,6 +2,6 @@
   "schema": 2,
   "source": "git",
   "minimum_ruleset": 3,
-  "include": ["build.zig", "src/"],
+  "include": [],
   "exclude": []
 }

@@ -328,7 +328,7 @@ def main():
         require(binary.is_file() and os.access(binary, os.X_OK), f"not executable: {binary}")
 
     if args.out is None:
-        parent = Path("zig-out/bench")
+        parent = Path("zig-out/bench/drawing")
         parent.mkdir(parents=True, exist_ok=True)
         output = Path(tempfile.mkdtemp(prefix="run-", dir=parent)).resolve()
     else:

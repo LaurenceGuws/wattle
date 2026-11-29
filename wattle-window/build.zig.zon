@@ -5,9 +5,7 @@
     .minimum_zig_version = "0.17.0",
     .dependencies = .{ .wayland = .{ .path = "vendor/zig-wayland-native" } },
     .paths = .{
-        ".zigversion",
         ".zig-audit.json",
-        "AGENTS.md",
         "LICENSE",
         "README.md",
         "build.zig",

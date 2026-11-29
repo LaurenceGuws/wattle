@@ -1,47 +1,41 @@
-# Wattle Window simulated caller
+# Window qualification utilities
 
-Development and qualification only. One caller and scenario implementation,
-compiled against the actual public package exports. No runtime application
-policy, compositor process or simulator dependency in the window API. The
-normal package build does not build or run the simulator. No host install.
+The simulator and transport benchmark are finite callers of the public
+window API. No production module imports these utilities.
 
-## Build and select
+## Build
+
+From `wattle-window/`, select `native`, `libwayland` and `all` in separate
+builds for the complete matrix:
 
 ```sh
-zig build sim -Dbackends=native -Doptimize=ReleaseFast
-zig build sim -Dbackends=libwayland -Doptimize=ReleaseFast
-zig build sim -Dbackends=all -Doptimize=ReleaseFast
-zig build sim-test -Dbackends=all -Doptimize=ReleaseSafe
+zig build sim-build -Dbackends=all -Doptimize=ReleaseFast
+zig build sim-build -Dbackends=all -Dinput=false -Doptimize=ReleaseFast
+zig build bench-build -Dbackends=all -Dinput=false -Doptimize=ReleaseFast
 ```
 
-The executable names in `zig-out/bin` are `wattle-window-sim-native`,
-`wattle-window-sim-libwayland`, and `wattle-window-sim-all`. Set
-`-Dinput=false` for the corresponding `-cpu` builds. These exclude the
-XKB-enabled scenarios and modules. The combined build requires an explicit
-`native` or `libwayland` argument before the scenario; its `mixed` scenario
-intentionally opens two distinct connections in one domain. Dedicated builds
-accept the scenario directly. No fallback or live transport switch. Scenario
-names: `topology`, `immutable`, `input` (optional `compose`), `cursor` (required
-`prefer_shape` or `shm`), `ime`. `mixed` is combined-only.
+From the distribution root the equivalent opt-in steps are
+`window-sim-build` and `window-bench-build`, with `-Dpackages=window`,
+`-Dwindow-backends` and `-Dwindow-input`. The ordinary `test` graph already
+includes socket caller tests, not the live simulator or benchmark.
 
-The executable uses a finite controller protocol on stdin/stdout; it is not
-an interactive desktop application. Do not launch it in a physical session.
-The private-runtime marker is a caller guard, not a security sandbox. The
-controller supplies an isolated environment and owns its private processes.
-Inherited WAYLAND_SOCKET is explicitly refused by this simulator, independent
-of the library's actual inherited-socket contract.
+Binaries: `zig-out/bin/wattle-window-sim-{native,libwayland,all}`
+(with `-cpu` for input-disabled builds), and
+`wattle-window-bench-{native,libwayland}`. Dedicated simulators take a
+scenario; the combined simulator first selects a transport, or `mixed`
+for two independent connections in one domain. Scenarios: `topology`,
+`immutable`, `input` (optional `compose`), `cursor` (`prefer_shape` or
+`shm`), `ime`.
 
-## Actual private fixture
+## Private live fixture
 
-Use the package-owned `simulation/controller/suite.py` with explicit paths to the
-qualified Snowman fixture root, its exact SHA-256 manifest, a short existing
-owned scratch directory and a fresh evidence directory. The current suite
-uses the frozen Snowman fixture interface (compositor/CLI/actor and its exact
-wlroots shared library); no executable discovery from the host or fallback.
-Requires Python with NumPy, grim, taskset and Linux procfs. The current
-qualified affinity layout uses CPUs 3 (server), 4 (provider/controller actor)
-and 5 (client); do not claim portability to a different affinity layout
-without adapting and qualifying it. Scratch sockets must fit Unix path limits.
+Use only an explicit frozen Snowman fixture (compositor, CLI, actor,
+wlroots library, exact manifest). The controller owns isolated environment
+and processes; never use a physical session or inherited `WAYLAND_SOCKET`.
+The private marker is a guard, not a sandbox. Requirements: Python/NumPy,
+grim, taskset, Linux procfs, and foot for immutable fullscreen occlusion.
+The qualified affinity layout uses CPUs 3 (server), 4 (controller/actor),
+5 (client). Scratch must be owned and short enough for Unix socket paths.
 
 ```sh
 python simulation/controller/suite.py \
@@ -53,41 +47,23 @@ python simulation/controller/suite.py \
   --profile full
 ```
 
-`full` runs all seven scenarios per backend in dedicated and combined builds
-(28 runs), plus mixed. `cpu` selects the CPU-only builds and topology, immutable
-and mixed scenarios. `immutable` selects just the four CPU-only immutable
-lanes (dedicated and combined). The immutable fixture also requires `foot`
-for an independent actual fullscreen occluder. `ime-ab --repeats 3` runs three balanced pairs per dedicated and
-combined selection, with separate raw CPU/PSS observations and exact
-semantic receipts. Individual scenario controllers remain callable with
-explicit fixture environment and fresh output paths. No new transport
-microbenchmark is claimed by the IME A/B profile.
+`full`: seven scenarios in both transports and dedicated/combined
+selections (28 runs), plus mixed. `cpu`: topology, immutable and mixed
+on CPU-only builds. `immutable`: four CPU-only immutable lanes.
+`ime-ab --repeats 3`: three balanced pairs per selection with exact editor
+receipts. The controller owns independent raster/editor oracles. Immutable
+covers repeated replacement while fullscreen-occluded, reveal, density,
+output retirement/replug and exact backing/FD retirement.
 
-The independent controller owns expected UTF-8 editor state and deterministic
-raster/semantic assertions. Simulator paint is deliberately simple and uses
-borrowed windows, not production Wattle UI. The shared caller reactor services
-one display or native+C mixed ownership, a separate readiness descriptor and
-absolute deadlines, dispatching pending facts before preparing reads. Every
-valid C preparation retires before unrelated caller work; do not extend it
-into a general multi-C reactor without a new lifecycle qualification. The
-socket tests use actual unrelated pipe and timerfd readiness, actual EINTR
-(on qualified x86_64), deadline and peer closure. Existing package socket
-tests independently cover detailed transport backpressure and FD contracts.
+The shared reactor services one display or native+C, unrelated readiness
+and absolute deadlines. Retire every C preparation before unrelated work;
+no general multi-C claim. Socket tests cover interrupted waits, timeout,
+peer closure and resource retirement. These are diagnostic consumers, not
+proof of a migrated C application or Vulkan WSI/GPU support.
 
-This is a diagnostic consumer, not evidence of adoption by a proper
-libwayland application or of standard Vulkan WSI. Immutable wallpaper,
-GPU presentation and additional caller patterns remain separately gated.
+## Transport benchmark
 
-## Matched transport benchmark
-
-`zig build bench-build -Dinput=false -Doptimize=ReleaseFast` builds the selected
-CPU transport benchmark executables, `wattle-window-bench-native` and
-`wattle-window-bench-libwayland` (both when `-Dbackends=all`). They use the
-same generated request API, ordered callback oracle, limits and explicit
-readiness loop, without drawing, XKB, application editor or surface work.
-Only the backend module selection differs. The caller's private-session
-admission guard is shared with the simulator. No normal-build dependency
-or default execution.
+Use the same fixture arguments with the matched CPU binaries:
 
 ```sh
 python simulation/controller/bench.py \
@@ -99,33 +75,17 @@ python simulation/controller/bench.py \
   --repeats 7
 ```
 
-Five fixed workloads: 2000 single syncs, 400 batches of 64 syncs, 400
-batches of 64 region create/add/destroy operations, 300 batches of 24
-SHM pool/buffer lifetimes with duplicated descriptors, and the same SHM
-work with moved descriptors. Each region/FD batch ends in a real sync.
-Both FD modes use the same live source memfd; move includes identical
-caller-side CLOEXEC duplication into an exclusively owned slot before
-transfer, and checks each slot was consumed. Duplicate verifies the
-original marker remains live. This measures the current equivalent
-ownership API, not the historical borrowed-until-flush native API.
-The workload measures per-unit CPU and wall cost, not per-system-call
-latency or display/frame performance. Verify counts before accepting
-measurements, retain raw per-stage process memory and descriptor facts.
-Separate discovery, warmup (20 batches), measured work and teardown.
+Five workloads: 2000 single syncs; 400 batches of 64 syncs; 400 batches
+of 64 region lifetimes; 300 batches of 24 SHM pool/buffer lifetimes with
+FD duplication or the same work with FD moves. Each region/FD batch ends
+in sync. Moves include equal caller-side CLOEXEC duplication and verify
+consumed slots; duplicate preserves the original marker FD. Both lanes use
+identical generated requests and caller policy, with discovery, 20 warmup
+batches, timed work and teardown separated. Measures per-unit CPU and wall
+cost, not display/frame latency or pure syscall cost.
 
-Use `--instrument perf` or `--instrument strace` in distinct evidence
-runs. Counter scope includes client startup/warmup/teardown and taskset;
-user-mode hardware counts do not measure kernel instructions. Instrumented
-wrapper PIDs are not sampled as client memory. `--idle` separately checks
-one second of post-work blocking idle. Neither trace timing nor controller
-observation is the uninstrumented benchmark result. The fixture validates
-exact artifacts and uses the same fixed CPU placement as the live suite.
-
-The immutable scenario uses the shared CPU discovery and reactor, but separate
-immutable role/FD ownership. It checks repeated replacement behind an actual
-fullscreen application, reveal, physical density/mode change, output disable
-/enable and physical replug, exact survivor identity and final descriptor/
-allocation retirement. No retained client backing or mutable mappings.
-This is diagnostic caller coverage on both transports, not a proper migrated
-libwayland application. The socket oracle retains the independent proof of
-held server descriptors and compound failure boundaries.
+`--instrument perf|strace` is a separate run; counters include startup,
+warmup, teardown and taskset (user-mode counters omit kernel instructions).
+Wrapper PIDs are not sampled as client memory. `--idle` checks one second of
+post-work idle. Preserve raw receipts and exact identities; trace timings
+are not the uninstrumented benchmark.

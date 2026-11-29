@@ -1,6 +1,6 @@
 # wattle-render
 
-The initial native rendering cut borrows an XRGB8888 physical pixel target and
+The CPU renderer borrows an XRGB8888 physical pixel target and
 provides opaque clear/fill and clipped local canvases. It requires only Zig's
 standard library, not SDL, fonts, a display, or a GPU. The caller owns the
 storage, admitted byte budget, exclusive access and presentation lifetime.
@@ -46,33 +46,10 @@ caller also excludes aliases through separate mappings and concurrent
 mutation. No allocation, retained source pointer or texture ownership is
 introduced by a draw.
 
-Exact one-to-one sampling avoids reconstruction and interpolation for
-integral destination origins at identity-scale viewports within the
-documented binary64 bound. Nearest and aligned draws share direct
-source-over arithmetic. General linear sampling reuses two exact horizontal
-source rows in 128-pixel tiles (5,632 bytes of stack-local array storage
-for RGBA or XRGB, 2,560 for alpha masks, plus small local values). A uniform mask
-tint is applied only after interpolation of coverage. Its source-over
-operation uses an exact signed colour correction; RGBA uses unsigned
-weighted sums. Both remove the Q32 weight factor only after adding the
-rounding term, and share the final channel division. No cache survives
-a draw, no heap storage is added, and the original Q16 weights and final
-rounding are preserved.
-Opaque full-opacity linear reduction at integral source/destination
-ratios can bypass general interpolation: at identity viewport scale
-and integral destination origin, an odd reduction factor samples a texel
-centre and an even factor samples two equal-weight neighbours. Combining
-those exact taps in separate packed RGB lanes and rounding once preserves
-the Q16 result, including clipped crops and the zero unused output byte.
-The measured exact 3:2 reduction on both axes also has a packed-channel
-path at identity viewport scale and integral destination origin. Its
-alternating quarter and three-quarter Q16 taps combine as weights
-9,3,3,1 with one final rounding, including odd clip starts and tails.
-Other nonintegral ratios, mapped viewports and partial opacity keep the
-general sampled path. This is bilinear sampling, not a new area-resampling
-policy.
-The old scalar implementation is compiled only into tests as an
-equivalence reference.
+Aligned sampling, bounded row tiles and exact packed-channel reductions are
+implementation optimizations of this same sampling contract. Their admission
+conditions and rounding proofs live in `src/sampling.zig` and its tests.
+The scalar equivalence reference is test-only.
 
 ## Transparent raster preparation
 
@@ -137,7 +114,6 @@ Shared-edge coverage and alpha-aware filtering intentionally differ from
 legacy SDL behavior. Offscreen renderable textures and GPU synchronization
 are not implemented.
 
-Run `zig build check` with pinned Zig 0.17.0 and zig-audit. The test graph
-uses LLVM code generation and Zig's linker. Consumer executables choose
-codegen themselves; use LLVM for qualification. Native storage is allocated
-through the caller's Zig allocator, with no libc requirement.
+Build with `zig build check` or consume `wattle_render` from the distribution.
+See [drawing benchmarks](../bench/drawing/README.md) for measurements within
+the full repository.

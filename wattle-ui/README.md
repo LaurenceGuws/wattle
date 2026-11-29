@@ -4,7 +4,8 @@ Native immediate-mode UI composition over the exact wattle-render module.
 Uses the pinned Howl Text font engine (FreeType/HarfBuzz) and embedded Noto
 Sans. No SDL or window dependency. Build from this package root in the
 complete Wattle distribution, or import wattle_ui from Wattle's root.
-The font asset and its unchanged license are owned here.
+The original UI source and Noto Sans asset derive from Wayspot `7b16355`;
+the font and its unchanged license are owned here.
 
 The renderer's Canvas, Rect, FractionalRect and Rgb are the UI's exact
 types. There is no additional clip or drawing adapter. Layout bounds are
@@ -35,10 +36,9 @@ minimum one physical pixel, with positive u16 logical size, finite scale
 in [0.125, 8] and checked u16 physical size. The caller recreates the
 painter when changing raster density. Measurement has no frame dependency.
 Drawing validates the exact live managed canvas and owner before uploads;
-empty/clipped text is harmless. Rendering uses the existing encoded-domain
-Alpha8 source-over contract, not SDL's placement/rounding. Logical pen
+empty/clipped text is harmless. Rendering uses the renderer's encoded-domain Alpha8 source-over contract. Logical pen
 advances, bearings, widths, fallback and ordinary wrap decisions retain
-the previous Howl Text shaping. Explicit input limit 16 KiB; each shape
+Howl Text shaping. Explicit input limit 16 KiB; each shape
 consumes at most 512 scalars with 1024 glyph storage. Single-line width/draw
 use that prefix, and wrapped lines split at the scalar cap rather than
 consume unshaped tail text.
@@ -56,14 +56,9 @@ glyphs, retaining font state. Deinit retires textures then font/shape/state.
 A composite draw can partially paint before a later error; aborting a
 frame does not roll back writes. The presenter controls publication.
 
-The standalone check composes the renderer gates. Native tests verify
-exact shared renderer type identity, six-density width and caret geometry,
-clipped pixels, direct mask equivalence, actual
-font rendering, wrap/caret/row semantics, cache eviction, budget refusal,
-wrong-owner/stale frames and Zig allocation failure cleanup. The optional
-root `-Dbench-workloads=ui` comparison measures a real shaped-text scene
-with the same pinned font and widget content. It does not replace real
-Wayspot visual/input or lifecycle qualification.
+The standalone check composes the renderer gates and proves text/layout,
+cache lifetime, budget refusal and allocation failure. The optional
+[drawing benchmark](../bench/drawing/README.md) measures shaped-text UI.
 
 ## Optional curated icons
 
@@ -92,7 +87,7 @@ compile error. Empty, custom subset, `icons.lucide`, `icons.devicon`, or
 `icons.all` are explicit choices. Runtime lookup distinguishes unknown
 from excluded names, and unsupported physical sizes fail explicitly.
 No global index, resolver, fallback, or per-application cache. The
-initial set is nine existing Howl controls (search, x, plus, three
+catalog includes nine controls (search, x, plus, three
 chevrons, ellipsis, minus, pencil) and original-color Git and Neovim
 marks. Stable enum tag spellings are the runtime names.
 
