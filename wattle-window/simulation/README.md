@@ -33,7 +33,7 @@ of the library's actual inherited-socket contract.
 
 ## Actual private fixture
 
-Use the package-owned `sim/controller/suite.py` with explicit paths to the
+Use the package-owned `simulation/controller/suite.py` with explicit paths to the
 qualified Snowman fixture root, its exact SHA-256 manifest, a short existing
 owned scratch directory and a fresh evidence directory. The current suite
 uses the frozen Snowman fixture interface (compositor/CLI/actor and its exact
@@ -44,7 +44,7 @@ and 5 (client); do not claim portability to a different affinity layout
 without adapting and qualifying it. Scratch sockets must fit Unix path limits.
 
 ```sh
-python sim/controller/suite.py \
+python simulation/controller/suite.py \
   --binary-dir zig-out/bin \
   --fixture-root /path/to/frozen-fixtures \
   --fixture-manifest /path/to/fixture-hashes.sha256 \
@@ -80,7 +80,7 @@ GPU presentation and additional caller patterns remain separately gated.
 
 ## Matched transport benchmark
 
-`zig build bench -Dinput=false -Doptimize=ReleaseFast` builds the selected
+`zig build bench-build -Dinput=false -Doptimize=ReleaseFast` builds the selected
 CPU transport benchmark executables, `wattle-window-bench-native` and
 `wattle-window-bench-libwayland` (both when `-Dbackends=all`). They use the
 same generated request API, ordered callback oracle, limits and explicit
@@ -90,7 +90,7 @@ admission guard is shared with the simulator. No normal-build dependency
 or default execution.
 
 ```sh
-python sim/controller/bench.py \
+python simulation/controller/bench.py \
   --binary-dir zig-out/bin \
   --fixture-root /path/to/frozen-fixtures \
   --fixture-manifest /path/to/fixture-hashes.sha256 \

@@ -1,9 +1,9 @@
 const std = @import("std");
 const render_build = @import("wattle_render");
+const window_build = @import("wattle_window");
 
 /// Select independent child roots; UI includes the exact renderer it uses.
 const Package = enum { render, image, ui, window };
-const WindowBackends = enum { all, native, libwayland };
 
 /// Forward selected child modules and their exact owned qualification graphs.
 pub fn build(b: *std.Build) void {
@@ -13,7 +13,7 @@ pub fn build(b: *std.Build) void {
     var selected: std.EnumSet(Package) = .empty;
     for (requested) |pkg| selected.insert(pkg);
     const renderer_backends = b.option(render_build.BackendSet, "renderer-backends", "Included renderer backends") orelse .all;
-    const window_backends = b.option(WindowBackends, "window-backends", "Included Wayland transports") orelse .all;
+    const window_backends = b.option(window_build.BackendSet, "window-backends", "Included Wayland transports") orelse .all;
     const window_input = b.option(bool, "window-input", "Include window input/XKB modules and tests") orelse true;
 
     const test_step = b.step("test", "Run selected child tests");
@@ -59,12 +59,10 @@ pub fn build(b: *std.Build) void {
         }
         forward(b, "wattle_window_test_support", window.module("wattle_window_test_support"));
         compose(window, test_step, audit, check);
-        test_step.dependOn(&window.builder.top_level_steps.get("sim-test").?.step);
-        check.dependOn(&window.builder.top_level_steps.get("vendor-check").?.step);
         // The child owns every diagnostic executable and benchmark; root
         // only forwards their opt-in build steps, never launches a fixture.
         b.step("window-sim", "Build selected window simulator").dependOn(&window.builder.top_level_steps.get("sim").?.step);
-        b.step("window-bench-build", "Build selected window benchmark").dependOn(&window.builder.top_level_steps.get("bench").?.step);
+        b.step("window-bench-build", "Build selected window benchmark").dependOn(&window.builder.top_level_steps.get("bench-build").?.step);
     }
     if (render_module) |render| {
         // Host-side measurement is deliberately opt-in, not a test gate.

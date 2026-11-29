@@ -1,10 +1,10 @@
-//! Experimental consumer entrypoint. One semantic model, explicit transport.
+//! Input-enabled consumer entrypoint. One semantic model, explicit transport.
 const model = @import("window-model");
 /// Selected transport connection/owner interface.
 pub const client = @import("client");
 /// Transport-neutral ordered input facts and explicit repeat/cursor policy.
 pub const input = model.input;
-/// Text-input v1 context and edit transactions; editing remains caller-owned.
+/// Text-input-v3 context and edit transactions; editing remains caller-owned.
 pub const ime = model.ime;
 /// Checked logical/physical extent and allocation layout.
 pub const geometry = model.geometry;

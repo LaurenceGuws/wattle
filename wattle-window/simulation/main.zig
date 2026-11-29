@@ -7,12 +7,12 @@ const requirePrivate = @import("private.zig").requirePrivate;
 fn run(comptime cpu: type, comptime input_enabled: bool, comptime input_api: type, init: std.process.Init, args: []const [:0]const u8) !void {
     if (args.len == 0) return error.ScenarioRequired;
     const scenario = args[0];
-    if (std.mem.eql(u8, scenario, "immutable")) return @import("immutable_canary.zig").Scenario(cpu).run(init, args[1..]);
-    if (std.mem.eql(u8, scenario, "topology")) return @import("topology_canary.zig").Scenario(cpu).run(init, args[1..]);
+    if (std.mem.eql(u8, scenario, "immutable")) return @import("immutable.zig").Scenario(cpu).run(init, args[1..]);
+    if (std.mem.eql(u8, scenario, "topology")) return @import("topology.zig").Scenario(cpu).run(init, args[1..]);
     if (comptime input_enabled) {
-        if (std.mem.eql(u8, scenario, "ime")) return @import("ime_canary.zig").Scenario(input_api).run(init, args[1..]);
-        if (std.mem.eql(u8, scenario, "input")) return @import("input_owner_canary.zig").Scenario(input_api).run(init, args[1..]);
-        if (std.mem.eql(u8, scenario, "cursor")) return @import("cursor_canary.zig").Scenario(input_api).run(init, args[1..]);
+        if (std.mem.eql(u8, scenario, "ime")) return @import("ime.zig").Scenario(input_api).run(init, args[1..]);
+        if (std.mem.eql(u8, scenario, "input")) return @import("input.zig").Scenario(input_api).run(init, args[1..]);
+        if (std.mem.eql(u8, scenario, "cursor")) return @import("cursor.zig").Scenario(input_api).run(init, args[1..]);
     }
     return error.ScenarioUnavailable;
 }
@@ -25,7 +25,7 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, args[0], "mixed")) {
             if (args.len != 1) return error.InvalidArgument;
             try requirePrivate(init.environ_map);
-            return @import("mixed_canary.zig").run(init);
+            return @import("mixed.zig").run(init);
         }
         if (std.mem.eql(u8, args[0], "native")) {
             try requirePrivate(init.environ_map);

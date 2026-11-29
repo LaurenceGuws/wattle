@@ -4,5 +4,17 @@
     .fingerprint = 0x7ba05e5e53d7620,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{ .wayland = .{ .path = "vendor/zig-wayland-native" } },
-    .paths = .{ ".zigversion", "AGENTS.md", "build.zig", "build.zig.zon", ".zig-audit.json", "LICENSE", "README.md", "root.zig", "cpu.zig", "model_api.zig", "package_selection_test.zig", "window.zig", "geometry.zig", "immutable.zig", "immutable_test.zig", "resources.zig", "input.zig", "ime.zig", "cursor.zig", "lib_client.zig", "socket_proof.zig", "window_test.zig", "input_test.zig", "ime_test.zig", "mixed_test.zig", "transport_test.zig", "input_abi.h", "role_abi.h", "xdg-shell.c", "xdg-shell.h", "layer-shell.c", "layer-shell.h", "viewporter.c", "viewporter.h", "fractional-scale.c", "fractional-scale.h", "tablet.c", "tablet.h", "cursor-shape.c", "cursor-shape.h", "text-input.c", "text-input.h", "protocols", "sim", "vendor/zig-wayland-native" },
+    .paths = .{
+        ".zigversion",
+        ".zig-audit.json",
+        "AGENTS.md",
+        "LICENSE",
+        "README.md",
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "protocols",
+        "simulation",
+        "vendor/zig-wayland-native",
+    },
 }

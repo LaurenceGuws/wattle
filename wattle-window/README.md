@@ -24,6 +24,17 @@ CPU scope. Do not infer GPU support from protocol metadata or vendor build
 checks. No proper migrated libwayland application consumer is claimed;
 its real private compositor simulator exercises the qualified caller paths.
 
+## Source layout
+
+`src/` owns implementation, private ABI headers and colocated Zig tests.
+`protocols/` owns the exact generated C metadata, its XML input and notices.
+`simulation/` owns opt-in caller scenarios and their shared benchmark harness;
+it is never part of a production module. `vendor/` retains the pinned transport
+fork and its provenance. Like the other Wattle children, the package root
+contains build configuration, documentation and the independent package manifest.
+The default child check includes the socket caller tests and vendor compile
+check; the root composes that exact graph.
+
 ## Build and consume
 
 Zig 0.17.0 on Linux. The input-enabled build requires xkbcommon development
@@ -35,8 +46,8 @@ C metadata is included; no system wayland-scanner invocation in normal
 builds. Normal build installs no executable and launches no compositor.
 
 ```sh
-zig build check vendor-check sim-test -Doptimize=ReleaseSafe
-zig build check vendor-check sim-test -Doptimize=ReleaseFast
+zig build check -Doptimize=ReleaseSafe
+zig build check -Doptimize=ReleaseFast
 zig build test -Dbackends=native -Dinput=false
 ```
 
@@ -67,7 +78,7 @@ facts. Keep one owning connection/domain; borrow typed APIs, retire exact
 readiness interests and preserve buffer/role ownership. A persistent caller
 must define its own reopen policy; inherited descriptor adoption is single-use.
 
-The opt-in [simulator and benchmark](sim/README.md) exercise real private
+The opt-in [simulator and benchmark](simulation/README.md) exercise real private
 compositor behavior, independent pixel oracles and matched transport cost.
 No physical desktop is needed for the normal source/test gates.
 

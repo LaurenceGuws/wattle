@@ -7,7 +7,7 @@
         .wattle_render = .{ .path = "wattle-render" },
         .wattle_image = .{ .path = "wattle-image", .lazy = true },
         .wattle_ui = .{ .path = "wattle-ui", .lazy = true },
-        .wattle_window = .{ .path = "wattle-window", .lazy = true },
+        .wattle_window = .{ .path = "wattle-window" },
     },
     .paths = .{
         ".zigversion",

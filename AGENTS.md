@@ -73,3 +73,10 @@ as its shipped configuration. Keep unrelated work and live desktops untouched.
 
 Use RELEASES.md for source distribution and independent artifact tag streams.
 Never publish an unqualified release or rewrite an existing tag.
+
+Child package roots use `src/` for owned implementation and colocated Zig
+tests, with build configuration and package documentation at the root. Keep
+private ABI/generated protocol inputs in their owning source directories,
+opt-in simulation/benchmark code outside runtime imports, and vendor source
+under its explicit provenance boundary. Each child owns its complete test,
+audit and check graph; root must not know private test-step composition.
