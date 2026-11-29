@@ -131,12 +131,15 @@ its first complete upload; partial updates and draws require initialization.
 A timeout leaves the exact upload identity known and prevents mutation or
 retirement until the fence completes. The owner reserves a reusable transfer
 allocation sized to the largest of the target, admitted per-texture
-payload limit and admitted coordinate table. Each texture has one dedicated image allocation and descriptor
-set; the device, pipeline, sampler, descriptor pool and transfer buffer
+payload limit and admitted coordinate table. Each texture has one dedicated
+image allocation and descriptor set; the device, pipeline, sampler, descriptor pool and transfer buffer
 are shared. Actual aggregate Vulkan allocations are bounded separately
 from logical retained pixel bytes. Fill-only owners do not create a sampling
-pipeline or descriptor pool. Draw lists are validated before recording;
-capture is a separate diagnostic transfer.
+pipeline or descriptor pool. A single command list interleaves opaque
+physical fills and sampled textures in painter order. The entire list is
+admitted before recording, including invisible commands; rejected lists
+preserve the previous completed image. Logical fills use the shared
+Geometry projection. Capture is a separate diagnostic transfer.
 
 The shader samples nearest and bilinear crops with integer physical
 geometry, bounded to 8192 pixels per side. Rational inverse mapping matches
@@ -147,8 +150,11 @@ byte are not sampled; clipping does not change the sampling mapping.
 Exact source-over compositing is an explicit owner mode. The target is
 also an input attachment, in GENERAL layout; framebuffer-local
 dependencies order overlapping draws without another target image.
-Consecutive clipped draws with disjoint conservative bounds may share
-one dependency group. Source premultiplication, opacity, filtering and
+Consecutive clipped operations with disjoint conservative bounds may
+share one dependency group. Leading fills are raster-ordered writes; the
+first sampled draw orders those writes before its input read. Subsequent
+fills participate in the same dependency tracking, including ordering
+prior input reads before overlapping writes. Source premultiplication, opacity, filtering and
 prior-pixel contribution use integer limbs with one final rounding.
 Transparent contributions leave the prior pixel unchanged. The opaque-only
 owner does not acquire the input attachment or composite shader variant.
@@ -168,10 +174,9 @@ fractional renderer or implicit CPU rasterization.
 The hardware proof suites have independent process lifetimes. On the
 qualified NVIDIA driver a minimal instance-only create/destroy probe
 fails at the 27th consecutive instance creation in one process; unlimited
-owner recreation is not qualified. Arbitrarily interleaved solid and
-sampled commands, asynchronous submission and presentation remain outside
-this slice. No public Vulkan backend, window
-connection, implicit CPU fallback or presentation claim.
+owner recreation is not qualified. Asynchronous submission, integration
+with the public Renderer and UI painter, and presentation remain outside
+this slice. No window connection or implicit CPU fallback.
 
 Build with `zig build check` or consume `wattle_render` from the distribution.
 See [drawing benchmarks](bench/README.md) for isolated measurements.

@@ -1,7 +1,8 @@
 const std = @import("std");
 const render = @import("wattle_render");
 const vulkan = @import("vulkan");
-const retire = @import("vulkan_test_support.zig").retire;
+const support = @import("vulkan_test_support.zig");
+const retire = support.retire;
 
 test "real GPU clear and clipped overlapping fills match CPU pixels and preserve padding" {
     const width = 257;
@@ -46,11 +47,11 @@ test "real GPU clear and clipped overlapping fills match CPU pixels and preserve
     const canvas = try render.Canvas.root(expected);
     try expected.clear(background);
     for (fills) |fill| try canvas.fillRect(fill.rect, fill.color);
-    try owner.draw(background, &fills);
+    try support.drawFills(owner, background, &fills);
     try owner.readback(actual);
     try std.testing.expectEqualSlices(u8, cpu, gpu);
     const invalid = [_]vulkan.Fill{.{ .rect = .{ .x = std.math.maxInt(i32), .y = 0, .width = 2, .height = 1 }, .color = background }};
-    try std.testing.expectError(error.InvalidGeometry, owner.draw(background, &invalid));
+    try std.testing.expectError(error.InvalidGeometry, support.drawFills(owner, background, &invalid));
     try owner.readback(actual);
     try std.testing.expectEqualSlices(u8, cpu, gpu);
     // Repeated submission and reuse of the exact image/command/fence owners.
@@ -58,7 +59,7 @@ test "real GPU clear and clipped overlapping fills match CPU pixels and preserve
         const value: u8 = @intCast(frame * 31);
         const clear: render.Rgb = .{ .red = value, .green = value ^ 77, .blue = 255 - value };
         try expected.clear(clear);
-        try owner.draw(clear, &.{});
+        try support.drawFills(owner, clear, &.{});
         try owner.readback(actual);
         try std.testing.expectEqualSlices(u8, cpu, gpu);
     }
@@ -114,12 +115,12 @@ test "4K GPU raster and bounded repeated submission" {
             };
             try canvas.fillRect(fill.rect, fill.color);
         }
-        try owner.draw(background, &fills);
+        try support.drawFills(owner, background, &fills);
         try owner.readback(actual);
         try std.testing.expectEqualSlices(u8, cpu, gpu);
     }
     const overflow: [97]vulkan.Fill = @splat(fills[0]);
-    try std.testing.expectError(error.CommandBudget, owner.draw(background, &overflow));
+    try std.testing.expectError(error.CommandBudget, support.drawFills(owner, background, &overflow));
     try owner.readback(actual);
     try std.testing.expectEqualSlices(u8, cpu, gpu);
 }
@@ -202,7 +203,7 @@ test "GPU and CPU share fractional viewport edges and inherited clipping" {
 
         const owner = try vulkan.Offscreen.init(std.testing.allocator, .{ .extent = extent, .max_allocation_bytes = 1024 * 1024, .max_commands = fills.len });
         defer retire(owner);
-        try owner.draw(background, &fills);
+        try support.drawFills(owner, background, &fills);
         try owner.readback(actual);
         try std.testing.expectEqualSlices(u8, &cpu, &gpu);
 
@@ -219,7 +220,7 @@ test "GPU and CPU share fractional viewport edges and inherited clipping" {
         try std.testing.expectError(error.InvalidGeometry, mappedFill(forged, extent, nested, red));
         var invalid_list = fills;
         invalid_list[6].rect = .{ .x = std.math.maxInt(i32), .y = 0, .width = 2, .height = 1 };
-        try std.testing.expectError(error.InvalidGeometry, owner.draw(red, &invalid_list));
+        try std.testing.expectError(error.InvalidGeometry, support.drawFills(owner, red, &invalid_list));
         try owner.readback(actual);
         try std.testing.expectEqualSlices(u8, &cpu, &gpu);
     }
@@ -238,11 +239,11 @@ test "GPU projection preserves adjacent binary64 values around a pixel centre" {
     const background: render.Rgb = .{ .red = 0, .green = 0, .blue = 0 };
     const ink: render.Rgb = .{ .red = 0xaa, .green = 0x55, .blue = 3 };
     var local: render.FractionalRect = .{ .x = 0, .y = 0, .width = 0.3333333333333333, .height = 1 };
-    try owner.draw(background, &.{try mappedFill(geometry, extent, local, ink)});
+    try support.drawFills(owner, background, &.{try mappedFill(geometry, extent, local, ink)});
     try owner.readback(target);
     try std.testing.expectEqualSlices(u8, &(@as([12]u8, @splat(0))), &bytes);
     local.width = 0.33333333333333337;
-    try owner.draw(background, &.{try mappedFill(geometry, extent, local, ink)});
+    try support.drawFills(owner, background, &.{try mappedFill(geometry, extent, local, ink)});
     try owner.readback(target);
     try std.testing.expectEqualSlices(u8, &.{ 3, 0x55, 0xaa, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, &bytes);
 }
@@ -286,7 +287,7 @@ test "retained opaque texture upload and clipped mixed-filter sampling match CPU
         .{ .texture = gpu_texture, .source = .{ .x = 5, .y = 4, .width = 3, .height = 4 }, .destination = .{ .physical = .{ .x = 7, .y = 34, .width = 3, .height = 4 } } },
         .{ .texture = gpu_texture, .source = .{ .x = 0, .y = 0, .width = 1, .height = 1 }, .destination = .{ .physical = .{ .x = 500, .y = 0, .width = 2, .height = 2 } } },
     };
-    try std.testing.expectError(error.TextureUnavailable, owner.drawSampled(background, &fills, &samples));
+    try std.testing.expectError(error.TextureUnavailable, support.drawSamples(owner, background, &fills, &samples));
     const patch_extent: render.Extent = .{ .width = 7, .height = 5 };
     const patch_pitch = patch_extent.width * 4 + 1;
     var patch: [patch_pitch * patch_extent.height]u8 = undefined;
@@ -328,16 +329,16 @@ test "retained opaque texture upload and clipped mixed-filter sampling match CPU
             try canvas.drawTexture(texture, .{ .source = sample.source, .destination = render.FractionalRect.fromRect(destination), .filter = sample.filter });
         }
         try frame.end();
-        try owner.drawSampled(background, &fills, &samples);
+        try support.drawSamples(owner, background, &fills, &samples);
         try owner.readback(actual);
         try std.testing.expectEqualSlices(u8, &cpu, &gpu);
     }
     var invalid = samples;
     invalid[4].source.width = 20;
-    try std.testing.expectError(error.InvalidSourceRegion, owner.drawSampled(background, &fills, &invalid));
+    try std.testing.expectError(error.InvalidSourceRegion, support.drawSamples(owner, background, &fills, &invalid));
     invalid = samples;
     invalid[4].destination.physical.width = 8193;
-    try std.testing.expectError(error.InvalidGeometry, owner.drawSampled(background, &fills, &invalid));
+    try std.testing.expectError(error.InvalidGeometry, support.drawSamples(owner, background, &fills, &invalid));
     try std.testing.expectError(error.InvalidSourceRegion, owner.updateTexture(gpu_texture, .{ .x = 19, .y = 0 }, patch_view));
     var wrong = patch_view;
     wrong.format = .rgba8;
@@ -375,8 +376,8 @@ test "retained texture actual allocation admission and absent texture" {
     try std.testing.expectError(error.TextureLimit, bare.allocateTexture(texture_extent, .xrgb8888));
     const ink: render.Rgb = .{ .red = 1, .green = 2, .blue = 3 };
     const sample: vulkan.Sample = .{ .texture = handle, .source = .{ .x = 0, .y = 0, .width = 1, .height = 1 }, .destination = .{ .physical = .{ .x = 0, .y = 0, .width = 1, .height = 1 } } };
-    try std.testing.expectError(error.WrongOwner, bare.drawSampled(ink, &.{}, &.{sample}));
-    try std.testing.expectError(error.CommandBudget, bare.drawSampled(ink, &.{}, &.{ sample, sample }));
+    try std.testing.expectError(error.WrongOwner, support.drawSamples(bare, ink, &.{}, &.{sample}));
+    try std.testing.expectError(error.CommandBudget, support.drawSamples(bare, ink, &.{}, &.{ sample, sample }));
 }
 
 test "opaque bilinear seeded crops preserve exact Q16 edges and rounding" {
@@ -436,7 +437,7 @@ test "opaque bilinear seeded crops preserve exact Q16 edges and rounding" {
             local.y -= clip.y;
         }
         try canvas.drawImage(view, .{ .source = crop, .destination = render.FractionalRect.fromRect(local), .filter = .linear });
-        try owner.drawSampled(background, &.{}, &.{.{
+        try support.drawSamples(owner, background, &.{}, &.{.{
             .texture = gpu_texture,
             .source = crop,
             .destination = .{ .physical = destination },
@@ -483,7 +484,7 @@ test "opaque bilinear maximum admitted width and independently known midpoint" {
         const destination: render.Rect = .{ .x = 0, .y = 0, .width = width, .height = 1 };
         try expected.clear(background);
         try canvas.drawImage(source, .{ .source = pair, .destination = render.FractionalRect.fromRect(destination), .filter = .linear });
-        try owner.drawSampled(background, &.{}, &.{.{ .texture = gpu_texture, .source = pair, .destination = .{ .physical = destination }, .filter = .linear }});
+        try support.drawSamples(owner, background, &.{}, &.{.{ .texture = gpu_texture, .source = pair, .destination = .{ .physical = destination }, .filter = .linear }});
         try owner.readback(actual);
         try std.testing.expectEqualSlices(u8, &cpu, &gpu);
         if (width == 8191) try std.testing.expectEqualSlices(u8, &.{ 128, 128, 128, 0 }, gpu[4095 * 4 ..][0..4]);
@@ -495,7 +496,7 @@ test "opaque bilinear maximum admitted width and independently known midpoint" {
         const destination: render.Rect = .{ .x = 0, .y = 0, .width = width, .height = 1 };
         try expected.clear(background);
         try canvas.drawImage(source, .{ .destination = render.FractionalRect.fromRect(destination), .filter = .linear });
-        try owner.drawSampled(background, &.{}, &.{.{ .texture = gpu_texture, .source = extent.bounds(), .destination = .{ .physical = destination }, .filter = .linear }});
+        try support.drawSamples(owner, background, &.{}, &.{.{ .texture = gpu_texture, .source = extent.bounds(), .destination = .{ .physical = destination }, .filter = .linear }});
         try owner.readback(actual);
         try std.testing.expectEqualSlices(u8, &cpu, &gpu);
     }
@@ -556,7 +557,7 @@ test "GPU exact direct source-over for every alpha and opacity byte" {
             .format = format_,
         });
         try owner.updateTexture(gpu_texture, .{ .x = 0, .y = 0 }, view);
-        try owner.drawSampled(background, &.{}, &samples);
+        try support.drawSamples(owner, background, &.{}, &samples);
         try owner.readback(target);
         for (samples, 0..) |sample, row| {
             for (0..256) |column| {
@@ -669,7 +670,7 @@ test "GPU exact alpha-aware bilinear preserves overlapping draws and partial upd
                 const options: render.Sample = .{ .source = sample.source, .destination = render.FractionalRect.fromRect(local), .filter = sample.filter, .opacity = sample.opacity };
                 if (format_ == .alpha8) try canvas.drawMask(view, options, sample.tint) else try canvas.drawImage(view, options);
             }
-            try owner.drawSampled(background, &fills, &samples);
+            try support.drawSamples(owner, background, &fills, &samples);
             try owner.readback(actual);
             errdefer std.debug.print("alpha replay seed={x} format={t} frame={d}\n", .{ seed, format_, iteration });
             try std.testing.expectEqualSlices(u8, &cpu, &gpu);
@@ -679,11 +680,11 @@ test "GPU exact alpha-aware bilinear preserves overlapping draws and partial upd
         var invalid = samples;
         invalid[15].opacity = 0;
         invalid[15].source.width = 18;
-        try std.testing.expectError(error.InvalidSourceRegion, owner.drawSampled(background, &fills, &invalid));
+        try std.testing.expectError(error.InvalidSourceRegion, support.drawSamples(owner, background, &fills, &invalid));
         try std.testing.expectError(error.InvalidSourceRegion, owner.updateTexture(gpu_texture, .{ .x = 1, .y = 0 }, view));
         try owner.readback(actual);
         try std.testing.expectEqualSlices(u8, &cpu, &gpu);
-        try owner.drawSampled(background, &fills, &samples);
+        try support.drawSamples(owner, background, &fills, &samples);
         try owner.readback(actual);
         try std.testing.expectEqualSlices(u8, &cpu, &gpu);
     }
@@ -712,10 +713,10 @@ test "GPU bilinear ignores transparent colour and reads the prior rounded pixel"
     const target = try render.Target.init(&bytes, .{ .width_px = 1, .height_px = 1, .stride_bytes = 4, .max_bytes = 4 });
     const background: render.Rgb = .{ .red = 0, .green = 100, .blue = 0 };
     const sample: vulkan.Sample = .{ .texture = gpu_texture, .source = source.extent.bounds(), .destination = .{ .physical = extent.bounds() }, .filter = .linear };
-    try owner.drawSampled(background, &.{}, &.{sample});
+    try support.drawSamples(owner, background, &.{}, &.{sample});
     try owner.readback(target);
     try std.testing.expectEqualSlices(u8, &.{ 0, 50, 128, 0 }, &bytes);
-    try owner.drawSampled(background, &.{}, &.{ sample, sample });
+    try support.drawSamples(owner, background, &.{}, &.{ sample, sample });
     try owner.readback(target);
     try std.testing.expectEqualSlices(u8, &.{ 0, 25, 192, 0 }, &bytes);
 }
@@ -754,7 +755,7 @@ test "composite grouping orders an overlap with any earlier draw in the group" {
     invisible.opacity = 0;
     // The first two visible draws are disjoint; the last overlaps only the
     // first. A zero-opacity command must not reset the dependency region.
-    try owner.drawSampled(background, &.{}, &.{ left, right, invisible, left });
+    try support.drawSamples(owner, background, &.{}, &.{ left, right, invisible, left });
     var bytes: [16]u8 = undefined;
     const target = try render.Target.init(&bytes, .{ .width_px = 4, .height_px = 1, .stride_bytes = 16, .max_bytes = bytes.len });
     try owner.readback(target);
@@ -840,7 +841,7 @@ test "mixed retained textures share a device and preserve exact painter order th
             try std.testing.expect(stale.generation != handles[index].generation);
             try std.testing.expectError(error.StaleTexture, owner.updateTexture(stale, .{ .x = 0, .y = 0 }, views[index]));
             const uninitialized: vulkan.Sample = .{ .texture = handles[index], .source = texture_extent.bounds(), .destination = .{ .physical = extent.bounds() } };
-            try std.testing.expectError(error.TextureUnavailable, owner.drawSampled(ink, &.{}, &.{uninitialized}));
+            try std.testing.expectError(error.TextureUnavailable, support.drawSamples(owner, ink, &.{}, &.{uninitialized}));
             random.bytes(&storage[index]);
             try owner.updateTexture(handles[index], .{ .x = 0, .y = 0 }, views[index]);
             cpu_handles[index] = try cpu_owner.createTexture(views[index]);
@@ -877,17 +878,17 @@ test "mixed retained textures share a device and preserve exact painter order th
                 try canvas.drawTexture(cpu_handles[resource], sampling);
         }
         try frame.end();
-        try owner.drawSampled(ink, &.{}, &samples);
+        try support.drawSamples(owner, ink, &.{}, &samples);
         try owner.readback(actual);
         errdefer std.debug.print("mixed resource replay seed={x} frame={d}\n", .{ seed, iteration });
         try std.testing.expectEqualSlices(u8, &cpu, &gpu);
         var invalid = samples;
         invalid[31].opacity = 0;
         invalid[31].texture = cpu_handles[0];
-        try std.testing.expectError(error.WrongOwner, owner.drawSampled(ink, &.{}, &invalid));
+        try std.testing.expectError(error.WrongOwner, support.drawSamples(owner, ink, &.{}, &invalid));
         invalid[31].texture = handles[0];
         invalid[31].texture.slot = 3;
-        try std.testing.expectError(error.StaleTexture, owner.drawSampled(ink, &.{}, &invalid));
+        try std.testing.expectError(error.StaleTexture, support.drawSamples(owner, ink, &.{}, &invalid));
         try owner.readback(actual);
         try std.testing.expectEqualSlices(u8, &cpu, &gpu);
         try std.testing.expectEqual(admitted.texture_bytes, owner.info().texture_bytes);
@@ -940,7 +941,7 @@ test "glyph-sized texture capacity and aggregate budget retire and reuse exactly
     const ink: render.Rgb = .{ .red = 0, .green = 0, .blue = 0 };
     var bytes: [16 * 12 * 4]u8 = undefined;
     const target = try render.Target.init(&bytes, .{ .width_px = 16, .height_px = 12, .stride_bytes = 64, .max_bytes = bytes.len });
-    try owner.drawSampled(ink, &.{}, &samples);
+    try support.drawSamples(owner, ink, &.{}, &samples);
     try owner.readback(target);
     for (0..192) |index| {
         const value: u8 = @intCast(index);

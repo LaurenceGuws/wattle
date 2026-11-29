@@ -23,7 +23,14 @@ const Sample = if (use_gpu) vulkan.Sample else struct {
     opacity: u8,
     tint: render.Rgb,
 };
-const max_samples = 1025;
+const Fill = if (use_gpu) vulkan.Fill else struct {
+    rect: render.FractionalRect,
+    color: render.Rgb,
+};
+const Command = if (use_gpu) vulkan.Command else union(enum) {
+    fill: Fill,
+    sample: Sample,
+};
 const glyph_count = 192;
 const mixed_count = glyph_count + 2;
 const Resource = struct {
@@ -44,6 +51,8 @@ const Drawing = struct {
     dose: u32,
     viewport: ?render.Viewport,
     destinations: []LogicalDestination,
+    commands: []Command,
+    ordered: bool,
 
     /// Identical retained logical texture payload in both lanes.
     pub fn payload(self: Drawing) ?usize {
@@ -64,10 +73,12 @@ const Drawing = struct {
         // Both lanes construct exactly the same finite scene. Mask cells
         // are 16x24, placed on an 18x26 grid, with every fourth draw
         // shifted onto the preceding cell to exercise overlapping writes.
-        var samples: [max_samples]Sample = undefined;
-        for (samples[0..self.dose], 0..) |*sample, index| {
+        const geometry: ?render.Geometry = if (self.viewport) |viewport| try render.Geometry.root(extent, viewport) else null;
+        var used: usize = 0;
+        for (0..self.dose) |index| {
+            var sample: Sample = undefined;
             if (self.format != .alpha8 and (self.resources.len == 1 or index == 0)) {
-                sample.* = .{
+                sample = .{
                     .texture = self.resources[0].handle,
                     .source = texture_extent.bounds(),
                     .destination = .{ .physical = extent.bounds() },
@@ -86,7 +97,7 @@ const Drawing = struct {
                     .width = 8,
                     .height = 12,
                 } else resource.extent.bounds();
-                sample.* = .{
+                sample = .{
                     .texture = resource.handle,
                     .source = crop,
                     .destination = .{ .physical = .{ .x = @intCast(cell % columns * 18), .y = @intCast(cell / columns * 26), .width = 16, .height = 24 } },
@@ -95,14 +106,12 @@ const Drawing = struct {
                     .tint = .{ .red = @truncate(index * 73), .green = @truncate(index * 41 + 93), .blue = @truncate(index * 11 + 157) },
                 };
             }
-        }
-        if (self.viewport) |viewport| {
-            const geometry = try render.Geometry.root(extent, viewport);
-            for (samples[0..self.dose], self.destinations, 0..) |*sample, *destination, index| {
+            if (geometry) |logical_geometry| {
                 const physical = render.FractionalRect.fromRect(sample.destination.physical);
+                const destination = &self.destinations[index];
                 destination.* = .{
-                    .geometry = geometry,
-                    .rect = if (index == 0) render.FractionalRect.fromRect(viewport.logical.bounds()) else .{
+                    .geometry = logical_geometry,
+                    .rect = if (index == 0) render.FractionalRect.fromRect(logical_geometry.viewport.logical.bounds()) else .{
                         .x = physical.x * 0.8 + 0.125,
                         .y = physical.y * 0.8 - 0.125,
                         .width = physical.width * 0.8,
@@ -110,16 +119,39 @@ const Drawing = struct {
                     },
                 };
                 sample.destination = .{ .logical = destination };
+                if (self.ordered and index % 8 == 3) {
+                    // Every eighth overlay first paints a partial opaque
+                    // backing. This overlaps the preceding and following
+                    // sampled draw, so it cannot be hoisted or reordered.
+                    var fill_rect = destination.rect;
+                    fill_rect.width *= 0.75;
+                    fill_rect.height *= 0.75;
+                    const color: render.Rgb = .{ .red = @truncate(index * 17), .green = 47, .blue = 79 };
+                    const fill: Fill = if (use_gpu) .{
+                        .rect = (try logical_geometry.project(extent, fill_rect)) orelse .{ .x = 0, .y = 0, .width = 0, .height = 0 },
+                        .color = color,
+                    } else .{ .rect = fill_rect, .color = color };
+                    self.commands[used] = .{ .fill = fill };
+                    used += 1;
+                }
             }
+            self.commands[used] = .{ .sample = sample };
+            used += 1;
         }
+        std.debug.assert(used == self.commands.len);
         if (use_gpu) {
-            try self.owner.drawSampled(ink, &.{}, samples[0..self.dose]);
+            try self.owner.draw(ink, self.commands);
         } else {
             const frame = try self.owner.begin(self.target, self.viewport);
             errdefer frame.abort() catch |err| std.debug.panic("frame retirement: {t}", .{err});
             try frame.clear(ink);
             const canvas = try frame.canvas();
-            for (samples[0..self.dose]) |sample| {
+            for (self.commands) |command| {
+                if (command == .fill) {
+                    try canvas.fillFractionalRect(command.fill.rect, command.fill.color);
+                    continue;
+                }
+                const sample = command.sample;
                 const options: render.Sample = .{
                     .source = sample.source,
                     .destination = switch (sample.destination) {
@@ -167,16 +199,17 @@ pub fn main() !void {
     try harness.stage("cold", &tracker, 0);
     const command = try harness.readByte();
     const extent: render.Extent = switch (command) {
-        'n', 'u', 'l', 'b', 'a', 'v', 'm', 't', 'q' => .{ .width = 720, .height = 520 },
-        'N', 'U', 'L', 'B', 'A', 'V', 'M', 'T', 'Q' => .{ .width = 3840, .height = 2160 },
+        'n', 'u', 'l', 'b', 'a', 'v', 'm', 't', 'q', 'o' => .{ .width = 720, .height = 520 },
+        'N', 'U', 'L', 'B', 'A', 'V', 'M', 'T', 'Q', 'O' => .{ .width = 3840, .height = 2160 },
         else => return error.Workload,
     };
-    const mapped = command == 'q' or command == 'Q';
+    const ordered = command == 'o' or command == 'O';
+    const mapped = ordered or command == 'q' or command == 'Q';
     const mixed = mapped or command == 't' or command == 'T';
     const rounds: usize = if (extent.width == 720) 100 else 30;
     const update = mixed or command == 'u' or command == 'U' or command == 'b' or command == 'B' or command == 'v' or command == 'V';
     const format: render.PixelFormat = switch (command) {
-        'a', 'A', 'v', 'V', 't', 'T', 'q', 'Q' => .rgba8,
+        'a', 'A', 'v', 'V', 't', 'T', 'q', 'Q', 'o', 'O' => .rgba8,
         'm', 'M' => .alpha8,
         else => .xrgb8888,
     };
@@ -184,6 +217,7 @@ pub fn main() !void {
         (if (extent.width == 720) @as(u32, 64) else 1024) + @intFromBool(mixed)
     else
         1;
+    const command_count = dose + if (ordered) dose / 8 else 0;
     const resource_count: u32 = if (mixed) mixed_count else 1;
     const filter: render.Filter = if (format != .xrgb8888 or command == 'l' or command == 'L' or command == 'b' or command == 'B') .linear else .nearest;
     {
@@ -202,7 +236,7 @@ pub fn main() !void {
                 .max_texture_bytes = texture_extent.width * texture_extent.height * format.bytesPerPixel(),
                 .composite = format != .xrgb8888,
                 .max_allocation_bytes = 128 * 1024 * 1024,
-                .max_commands = dose,
+                .max_commands = command_count,
                 .mapping_coordinates = if (mapped) 128 * 1024 else 0,
             })
         else
@@ -245,6 +279,8 @@ pub fn main() !void {
                 info.image_bytes, info.texture_bytes, info.transfer_bytes, info.texture_count, info.texture_payload_bytes,
             });
         }
+        const commands = try allocator.alloc(Command, command_count);
+        defer allocator.free(commands);
         const destinations = try allocator.alloc(LogicalDestination, if (mapped) dose else 0);
         defer allocator.free(destinations);
         const viewport: ?render.Viewport = if (mapped) .{
@@ -262,6 +298,8 @@ pub fn main() !void {
             .dose = dose,
             .viewport = viewport,
             .destinations = destinations,
+            .commands = commands,
+            .ordered = ordered,
         });
     }
     try harness.stage("released", &tracker, 0);

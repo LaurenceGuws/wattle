@@ -35,6 +35,7 @@ SCENARIOS = {
     "mask_720": (b"m", 100), "mask_4k": (b"M", 30),
     "mixed_720": (b"t", 100), "mixed_4k": (b"T", 30),
     "mapped_720": (b"q", 100), "mapped_4k": (b"Q", 30),
+    "ordered_720": (b"o", 100), "ordered_4k": (b"O", 30),
 }
 WALLPAPERS = {
     "wallpaper_down": {
@@ -68,6 +69,7 @@ COMPOSITE_EXTENTS = {
     "mask_720": [720, 520], "mask_4k": [3840, 2160],
     "mixed_720": [720, 520], "mixed_4k": [3840, 2160],
     "mapped_720": [720, 520], "mapped_4k": [3840, 2160],
+    "ordered_720": [720, 520], "ordered_4k": [3840, 2160],
 }
 
 UI_EXTENTS = {"ui_1x": [720, 520], "ui_1_25x": [900, 650]}
@@ -136,7 +138,7 @@ def parse_args():
     parser.add_argument("--cpu", type=int)
     parser.add_argument("--controller-cpu", type=int)
     parser.add_argument("--baseline-native", type=Path)
-    parser.add_argument("--workloads", choices=("all", "synthetic", "core", "fractional", "wallpaper", "ui", "opaque", "linear", "composite", "rgba", "mask", "mixed", "mapped", "sampled"), default="synthetic")
+    parser.add_argument("--workloads", choices=("all", "synthetic", "core", "fractional", "wallpaper", "ui", "opaque", "linear", "composite", "rgba", "mask", "mixed", "mapped", "ordered", "sampled"), default="synthetic")
     args = parser.parse_args()
     if not 1 <= args.repeats <= 20:
         parser.error("repeats must be in 1..20")
@@ -164,6 +166,7 @@ def main():
         "mask": tuple(name for name in COMPOSITE_EXTENTS if name.startswith("mask_")),
         "mixed": tuple(name for name in COMPOSITE_EXTENTS if name.startswith("mixed_")),
         "mapped": tuple(name for name in COMPOSITE_EXTENTS if name.startswith("mapped_")),
+        "ordered": tuple(name for name in COMPOSITE_EXTENTS if name.startswith("ordered_")),
         "sampled": tuple(OPAQUE_EXTENTS) + tuple(LINEAR_EXTENTS) + tuple(COMPOSITE_EXTENTS),
     }[args.workloads]
     binaries = {"native": args.native.resolve(strict=True)}

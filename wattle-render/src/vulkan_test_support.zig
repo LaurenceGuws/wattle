@@ -1,3 +1,5 @@
+const std = @import("std");
+const render = @import("wattle_render");
 const vulkan = @import("vulkan");
 
 /// Fail a proof rather than conceal a live GPU owner.
@@ -7,4 +9,18 @@ pub fn retire(owner: *vulkan.Offscreen) void {
         // reason: Fail the test rather than hide an unretired GPU owner.
         @panic(@errorName(err));
     };
+}
+
+/// Present historical test fixtures through the single ordered executor.
+pub fn drawSamples(owner: *vulkan.Offscreen, background: render.Rgb, fills: []const vulkan.Fill, samples: []const vulkan.Sample) vulkan.Error!void {
+    const commands = try std.testing.allocator.alloc(vulkan.Command, fills.len + samples.len);
+    defer std.testing.allocator.free(commands);
+    for (fills, commands[0..fills.len]) |fill, *command| command.* = .{ .fill = fill };
+    for (samples, commands[fills.len..]) |sample, *command| command.* = .{ .sample = sample };
+    try owner.draw(background, commands);
+}
+
+/// Present historical solid fixtures without retaining a second executor.
+pub fn drawFills(owner: *vulkan.Offscreen, background: render.Rgb, fills: []const vulkan.Fill) vulkan.Error!void {
+    try drawSamples(owner, background, fills, &.{});
 }

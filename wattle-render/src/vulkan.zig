@@ -91,6 +91,13 @@ pub const Sample = struct {
     tint: render.Rgb = .{ .red = 255, .green = 255, .blue = 255 },
 };
 
+/// One painter-ordered operation. A complete list is admitted before
+/// recording, and all caller borrows end before the submission returns.
+pub const Command = union(enum) {
+    fill: Fill,
+    sample: Sample,
+};
+
 /// Selected device identity and actual Vulkan allocation sizes.
 pub const Info = struct {
     name: [vk.VK_MAX_PHYSICAL_DEVICE_NAME_SIZE]u8,
@@ -648,35 +655,76 @@ const Sampling = struct {
         if (self.sampler != null) vk.vkDestroySampler(device, self.sampler, null);
     }
 
-    fn record(self: *const Sampling, command: vk.VkCommandBuffer, options: Options, resources: []const ?Resource, samples: []const Sample, prepared: []const ?Prepared) void {
+    fn record(self: *const Sampling, command: vk.VkCommandBuffer, options: Options, resources: []const ?Resource, commands: []const Command, prepared: []const ?Prepared) void {
         const extent = options.extent;
-        if (samples.len == 0) return;
-        vk.vkCmdBindPipeline(command, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, self.pipeline);
-        const viewport: vk.VkViewport = .{ .width = @floatFromInt(extent.width), .height = @floatFromInt(extent.height), .maxDepth = 1 };
-        vk.vkCmdSetViewport(command, 0, 1, &viewport);
         var unsynchronized: ?render.Rect = null;
         var bound_slot: ?u32 = null;
-        for (samples, 0..) |sample, index| {
-            if (sample.opacity == 0) continue;
+        for (commands, 0..) |operation, index| {
             var mapped = false;
             var destination: [4]i32 = undefined;
-            const rect = switch (sample.destination) {
-                .physical => |physical| blk: {
-                    var visible = physical.intersect(extent.bounds()) orelse continue;
-                    if (sample.clip) |clip| visible = visible.intersect(clip) orelse continue;
-                    destination = .{ physical.x, physical.y, @intCast(physical.width), @intCast(physical.height) };
-                    break :blk visible;
-                },
-                .logical => blk: {
-                    const entry = prepared[index] orelse continue;
-                    const visible = entry.projection.visible;
-                    // Both visible sides fit 14 bits. Keep the shader's
-                    // table access explicitly bounded even outside coverage.
-                    destination = .{ visible.x, visible.y, @bitCast(visible.width | (visible.height << 16)), @intCast(entry.offset) };
-                    mapped = true;
-                    break :blk visible;
+            const rect = switch (operation) {
+                .fill => |fill| fill.rect.intersect(extent.bounds()) orelse continue,
+                .sample => |sample| blk: {
+                    if (sample.opacity == 0) continue;
+                    switch (sample.destination) {
+                        .physical => |physical| {
+                            var visible = physical.intersect(extent.bounds()) orelse continue;
+                            if (sample.clip) |clip| visible = visible.intersect(clip) orelse continue;
+                            destination = .{ physical.x, physical.y, @intCast(physical.width), @intCast(physical.height) };
+                            break :blk visible;
+                        },
+                        .logical => {
+                            const entry = prepared[index] orelse continue;
+                            const visible = entry.projection.visible;
+                            // Both visible sides fit 14 bits.
+                            destination = .{ visible.x, visible.y, @bitCast(visible.width | (visible.height << 16)), @intCast(entry.offset) };
+                            mapped = true;
+                            break :blk visible;
+                        },
+                    }
                 },
             };
+            // Leading clears/fills need only rasterization order. The first
+            // sample must see all those writes. After that, track every
+            // attachment access, including fills, across dependency groups.
+            if (options.composite and (operation == .sample or bound_slot != null)) {
+                const needs_barrier = if (unsynchronized) |region| region.intersect(rect) != null else true;
+                if (needs_barrier) {
+                    const barrier: vk.VkMemoryBarrier = .{
+                        .sType = vk.VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                        .srcAccessMask = composite_access,
+                        .dstAccessMask = composite_access,
+                    };
+                    vk.vkCmdPipelineBarrier(command, composite_stages, composite_stages, vk.VK_DEPENDENCY_BY_REGION_BIT, 1, &barrier, 0, null, 0, null);
+                    unsynchronized = rect;
+                } else {
+                    const region = unsynchronized.?;
+                    const left = @min(rect.x, region.x);
+                    const top = @min(rect.y, region.y);
+                    const right = @max(rect.x + @as(i32, @intCast(rect.width)), region.x + @as(i32, @intCast(region.width)));
+                    const bottom = @max(rect.y + @as(i32, @intCast(rect.height)), region.y + @as(i32, @intCast(region.height)));
+                    unsynchronized = .{ .x = left, .y = top, .width = @intCast(right - left), .height = @intCast(bottom - top) };
+                }
+            }
+            if (operation == .fill) {
+                const attachment: vk.VkClearAttachment = .{
+                    .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT,
+                    .colorAttachment = 0,
+                    .clearValue = clearColor(operation.fill.color),
+                };
+                const area: vk.VkClearRect = .{
+                    .rect = .{ .offset = .{ .x = rect.x, .y = rect.y }, .extent = .{ .width = rect.width, .height = rect.height } },
+                    .layerCount = 1,
+                };
+                vk.vkCmdClearAttachments(command, 1, &attachment, 1, &area);
+                continue;
+            }
+            const sample = operation.sample;
+            if (bound_slot == null) {
+                vk.vkCmdBindPipeline(command, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, self.pipeline);
+                const viewport: vk.VkViewport = .{ .width = @floatFromInt(extent.width), .height = @floatFromInt(extent.height), .maxDepth = 1 };
+                vk.vkCmdSetViewport(command, 0, 1, &viewport);
+            }
             // Admission resolved the same live slot before recording.
             const resource = &resources[sample.texture.slot].?;
             if (bound_slot != sample.texture.slot) {
@@ -699,29 +747,6 @@ const Sampling = struct {
                 .opacity = sample.opacity,
                 .tint = @as(u32, sample.tint.red) << 16 | @as(u32, sample.tint.green) << 8 | sample.tint.blue,
             };
-            if (options.composite) {
-                // One fragment accesses only its own pixel. A conservative
-                // bounding rectangle covers every draw since the last
-                // barrier. Disjoint draws need no dependency between them;
-                // overlapping bounds require a framebuffer-local barrier.
-                const needs_barrier = if (unsynchronized) |region| region.intersect(rect) != null else true;
-                if (needs_barrier) {
-                    const barrier: vk.VkMemoryBarrier = .{
-                        .sType = vk.VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-                        .srcAccessMask = composite_access,
-                        .dstAccessMask = composite_access,
-                    };
-                    vk.vkCmdPipelineBarrier(command, composite_stages, composite_stages, vk.VK_DEPENDENCY_BY_REGION_BIT, 1, &barrier, 0, null, 0, null);
-                    unsynchronized = rect;
-                } else {
-                    const region = unsynchronized.?;
-                    const left = @min(rect.x, region.x);
-                    const top = @min(rect.y, region.y);
-                    const right = @max(rect.x + @as(i32, @intCast(rect.width)), region.x + @as(i32, @intCast(region.width)));
-                    const bottom = @max(rect.y + @as(i32, @intCast(rect.height)), region.y + @as(i32, @intCast(region.height)));
-                    unsynchronized = .{ .x = left, .y = top, .width = @intCast(right - left), .height = @intCast(bottom - top) };
-                }
-            }
             vk.vkCmdSetScissor(command, 0, 1, &scissor);
             vk.vkCmdPushConstants(command, self.layout, vk.VK_SHADER_STAGE_FRAGMENT_BIT, 0, if (options.composite) @sizeOf(Mapping) else opaque_mapping_bytes, &mapping);
             vk.vkCmdDraw(command, 3, 1, 0, 0);
@@ -1053,23 +1078,21 @@ pub const Offscreen = opaque {
         try impl.submit(.{ .upload = texture.slot });
     }
 
-    /// Draw on the GPU, without CPU pixel storage or implicit readback.
-    /// Validate the entire fill list before recording; wait for its fence.
-    pub fn draw(self: *Offscreen, background: render.Rgb, fills: []const Fill) Error!void {
-        return self.drawSampled(background, fills, &.{});
-    }
-
-    /// Clear, draw physical fills, then sample retained textures in list
-    /// order. Admit every command before changing the target.
-    pub fn drawSampled(self: *Offscreen, background: render.Rgb, fills: []const Fill, samples: []const Sample) Error!void {
+    /// Clear, then execute the complete painter-ordered list on the GPU.
+    /// Admit every operation before recording and wait for the exact fence.
+    pub fn draw(self: *Offscreen, background: render.Rgb, commands: []const Command) Error!void {
         const impl = self.state();
         if (impl.failed) return error.BackendFailed;
         if (impl.pending != .none) return error.GpuBusy;
-        if (fills.len > impl.options.max_commands or
-            samples.len > impl.options.max_commands - fills.len) return error.CommandBudget;
-        for (fills) |fill| try fill.rect.validate();
+        if (commands.len > impl.options.max_commands) return error.CommandBudget;
         var coordinate_count: u32 = 0;
-        for (samples, 0..) |sample, index| {
+        for (commands, 0..) |operation, index| {
+            if (impl.prepared.len != 0) impl.prepared[index] = null;
+            if (operation == .fill) {
+                try operation.fill.rect.validate();
+                continue;
+            }
+            const sample = operation.sample;
             const resource = try impl.resources.lookup(sample.texture);
             if (!resource.ready) return error.TextureUnavailable;
             const texture_extent = resource.extent;
@@ -1084,11 +1107,9 @@ pub const Offscreen = opaque {
                 .physical => |physical| {
                     try physical.validate();
                     if (physical.width > max_sample_side or physical.height > max_sample_side) return error.InvalidGeometry;
-                    if (impl.prepared.len != 0) impl.prepared[index] = null;
                 },
                 .logical => |logical| {
                     if (impl.options.mapping_coordinates == 0) return error.MappingUnavailable;
-                    impl.prepared[index] = null;
                     var projection = (try logical.geometry.samplingProjection(impl.options.extent, logical.rect)) orelse continue;
                     if (sample.clip) |clip| projection.visible = projection.visible.intersect(clip) orelse continue;
                     if (sample.opacity == 0) continue;
@@ -1113,8 +1134,9 @@ pub const Offscreen = opaque {
             // zig-audit: acknowledge ptr_cast
             // reason: The admitted mapping contains coordinate_count little-endian u32s.
             const bytes: [*]u8 = @ptrCast(mapped orelse return error.VulkanFailure);
-            for (samples, impl.prepared[0..samples.len]) |sample, prepared| {
+            for (commands, impl.prepared[0..commands.len]) |operation, prepared| {
                 const entry = prepared orelse continue;
+                const sample = operation.sample;
                 const projection = entry.projection;
                 const visible = projection.visible;
                 const mapping = render.sampling_mapping.Mapping.init(projection.viewport, projection.absolute, sample.source);
@@ -1144,20 +1166,7 @@ pub const Offscreen = opaque {
             .pClearValues = &clear,
         };
         vk.vkCmdBeginRenderPass(impl.command, &begin, vk.VK_SUBPASS_CONTENTS_INLINE);
-        for (fills) |fill| {
-            const rect = fill.rect.intersect(extent.bounds()) orelse continue;
-            const attachment: vk.VkClearAttachment = .{
-                .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT,
-                .colorAttachment = 0,
-                .clearValue = clearColor(fill.color),
-            };
-            const area: vk.VkClearRect = .{
-                .rect = .{ .offset = .{ .x = rect.x, .y = rect.y }, .extent = .{ .width = rect.width, .height = rect.height } },
-                .layerCount = 1,
-            };
-            vk.vkCmdClearAttachments(impl.command, 1, &attachment, 1, &area);
-        }
-        impl.sampling.record(impl.command, impl.options, impl.resources.slots, samples, impl.prepared);
+        impl.sampling.record(impl.command, impl.options, impl.resources.slots, commands, impl.prepared);
         vk.vkCmdEndRenderPass(impl.command);
         try impl.submit(.draw);
     }

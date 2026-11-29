@@ -53,11 +53,8 @@ From the distribution root:
 
 The child also owns this step (omit the package selector in the child).
 The built executables are wattle-sampled-cpu and wattle-sampled-vulkan.
-The measurement controller accepts --workloads opaque, linear, rgba, mask
-mixed, mapped or composite for focused runs.
-The built executables are wattle-sampled-cpu and wattle-sampled-vulkan.
-The measurement controller accepts --workloads opaque, linear, rgba, mask
-or composite for focused runs.
+The measurement controller accepts --workloads opaque, linear, rgba, mask,
+mixed, mapped, ordered or composite for focused runs.
 `vulkan-bench-build` builds the two matched executables without measuring.
 The same 320x180 XRGB texture is scaled to 720x520 and 3840x2160, either
 retained or fully updated every frame. Both lanes use identical input
@@ -68,8 +65,10 @@ retain a 320x180 RGBA stream, a 32x32 XRGB sprite and 192 8x12 alpha8
 textures, updating the stream and drawing 64 or 1024 additional samples
 per frame. Mapped workloads use the same resource population and draw
 dose through a near-1.25x viewport with nonintegral destinations and
-letterbox offsets; coordinate table preparation is inside timed work.
-Three alternating timing pairs and
+letterbox offsets. Ordered workloads insert 8 or 128 solid fills into
+the mapped list, overlapping preceding and following samples. Both lanes
+reserve their command storage at setup. Command generation and coordinate
+table preparation are inside timed work. Three alternating timing pairs and
 separate memory trials require byte-identical final captures. Vulkan times
 include its exact fence waits and, in the update workload, a separate upload
 submission. Readback is outside timed work. No display or GPU-timestamp claim.
