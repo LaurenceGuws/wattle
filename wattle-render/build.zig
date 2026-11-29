@@ -18,6 +18,24 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Execute native physical-pixel proofs");
     test_step.dependOn(&b.addRunArtifact(tests).step);
 
+    if (b.option(bool, "vulkan-tests", "Qualify the offscreen Vulkan foundation on an actual GPU") orelse false) {
+        const headers = b.dependency("vulkan_headers", .{});
+        const abi = b.addTranslateC(.{ .root_source_file = headers.path("include/vulkan/vulkan.h"), .target = target, .optimize = optimize });
+        abi.addSystemIncludePath(headers.path("include"));
+        const proof = b.createModule(.{
+            .root_source_file = b.path("src/vulkan_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        proof.addImport("wattle_render", module);
+        proof.addImport("vulkan_abi", abi.createModule());
+        proof.linkSystemLibrary("vulkan", .{});
+        const gpu_tests = b.addTest(.{ .root_module = proof, .use_llvm = true, .use_lld = false });
+        const gpu_run = b.addRunArtifact(gpu_tests);
+        gpu_run.has_side_effects = true;
+        test_step.dependOn(&gpu_run.step);
+    }
+
     const audit_command = b.addSystemCommand(&.{ "zig-audit", "check" });
     audit_command.setCwd(b.path("."));
     const audit = b.step("audit", "Audit owned render source");

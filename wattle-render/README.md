@@ -111,8 +111,19 @@ availableBackends reports only CPU. Unsupported build choices are rejected.
 No pretend Vulkan implementation or dynamic dispatch is introduced.
 
 Shared-edge coverage and alpha-aware filtering intentionally differ from
-legacy SDL behavior. Offscreen renderable textures and GPU synchronization
-are not implemented.
+legacy SDL behavior. GPU textures, general rendering and presentation are
+not yet part of the public Renderer contract.
+
+## Vulkan qualification
+
+`zig build check -Dvulkan-tests=true` opts into the actual offscreen GPU
+tests (also from the distribution root with render or UI selected).
+Requires the Vulkan loader and a Vulkan 1.1+ graphics device with the
+admitted image and memory types. Pinned headers are acquired only for
+this graph. The private foundation owns a bounded GPU image, command
+buffer and fence; opaque physical clear/fill and separate diagnostic
+readback are tested against CPU pixels. No public Vulkan backend,
+window connection, implicit CPU fallback or presentation claim.
 
 Build with `zig build check` or consume `wattle_render` from the distribution.
 See [drawing benchmarks](../bench/drawing/README.md) for measurements within

@@ -15,6 +15,7 @@ pub fn build(b: *std.Build) void {
     else
         .full;
     const renderer_backends = b.option(render_build.BackendSet, "renderer-backends", "Included renderer backends") orelse .all;
+    const vulkan_tests = b.option(bool, "vulkan-tests", "Run actual offscreen Vulkan renderer tests") orelse false;
     const window_backends = b.option(window_build.BackendSet, "window-backends", "Included Wayland transports") orelse .all;
     const window_input = b.option(bool, "window-input", "Include window input/XKB modules and tests") orelse true;
 
@@ -29,12 +30,16 @@ pub fn build(b: *std.Build) void {
     check.dependOn(audit);
     check.dependOn(test_step);
     b.default_step = check;
+    if (vulkan_tests and !selected.contains(.render) and !selected.contains(.ui)) {
+        const failure = b.addFail("Vulkan tests require the render or ui package selection");
+        test_step.dependOn(&failure.step);
+    }
 
     if (selected.contains(.ui)) {
-        const ui = b.dependency("wattle_ui", .{ .target = target, .optimize = optimize, .backends = renderer_backends });
+        const ui = b.dependency("wattle_ui", .{ .target = target, .optimize = optimize, .backends = renderer_backends, .@"vulkan-tests" = vulkan_tests });
         compose(b, ui, test_step, audit, check);
     } else if (selected.contains(.render)) {
-        const render = b.dependency("wattle_render", .{ .target = target, .optimize = optimize, .backends = renderer_backends });
+        const render = b.dependency("wattle_render", .{ .target = target, .optimize = optimize, .backends = renderer_backends, .@"vulkan-tests" = vulkan_tests });
         compose(b, render, test_step, audit, check);
     }
     if (selected.contains(.image)) {

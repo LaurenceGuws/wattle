@@ -9,7 +9,8 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = optimizeOption(b);
     const backends = b.option(BackendSet, "backends", "Included renderer backends") orelse .all;
-    const render = b.dependency("wattle_render", .{ .target = target, .optimize = optimize, .backends = backends });
+    const vulkan_tests = b.option(bool, "vulkan-tests", "Run actual offscreen Vulkan renderer tests") orelse false;
+    const render = b.dependency("wattle_render", .{ .target = target, .optimize = optimize, .backends = backends, .@"vulkan-tests" = vulkan_tests });
     const text = b.dependency("howl_text", .{ .target = target, .optimize = optimize });
     const font = b.path("assets/fonts/NotoSans-Regular.ttf");
 
