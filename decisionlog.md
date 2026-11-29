@@ -19,3 +19,12 @@ Recorded in AGENTS.md by commit `5a9f114` on 28 November 2026.
 > look at how the performance got slashed when we decided to own sdl's drawings.
 >
 > are we going to do a/b and see how far we can push it?
+
+## Recorded 2026-11-29T17:05:08Z
+
+> nonono I'd agree with you if I was aligned with wattle's scope.
+> I like the broader scope, the rendering is 1 individually selectable module from the repo, 1 repo can have multiple gh tag streams from different artifacts of the same project right?
+
+> We need to soon add waddle-integration(i think is waht we planmned to call it? or wattle-platform?) we need to migrate howl from sdl to wattle, because sdl's clipboard impl gave us a lot of issues in proving safety and correctness in howl
+
+> we are missing valuble git checkpoint archeology if we implement literal full subsystems on the side comrade, yes lets move it into wattle's build, then we need to get our build and ops mature

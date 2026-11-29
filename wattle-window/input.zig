@@ -1,0 +1,805 @@
+//! Shared bounded input owner. One exact selected seat per Display.
+//! Local XKB composition and caller-armed repeat. Editing, repeat policy
+//! and cursor policy remain external. All calls are on the owner reactor.
+const std = @import("std");
+const linux = std.os.linux;
+const resources = @import("resources");
+const wire = @import("wire");
+const wl = @import("protocols").wl;
+const cursor = @import("cursor.zig");
+const ime = @import("ime.zig");
+const zwp = @import("protocols").zwp;
+
+/// Maximum ordinary events and IME ordering markers in the input queue.
+pub const max_events = 128;
+const max_pending = 32;
+const max_keys = 768;
+const max_buttons = 16;
+
+/// Surface-local logical coordinates in Wayland fixed-point units.
+pub const Point = struct { x: wire.Fixed, y: wire.Fixed };
+/// Current compositor-derived XKB modifier facts.
+pub const Modifiers = struct { shift: bool, control: bool, alt: bool, logo: bool };
+/// One real key transition or caller-admitted repeat, with exact field fact.
+pub const Key = struct {
+    code: u32,
+    symbol: u32,
+    serial: ?u32, // Only real compositor key events carry a serial.
+    time: ?u32,
+    pressed: bool,
+    repeated: bool = false,
+    compose_consumed: bool = false,
+    press_ticket: u64 = 0,
+    ime_field: u64 = 0, // Active field at translation, not proof of provider grab.
+    repeatable: bool,
+    modifiers: Modifiers,
+    text: [64]u8 = @splat(0),
+    text_len: u8 = 0,
+
+    /// Borrow the translated text bytes of this event.
+    pub fn utf8(k: *const Key) []const u8 {
+        return k.text[0..k.text_len];
+    }
+};
+
+/// One ordinary input fact or IME marker for an exact surface occurrence.
+pub const Event = struct {
+    surface: wl.Surface,
+    value: union(enum) {
+        keyboard_enter: u32,
+        keyboard_leave,
+        key: Key,
+        pointer_enter: struct { serial: u32, at: Point },
+        pointer_leave,
+        motion: struct { time: u32, at: Point },
+        button: struct { serial: u32, time: u32, code: u32, pressed: bool, at: Point },
+        axis: struct { time: u32, axis: wl.Pointer.Axis, value: wire.Fixed },
+        axis_source: wl.Pointer.AxisSource,
+        axis_stop: struct { time: u32, axis: wl.Pointer.Axis },
+        axis_discrete: struct { axis: wl.Pointer.Axis, steps: i32 },
+        axis_value120: struct { axis: wl.Pointer.Axis, units: i32 },
+        pointer_frame,
+        ime, // Marker for a separately bounded payload; use popDeliveryFor.
+    },
+};
+
+/// Per-surface ordered ordinary fact or complete text-input delivery.
+pub const Delivery = union(enum) { input: Event, ime: ime.Event };
+
+const Press = struct { surface: wl.Surface, code: u32, ticket: u64 };
+const Repeat = struct { press: Press, deadline: u64, interval: u64 };
+
+const Masks = struct { depressed: u32 = 0, latched: u32 = 0, locked: u32 = 0, group: u32 = 0 };
+const Seat = struct { global: u32, object: wl.Seat, caps: wl.Seat.Capability = .{} };
+const Target = struct { surface: wl.Surface, keyboard: bool };
+
+fn same(a: wl.Surface, b: wl.Surface) bool {
+    return a.stamp == b.stamp and a.id == b.id;
+}
+
+/// Selected-seat input owner, specialized for transport and XKB ABI.
+pub fn Owner(comptime client: type, comptime xkb: type) type {
+    return struct {
+        const Self = @This();
+        allocator: std.mem.Allocator = undefined,
+        seat_name: [96]u8 = undefined,
+        seat_name_len: usize = 0,
+        seats: [8]?Seat = @splat(null),
+        selected: ?wl.Seat = null,
+        keyboard: ?wl.Keyboard = null,
+        pointer: ?wl.Pointer = null,
+        targets: [8]?Target = @splat(null),
+        keyboard_focus: ?wl.Surface = null,
+        pointer_focus: ?wl.Surface = null,
+        pointer_serial: ?u32 = null,
+        pointer_sequence: u64 = 0,
+        cursor: cursor.Owner(client) = .{},
+        ime_requested: bool = false,
+        ime_global: ?u32 = null,
+        ime_manager: ?zwp.TextInputManagerV3 = null,
+        text_input: ?*ime.Owner(client) = null,
+        point: Point = .{ .x = .fromInt(0), .y = .fromInt(0) },
+        keys: std.StaticBitSet(max_keys) = .empty,
+        emitted: std.StaticBitSet(max_keys) = .empty,
+        buttons: std.StaticBitSet(max_buttons) = .empty,
+        masks: Masks = .{},
+        map: ?*xkb.struct_xkb_keymap = null,
+        state: ?*xkb.struct_xkb_state = null,
+        map_bytes: u32 = 0,
+        map_count: u64 = 0,
+        compose_locale: [96:0]u8 = @splat(0),
+        compose: ?*xkb.struct_xkb_compose_state = null,
+        press_sequence: u64 = 0,
+        candidate: ?Press = null,
+        repeat: ?Repeat = null,
+        repeat_rate: i32 = 0,
+        repeat_delay: i32 = 0,
+        queue: [max_events]Event = undefined,
+        count: usize = 0,
+        pending: [max_pending]Event = undefined,
+        pending_count: usize = 0,
+
+        /// Copy and validate seat/locale names before any protocol binding.
+        pub fn init(p: *Self, allocator: std.mem.Allocator, seat_name: []const u8, compose_locale: ?[]const u8) !void {
+            if (seat_name.len == 0 or seat_name.len > p.seat_name.len or std.mem.indexOfScalar(u8, seat_name, 0) != null)
+                return error.InvalidSeatName;
+            p.* = .{ .allocator = allocator };
+            @memcpy(p.seat_name[0..seat_name.len], seat_name);
+            p.seat_name_len = seat_name.len;
+            if (compose_locale) |locale| {
+                if (locale.len == 0 or locale.len >= p.compose_locale.len or std.mem.indexOfScalar(u8, locale, 0) != null)
+                    return error.InvalidComposeLocale;
+                @memcpy(p.compose_locale[0..locale.len], locale);
+            }
+        }
+
+        /// Connection owner is already closed. No callback or wire action.
+        pub fn deinit(p: *Self) void {
+            if (p.text_input) |owner| p.allocator.destroy(owner);
+            p.clearMap();
+            if (p.compose) |compose| xkb.xkb_compose_state_unref(compose);
+            p.* = undefined;
+        }
+
+        /// Admit an exact surface target and its keyboard eligibility.
+        pub fn register(p: *Self, slot: usize, surface: wl.Surface, keyboard: bool) void {
+            std.debug.assert(slot < p.targets.len and p.targets[slot] == null);
+            p.targets[slot] = .{ .surface = surface, .keyboard = keyboard };
+        }
+
+        /// Retire one target and its queued facts, preserving siblings.
+        pub fn forget(p: *Self, conn: *client.Connection, slot: usize) !void {
+            const retired = p.targets[slot] orelse return;
+            p.targets[slot] = null;
+            if (p.keyboard_focus) |focus| if (same(focus, retired.surface)) {
+                p.resetKeyboard();
+            };
+            if (p.pointer_focus) |focus| if (same(focus, retired.surface)) {
+                p.resetPointer();
+            };
+            var kept: usize = 0;
+            for (p.queue[0..p.count]) |event| {
+                if (same(event.surface, retired.surface)) continue;
+                p.queue[kept] = event;
+                kept += 1;
+            }
+            p.count = kept;
+            kept = 0;
+            for (p.pending[0..p.pending_count]) |event| {
+                if (same(event.surface, retired.surface)) continue;
+                p.pending[kept] = event;
+                kept += 1;
+            }
+            p.pending_count = kept;
+            if (p.text_input) |owner| try owner.forget(conn, retired.surface);
+        }
+
+        fn target(p: *const Self, surface: wl.Surface, keyboard: bool) bool {
+            for (p.targets) |entry| if (entry) |t| {
+                if (same(t.surface, surface) and (!keyboard or t.keyboard)) return true;
+            };
+            return false;
+        }
+
+        fn removeEvent(p: *Self, i: usize) Event {
+            const event = p.queue[i];
+            p.count -= 1;
+            std.mem.copyForwards(Event, p.queue[i..p.count], p.queue[i + 1 ..][0 .. p.count - i]);
+            return event;
+        }
+
+        /// Legacy ordinary input accessor. An IME marker is an ordering
+        /// barrier, not a key; opt-in users drain with popDeliveryFor.
+        pub fn popFor(p: *Self, surface: wl.Surface) ?Event {
+            for (p.queue[0..p.count], 0..) |event, i| {
+                if (!same(event.surface, surface)) continue;
+                if (event.value == .ime) return null;
+                return p.removeEvent(i);
+            }
+            return null;
+        }
+
+        /// Report whether the target has any queued ordinary or IME facts.
+        pub fn hasFor(p: *const Self, surface: wl.Surface) bool {
+            for (p.queue[0..p.count]) |event| if (same(event.surface, surface)) return true;
+            return false;
+        }
+
+        /// Consumer declines/replaces its currently armed repeat without
+        /// invalidating an as-yet undelivered real press ticket.
+        pub fn cancelActiveRepeat(p: *Self) void {
+            p.repeat = null;
+        }
+
+        /// Preserve keyboard/IME publication order for each exact target
+        /// without storing maximum-sized text in every ordinary event.
+        pub fn popDeliveryFor(p: *Self, surface: wl.Surface) ?Delivery {
+            for (p.queue[0..p.count], 0..) |event, i| {
+                if (!same(event.surface, surface)) continue;
+                if (event.value == .ime) {
+                    // zig-audit: acknowledge panic
+                    // reason: A published marker and its owner are admitted and retired together; absence is internal corruption.
+                    const owner = p.text_input orelse @panic("IME marker without payload owner");
+                    // zig-audit: acknowledge panic
+                    // reason: The marker is published only after its matching payload; fail closed rather than invent or drop an edit.
+                    const delivery = owner.popFor(surface) orelse @panic("IME marker without matching payload");
+                    const marker = p.removeEvent(i);
+                    std.debug.assert(marker.value == .ime);
+                    return .{ .ime = delivery };
+                }
+                return .{ .input = p.removeEvent(i) };
+            }
+            return null;
+        }
+
+        fn push(p: *Self, event: Event) !void {
+            if (p.count == p.queue.len) return error.InputOverflow;
+            p.queue[p.count] = event;
+            p.count += 1;
+        }
+
+        fn stagePointer(p: *Self, event: Event) !void {
+            // Coalesce only adjacent motion inside one pointer frame.
+            if (event.value == .motion and p.pending_count > 0) {
+                const last = &p.pending[p.pending_count - 1];
+                if (last.value == .motion and same(last.surface, event.surface)) {
+                    last.* = event;
+                    return;
+                }
+            }
+            if (p.pending_count == p.pending.len) return error.InputOverflow;
+            p.pending[p.pending_count] = event;
+            p.pending_count += 1;
+        }
+
+        fn publishPointer(p: *Self) !void {
+            // Append a frame terminator for each affected target, in the
+            // order it first occurred. A frame can contain leave + enter.
+            var seen: [8]wl.Surface = undefined;
+            var count: usize = 0;
+            for (p.pending[0..p.pending_count]) |event| {
+                for (seen[0..count]) |surface| {
+                    if (same(surface, event.surface)) break;
+                } else {
+                    if (count == seen.len) return error.InputOverflow;
+                    seen[count] = event.surface;
+                    count += 1;
+                }
+            }
+            if (p.pending_count + count > p.queue.len - p.count) return error.InputOverflow;
+            @memcpy(p.queue[p.count..][0..p.pending_count], p.pending[0..p.pending_count]);
+            p.count += p.pending_count;
+            for (seen[0..count]) |surface| try p.push(.{ .surface = surface, .value = .pointer_frame });
+            p.pending_count = 0;
+        }
+
+        fn ensureIme(p: *Self, conn: *client.Connection) !void {
+            const manager = p.ime_manager orelse return;
+            const seat = p.selected orelse return;
+            if (p.text_input == null) {
+                const owner = try p.allocator.create(ime.Owner(client));
+                owner.* = .{};
+                p.text_input = owner;
+            }
+            const owner = p.text_input.?;
+            if (owner.object == null) try owner.attach(conn, manager, seat, p, onIme);
+        }
+
+        fn resetImeLocal(p: *Self, surface: wl.Surface) void {
+            if (p.keyboard_focus) |focus| if (same(focus, surface)) {
+                p.cancelRepeat();
+                p.resetCompose();
+            };
+        }
+
+        fn onIme(p: *Self, conn: *client.Connection, object: zwp.TextInputV3, event: zwp.TextInputV3.Event) !void {
+            const owner = p.text_input orelse return error.ImeUnavailable;
+            if (owner.object == null or owner.object.?.stamp != object.stamp) return error.ImeObjectOccurrence;
+            // Native dead occurrence and C zombie/null normalization are
+            // both nonoperable. Never admit a retired or ineligible target.
+            switch (event) {
+                inline .enter, .leave => |e| if (!p.target(e.surface, true)) return,
+                else => {},
+            }
+            const publishes = switch (event) {
+                .enter => true,
+                .leave => owner.focus != null,
+                .done => owner.field != null,
+                else => false,
+            };
+            if (publishes and p.count == p.queue.len) return error.InputOverflow;
+            const before = owner.count;
+            try owner.onTextInput(conn, object, event);
+            if (owner.count != before) {
+                const surface = owner.lastSurface();
+                p.resetImeLocal(surface);
+                try p.push(.{ .surface = surface, .value = .ime });
+            }
+        }
+
+        /// Return the currently admitted text-input focus occurrence.
+        pub fn imeFocus(p: *const Self) ?ime.Focus {
+            const owner = p.text_input orelse return null;
+            return owner.focus;
+        }
+
+        /// Enable a new field and invalidate matching local compose/repeat.
+        pub fn enableIme(p: *Self, conn: *client.Connection, focus: ime.Focus, state: ime.Context) !ime.Field {
+            const owner = p.text_input orelse return error.ImeUnavailable;
+            const field = try owner.enable(conn, focus, state);
+            p.resetImeLocal(focus.surface);
+            return field;
+        }
+
+        /// Publish context if the exact field is ready; false defers publication.
+        pub fn updateIme(p: *Self, conn: *client.Connection, field: ime.Field, state: ime.Context) !bool {
+            const owner = p.text_input orelse return error.ImeUnavailable;
+            return owner.update(conn, field, state);
+        }
+
+        /// Start retirement of the exact field and its disable fence.
+        pub fn disableIme(p: *Self, conn: *client.Connection, field: ime.Field) !void {
+            const owner = p.text_input orelse return error.ImeUnavailable;
+            try owner.disable(conn, field);
+            p.resetImeLocal(field.focus.surface);
+        }
+
+        /// Report whether the field retirement fence remains outstanding.
+        pub fn imeTransitionPending(p: *const Self) bool {
+            const owner = p.text_input orelse return false;
+            return owner.drain != null;
+        }
+
+        /// Called by the existing Display registry, before generic globals.
+        pub fn registry(p: *Self, conn: *client.Connection, reg: wl.Registry, event: wl.Registry.Event) !bool {
+            const manager_before = p.cursor.manager;
+            if (try p.cursor.registry(conn, reg, event)) {
+                if (manager_before == null and p.cursor.manager != null and p.cursor.applied == .fallback) {
+                    if (p.cursorFocus()) |focus| try p.cursor.show(conn, focus, .default);
+                }
+                return true;
+            }
+            switch (event) {
+                .global => |g| {
+                    if (p.ime_requested and std.mem.eql(u8, g.interface, "zwp_text_input_manager_v3")) {
+                        if (p.ime_manager != null) return true;
+                        if (g.version < 1) return true;
+                        p.ime_manager = try reg.bind(conn.requests(), g.name, zwp.TextInputManagerV3, 1);
+                        p.ime_global = g.name;
+                        try p.ensureIme(conn);
+                        return true;
+                    }
+                    if (!std.mem.eql(u8, g.interface, "wl_seat")) return false;
+                    for (p.seats) |slot| if (slot) |seat| {
+                        if (seat.global == g.name) return error.DuplicateSeat;
+                    };
+                    if (g.version < 5) return true;
+                    for (&p.seats) |*slot| {
+                        if (slot.* != null) continue;
+                        const seat = try reg.bind(conn.requests(), g.name, wl.Seat, @min(g.version, 8));
+                        slot.* = .{ .object = seat, .global = g.name };
+                        try conn.setListener(seat, p, onSeat);
+                        return true;
+                    }
+                    return error.SeatLimit;
+                },
+                .global_remove => |r| {
+                    if (p.ime_global == r.name) return error.ImeManagerRemoved;
+                    for (&p.seats) |*slot| {
+                        const seat = slot.* orelse continue;
+                        if (seat.global != r.name) continue;
+                        if (p.selected != null and p.selected.?.stamp == seat.object.stamp) {
+                            if (p.text_input) |owner| if (owner.object != null) {
+                                if (owner.focus != null and p.count == p.queue.len) return error.InputOverflow;
+                                const before = owner.count;
+                                try owner.retire(conn);
+                                if (owner.count != before) {
+                                    const surface = owner.lastSurface();
+                                    p.resetImeLocal(surface);
+                                    try p.push(.{ .surface = surface, .value = .ime });
+                                }
+                            };
+                            try p.devices(conn, seat.object, .{});
+                            p.selected = null;
+                        }
+                        try seat.object.release(conn.requests());
+                        slot.* = null;
+                        return true;
+                    }
+                    return false;
+                },
+            }
+        }
+
+        fn onSeat(p: *Self, conn: *client.Connection, object: wl.Seat, event: wl.Seat.Event) !void {
+            const s = for (&p.seats) |*slot| {
+                if (slot.* != null and slot.*.?.object.stamp == object.stamp) break &slot.*.?;
+            } else return error.SeatOccurrence;
+            switch (event) {
+                .name => |e| {
+                    if (!std.mem.eql(u8, e.name, p.seat_name[0..p.seat_name_len])) return;
+                    if (p.selected != null and p.selected.?.stamp != object.stamp) return error.AmbiguousSeat;
+                    p.selected = object;
+                },
+                .capabilities => |caps| s.caps = caps.capabilities,
+            }
+            if (p.selected != null and p.selected.?.stamp == object.stamp) {
+                try p.devices(conn, object, s.caps);
+                // Text input belongs to the seat, not the keyboard object.
+                try p.ensureIme(conn);
+            }
+        }
+
+        fn devices(p: *Self, conn: *client.Connection, seat: wl.Seat, caps: wl.Seat.Capability) !void {
+            if (caps.keyboard) {
+                if (p.keyboard == null) {
+                    const keyboard = try seat.getKeyboard(conn.requests());
+                    p.keyboard = keyboard;
+                    try conn.setListener(keyboard, p, onKeyboard);
+                }
+            } else if (p.keyboard) |keyboard| {
+                try p.leaveKeyboard();
+                p.clearMap();
+                p.repeat_rate = 0;
+                p.repeat_delay = 0;
+                try keyboard.release(conn.requests());
+                p.keyboard = null;
+            }
+            if (caps.pointer) {
+                if (p.pointer == null) {
+                    const pointer = try seat.getPointer(conn.requests());
+                    p.pointer = pointer;
+                    try conn.setListener(pointer, p, onPointer);
+                }
+            } else if (p.pointer) |pointer| {
+                // An incomplete frame cannot publish after capability loss.
+                p.pending_count = 0;
+                const focus = p.pointer_focus;
+                p.resetPointer();
+                if (focus) |surface| try p.push(.{ .surface = surface, .value = .pointer_leave });
+                try p.cursor.releasePointer(conn);
+                try pointer.release(conn.requests());
+                p.pointer = null;
+            }
+        }
+
+        fn clearMap(p: *Self) void {
+            p.cancelRepeat();
+            p.resetCompose();
+            if (p.state) |state| xkb.xkb_state_unref(state);
+            if (p.map) |map| xkb.xkb_keymap_unref(map);
+            p.state = null;
+            p.map = null;
+            p.map_bytes = 0;
+        }
+        fn loadMap(p: *Self, fd: wire.Fd, size: u32, format: wl.Keyboard.KeymapFormat) !void {
+            defer resources.closeOwned(fd);
+            // Same bounded pread and parsing contract as accepted Wayspot.
+            if (format != .xkb_v1 or size == 0 or size > 1024 * 1024) return error.KeymapFormat;
+            const bytes = try p.allocator.alloc(u8, size);
+            defer p.allocator.free(bytes);
+            var offset: usize = 0;
+            while (offset < bytes.len) {
+                const n = linux.pread(fd, bytes[offset..].ptr, bytes.len - offset, @intCast(offset));
+                switch (linux.errno(n)) {
+                    .SUCCESS => {
+                        if (n == 0) return error.KeymapTruncated;
+                        offset += n;
+                    },
+                    .INTR => continue,
+                    else => return error.KeymapRead,
+                }
+            }
+            if (bytes[bytes.len - 1] != 0 or std.mem.indexOfScalar(u8, bytes[0 .. bytes.len - 1], 0) != null) return error.KeymapFormat;
+            const context = xkb.xkb_context_new(xkb.XKB_CONTEXT_NO_DEFAULT_INCLUDES | xkb.XKB_CONTEXT_NO_ENVIRONMENT_NAMES) orelse return error.XkbContext;
+            defer xkb.xkb_context_unref(context);
+            const map = xkb.xkb_keymap_new_from_buffer(context, bytes.ptr, bytes.len - 1, xkb.XKB_KEYMAP_FORMAT_TEXT_V1, xkb.XKB_KEYMAP_COMPILE_NO_FLAGS) orelse return error.KeymapParse;
+            errdefer xkb.xkb_keymap_unref(map);
+            const state = xkb.xkb_state_new(map) orelse return error.XkbState;
+            p.clearMap();
+            p.map = map;
+            p.state = state;
+            p.map_bytes = size;
+            p.map_count += 1;
+            p.applyMasks();
+        }
+
+        fn applyMasks(p: *Self) void {
+            if (p.state) |state| {
+                // zig-audit: acknowledge discard
+                // reason: XKB returns changed-component bits, not failure; subsequent key translation uses the updated state.
+                _ = xkb.xkb_state_update_mask(state, p.masks.depressed, p.masks.latched, p.masks.locked, 0, 0, p.masks.group);
+            }
+        }
+
+        fn resetKeyboard(p: *Self) void {
+            p.cancelRepeat();
+            p.resetCompose();
+            p.keyboard_focus = null;
+            p.keys = .empty;
+            p.emitted = .empty;
+            p.masks = .{};
+            p.applyMasks();
+        }
+
+        fn leaveKeyboard(p: *Self) !void {
+            const focus = p.keyboard_focus;
+            p.resetKeyboard();
+            if (focus) |surface| try p.push(.{ .surface = surface, .value = .keyboard_leave });
+        }
+
+        fn ensureCompose(p: *Self) !void {
+            if (p.compose != null or p.compose_locale[0] == 0) return;
+            const context = xkb.xkb_context_new(xkb.XKB_CONTEXT_NO_ENVIRONMENT_NAMES) orelse return error.XkbContext;
+            defer xkb.xkb_context_unref(context);
+            const table = xkb.xkb_compose_table_new_from_locale(context, &p.compose_locale, xkb.XKB_COMPOSE_COMPILE_NO_FLAGS) orelse return error.ComposeUnavailable;
+            defer xkb.xkb_compose_table_unref(table);
+            p.compose = xkb.xkb_compose_state_new(table, xkb.XKB_COMPOSE_STATE_NO_FLAGS) orelse return error.ComposeState;
+        }
+
+        fn resetCompose(p: *Self) void {
+            if (p.compose) |compose| xkb.xkb_compose_state_reset(compose);
+        }
+
+        fn acceptText(key: *Key, len: i32) !void {
+            if (len <= 0) return;
+            if (len >= key.text.len) return error.InputTextLimit;
+            const bytes = key.text[0..@intCast(len)];
+            if (!std.unicode.utf8ValidateSlice(bytes)) return error.InputTextEncoding;
+            if (bytes[0] >= 32 and bytes[0] != 127) key.text_len = @intCast(len);
+        }
+
+        fn translate(p: *Self, code: u32, serial: ?u32, time: ?u32, pressed: bool, repeated: bool) !Key {
+            const state = p.state orelse return error.NoKeymap;
+            const mod = struct {
+                fn active(s: *xkb.struct_xkb_state, name: [*:0]const u8) bool {
+                    return xkb.xkb_state_mod_name_is_active(s, name, xkb.XKB_STATE_MODS_EFFECTIVE) == 1;
+                }
+            }.active;
+            var key: Key = .{
+                .code = code,
+                .serial = serial,
+                .time = time,
+                .pressed = pressed,
+                .repeated = repeated,
+                .symbol = xkb.xkb_state_key_get_one_sym(state, code + 8),
+                .repeatable = xkb.xkb_keymap_key_repeats(p.map.?, code + 8) != 0,
+                .modifiers = .{ .shift = mod(state, "Shift"), .control = mod(state, "Control"), .alt = mod(state, "Mod1"), .logo = mod(state, "Mod4") },
+            };
+            if (p.text_input) |owner| if (owner.field) |field| {
+                if (p.keyboard_focus) |focus| if (same(focus, field.focus.surface)) {
+                    key.ime_field = field.occurrence;
+                };
+            };
+            // A delivered keyboard event is still a real input fact. An
+            // enabled text-input object does not prove a provider grab.
+            if (!pressed) return key;
+            if (key.modifiers.control or key.modifiers.alt or key.modifiers.logo) {
+                if (!repeated) p.resetCompose();
+                return key;
+            }
+            // Only real presses advance the compose machine. Ignored
+            // keysyms do not consume a pending composition.
+            if (!repeated) if (p.compose) |compose| {
+                if (xkb.xkb_compose_state_feed(compose, key.symbol) == xkb.XKB_COMPOSE_FEED_ACCEPTED) {
+                    switch (xkb.xkb_compose_state_get_status(compose)) {
+                        xkb.XKB_COMPOSE_COMPOSING, xkb.XKB_COMPOSE_CANCELLED, xkb.XKB_COMPOSE_COMPOSED => {
+                            const status = xkb.xkb_compose_state_get_status(compose);
+                            key.compose_consumed = true;
+                            key.repeatable = false;
+                            p.cancelRepeat();
+                            if (status == xkb.XKB_COMPOSE_COMPOSED)
+                                try acceptText(&key, xkb.xkb_compose_state_get_utf8(compose, &key.text, key.text.len));
+                            if (status != xkb.XKB_COMPOSE_COMPOSING) p.resetCompose();
+                            return key;
+                        },
+                        else => {},
+                    }
+                }
+            };
+            try acceptText(&key, xkb.xkb_state_key_get_utf8(state, code + 8, &key.text, key.text.len));
+            return key;
+        }
+
+        /// Retire both the current repeat and unconsumed press ticket.
+        pub fn cancelRepeat(p: *Self) void {
+            p.candidate = null;
+            p.repeat = null;
+        }
+
+        /// Return the armed deadline only when real input does not block it.
+        pub fn repeatDeadline(p: *const Self) ?u64 {
+            // Do not busy-spin on an expired timer while actual input or
+            // a partially received pointer frame still blocks delivery.
+            if (p.count != 0 or p.pending_count != 0) return null;
+            return if (p.repeat) |held| held.deadline else null;
+        }
+
+        /// The caller has consumed a real press and chosen its policy.
+        /// One-use ticket, exact surface and current physical occurrence.
+        /// Delay starts at the caller's admitted monotonic time; the
+        /// maximum rate is explicit caller policy, not a picker rule.
+        pub fn armRepeat(p: *Self, event: Event, now: u64, max_rate: u32) !bool {
+            if (max_rate == 0) return error.InvalidRepeatLimit;
+            const press = p.candidate orelse return false;
+            if (event.value != .key) return false;
+            const key = event.value.key;
+            if (!key.pressed or key.repeated or !key.repeatable or key.compose_consumed or
+                key.press_ticket != press.ticket or key.code != press.code or !same(event.surface, press.surface) or
+                p.keyboard_focus == null or !same(p.keyboard_focus.?, press.surface) or
+                !p.keys.isSet(press.code) or !p.emitted.isSet(press.code) or p.repeat_rate <= 0 or p.state == null)
+                return false;
+            const delay: u64 = @as(u64, @intCast(p.repeat_delay)) * std.time.ns_per_ms;
+            const rate = @min(max_rate, @as(u32, @intCast(p.repeat_rate)));
+            const next = std.math.add(u64, now, delay) catch return error.RepeatDeadlineOverflow;
+            p.repeat = .{ .press = press, .deadline = next, .interval = @max(1, std.time.ns_per_s / rate) };
+            p.candidate = null;
+            return true;
+        }
+
+        /// Caller services real readiness and queued transitions first.
+        /// At most one local repeat, current masks, no compositor serial
+        /// or timestamp, no catch-up. Policy is re-evaluated on every tick.
+        pub fn advanceRepeat(p: *Self, now: u64, comptime allow: fn (Key) bool) !bool {
+            const held = p.repeat orelse return false;
+            if (now < held.deadline or p.count != 0 or p.pending_count != 0) return false;
+            const press = held.press;
+            if (p.keyboard_focus == null or !same(p.keyboard_focus.?, press.surface) or
+                !p.keys.isSet(press.code) or !p.emitted.isSet(press.code) or p.state == null)
+            {
+                p.cancelRepeat();
+                return false;
+            }
+            const key = try p.translate(press.code, null, null, true, true);
+            if (!key.repeatable or !allow(key)) {
+                p.cancelRepeat();
+                return false;
+            }
+            const next = std.math.add(u64, now, held.interval) catch return error.RepeatDeadlineOverflow;
+            try p.push(.{ .surface = press.surface, .value = .{ .key = key } });
+            p.repeat.?.deadline = next;
+            return true;
+        }
+
+        fn onKeyboard(p: *Self, _: *client.Connection, object: wl.Keyboard, event: wl.Keyboard.Event) !void {
+            if (p.keyboard == null or p.keyboard.?.stamp != object.stamp) {
+                if (event == .keymap) resources.closeOwned(event.keymap.fd);
+                return error.KeyboardOccurrence;
+            }
+            switch (event) {
+                .keymap => |m| try p.loadMap(m.fd, m.size, m.format),
+                .enter => |e| {
+                    try p.leaveKeyboard();
+                    if (!p.target(e.surface, true)) return;
+                    if (e.keys.len % 4 != 0 or e.keys.len > max_keys * 4) return error.KeyArray;
+                    try p.ensureCompose();
+                    p.keyboard_focus = e.surface;
+                    var i: usize = 0;
+                    while (i < e.keys.len) : (i += 4) {
+                        const code = std.mem.readInt(u32, e.keys[i..][0..4], @import("builtin").cpu.arch.endian());
+                        if (code < max_keys) p.keys.set(code);
+                    }
+                    try p.push(.{ .surface = e.surface, .value = .{ .keyboard_enter = e.serial } });
+                },
+                .leave => |e| if (p.keyboard_focus) |surface| {
+                    if (same(surface, e.surface)) try p.leaveKeyboard();
+                },
+                .modifiers => |e| {
+                    p.masks = .{ .depressed = e.mods_depressed, .latched = e.mods_latched, .locked = e.mods_locked, .group = e.group };
+                    p.applyMasks();
+                },
+                .repeat_info => |e| {
+                    if (e.rate < 0 or e.delay < 0) return error.InvalidRepeatInfo;
+                    p.cancelRepeat();
+                    p.repeat_rate = e.rate;
+                    p.repeat_delay = e.delay;
+                },
+                .key => |e| {
+                    const surface = p.keyboard_focus orelse return;
+                    if (e.key >= max_keys) return;
+                    if (p.state == null) return error.NoKeymap;
+                    switch (e.state) {
+                        .pressed => {
+                            if (p.keys.isSet(e.key)) return;
+                            p.keys.set(e.key);
+                            p.emitted.set(e.key);
+                        },
+                        .released => {
+                            if (!p.keys.isSet(e.key)) return;
+                            p.keys.unset(e.key);
+                            if (p.candidate) |press| if (press.code == e.key) {
+                                p.candidate = null;
+                            };
+                            if (p.repeat) |held| if (held.press.code == e.key) {
+                                p.repeat = null;
+                            };
+                            if (!p.emitted.isSet(e.key)) return;
+                            p.emitted.unset(e.key);
+                        },
+                        else => return,
+                    }
+                    var key = try p.translate(e.key, e.serial, e.time, e.state == .pressed, false);
+                    if (key.pressed and key.repeatable and !key.compose_consumed and p.repeat_rate > 0) {
+                        p.press_sequence = std.math.add(u64, p.press_sequence, 1) catch return error.PressIdentityExhausted;
+                        key.press_ticket = p.press_sequence;
+                        p.candidate = .{ .surface = surface, .code = e.key, .ticket = key.press_ticket };
+                    }
+                    try p.push(.{ .surface = surface, .value = .{ .key = key } });
+                },
+            }
+        }
+
+        /// Return the exact live pointer-enter authority.
+        pub fn cursorFocus(p: *const Self) ?cursor.Focus {
+            return .{ .surface = p.pointer_focus orelse return null, .pointer = p.pointer orelse return null, .serial = p.pointer_serial orelse return null, .occurrence = p.pointer_sequence };
+        }
+
+        /// Admit a cursor choice only for the current exact focus occurrence.
+        pub fn setCursor(p: *Self, conn: *client.Connection, focus: cursor.Focus, choice: cursor.Choice) !void {
+            const current = p.cursorFocus() orelse return error.StaleCursorFocus;
+            if (!same(current.surface, focus.surface) or current.pointer.id != focus.pointer.id or
+                current.pointer.stamp != focus.pointer.stamp or current.serial != focus.serial or
+                current.occurrence != focus.occurrence) return error.StaleCursorFocus;
+            try p.cursor.show(conn, current, choice);
+        }
+
+        fn resetPointer(p: *Self) void {
+            p.cursor.forgetFocus();
+            p.pointer_focus = null;
+            p.pointer_serial = null;
+            p.buttons = .empty;
+        }
+
+        fn leavePointer(p: *Self) !void {
+            const focus = p.pointer_focus;
+            p.resetPointer();
+            if (focus) |surface| try p.stagePointer(.{ .surface = surface, .value = .pointer_leave });
+        }
+
+        fn onPointer(p: *Self, conn: *client.Connection, object: wl.Pointer, event: wl.Pointer.Event) !void {
+            if (p.pointer == null or p.pointer.?.stamp != object.stamp) return error.PointerOccurrence;
+            switch (event) {
+                .enter => |e| {
+                    try p.leavePointer();
+                    if (!p.target(e.surface, false)) return;
+                    p.pointer_focus = e.surface;
+                    p.pointer_serial = e.serial;
+                    p.pointer_sequence = std.math.add(u64, p.pointer_sequence, 1) catch return error.PointerIdentityExhausted;
+                    if (p.cursor.mode != .disabled) try p.cursor.show(conn, p.cursorFocus().?, .default);
+                    p.point = .{ .x = e.surface_x, .y = e.surface_y };
+                    try p.stagePointer(.{ .surface = e.surface, .value = .{ .pointer_enter = .{ .serial = e.serial, .at = p.point } } });
+                },
+                .leave => |e| if (p.pointer_focus) |surface| {
+                    if (same(surface, e.surface)) try p.leavePointer();
+                },
+                .motion => |e| if (p.pointer_focus) |surface| {
+                    p.point = .{ .x = e.surface_x, .y = e.surface_y };
+                    try p.stagePointer(.{ .surface = surface, .value = .{ .motion = .{ .time = e.time, .at = p.point } } });
+                },
+                .button => |e| if (p.pointer_focus) |surface| {
+                    if (e.button < 272 or e.button >= 272 + max_buttons) return;
+                    const index = e.button - 272;
+                    switch (e.state) {
+                        .pressed => {
+                            if (p.buttons.isSet(index)) return;
+                            p.buttons.set(index);
+                        },
+                        .released => {
+                            if (!p.buttons.isSet(index)) return;
+                            p.buttons.unset(index);
+                        },
+                        else => return,
+                    }
+                    try p.stagePointer(.{ .surface = surface, .value = .{ .button = .{ .serial = e.serial, .time = e.time, .code = e.button, .pressed = e.state == .pressed, .at = p.point } } });
+                },
+                .axis => |e| if (p.pointer_focus) |surface| try p.stagePointer(.{ .surface = surface, .value = .{ .axis = .{ .time = e.time, .axis = e.axis, .value = e.value } } }),
+                .axis_source => |e| if (p.pointer_focus) |surface| try p.stagePointer(.{ .surface = surface, .value = .{ .axis_source = e.axis_source } }),
+                .axis_stop => |e| if (p.pointer_focus) |surface| try p.stagePointer(.{ .surface = surface, .value = .{ .axis_stop = .{ .time = e.time, .axis = e.axis } } }),
+                .axis_discrete => |e| if (p.pointer_focus) |surface| try p.stagePointer(.{ .surface = surface, .value = .{ .axis_discrete = .{ .axis = e.axis, .steps = e.discrete } } }),
+                .axis_value120 => |e| if (p.pointer_focus) |surface| try p.stagePointer(.{ .surface = surface, .value = .{ .axis_value120 = .{ .axis = e.axis, .units = e.value120 } } }),
+                .frame => try p.publishPointer(),
+                else => {}, // versions beyond v8 are not negotiated.
+            }
+        }
+    };
+}

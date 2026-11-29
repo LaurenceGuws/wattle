@@ -4,8 +4,10 @@
     .fingerprint = 0x4082841c841d9d2c, // Changing this has security and trust implications.
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
-        .wattle_image = .{ .path = "wattle-image" },
-        .wattle_ui = .{ .path = "wattle-ui" },
+        .wattle_render = .{ .path = "wattle-render" },
+        .wattle_image = .{ .path = "wattle-image", .lazy = true },
+        .wattle_ui = .{ .path = "wattle-ui", .lazy = true },
+        .wattle_window = .{ .path = "wattle-window", .lazy = true },
     },
     .paths = .{
         ".zigversion",
@@ -20,6 +22,7 @@
         "wattle-render",
         "wattle-ui",
         "wattle-image",
+        "wattle-window",
         "vendor/howl-text",
     },
 }

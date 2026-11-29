@@ -1,0 +1,1621 @@
+//! Experimental libwayland backend for the CPU role subset.
+//! Native proxies own the wire connection. Adapter slots are local handles,
+//! not Wayland IDs. No second raw Session or encoder is constructed.
+const std = @import("std");
+const linux = std.os.linux;
+const resources = @import("resources");
+const protocol = @import("wire");
+const native = @import("native-client");
+const socket = native.socket;
+const claims = native.claims;
+/// Caller-owned poll and monotonic deadline helpers shared with the native transport.
+pub const wait = native.wait;
+const c = @import("role-abi");
+const wl = @import("protocols").wl;
+const xdg = @import("protocols").xdg;
+const wp = @import("protocols").wp;
+const zwp = @import("protocols").zwp;
+const zwlr = @import("protocols").zwlr;
+const Fd = protocol.Fd;
+const Handle = protocol.Handle;
+const Interface = protocol.Interface;
+const RequestError = protocol.Session.RequestError;
+const RequestArg = protocol.Session.RequestArg;
+const Limits = protocol.Session.Limits;
+const Proxy = *c.wl_proxy;
+
+// Actual generated ABI metadata, restricted to the exercised role set.
+fn abiInterface(iface: *const Interface) ?*const c.wl_interface {
+    inline for (.{
+        .{ wl.Display, &c.wl_display_interface },
+        .{ wl.Registry, &c.wl_registry_interface },
+        .{ wl.Callback, &c.wl_callback_interface },
+        .{ wl.Compositor, &c.wl_compositor_interface },
+        .{ wl.Surface, &c.wl_surface_interface },
+        .{ wl.Region, &c.wl_region_interface },
+        .{ wl.Shm, &c.wl_shm_interface },
+        .{ wl.ShmPool, &c.wl_shm_pool_interface },
+        .{ wl.Buffer, &c.wl_buffer_interface },
+        .{ wl.Output, &c.wl_output_interface },
+        .{ wl.Seat, &c.wl_seat_interface },
+        .{ wl.Keyboard, &c.wl_keyboard_interface },
+        .{ wl.Pointer, &c.wl_pointer_interface },
+        .{ wp.CursorShapeManagerV1, &c.wp_cursor_shape_manager_v1_interface },
+        .{ wp.CursorShapeDeviceV1, &c.wp_cursor_shape_device_v1_interface },
+        .{ zwp.TextInputManagerV3, &c.zwp_text_input_manager_v3_interface },
+        .{ zwp.TextInputV3, &c.zwp_text_input_v3_interface },
+        .{ xdg.WmBase, &c.xdg_wm_base_interface },
+        .{ xdg.Surface, &c.xdg_surface_interface },
+        .{ xdg.Toplevel, &c.xdg_toplevel_interface },
+        .{ zwlr.LayerShellV1, &c.zwlr_layer_shell_v1_interface },
+        .{ zwlr.LayerSurfaceV1, &c.zwlr_layer_surface_v1_interface },
+        .{ wp.Viewporter, &c.wp_viewporter_interface },
+        .{ wp.Viewport, &c.wp_viewport_interface },
+        .{ wp.FractionalScaleManagerV1, &c.wp_fractional_scale_manager_v1_interface },
+        .{ wp.FractionalScaleV1, &c.wp_fractional_scale_v1_interface },
+    }) |mapping| {
+        if (iface == &mapping[0].interface) return mapping[1];
+    }
+    return null;
+}
+
+fn metadataMatches(iface: *const Interface, abi: *const c.wl_interface) bool {
+    if (!std.mem.eql(u8, iface.name, std.mem.span(abi.name)) or
+        abi.version != iface.version or abi.method_count != iface.requests.len or
+        abi.event_count != iface.events.len) return false;
+    for ([_]bool{ false, true }) |events| {
+        const list = if (events) iface.events else iface.requests;
+        const native_list = if (events) abi.events else abi.methods;
+        for (list, 0..) |sig, opcode| {
+            const msg = native_list[opcode];
+            if (!std.mem.eql(u8, sig.name, std.mem.span(msg.name))) return false;
+            const signature = std.mem.span(msg.signature);
+            var n: usize = 0;
+            var version: u32 = 0;
+            while (n < signature.len and std.ascii.isDigit(signature[n])) : (n += 1)
+                version = version * 10 + signature[n] - '0';
+            if (@max(version, 1) != sig.since) return false;
+            for (sig.args, 0..) |arg, i| {
+                const nullable = n < signature.len and signature[n] == '?';
+                if (nullable) n += 1;
+                if (nullable != arg.nullable or n == signature.len) return false;
+                const kind: u8 = switch (arg.kind) {
+                    .int => 'i',
+                    .uint => 'u',
+                    .fixed => 'f',
+                    .string => 's',
+                    .object => 'o',
+                    .new_id => 'n',
+                    .array => 'a',
+                    .fd => 'h',
+                };
+                if (signature[n] != kind) return false;
+                n += 1;
+                if (arg.interface) |expected| {
+                    if (msg.types == null or msg.types[i] == null or
+                        !std.mem.eql(u8, expected.name, std.mem.span(msg.types[i].*.name))) return false;
+                }
+            }
+            if (n != signature.len) return false;
+        }
+    }
+    return true;
+}
+
+// zig-audit: acknowledge anyopaque
+// reason: The callback trampoline restores exactly the stable typed context supplied at registration.
+// zig-audit: acknowledge anyerror
+// reason: Typed consumer callbacks may return application-specific errors; preserve the first actual cause.
+const Listener = *const fn (?*anyopaque, *Connection, protocol.Message) anyerror!void;
+const Entry = struct {
+    stamp: u64 = 0,
+    iface: ?*const Interface = null,
+    version: u32 = 0,
+    proxy: ?Proxy = null,
+    // zig-audit: acknowledge anyopaque
+    // reason: Per-entry context is an erased borrowed pointer, never a separately owned allocation.
+    context: ?*anyopaque = null,
+    listener: ?Listener = null,
+};
+
+const State = struct {
+    gpa: std.mem.Allocator,
+    display: *c.wl_display,
+    claim: claims.Claim,
+    owner: *Owner,
+    domain: *Domain,
+    prefix: u64,
+    serial: u32 = 1,
+    limits: Limits,
+    entries: std.ArrayList(Entry) = .empty,
+    // zig-audit: acknowledge anyerror
+    // reason: Record the first transport/protocol/application callback error without erasing its identity.
+    failure: ?anyerror = null,
+    lib_error: c_int = 0,
+    dispatching: bool = false,
+    pending_bytes: usize = 0,
+    pending_fds: usize = 0,
+    lease_serial: u64 = 0,
+    prepared: ?u64 = null,
+    prepared_count: u64 = 0,
+    completed_count: u64 = 0,
+    cancelled_count: u64 = 0,
+    blocked_count: u64 = 0,
+
+    fn borrow(s: *State) *Connection {
+        // zig-audit: acknowledge ptr_cast
+        // reason: Opaque Connection is a borrowed view of this canonical State, not a second allocation.
+        return @ptrCast(s);
+    }
+
+    fn lookup(s: *State, h: Handle, iface: ?*const Interface, live: bool) RequestError!*Entry {
+        const i: usize = @backingInt(h.id);
+        if (i == 0 or i >= s.entries.items.len) return error.InvalidObject;
+        const entry = &s.entries.items[i];
+        if (entry.iface == null or entry.stamp != h.stamp or
+            (live and entry.proxy == null)) return error.InvalidObject;
+        if (iface) |expected| if (entry.iface != expected) return error.InvalidObject;
+        return entry;
+    }
+
+    fn slotFor(s: *State, proxy: Proxy) ?usize {
+        for (s.entries.items, 0..) |entry, i| if (entry.proxy == proxy) return i;
+        return null;
+    }
+
+    fn reserve(s: *State, iface: *const Interface, version: u32) RequestError!Handle {
+        if (s.failure != null or s.prepared != null) return error.SessionFailed;
+        const abi = abiInterface(iface) orelse return error.UnsupportedVersion;
+        if (version == 0 or version > iface.version or version > abi.version) return error.UnsupportedVersion;
+        // Incoming descriptors are admitted only for the exact pinned
+        // keyboard.keymap event. Server-created objects remain outside
+        // this qualified subset.
+        for (iface.events, 0..) |event, opcode| {
+            if (event.since > version) continue;
+            for (event.args) |arg| {
+                if (arg.kind == .new_id) return error.UnsupportedVersion;
+                if (arg.kind == .fd and (iface != &wl.Keyboard.interface or opcode != 0 or event.fdCount() != 1))
+                    return error.UnsupportedVersion;
+            }
+        }
+        if (s.serial == std.math.maxInt(u32)) return error.IdentityExhausted;
+        var index: usize = 2;
+        while (index < s.entries.items.len and s.entries.items[index].iface != null) : (index += 1) {}
+        if (index == s.entries.items.len) {
+            if (index >= s.limits.client_slots) return error.CapacityExceeded;
+            if (index == s.entries.capacity)
+                try s.entries.ensureTotalCapacityPrecise(s.gpa, @min(s.limits.client_slots, index + index / 2 + 8));
+            s.entries.appendAssumeCapacity(.{});
+        }
+        s.serial += 1;
+        const stamp = s.prefix | s.serial;
+        s.entries.items[index] = .{ .stamp = stamp, .iface = iface, .version = version };
+        return .{ .id = @fromBackingInt(@as(u32, @intCast(index))), .stamp = stamp };
+    }
+
+    fn discard(s: *State, index: usize) void {
+        s.entries.items[index] = .{};
+    }
+
+    fn assertLeaseBalance(s: *const State) void {
+        std.debug.assert(s.completed_count <= s.prepared_count);
+        std.debug.assert(s.cancelled_count <= s.prepared_count - s.completed_count);
+        std.debug.assert(s.prepared_count - s.completed_count - s.cancelled_count == @intFromBool(s.prepared != null));
+    }
+
+    fn cancelPrepared(s: *State) void {
+        s.assertLeaseBalance();
+        std.debug.assert(s.prepared != null);
+        c.wl_display_cancel_read(s.display);
+        s.prepared = null;
+        s.cancelled_count += 1;
+        s.assertLeaseBalance();
+    }
+
+    // zig-audit: acknowledge anyerror
+    // reason: Compound request and callback failures retain their original concrete cause.
+    fn poison(s: *State, err: anyerror) void {
+        if (s.prepared != null) s.cancelPrepared();
+        if (s.failure == null) {
+            s.failure = err;
+            s.lib_error = c.wl_display_get_error(s.display);
+        }
+    }
+
+    fn healthy(s: *State) !void {
+        if (s.failure != null) return error.ConnectionFailed;
+        if (c.wl_display_get_error(s.display) != 0) {
+            s.poison(error.LibwaylandError);
+            return error.LibwaylandError;
+        }
+    }
+
+    const RequestResolver = struct {
+        state: *State,
+        /// Resolved adapter entry, valid only during synchronous request admission.
+        pub const Ref = *Entry;
+        /// C marshaling needs concrete proxy references after checked admission.
+        pub const needs_refs = true;
+        /// Resolve an exact live or reserved local occurrence before C marshaling.
+        pub inline fn resolve(r: RequestResolver, object: Handle, reserved: bool) RequestError!Ref {
+            const entry = try r.state.lookup(object, null, !reserved);
+            if (reserved and entry.proxy != null) return error.InvalidObject;
+            return entry;
+        }
+        /// Return the checked entry interface and negotiated version.
+        pub inline fn metadata(_: RequestResolver, entry: Ref) protocol.request.Metadata {
+            return .{ .interface = entry.iface.?, .version = entry.version };
+        }
+    };
+
+    fn request(s: *State, object: Handle, comptime iface: *const Interface, comptime opcode: u16, args: []const RequestArg) RequestError!void {
+        if (s.failure != null or s.prepared != null) return error.SessionFailed;
+        const sig = comptime iface.requests[opcode];
+        var checked: protocol.request.Checked(sig, RequestResolver) = undefined;
+        try protocol.request.check(RequestResolver{ .state = s }, object, iface, opcode, args, &checked);
+        const entry = checked.receiver.*;
+        const size = checked.size;
+        std.debug.assert(s.pending_bytes <= s.limits.outgoing_bytes);
+        std.debug.assert(s.pending_fds <= s.limits.outgoing_fds);
+        if (size > s.limits.outgoing_bytes - s.pending_bytes or
+            sig.fdCount() > s.limits.outgoing_fds - s.pending_fds) return error.CapacityExceeded;
+        const child = checked.child_handle;
+        const child_abi = if (checked.child) |reserved| abiInterface(reserved.iface.?) orelse return error.UnsupportedVersion else null;
+        const child_version = if (checked.child) |reserved| reserved.version else entry.version;
+        if (sig.fdCount() > 1) return error.DescriptorPolicy;
+        const source: ?protocol.SendFd = if (comptime sig.fdCount() == 1) checked.sources[0] else null;
+        if (source) |fd| {
+            if (fd == .fixture) return error.DescriptorPolicy;
+            if (s.domain.ownsNumber(fd.number())) return error.DescriptorAliased;
+            try socket.fd_ops.validate(fd.number(), fd == .move);
+        }
+        var native_args: [sig.args.len]c.wl_argument = undefined;
+        var arrays: [sig.args.len]c.wl_array = undefined;
+        inline for (sig.args, 0..) |spec, i| {
+            const arg = checked.wire_args[i];
+            native_args[i] = switch (comptime spec.kind) {
+                .int => .{ .i = arg.int },
+                .uint => .{ .u = arg.uint },
+                .fixed => .{ .f = @backingInt(arg.fixed) },
+                .string => .{ .s = if (arg.string) |v| v.ptr else null },
+                .array => blk: {
+                    // zig-audit: acknowledge const_cast
+                    // reason: wl_array uses a mutable C data field; synchronous wl_closure_marshal/send only reads these borrowed array bytes.
+                    arrays[i] = .{ .size = arg.array.len, .alloc = 0, .data = @constCast(arg.array.ptr) };
+                    break :blk .{ .a = &arrays[i] };
+                },
+                // zig-audit: acknowledge ptr_cast
+                // reason: Pinned wl_proxy begins with wl_object; the shared request checker has resolved the exact live proxy and interface.
+                .object => .{ .o = if (checked.refs[i]) |ref| @ptrCast(ref.proxy.?) else null },
+                .new_id => .{ .o = null },
+                .fd => .{ .h = source.?.number() },
+            };
+        }
+        const flags: u32 = if (sig.destructor) c.WL_MARSHAL_FLAG_DESTROY else 0;
+        const created = c.wl_proxy_marshal_array_flags(entry.proxy.?, opcode, child_abi, child_version, flags, &native_args);
+        // libwayland consumes a destructor proxy even on marshal failure.
+        if (sig.destructor) s.discard(@backingInt(object.id));
+        if (child) |h| {
+            if (created) |p| {
+                s.entries.items[@backingInt(h.id)].proxy = p;
+                if (c.wl_proxy_add_dispatcher(p, dispatcher, s, s) != 0) {
+                    s.poison(error.DispatcherSetup);
+                    return error.SessionFailed;
+                }
+            } else {
+                s.poison(error.ProxyCreation);
+                return error.SessionFailed;
+            }
+        }
+        if (c.wl_display_get_error(s.display) != 0) {
+            s.poison(error.LibwaylandError);
+            return error.SessionFailed;
+        }
+        // C marshal duplicates its descriptor synchronously. The move
+        // source is consumed only after successful admission.
+        if (source) |fd| if (fd == .move) {
+            resources.closeOwned(fd.move.*);
+            fd.move.* = -1;
+        };
+        s.pending_bytes += size;
+        s.pending_fds += sig.fdCount();
+    }
+
+    /// wl_closure_dispatch clears its FD ownership after the dispatcher
+    /// returns, regardless of its result. From entry we own all FD args.
+    /// The actual C signature is authoritative even on a failed session.
+    fn closeUndelivered(message: [*c]const c.wl_message, args: [*c]c.wl_argument) void {
+        var index: usize = 0;
+        for (std.mem.span(message.*.signature)) |ch| {
+            if (std.ascii.isDigit(ch) or ch == '?') continue;
+            if (ch == 'h' and args[index].h >= 0) {
+                resources.closeOwned(args[index].h);
+                args[index].h = -1;
+            }
+            index += 1;
+        }
+    }
+
+    fn dispatcher(
+        // zig-audit: acknowledge anyopaque
+        // reason: The C dispatcher ABI returns the implementation cookie installed for this stable State.
+        implementation: ?*const anyopaque,
+        // zig-audit: acknowledge anyopaque
+        // reason: The C dispatcher ABI supplies its receiving wl_object pointer; the admitted proxy is checked before delivery.
+        target: ?*anyopaque,
+        opcode: u32,
+        message: [*c]const c.wl_message,
+        args: [*c]c.wl_argument,
+    ) callconv(.c) c_int {
+        defer closeUndelivered(message, args);
+        // zig-audit: acknowledge ptr_cast
+        // reason: wl_proxy_add_dispatcher installed exactly this State pointer as the C implementation cookie.
+        // zig-audit: acknowledge align_cast
+        // reason: The cookie originated as an aligned *State and has not changed address.
+        // zig-audit: acknowledge const_cast
+        // reason: C exposes the implementation cookie as const; the original State is mutable and owned by this reactor.
+        const s: *State = @ptrCast(@alignCast(@constCast(implementation.?)));
+        if (s.failure != null) return 0;
+        // zig-audit: acknowledge ptr_cast
+        // reason: Pinned dispatch_event supplies &proxy->object, the first member of wl_proxy. deliver checks the proxy slot before use.
+        s.deliver(@ptrCast(target orelse {
+            s.poison(error.InvalidObject);
+            return 0;
+        }), opcode, args) catch |err| s.poison(err);
+        return 0;
+    }
+
+    fn deliver(s: *State, proxy: Proxy, opcode: u32, native_args: [*c]c.wl_argument) !void {
+        const index = s.slotFor(proxy) orelse return error.InvalidObject;
+        const entry = s.entries.items[index];
+        const iface = entry.iface.?;
+        if (opcode >= iface.events.len) return error.InvalidOpcode;
+        const sig = iface.events[opcode];
+        if (sig.since > entry.version or sig.args.len > protocol.wire.max_args) return error.InvalidMessage;
+        if (sig.fdCount() > s.limits.incoming_fds) return error.CapacityExceeded;
+        var args: [protocol.wire.max_args]protocol.Arg = undefined;
+        var stamps: [protocol.wire.max_args]u64 = @splat(0);
+        for (sig.args, 0..) |spec, i| {
+            const a = native_args[i];
+            args[i] = switch (spec.kind) {
+                .int => .{ .int = a.i },
+                .uint => .{ .uint = a.u },
+                .fixed => .{ .fixed = @fromBackingInt(a.f) },
+                .string => .{ .string = if (a.s != null) std.mem.span(a.s) else null },
+                .array => blk: {
+                    // C demarshalling provides a wl_array even for an empty
+                    // value; never dereference an invalid positive extent.
+                    const array = (a.a orelse return error.InvalidMessage).*;
+                    if (array.size > s.limits.incoming_bytes) return error.CapacityExceeded;
+                    if (array.size == 0) break :blk .{ .array = &.{} };
+                    const data = array.data orelse return error.InvalidMessage;
+                    // zig-audit: acknowledge ptr_cast
+                    // reason: C owns the decoded array until callback return; extent and nonnull data were checked above.
+                    break :blk .{ .array = @as([*]const u8, @ptrCast(data))[0..array.size] };
+                },
+                .object => blk: {
+                    if (a.o == null) {
+                        // The pinned C demarshaller rejects actual null
+                        // on a nonnullable wire argument. It then replaces
+                        // a locally retired proxy with NULL in focus
+                        // events. Preserve that as a nonoperable null
+                        // handle, never invent the retired occurrence.
+                        const retired_focus = (i == 1 and
+                            ((iface == &wl.Keyboard.interface and (opcode == 1 or opcode == 2)) or
+                                (iface == &wl.Pointer.interface and (opcode == 0 or opcode == 1)))) or
+                            (i == 0 and iface == &zwp.TextInputV3.interface and (opcode == 0 or opcode == 1));
+                        if (!spec.nullable and !retired_focus) return error.InvalidObject;
+                        break :blk .{ .object = .null };
+                    }
+                    // zig-audit: acknowledge ptr_cast
+                    // reason: C demarshalling supplies wl_object pointers; exact live proxy slot and interface are checked before exposing a handle.
+                    const other = s.slotFor(@ptrCast(a.o)) orelse return error.InvalidObject;
+                    const value = s.entries.items[other];
+                    if (spec.interface) |expected| if (value.iface != expected) return error.InvalidObject;
+                    stamps[i] = value.stamp;
+                    break :blk .{ .object = @fromBackingInt(@as(u32, @intCast(other))) };
+                },
+                .fd => blk: {
+                    try socket.fd_ops.validate(a.h, true);
+                    break :blk .{ .fd = a.h };
+                },
+                .new_id => return error.UnsupportedVersion, // Also refused at interface admission.
+            };
+            if (spec.kind == .string and args[i].string == null and !spec.nullable) return error.InvalidMessage;
+        }
+        if (sig.destructor) {
+            c.wl_proxy_destroy(proxy);
+            s.discard(index);
+        }
+        if (entry.listener) |listener| {
+            // The erased listener owns all delivered descriptors, even
+            // if typed conversion or the handler subsequently fails.
+            for (sig.args, 0..) |spec, i| if (spec.kind == .fd) {
+                native_args[i].h = -1;
+            };
+            try listener(entry.context, s.borrow(), .{
+                .object = @fromBackingInt(@as(u32, @intCast(index))),
+                .stamp = entry.stamp,
+                .interface = iface,
+                .opcode = @intCast(opcode),
+                .args = args[0..sig.args.len],
+                .arg_stamps = stamps[0..sig.args.len],
+                .user_data = entry.context,
+                .user_fn = null,
+            });
+        }
+    }
+
+    fn dispatch(s: *State) !usize {
+        try s.healthy();
+        if (s.dispatching or s.prepared != null) return error.Reentrant;
+        s.dispatching = true;
+        defer s.dispatching = false;
+        const result = c.wl_display_dispatch_pending(s.display);
+        if (result < 0) s.poison(error.LibwaylandError);
+        try s.healthy();
+        return @intCast(result);
+    }
+
+    fn flush(s: *State) !Connection.Progress {
+        try s.healthy();
+        if (s.dispatching) return error.Reentrant;
+        const result = c.wl_display_flush(s.display);
+        if (result >= 0) {
+            s.pending_bytes = 0;
+            s.pending_fds = 0;
+            return if (result == 0) .idle else .transferred;
+        }
+        switch (errno()) {
+            c.EAGAIN => {
+                s.blocked_count += 1;
+                return .blocked;
+            },
+            c.EINTR => return .interrupted,
+            else => {
+                s.poison(error.LibwaylandError);
+                return error.LibwaylandError;
+            },
+        }
+    }
+
+    fn destroy(s: *State) void {
+        if (s.prepared != null) s.cancelPrepared();
+        s.assertLeaseBalance();
+        for (s.entries.items[2..]) |entry| if (entry.proxy) |p| c.wl_proxy_destroy(p);
+        c.wl_display_disconnect(s.display);
+        s.entries.deinit(s.gpa);
+        s.gpa.destroy(s);
+    }
+};
+
+fn errno() c_int {
+    return c.__errno_location().*;
+}
+
+/// Borrowed request facade; no ownership of the C display or local slots.
+// zig-audit: acknowledge opaque_type
+// reason: Borrowed request authority hides State layout and cannot be copied or destroyed by value.
+pub const Requests = opaque {
+    inline fn inner(r: *Requests) *State {
+        // zig-audit: acknowledge ptr_cast
+        // reason: Requests was borrowed from the same State allocation.
+        // zig-audit: acknowledge align_cast
+        // reason: The opaque pointer originated from a correctly aligned State.
+        return @ptrCast(@alignCast(r));
+    }
+    /// Return the exact display occurrence in this owner domain.
+    pub fn display(r: *Requests) Handle {
+        return .{ .id = .display, .stamp = r.inner().prefix | 1 };
+    }
+    /// Reserve one bounded local handle for a qualified interface/version.
+    pub fn reserve(r: *Requests, iface: *const Interface, version: u32) RequestError!Handle {
+        return r.inner().reserve(iface, version);
+    }
+    /// Reserve a child at the negotiated parent/interface version.
+    pub fn reserveChild(r: *Requests, parent: Handle, iface: *const Interface) RequestError!Handle {
+        const s = r.inner();
+        const entry = try s.lookup(parent, null, true);
+        return s.reserve(iface, @min(entry.version, iface.version));
+    }
+    /// Discard only an unmaterialized reservation of the exact occurrence.
+    pub fn abortReservation(r: *Requests, h: Handle) void {
+        const s = r.inner();
+        const entry = s.lookup(h, null, false) catch return;
+        if (entry.proxy == null) s.discard(@backingInt(h.id));
+    }
+    /// Validate and marshal one generated request using the shared admission contract.
+    pub fn requestKnown(r: *Requests, h: Handle, comptime iface: *const Interface, comptime opcode: u16, args: []const RequestArg) RequestError!void {
+        return r.inner().request(h, iface, opcode, args);
+    }
+    /// Return negotiated version only for a live exact handle.
+    pub fn versionOf(r: *Requests, h: Handle) ?u32 {
+        return (r.inner().lookup(h, null, true) catch return null).version;
+    }
+    /// Return metadata only for a live exact handle.
+    pub fn interfaceOf(r: *Requests, h: Handle) ?*const Interface {
+        return (r.inner().lookup(h, null, true) catch return null).iface;
+    }
+};
+
+/// Borrowed opaque connection view; only its stable Owner may close it.
+// zig-audit: acknowledge opaque_type
+// reason: Only the stable Owner retires the canonical connection; an opaque borrow cannot duplicate ownership.
+pub const Connection = opaque {
+    inline fn inner(conn: *Connection) *State {
+        // zig-audit: acknowledge ptr_cast
+        // reason: Connection is the opaque view returned by State.borrow.
+        // zig-audit: acknowledge align_cast
+        // reason: The original allocation has State alignment.
+        return @ptrCast(@alignCast(conn));
+    }
+    /// One bounded C flush attempt, without waiting on external readiness.
+    pub const Progress = enum { idle, blocked, interrupted, transferred };
+    /// Borrow the checked request facade of the same stable state.
+    pub fn requests(conn: *Connection) *Requests {
+        // zig-audit: acknowledge ptr_cast
+        // reason: Requests and Connection are borrowed facades of the same stable State, with no layout fields of their own.
+        return @ptrCast(conn);
+    }
+    /// Return the first terminal cause without replacing it with a generic failure.
+    // zig-audit: acknowledge anyerror
+    // reason: Expose the original terminal callback or protocol cause for diagnosis.
+    pub fn failure(conn: *Connection) ?anyerror {
+        return conn.inner().failure;
+    }
+    /// Poison a partially published transaction and retire any prepared read.
+    // zig-audit: acknowledge anyerror
+    // reason: The caller may have partially published a compound transaction with an application-specific failure.
+    pub fn abandon(conn: *Connection, err: anyerror) void {
+        conn.inner().poison(err);
+    }
+    /// Perform one nonblocking C flush; preserve pending accounting on EAGAIN.
+    pub fn flushSome(conn: *Connection) !Progress {
+        return conn.inner().flush();
+    }
+
+    /// Dispatch already-decoded C events without preparing or reading a socket.
+    /// Required after PendingEvents; no callbacks while a read lease is live.
+    /// Count is the C dispatch count, including display-internal events.
+    pub fn dispatchPending(conn: *Connection) !usize {
+        return conn.inner().dispatch();
+    }
+    /// Register a concrete typed callback and stable context for an exact live handle.
+    pub fn setListener(
+        conn: *Connection,
+        // zig-audit: acknowledge anytype
+        // reason: The generated object type supplies the exact interface and typed event decoder.
+        object: anytype,
+        // zig-audit: acknowledge anytype
+        // reason: A stable consumer-owned context retains its concrete type, or void for a stateless callback.
+        context: anytype,
+        // zig-audit: acknowledge anytype
+        // reason: The instantiation checks the typed callback and its error set before erasing it.
+        comptime handler: anytype,
+    ) !void {
+        const s = conn.inner();
+        if (s.failure != null or s.prepared != null) return error.InvalidObject;
+        const T = @TypeOf(object);
+        const Ctx = @TypeOf(context);
+        const entry = try s.lookup(protocol.handle(object), &T.interface, true);
+        const Trampoline = struct {
+            // zig-audit: acknowledge anyopaque
+            // reason: Erased callback cookie is restored to the concrete registration context below.
+            // zig-audit: acknowledge anyerror
+            // reason: The trampoline preserves generated decode and consumer callback errors.
+            fn call(data: ?*anyopaque, connection: *Connection, message: protocol.Message) anyerror!void {
+                // zig-audit: acknowledge ptr_cast
+                // reason: This trampoline is instantiated for the exact type registered with the stored cookie.
+                // zig-audit: acknowledge align_cast
+                // reason: The cookie preserves the original concrete pointer alignment and lifetime.
+                const ctx: Ctx = if (Ctx == void) {} else @ptrCast(@alignCast(data.?));
+                const event = T.Event.decode(message) catch |err| {
+                    for (message.args) |arg| switch (arg) {
+                        .fd => |fd| resources.closeOwned(fd),
+                        else => {},
+                    };
+                    return err;
+                };
+                const result = handler(ctx, connection, T{ .id = message.object, .stamp = message.stamp }, event);
+                if (@typeInfo(@TypeOf(result)) == .error_union) try result;
+            }
+        };
+        // zig-audit: acknowledge ptr_cast
+        // reason: Only the paired typed trampoline reads the erased borrowed context.
+        // zig-audit: acknowledge const_cast
+        // reason: Shared Message cookie type is mutable; the typed trampoline restores the original const qualification.
+        entry.context = if (Ctx == void) null else @ptrCast(@constCast(context));
+        entry.listener = Trampoline.call;
+    }
+    /// Same local-only callback retirement. libwayland owns the wire
+    /// tombstone and delete_id processing after wl_proxy_destroy.
+    // zig-audit: acknowledge anytype
+    // reason: Generated handle extraction also permits a wrong-interface handle to be refused before local retirement.
+    pub fn retireCallback(conn: *Connection, object: anytype) !void {
+        const s = conn.inner();
+        if (s.failure != null or s.prepared != null) return error.InvalidObject;
+        const h = protocol.handle(object);
+        const entry = try s.lookup(h, &wl.Callback.interface, true);
+        c.wl_proxy_destroy(entry.proxy.?);
+        s.discard(@backingInt(h.id));
+    }
+
+    /// Remove only the exact live callback authority.
+    // zig-audit: acknowledge anytype
+    // reason: Concrete generated object type supplies the interface for exact occurrence lookup.
+    pub fn clearListener(conn: *Connection, object: anytype) !void {
+        const s = conn.inner();
+        if (s.failure != null or s.prepared != null) return error.InvalidObject;
+        const entry = try s.lookup(protocol.handle(object), &@TypeOf(object).interface, true);
+        entry.listener = null;
+        entry.context = null;
+    }
+};
+
+/// The shared native/C socket and descriptor ownership domain.
+pub const Domain = claims.Domain;
+
+/// Single-reactor owner, stable address. Same borrowed lifetime contract
+/// as the internal transport. libwayland's private copies/queues remain
+/// libwayland-owned, not an introspected native descriptor table.
+pub const Owner = struct {
+    anchor: ?*Owner = null,
+    state: ?*State = null,
+
+    fn check(o: *Owner) !void {
+        try claims.checkOwner(o);
+    }
+    fn available(o: *Owner, d: *Domain) !void {
+        try o.check();
+        if (o.state != null) return error.OwnerBusy;
+        try d.check();
+    }
+    fn live(o: *Owner) !*State {
+        try o.check();
+        return o.state orelse error.NoConnection;
+    }
+    /// Borrow a connection from its canonical live owner.
+    pub fn borrow(o: *Owner) !*Connection {
+        return (try o.live()).borrow();
+    }
+
+    /// Resolve and consume the caller environment endpoint, with no fallback.
+    pub fn connect(o: *Owner, d: *Domain, gpa: std.mem.Allocator, env: *std.process.Environ.Map, limits: Limits) !*Connection {
+        try o.available(d);
+        return o.admit(d, gpa, try d.connect(env), limits);
+    }
+    /// Transfer exact connected socket authority into this owner/domain.
+    pub fn adopt(o: *Owner, d: *Domain, gpa: std.mem.Allocator, source: *Fd, limits: Limits) !*Connection {
+        try o.available(d);
+        return o.admit(d, gpa, try d.adopt(source), limits);
+    }
+    fn admit(o: *Owner, d: *Domain, gpa: std.mem.Allocator, claim: claims.Claim, limits: Limits) !*Connection {
+        const fd = claim.fd;
+        var owns_fd = true;
+        errdefer if (owns_fd) resources.closeOwned(fd);
+        // C buffer limits round to a power of two, minimum 4096. Admit
+        // exact equal power-of-two input/output limits for this subset.
+        if (limits.client_slots < 2 or limits.client_slots > 4096 or
+            limits.incoming_bytes != limits.outgoing_bytes or
+            limits.incoming_bytes < 4096 or limits.incoming_bytes > 1024 * 1024 or
+            !std.math.isPowerOfTwo(limits.incoming_bytes) or limits.outgoing_fds > 256)
+            return error.InvalidLimits;
+        const prefix = try protocol.Session.allocateOwnerPrefix();
+        const s = try gpa.create(State);
+        errdefer gpa.destroy(s);
+        // This ABI consumes fd even on constructor failure.
+        owns_fd = false;
+        const display = c.wl_display_connect_to_fd(fd) orelse return error.LibwaylandConnect;
+        errdefer c.wl_display_disconnect(display);
+        c.wl_display_set_max_buffer_size(display, limits.incoming_bytes);
+        s.* = .{ .gpa = gpa, .display = display, .claim = claim, .owner = o, .domain = d, .prefix = prefix, .limits = limits };
+        try s.entries.ensureTotalCapacityPrecise(gpa, 2);
+        s.entries.appendAssumeCapacity(.{});
+        // zig-audit: acknowledge ptr_cast
+        // reason: Pinned wl_display begins with wl_proxy, and the display constructor returned this live owned object.
+        s.entries.appendAssumeCapacity(.{ .stamp = prefix | 1, .iface = &wl.Display.interface, .version = 1, .proxy = @ptrCast(display) });
+        d.link(&s.claim);
+        o.state = s;
+        return s.borrow();
+    }
+
+    /// Readiness record containing exact connection occurrence and unique C read lease.
+    pub const Interest = claims.Interest;
+
+    /// Prepare exactly one C read lease; PendingEvents requires caller dispatch first.
+    pub fn interest(o: *Owner) !Interest {
+        const s = try o.live();
+        try s.healthy();
+        if (s.dispatching or s.prepared != null) return error.Reentrant;
+        if (s.lease_serial == std.math.maxInt(u64)) return error.IdentityExhausted;
+        if (c.wl_display_prepare_read(s.display) != 0) {
+            if (errno() == c.EAGAIN) return error.PendingEvents;
+            s.poison(error.LibwaylandError);
+            return error.LibwaylandError;
+        }
+        s.assertLeaseBalance();
+        s.lease_serial += 1;
+        s.prepared = s.lease_serial;
+        s.prepared_count += 1;
+        s.assertLeaseBalance();
+        return .{ .occurrence = s.prefix | 1, .lease = s.lease_serial, .poll = .{
+            .fd = s.claim.fd,
+            .events = linux.POLL.IN | (if (s.pending_bytes != 0) @as(i16, linux.POLL.OUT) else 0),
+            .revents = 0,
+        } };
+    }
+    fn checked(o: *Owner, ready: Interest) !*State {
+        const s = try o.live();
+        const prepared = s.prepared orelse return error.StaleInterest;
+        if (s.prefix | 1 != ready.occurrence or s.claim.fd != ready.poll.fd or prepared != ready.lease)
+            return error.StaleInterest;
+        s.assertLeaseBalance();
+        return s;
+    }
+    /// Consume the exact unused read lease, without reading or dispatching.
+    pub fn cancel(o: *Owner, ready: Interest) !void {
+        const s = try o.checked(ready);
+        s.cancelPrepared();
+    }
+    /// Consume exact readiness, dispatch readable events and service writable requests.
+    pub fn advance(o: *Owner, ready: Interest) !void {
+        const s = try o.checked(ready);
+        const events = ready.poll.revents;
+        if (events & linux.POLL.NVAL != 0) {
+            s.poison(error.ConnectionClosed);
+            return error.ConnectionClosed;
+        }
+        if (events & (linux.POLL.IN | linux.POLL.ERR | linux.POLL.HUP) != 0) {
+            try o.finishRead(ready);
+            // zig-audit: acknowledge discard
+            // reason: Callbacks deliver state synchronously; a reactor turn need not publish C's internal event count.
+            _ = try s.dispatch();
+        } else try o.cancel(ready);
+        if (events & linux.POLL.OUT != 0) {
+            // zig-audit: acknowledge discard
+            // reason: Exact pending byte/FD and blocked counters belong to State.flush; next interest reports remaining writable work.
+            _ = try s.flush();
+        }
+        s.assertLeaseBalance();
+    }
+    fn finishRead(o: *Owner, ready: Interest) !void {
+        const s = try o.checked(ready);
+        // read_events consumes preparation on both success and error.
+        s.prepared = null;
+        s.completed_count += 1;
+        s.assertLeaseBalance();
+        if (c.wl_display_read_events(s.display) != 0) {
+            s.poison(error.LibwaylandError);
+            return error.LibwaylandError;
+        }
+    }
+
+    /// Monotonic counters for prepared, completed, cancelled and blocked turns.
+    pub const LeaseStats = struct {
+        prepared: u64,
+        completed: u64,
+        cancelled: u64,
+        blocked: u64,
+    };
+
+    /// Snapshot read accounting for the exact live owner.
+    pub fn leaseStats(o: *Owner) !LeaseStats {
+        const s = try o.live();
+        return .{ .prepared = s.prepared_count, .completed = s.completed_count, .cancelled = s.cancelled_count, .blocked = s.blocked_count };
+    }
+
+    /// Retire canonical owner, including outstanding read lease and all C proxies.
+    pub fn close(o: *Owner) !void {
+        try o.check();
+        const s = o.state orelse return;
+        if (s.owner != o) return error.InvalidOwner;
+        if (s.dispatching) return error.Reentrant;
+        o.state = null;
+        s.domain.unlink(&s.claim);
+        s.destroy();
+    }
+};
+
+const testing = std.testing;
+const fixture = @import("socket-proof");
+const pair = fixture.sockets;
+const fdCount = @import("socket-proof").fdCount;
+
+fn fixtureFlush(conn: *Connection) !void {
+    const progress = try conn.flushSome();
+    try testing.expect(progress == .idle or progress == .transferred);
+    try testing.expectEqual(@as(usize, 0), conn.inner().pending_bytes);
+    try testing.expectEqual(@as(usize, 0), conn.inner().pending_fds);
+}
+
+fn expectClosed(fd: Fd) !void {
+    try testing.expectEqual(linux.E.BADF, linux.errno(linux.fcntl(fd, linux.F.GETFD, 0)));
+}
+
+fn readyFor(o: *Owner, events: i16) !Owner.Interest {
+    var interest = try o.interest();
+    interest.poll.revents = events;
+    return interest;
+}
+
+fn sync(conn: *Connection) !wl.Callback {
+    const req = conn.requests();
+    return (wl.Display{ .id = .display, .stamp = req.display().stamp }).sync(req);
+}
+
+test "generated native and C metadata agree for all admitted role and input interfaces" {
+    inline for (.{ wl.Display, wl.Registry, wl.Callback, wl.Compositor, wl.Surface, wl.Region, wl.Shm, wl.ShmPool, wl.Buffer, wl.Output, wl.Seat, wl.Keyboard, wl.Pointer, wp.CursorShapeManagerV1, wp.CursorShapeDeviceV1, zwp.TextInputManagerV3, zwp.TextInputV3, xdg.WmBase, xdg.Surface, xdg.Toplevel, zwlr.LayerShellV1, zwlr.LayerSurfaceV1, wp.Viewporter, wp.Viewport, wp.FractionalScaleManagerV1, wp.FractionalScaleV1 }) |T| {
+        try testing.expect(metadataMatches(&T.interface, abiInterface(&T.interface).?));
+    }
+}
+
+test "real libwayland prepared read singular cancellation, pending events, dispatch and stale lease" {
+    const baseline = try fdCount();
+    {
+        const sockets = try pair();
+        defer fixture.close(sockets[1]);
+        var domain = Domain.init(1);
+        defer domain.deinit() catch |err| std.debug.panic("C fixture owner retirement: {t}", .{err});
+        var owner: Owner = .{};
+        defer owner.close() catch |err| std.debug.panic("C fixture owner retirement: {t}", .{err});
+        var source = sockets[0];
+        const conn = try owner.adopt(&domain, testing.allocator, &source, .{});
+        const initial = try owner.interest();
+        try testing.expectError(error.Reentrant, owner.interest());
+        try testing.expectError(error.Reentrant, conn.dispatchPending());
+        try testing.expectError(error.SessionFailed, sync(conn));
+        try owner.cancel(initial);
+        try testing.expectError(error.StaleInterest, owner.cancel(initial));
+
+        // Real timeout with no readable socket. Retire preparation before
+        // handling another fd or attempting a new lease.
+        const waiting = try owner.interest();
+        var fds = [_]linux.pollfd{waiting.poll};
+        try testing.expectEqual(wait.Result.timeout, try wait.until(&fds, (try wait.nowNs()) + 5 * std.time.ns_per_ms));
+        try owner.cancel(waiting);
+        const cb = try sync(conn);
+        const Counter = struct {
+            count: usize = 0,
+            fn done(self: *@This(), _: *Connection, _: wl.Callback, _: wl.Callback.Event) void {
+                self.count += 1;
+            }
+        };
+        var counter: Counter = .{};
+        try conn.setListener(cb, &counter, Counter.done);
+        try fixtureFlush(conn);
+        const actual_id = c.wl_proxy_get_id(owner.state.?.entries.items[@backingInt(cb.id)].proxy.?);
+        const words = [_]u32{ actual_id, 12 << 16, 42, 1, 12 << 16 | 1, actual_id };
+        try testing.expectEqual(@as(usize, @sizeOf(@TypeOf(words))), linux.write(sockets[1], std.mem.asBytes(&words), @sizeOf(@TypeOf(words))));
+        const read = try readyFor(&owner, linux.POLL.IN);
+        try owner.finishRead(read);
+        try testing.expectError(error.StaleInterest, owner.advance(read));
+        try testing.expectError(error.PendingEvents, owner.interest());
+        try testing.expectEqual(@as(usize, 0), counter.count);
+        try testing.expect((try conn.dispatchPending()) > 0);
+        try testing.expectEqual(@as(usize, 1), counter.count);
+        try testing.expectEqual(@as(usize, 0), try conn.dispatchPending());
+        try testing.expectError(error.InvalidObject, conn.setListener(cb, &counter, Counter.done));
+        const fresh_cb = try sync(conn);
+        try testing.expectEqual(cb.id, fresh_cb.id);
+        try testing.expect(cb.stamp != fresh_cb.stamp);
+        try testing.expectError(error.InvalidObject, conn.clearListener(cb));
+        const stats = try owner.leaseStats();
+        try testing.expectEqual(stats.prepared, stats.completed + stats.cancelled);
+        try testing.expectEqual(@as(u64, 3), stats.prepared);
+        try testing.expectEqual(@as(u64, 1), stats.completed);
+        try testing.expectEqual(@as(u64, 2), stats.cancelled);
+    }
+    try testing.expectEqual(baseline, try fdCount());
+}
+
+test "owner cancellation when another fd wakes, same cookie and stale readiness across reopen" {
+    const baseline = try fdCount();
+    {
+        var domain = Domain.init(2);
+        defer domain.deinit() catch |err| std.debug.panic("C fixture owner retirement: {t}", .{err});
+        var a: Owner = .{};
+        defer a.close() catch |err| std.debug.panic("C fixture owner retirement: {t}", .{err});
+        var b: Owner = .{};
+        defer b.close() catch |err| std.debug.panic("C fixture owner retirement: {t}", .{err});
+        const first = try pair();
+        defer fixture.close(first[1]);
+        var source = first[0];
+        const conn_a = try a.adopt(&domain, testing.allocator, &source, .{});
+        try testing.expectEqual(conn_a, try a.borrow());
+        try testing.expectEqual(@as(Fd, -1), source);
+        var same = first[0];
+        try testing.expectError(error.DuplicateSocket, b.adopt(&domain, testing.allocator, &same, .{}));
+        try testing.expectEqual(@as(Fd, -1), same);
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fcntl(first[0], linux.F.GETFD, 0)));
+        const rc = linux.fcntl(first[0], linux.F.DUPFD_CLOEXEC, 0);
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+        var alias: Fd = @intCast(rc);
+        try testing.expectError(error.DuplicateSocket, b.adopt(&domain, testing.allocator, &alias, .{}));
+        try expectClosed(@intCast(rc));
+        const second = try pair();
+        defer fixture.close(second[1]);
+        var next = second[0];
+        const conn_b = try b.adopt(&domain, testing.allocator, &next, .{});
+        try testing.expectEqual(conn_b, try b.borrow());
+        try testing.expectEqual(@as(Fd, -1), next);
+        var copied = a;
+        try testing.expectError(error.InvalidOwner, copied.close());
+        try testing.expectError(error.DomainBusy, domain.deinit());
+        const old = try a.interest();
+        const other = try b.interest();
+        try testing.expectError(error.StaleInterest, b.cancel(old));
+        try testing.expectError(error.StaleInterest, a.advance(other));
+        var pipes: [2]Fd = undefined;
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&pipes, .{ .CLOEXEC = true })));
+        defer fixture.close(pipes[0]);
+        defer fixture.close(pipes[1]);
+        try testing.expectEqual(@as(usize, 1), linux.write(pipes[1], "c", 1));
+        var fds = [_]linux.pollfd{ old.poll, .{ .fd = pipes[0], .events = linux.POLL.IN, .revents = 0 } };
+        try testing.expectEqual(wait.Result.ready, try wait.until(&fds, (try wait.nowNs()) + std.time.ns_per_s));
+        try testing.expectEqual(@as(i16, 0), fds[0].revents);
+        try a.advance(old); // zero revents: cancel exactly once.
+        try b.cancel(other);
+        try testing.expectEqual(@as(u64, 1), (try a.leaseStats()).cancelled);
+        const outstanding = try a.interest();
+        try a.close(); // cancel before disconnect.
+        try testing.expectError(error.NoConnection, a.cancel(outstanding));
+        const replacement = try pair();
+        defer fixture.close(replacement[1]);
+        var new_fd = replacement[0];
+        try testing.expectEqual(old.poll.fd, new_fd);
+        const reopened = try a.adopt(&domain, testing.allocator, &new_fd, .{});
+        try testing.expectEqual(reopened, try a.borrow());
+        try testing.expectEqual(@as(Fd, -1), new_fd);
+        const fresh = try a.interest();
+        try testing.expectError(error.StaleInterest, a.advance(outstanding));
+        try a.cancel(fresh);
+    }
+    try testing.expectEqual(baseline, try fdCount());
+}
+
+test "actual libwayland EOF consumes prepared read and retains kernel failure" {
+    const baseline = try fdCount();
+    {
+        const sockets = try pair();
+        var domain = Domain.init(1);
+        defer domain.deinit() catch |err| std.debug.panic("C fixture owner retirement: {t}", .{err});
+        var owner: Owner = .{};
+        defer owner.close() catch |err| std.debug.panic("C fixture owner retirement: {t}", .{err});
+        var source = sockets[0];
+        const conn = try owner.adopt(&domain, testing.allocator, &source, .{});
+        const interest = try readyFor(&owner, linux.POLL.HUP);
+        fixture.close(sockets[1]);
+        try testing.expectError(error.LibwaylandError, owner.advance(interest));
+        try testing.expect((conn.failure() orelse return error.ExpectedFailure) == error.LibwaylandError);
+        try testing.expectEqual(@as(c_int, c.EPIPE), owner.state.?.lib_error);
+        try testing.expectError(error.StaleInterest, owner.cancel(interest));
+        try testing.expectError(error.ConnectionFailed, owner.interest());
+        const stats = try owner.leaseStats();
+        try testing.expectEqual(stats.prepared, stats.completed + stats.cancelled);
+    }
+    try testing.expectEqual(baseline, try fdCount());
+}
+
+test "libwayland constructor refusal and stable owner rollback are bounded" {
+    const baseline = try fdCount();
+    {
+        var domain = Domain.init(1);
+        defer domain.deinit() catch |err| std.debug.panic("C fixture owner retirement: {t}", .{err});
+        var owner: Owner = .{};
+        defer owner.close() catch |err| std.debug.panic("C fixture owner retirement: {t}", .{err});
+        for (0..2) |i| {
+            const sockets = try pair();
+            defer fixture.close(sockets[1]);
+            var source = sockets[0];
+            var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = i });
+            try testing.expectError(error.OutOfMemory, owner.adopt(&domain, failing.allocator(), &source, .{}));
+            try testing.expectEqual(@as(Fd, -1), source);
+            try expectClosed(sockets[0]);
+            try testing.expectEqual(@as(usize, 0), domain.count);
+        }
+        const sockets = try pair();
+        defer fixture.close(sockets[1]);
+        var source = sockets[0];
+        const conn = try owner.adopt(&domain, testing.allocator, &source, .{ .client_slots = 3 });
+        const cb = try sync(conn);
+        try testing.expectError(error.CapacityExceeded, sync(conn));
+        try testing.expectEqual(@as(?u32, 1), conn.requests().versionOf(protocol.handle(cb)));
+        try testing.expectEqual(@as(usize, 3), owner.state.?.entries.capacity);
+    }
+    try testing.expectEqual(baseline, try fdCount());
+}
+
+test "real libwayland flush EAGAIN retains lease and exact queued bytes" {
+    const baseline = try fdCount();
+    {
+        const sockets = try pair();
+        defer fixture.close(sockets[1]);
+        var domain = Domain.init(1);
+        defer domain.deinit() catch |err| std.debug.panic("C fixture owner retirement: {t}", .{err});
+        var owner: Owner = .{};
+        defer owner.close() catch |err| std.debug.panic("C fixture owner retirement: {t}", .{err});
+        var source = sockets[0];
+        const conn = try owner.adopt(&domain, testing.allocator, &source, .{});
+        const snd: c_int = 2048;
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.setsockopt(sockets[0], linux.SOL.SOCKET, linux.SO.SNDBUF, std.mem.asBytes(&snd).ptr, @sizeOf(c_int))));
+        const req = conn.requests();
+        const display: wl.Display = .{ .id = .display, .stamp = req.display().stamp };
+        const registry = try display.getRegistry(req);
+        const compositor = try registry.bind(req, 1, wl.Compositor, 4);
+        const region = try compositor.createRegion(req);
+        const region_id = c.wl_proxy_get_id(owner.state.?.entries.items[@backingInt(region.id)].proxy.?);
+        for (0..1800) |i| try region.add(req, @intCast(i), 0, 64, 32);
+        try region.destroy(req);
+        const bytes = owner.state.?.pending_bytes;
+        try testing.expectEqual(Connection.Progress.blocked, try conn.flushSome());
+        const lease = try owner.interest();
+        try testing.expect(lease.poll.events & linux.POLL.OUT != 0);
+        try owner.cancel(lease);
+        const words = try testing.allocator.alloc(u32, bytes / 4);
+        const actual = std.mem.sliceAsBytes(words);
+        defer testing.allocator.free(words);
+        var pos: usize = 0;
+        for (0..8192) |_| {
+            if (pos < bytes) {
+                const n = linux.recvfrom(sockets[1], actual[pos..].ptr, @min(bytes - pos, 257), linux.MSG.DONTWAIT, null, null);
+                switch (linux.errno(n)) {
+                    .SUCCESS => pos += n,
+                    .AGAIN => {},
+                    else => return error.ReadFailed,
+                }
+            }
+            switch (try conn.flushSome()) {
+                .idle, .transferred => try testing.expectEqual(@as(usize, 0), owner.state.?.pending_bytes),
+                .blocked, .interrupted => try testing.expect(owner.state.?.pending_bytes != 0),
+            }
+            if (pos == bytes and owner.state.?.pending_bytes == 0) break;
+        }
+        try testing.expectEqual(bytes, pos);
+        // registry, bind and region constructor precede the region.add batch.
+        const header_words = (bytes - 1800 * 24 - 8) / 4;
+        for (0..1800) |i| {
+            const w = words[header_words + i * 6 ..][0..6];
+            try testing.expectEqualSlices(u32, &.{ region_id, 24 << 16 | 1, @intCast(i), 0, 64, 32 }, w);
+        }
+        try testing.expectEqualSlices(u32, &.{ region_id, 8 << 16 }, words[words.len - 2 ..]);
+        try testing.expect(owner.state.?.blocked_count > 0);
+        try testing.expectEqual(@as(usize, 0), owner.state.?.pending_bytes);
+        std.debug.print("libwayland backpressure: {d} bytes, {d} blocked flushes, exact region requests\n", .{ bytes, owner.state.?.blocked_count });
+    }
+    try testing.expectEqual(baseline, try fdCount());
+}
+
+test "libwayland duplicate and move retain exact descriptor contents after numeric reuse" {
+    const proof = @import("socket-proof");
+    const baseline = try fdCount();
+    {
+        const sockets = try pair();
+        defer fixture.close(sockets[1]);
+        var domain = Domain.init(1);
+        defer domain.deinit() catch |err| std.debug.panic("C fixture owner retirement: {t}", .{err});
+        var owner: Owner = .{};
+        defer owner.close() catch |err| std.debug.panic("C fixture owner retirement: {t}", .{err});
+        var source = sockets[0];
+        const conn = try owner.adopt(&domain, testing.allocator, &source, .{ .outgoing_fds = 2 });
+        const req = conn.requests();
+        const registry = try (wl.Display{ .id = .display, .stamp = req.display().stamp }).getRegistry(req);
+        const shm = try registry.bind(req, 1, wl.Shm, 1);
+        const original = try proof.marker(0);
+        defer fixture.close(original);
+        const replacement = try proof.marker(93);
+        defer fixture.close(replacement);
+        const duplicated_pool = try shm.createPool(req, .{ .duplicate = original }, 4096);
+        try testing.expectEqual(@as(?u32, 1), req.versionOf(protocol.handle(duplicated_pool)));
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.dup3(replacement, original, linux.SOCK.CLOEXEC)));
+        try proof.expectMarker(original, 93);
+        var moving = try proof.marker(1);
+        defer if (moving >= 0) {
+            fixture.close(moving);
+        };
+        const old_number = moving;
+        const moved_pool = try shm.createPool(req, .{ .move = &moving }, 4096);
+        try testing.expectEqual(@as(?u32, 1), req.versionOf(protocol.handle(moved_pool)));
+        try testing.expect(duplicated_pool.stamp != moved_pool.stamp);
+        try testing.expectEqual(@as(Fd, -1), moving);
+        try expectClosed(old_number);
+        var refused = try proof.marker(2);
+        defer if (refused >= 0) {
+            fixture.close(refused);
+        };
+        const refused_number = refused;
+        const bytes = owner.state.?.pending_bytes;
+        try testing.expectError(error.CapacityExceeded, shm.createPool(req, .{ .move = &refused }, 4096));
+        try testing.expectEqual(refused_number, refused);
+        try testing.expectEqual(bytes, owner.state.?.pending_bytes);
+        try testing.expectEqual(@as(usize, 2), owner.state.?.pending_fds);
+        try fixtureFlush(conn);
+        var buffer: [4096]u8 = undefined;
+        var pos: usize = 0;
+        var index: usize = 0;
+        for (0..64) |_| {
+            if (pos == bytes) break;
+            pos += try proof.drainPeer(sockets[1], buffer[pos..][0..@min(257, bytes - pos)], &index);
+        }
+        try testing.expectEqual(bytes, pos);
+        try testing.expectEqual(@as(usize, 2), index);
+        try proof.expectMarker(original, 93);
+        try proof.expectMarker(refused, 2);
+        // Retire while another C-owned descriptor is still queued.
+        const final_pool = try shm.createPool(req, .{ .duplicate = refused }, 4096);
+        try testing.expectEqual(@as(?u32, 1), req.versionOf(protocol.handle(final_pool)));
+        try testing.expectEqual(@as(usize, 1), owner.state.?.pending_fds);
+        try owner.close();
+        try proof.expectMarker(refused, 2);
+    }
+    try testing.expectEqual(baseline, try fdCount());
+}
+
+test "libwayland actual EINTR cancels each lease against one absolute deadline" {
+    const Signals = @import("socket-proof").Signals;
+    const sockets = try pair();
+    defer fixture.close(sockets[1]);
+    var domain = Domain.init(1);
+    defer domain.deinit() catch |err| std.debug.panic("C fixture owner retirement: {t}", .{err});
+    var owner: Owner = .{};
+    defer owner.close() catch |err| std.debug.panic("C fixture owner retirement: {t}", .{err});
+    var source = sockets[0];
+    const conn = try owner.adopt(&domain, testing.allocator, &source, .{});
+    const action: linux.Sigaction = .{ .handler = .{ .handler = Signals.handler }, .mask = linux.sigemptyset(), .flags = 0 };
+    var previous: linux.Sigaction = undefined;
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.sigaction(.USR1, &action, &previous)));
+    defer {
+        const result = linux.errno(linux.sigaction(.USR1, &previous, null));
+        if (result != .SUCCESS) std.debug.panic("fixture signal handler restoration: {t}", .{result});
+    }
+    var mask = linux.sigemptyset();
+    linux.sigaddset(&mask, .USR1);
+    var old_mask: linux.sigset_t = undefined;
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.sigprocmask(linux.SIG.UNBLOCK, &mask, &old_mask)));
+    defer {
+        const result = linux.errno(linux.sigprocmask(linux.SIG.SETMASK, &old_mask, null));
+        if (result != .SUCCESS) std.debug.panic("fixture signal mask restoration: {t}", .{result});
+    }
+    @atomicStore(u32, &Signals.received, 0, .monotonic);
+    const timer = try Signals.timer();
+    defer Signals.stopTimer(timer);
+    const start = try wait.nowNs();
+    const deadline = start + 50 * std.time.ns_per_ms;
+    var interrupts: usize = 0;
+    while (true) {
+        const lease = try owner.interest();
+        var fds = [_]linux.pollfd{lease.poll};
+        const result = try wait.until(&fds, deadline);
+        try owner.cancel(lease);
+        switch (result) {
+            .timeout => break,
+            .interrupted => interrupts += 1,
+            .ready => return error.UnexpectedReadiness,
+        }
+    }
+    const elapsed = (try wait.nowNs()) - start;
+    try testing.expect(interrupts > 0 and elapsed >= 50 * std.time.ns_per_ms and elapsed < 500 * std.time.ns_per_ms);
+    const stats = try owner.leaseStats();
+    try testing.expectEqual(stats.prepared, stats.cancelled);
+    try testing.expectEqual(@as(u64, 0), stats.completed);
+    try testing.expect(conn.failure() == null);
+    std.debug.print("libwayland EINTR: {d} actual interrupted waits, {d}us, all leases retired\n", .{ interrupts, elapsed / std.time.ns_per_us });
+}
+
+test "libwayland callback may queue requests but cannot close or prepare a nested read" {
+    const sockets = try pair();
+    defer fixture.close(sockets[1]);
+    var domain = Domain.init(1);
+    defer domain.deinit() catch |err| std.debug.panic("C fixture owner retirement: {t}", .{err});
+    var owner: Owner = .{};
+    defer owner.close() catch |err| std.debug.panic("C fixture owner retirement: {t}", .{err});
+    var source = sockets[0];
+    const conn = try owner.adopt(&domain, testing.allocator, &source, .{});
+    const cb = try sync(conn);
+    const Probe = struct {
+        owner: *Owner,
+        done: bool = false,
+        fn handle(self: *@This(), connection: *Connection, _: wl.Callback, _: wl.Callback.Event) !void {
+            try testing.expectError(error.Reentrant, self.owner.close());
+            try testing.expectError(error.Reentrant, self.owner.interest());
+            try testing.expectError(error.Reentrant, connection.flushSome());
+            try testing.expectError(error.Reentrant, connection.dispatchPending());
+            const queued = try sync(connection);
+            try testing.expectEqual(@as(?u32, 1), connection.requests().versionOf(protocol.handle(queued)));
+            self.done = true;
+        }
+    };
+    var probe: Probe = .{ .owner = &owner };
+    try conn.setListener(cb, &probe, Probe.handle);
+    try fixtureFlush(conn);
+    const id = c.wl_proxy_get_id(owner.state.?.entries.items[@backingInt(cb.id)].proxy.?);
+    const words = [_]u32{ id, 12 << 16, 42, 1, 12 << 16 | 1, id };
+    try testing.expectEqual(@as(usize, @sizeOf(@TypeOf(words))), linux.write(sockets[1], std.mem.asBytes(&words), @sizeOf(@TypeOf(words))));
+    try owner.advance(try readyFor(&owner, linux.POLL.IN));
+    try testing.expect(probe.done and conn.failure() == null);
+    try testing.expectEqual(@as(usize, 12), owner.state.?.pending_bytes);
+}
+
+test "retire exact callback locally; delete_id without done and late done cannot reach retired owner" {
+    const baseline = try fdCount();
+    {
+        const sockets = try pair();
+        defer fixture.close(sockets[1]);
+        var domain = Domain.init(1);
+        defer domain.deinit() catch |err| std.debug.panic("C fixture owner retirement: {t}", .{err});
+        var owner: Owner = .{};
+        defer owner.close() catch |err| std.debug.panic("C fixture owner retirement: {t}", .{err});
+        var fd = sockets[0];
+        const conn = try owner.adopt(&domain, testing.allocator, &fd, .{});
+        const req = conn.requests();
+        const display: wl.Display = .{ .id = .display, .stamp = req.display().stamp };
+        try testing.expectError(error.InvalidObject, conn.retireCallback(display));
+        const Probe = struct {
+            count: usize = 0,
+            fn done(self: *@This(), _: *Connection, _: wl.Callback, _: wl.Callback.Event) void {
+                self.count += 1;
+            }
+        };
+        var counter: Probe = .{};
+        for ([_]bool{ false, true }) |late_done| {
+            const cb = try sync(conn);
+            try conn.setListener(cb, &counter, Probe.done);
+            try fixtureFlush(conn);
+            const id = c.wl_proxy_get_id(owner.state.?.entries.items[@backingInt(cb.id)].proxy.?);
+            try conn.retireCallback(cb);
+            try testing.expectError(error.InvalidObject, conn.retireCallback(cb));
+            try testing.expectEqual(@as(?u32, null), req.versionOf(protocol.handle(cb)));
+            if (late_done) {
+                const words = [_]u32{ id, 12 << 16, 42 };
+                try testing.expectEqual(@as(usize, 12), linux.write(sockets[1], std.mem.asBytes(&words), 12));
+            }
+            const words = [_]u32{ 1, 12 << 16 | 1, id };
+            try testing.expectEqual(@as(usize, 12), linux.write(sockets[1], std.mem.asBytes(&words), 12));
+            try owner.advance(try readyFor(&owner, linux.POLL.IN));
+            try testing.expectEqual(@as(usize, 0), counter.count);
+            try testing.expect(conn.failure() == null);
+        }
+        const fresh = try sync(conn);
+        try conn.setListener(fresh, &counter, Probe.done);
+        try fixtureFlush(conn);
+        const id = c.wl_proxy_get_id(owner.state.?.entries.items[@backingInt(fresh.id)].proxy.?);
+        const words = [_]u32{ id, 12 << 16, 1, 1, 12 << 16 | 1, id };
+        try testing.expectEqual(@as(usize, 24), linux.write(sockets[1], std.mem.asBytes(&words), 24));
+        try owner.advance(try readyFor(&owner, linux.POLL.IN));
+        try testing.expectEqual(@as(usize, 1), counter.count);
+    }
+    try testing.expectEqual(baseline, try fdCount());
+}
+
+fn keyboardFixture(conn: *Connection) !wl.Keyboard {
+    const req = conn.requests();
+    const reg = try (wl.Display{ .id = .display, .stamp = req.display().stamp }).getRegistry(req);
+    const seat = try reg.bind(req, 1, wl.Seat, 7);
+    return seat.getKeyboard(req);
+}
+
+fn sendKeymap(owner: *Owner, peer: Fd, keyboard: wl.Keyboard, fd: Fd) !void {
+    const entry = try owner.state.?.lookup(protocol.handle(keyboard), &wl.Keyboard.interface, true);
+    const id = c.wl_proxy_get_id(entry.proxy.?);
+    const words = [_]u32{ id, 16 << 16, 1, 4096 };
+    try @import("socket-proof").sendFragment(peer, std.mem.asBytes(&words), &.{fd});
+}
+
+test "actual libwayland keyboard FD delivered exactly once and discarded when listener absent" {
+    const proof = @import("socket-proof");
+    const before = try fdCount();
+    {
+        const sockets = try pair();
+        defer fixture.close(sockets[1]);
+        var domain = Domain.init(1);
+        defer domain.deinit() catch |err| std.debug.panic("C fixture owner retirement: {t}", .{err});
+        var owner: Owner = .{};
+        defer owner.close() catch |err| std.debug.panic("C fixture owner retirement: {t}", .{err});
+        var fd = sockets[0];
+        const conn = try owner.adopt(&domain, testing.allocator, &fd, .{});
+        const keyboard = try keyboardFixture(conn);
+        const source = try proof.marker(93);
+        defer fixture.close(source);
+        const Handler = struct {
+            n: usize = 0,
+            fn key(self: *@This(), _: *Connection, _: wl.Keyboard, event: wl.Keyboard.Event) !void {
+                const map = event.keymap;
+                defer fixture.close(map.fd);
+                try proof.expectMarker(map.fd, 93);
+                try testing.expectEqual(@as(u32, 4096), map.size);
+                try testing.expectEqual(wl.Keyboard.KeymapFormat.xkb_v1, map.format);
+                self.n += 1;
+            }
+        };
+        var handler: Handler = .{};
+        try conn.setListener(keyboard, &handler, Handler.key);
+        try fixtureFlush(conn);
+        const live = try fdCount();
+        try sendKeymap(&owner, sockets[1], keyboard, source);
+        try owner.advance(try readyFor(&owner, linux.POLL.IN));
+        try testing.expectEqual(@as(usize, 1), handler.n);
+        try testing.expectEqual(live, try fdCount());
+        try conn.clearListener(keyboard);
+        try sendKeymap(&owner, sockets[1], keyboard, source);
+        try owner.advance(try readyFor(&owner, linux.POLL.IN));
+        try testing.expectEqual(@as(usize, 1), handler.n);
+        try testing.expectEqual(live, try fdCount());
+        try proof.expectMarker(source, 93);
+    }
+    try testing.expectEqual(before, try fdCount());
+}
+
+test "libwayland keymap per-event admission failure closes received FD before handler" {
+    const proof = @import("socket-proof");
+    const before = try fdCount();
+    {
+        const sockets = try pair();
+        defer fixture.close(sockets[1]);
+        var domain = Domain.init(1);
+        defer domain.deinit() catch |err| std.debug.panic("C fixture owner retirement: {t}", .{err});
+        var owner: Owner = .{};
+        defer owner.close() catch |err| std.debug.panic("C fixture owner retirement: {t}", .{err});
+        var fd = sockets[0];
+        const conn = try owner.adopt(&domain, testing.allocator, &fd, .{ .incoming_fds = 0 });
+        const keyboard = try keyboardFixture(conn);
+        const Handler = struct {
+            fn key(_: void, _: *Connection, _: wl.Keyboard, e: wl.Keyboard.Event) !void {
+                fixture.close(e.keymap.fd);
+                return error.UnexpectedDelivery;
+            }
+        };
+        try conn.setListener(keyboard, {}, Handler.key);
+        try fixtureFlush(conn);
+        const source = try proof.marker(93);
+        defer fixture.close(source);
+        const live = try fdCount();
+        try sendKeymap(&owner, sockets[1], keyboard, source);
+        try testing.expectError(error.ConnectionFailed, owner.advance(try readyFor(&owner, linux.POLL.IN)));
+        try testing.expect((conn.failure() orelse return error.ExpectedFailure) == error.CapacityExceeded);
+        try testing.expectEqual(live, try fdCount());
+    }
+    try testing.expectEqual(before, try fdCount());
+}
+
+test "libwayland queued keymap after failing listener is retired without double close" {
+    const proof = @import("socket-proof");
+    const before = try fdCount();
+    {
+        const sockets = try pair();
+        defer fixture.close(sockets[1]);
+        var domain = Domain.init(1);
+        defer domain.deinit() catch |err| std.debug.panic("C fixture owner retirement: {t}", .{err});
+        var owner: Owner = .{};
+        defer owner.close() catch |err| std.debug.panic("C fixture owner retirement: {t}", .{err});
+        var fd = sockets[0];
+        const conn = try owner.adopt(&domain, testing.allocator, &fd, .{});
+        const keyboard = try keyboardFixture(conn);
+        const Handler = struct {
+            count: usize = 0,
+            replacement: Fd = -1,
+            source: Fd,
+            fn key(self: *@This(), _: *Connection, _: wl.Keyboard, event: wl.Keyboard.Event) !void {
+                self.count += 1;
+                const received = event.keymap.fd;
+                {
+                    defer fixture.close(received);
+                    try proof.expectMarker(received, 93);
+                }
+                // Force exact numeric reuse. Dispatcher must not close
+                // a delivered FD a second time when the handler errors.
+                try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.dup3(self.source, received, linux.SOCK.CLOEXEC)));
+                self.replacement = received;
+                return error.HandlerFailed;
+            }
+        };
+        const source = try proof.marker(93);
+        defer fixture.close(source);
+        const replacement_source = try proof.marker(42);
+        defer fixture.close(replacement_source);
+        var handler: Handler = .{ .source = replacement_source };
+        defer if (handler.replacement >= 0) {
+            fixture.close(handler.replacement);
+        };
+        try conn.setListener(keyboard, &handler, Handler.key);
+        try fixtureFlush(conn);
+        const live = try fdCount();
+        // Two complete keymap messages with actual SCM_RIGHTS.
+        const entry = try owner.state.?.lookup(protocol.handle(keyboard), &wl.Keyboard.interface, true);
+        const id = c.wl_proxy_get_id(entry.proxy.?);
+        const words = [_]u32{ id, 16 << 16, 1, 4096, id, 16 << 16, 1, 4096 };
+        try proof.sendFragment(sockets[1], std.mem.asBytes(&words), &.{ source, source });
+        try testing.expectError(error.ConnectionFailed, owner.advance(try readyFor(&owner, linux.POLL.IN)));
+        try testing.expect((conn.failure() orelse return error.ExpectedFailure) == error.HandlerFailed);
+        try testing.expectEqual(@as(usize, 1), handler.count);
+        try proof.expectMarker(handler.replacement, 42);
+        // Both events reached one dispatch batch; only the exact
+        // replacement from the invoked handler remains open.
+        try testing.expectEqual(live + 1, try fdCount());
+        try owner.close();
+        // Owner teardown has retired C private pending descriptors too.
+        try testing.expectEqual(live, try fdCount());
+        try proof.expectMarker(handler.replacement, 42);
+    }
+    try testing.expectEqual(before, try fdCount());
+}
+
+test "libwayland destroyed keyboard discards pending keymap without invoking old listener" {
+    const proof = @import("socket-proof");
+    const before = try fdCount();
+    {
+        const sockets = try pair();
+        defer fixture.close(sockets[1]);
+        var domain = Domain.init(1);
+        defer domain.deinit() catch |err| std.debug.panic("C fixture owner retirement: {t}", .{err});
+        var owner: Owner = .{};
+        defer owner.close() catch |err| std.debug.panic("C fixture owner retirement: {t}", .{err});
+        var fd = sockets[0];
+        const conn = try owner.adopt(&domain, testing.allocator, &fd, .{});
+        const keyboard = try keyboardFixture(conn);
+        const Handler = struct {
+            fn key(_: void, _: *Connection, _: wl.Keyboard, event: wl.Keyboard.Event) !void {
+                fixture.close(event.keymap.fd);
+                return error.UnexpectedDelivery;
+            }
+        };
+        try conn.setListener(keyboard, {}, Handler.key);
+        try fixtureFlush(conn);
+        const source = try proof.marker(93);
+        defer fixture.close(source);
+        const live = try fdCount();
+        try sendKeymap(&owner, sockets[1], keyboard, source);
+        const read = try readyFor(&owner, linux.POLL.IN);
+        try owner.finishRead(read);
+        // C owns queued closure until dispatch. Destroying proxy must
+        // discard it with its descriptor, without a Zig callback.
+        try keyboard.release(conn.requests());
+        try testing.expect((try conn.dispatchPending()) > 0);
+        try testing.expectEqual(live, try fdCount());
+        try testing.expect(conn.failure() == null);
+    }
+    try testing.expectEqual(before, try fdCount());
+}
+
+test "actual retired surface references in input focus events remain nonoperable" {
+    const proof = @import("socket-proof");
+    const baseline = try fdCount();
+    {
+        const sockets = try pair();
+        defer fixture.close(sockets[1]);
+        var domain = Domain.init(1);
+        defer domain.deinit() catch |err| std.debug.panic("C fixture owner retirement: {t}", .{err});
+        var owner: Owner = .{};
+        defer owner.close() catch |err| std.debug.panic("C fixture owner retirement: {t}", .{err});
+        var fd = sockets[0];
+        const conn = try owner.adopt(&domain, testing.allocator, &fd, .{});
+        const req = conn.requests();
+        const reg = try (wl.Display{ .id = .display, .stamp = req.display().stamp }).getRegistry(req);
+        const comp = try reg.bind(req, 1, wl.Compositor, 4);
+        const seat = try reg.bind(req, 2, wl.Seat, 7);
+        const keyboard = try seat.getKeyboard(req);
+        const pointer = try seat.getPointer(req);
+        const surface = try comp.createSurface(req);
+        const manager = try reg.bind(req, 3, zwp.TextInputManagerV3, 1);
+        const text_input = try manager.getTextInput(req, seat);
+        const Counter = struct {
+            count: usize = 0,
+            fn key(self: *@This(), _: *Connection, _: wl.Keyboard, e: wl.Keyboard.Event) !void {
+                const focus = switch (e) {
+                    .enter => |a| a.surface,
+                    .leave => |a| a.surface,
+                    else => return error.UnexpectedEvent,
+                };
+                try testing.expectEqual(protocol.ObjectId.null, focus.id);
+                try testing.expectEqual(@as(u64, 0), focus.stamp);
+                self.count += 1;
+            }
+            fn point(self: *@This(), _: *Connection, _: wl.Pointer, e: wl.Pointer.Event) !void {
+                const focus = switch (e) {
+                    .enter => |a| a.surface,
+                    .leave => |a| a.surface,
+                    else => return error.UnexpectedEvent,
+                };
+                try testing.expectEqual(protocol.ObjectId.null, focus.id);
+                try testing.expectEqual(@as(u64, 0), focus.stamp);
+                self.count += 1;
+            }
+            fn text(self: *@This(), _: *Connection, _: zwp.TextInputV3, e: zwp.TextInputV3.Event) !void {
+                const focus = switch (e) {
+                    .enter => |a| a.surface,
+                    .leave => |a| a.surface,
+                    else => return error.UnexpectedEvent,
+                };
+                try testing.expectEqual(protocol.ObjectId.null, focus.id);
+                try testing.expectEqual(@as(u64, 0), focus.stamp);
+                self.count += 1;
+            }
+        };
+        var counter: Counter = .{};
+        try conn.setListener(keyboard, &counter, Counter.key);
+        try conn.setListener(pointer, &counter, Counter.point);
+        try conn.setListener(text_input, &counter, Counter.text);
+        try fixtureFlush(conn);
+        const state = owner.state.?;
+        const key_id = c.wl_proxy_get_id((try state.lookup(protocol.handle(keyboard), null, true)).proxy.?);
+        const ptr_id = c.wl_proxy_get_id((try state.lookup(protocol.handle(pointer), null, true)).proxy.?);
+        const surface_id = c.wl_proxy_get_id((try state.lookup(protocol.handle(surface), null, true)).proxy.?);
+        const text_id = c.wl_proxy_get_id((try state.lookup(protocol.handle(text_input), null, true)).proxy.?);
+        const enters = [_]u32{ key_id, 20 << 16 | 1, 1, surface_id, 0, ptr_id, 24 << 16, 2, surface_id, 0, 0, text_id, 12 << 16, surface_id };
+        try proof.sendFragment(sockets[1], std.mem.asBytes(&enters), &.{});
+        // Enter closures are parsed while the proxy still exists.
+        try owner.finishRead(try readyFor(&owner, linux.POLL.IN));
+        try surface.destroy(req);
+        try testing.expect((try conn.dispatchPending()) > 0);
+        try testing.expectEqual(@as(usize, 3), counter.count);
+        // Later leaves are parsed after local proxy destruction.
+        const leaves = [_]u32{ key_id, 16 << 16 | 2, 3, surface_id, ptr_id, 16 << 16 | 1, 4, surface_id, text_id, 12 << 16 | 1, surface_id };
+        try proof.sendFragment(sockets[1], std.mem.asBytes(&leaves), &.{});
+        try owner.advance(try readyFor(&owner, linux.POLL.IN));
+        try testing.expectEqual(@as(usize, 6), counter.count);
+        try testing.expect(conn.failure() == null);
+        // An actual null wire argument is still a protocol error.
+        const malformed = [_]u32{ text_id, 12 << 16 | 1, 0 };
+        try proof.sendFragment(sockets[1], std.mem.asBytes(&malformed), &.{});
+        try testing.expectError(error.LibwaylandError, owner.advance(try readyFor(&owner, linux.POLL.IN)));
+        try testing.expectEqual(@as(usize, 6), counter.count);
+    }
+    try testing.expectEqual(baseline, try fdCount());
+}
+
+test "abandon, poll invalid and actual flush failure retire exactly one C preparation" {
+    const before = try fdCount();
+    for ([_]enum { abandon, invalid_poll, flush_failure }{ .abandon, .invalid_poll, .flush_failure }) |scenario| {
+        const sockets = try pair();
+        var peer = sockets[1];
+        defer if (peer >= 0) fixture.close(peer);
+        var domain = Domain.init(1);
+        defer domain.deinit() catch |err| std.debug.panic("lease test domain retirement: {t}", .{err});
+        var owner: Owner = .{};
+        defer owner.close() catch |err| std.debug.panic("lease test owner retirement: {t}", .{err});
+        var fd = sockets[0];
+        const conn = try owner.adopt(&domain, testing.allocator, &fd, .{});
+        const cb = try sync(conn);
+        try testing.expectEqual(@as(?u32, 1), conn.requests().versionOf(protocol.handle(cb)));
+        const lease = try owner.interest();
+        try testing.expectError(error.Reentrant, conn.dispatchPending());
+        const active = try owner.leaseStats();
+        try testing.expectEqual(@as(u64, 1), active.prepared);
+        try testing.expectEqual(@as(u64, 0), active.cancelled + active.completed);
+        var wrong = lease;
+        wrong.lease = 0;
+        try testing.expectError(error.StaleInterest, owner.cancel(wrong));
+        switch (scenario) {
+            .abandon => conn.abandon(error.TestCompoundFailure),
+            .invalid_poll => {
+                // Explicit invalid readiness fault, not a real kernel NVAL
+                // from closing a still-owned C descriptor behind its back.
+                var invalid = lease;
+                invalid.poll.revents = linux.POLL.NVAL;
+                try testing.expectError(error.ConnectionClosed, owner.advance(invalid));
+            },
+            .flush_failure => {
+                fixture.close(peer);
+                peer = -1;
+                try testing.expectError(error.LibwaylandError, conn.flushSome());
+            },
+        }
+        const expected = switch (scenario) {
+            .abandon => error.TestCompoundFailure,
+            .invalid_poll => error.ConnectionClosed,
+            .flush_failure => error.LibwaylandError,
+        };
+        try testing.expect((conn.failure() orelse return error.ExpectedFailure) == expected);
+        conn.abandon(error.LaterFailure);
+        try testing.expect((conn.failure() orelse return error.ExpectedFailure) == expected);
+        try testing.expectError(error.StaleInterest, owner.cancel(lease));
+        try testing.expectError(error.StaleInterest, owner.advance(lease));
+        try testing.expectError(error.ConnectionFailed, conn.dispatchPending());
+        try testing.expectError(error.ConnectionFailed, owner.interest());
+        const retired = try owner.leaseStats();
+        try testing.expectEqual(@as(u64, 1), retired.prepared);
+        try testing.expectEqual(@as(u64, 1), retired.cancelled);
+        try testing.expectEqual(@as(u64, 0), retired.completed);
+        try owner.close();
+        try testing.expectEqual(@as(usize, 0), domain.count);
+    }
+    try testing.expectEqual(before, try fdCount());
+}

@@ -5,7 +5,12 @@ Read decisionlog.md for the operator's historical decisions; append dated
 entries in the operator's words, never rewrite earlier entries or assign
 mutable status to them. Wattle owns
 borrowed CPU drawing, text presentation and concrete UI components, never
-application state, Wayland presentation, D-Bus, input injection, or a resident.
+application state, product consent policy, input injection, or a resident.
+The project includes independently versioned rendering, image, UI and window
+packages; native platform integration (clipboard first) will gain its own
+child when qualified. The project owns these mechanisms, not application
+policy. Window owns Wayland presentation, input facts and transport; the
+renderer and image decoder never acquire window/platform dependencies.
 
 Zero accepted technical debt. Deliver idiomatic, pragmatic Zig: direct
 control flow, narrow responsibilities, checked arithmetic, bounded storage,
@@ -30,8 +35,13 @@ and one licensed Noto Sans asset. No second clip engine or runtime font
 engine. The qualified native implementation is the sole maintained
 rendering path; do not restore retired SDL source or build options.
 The distribution root owns build/test/benchmark
-coordination, not new runtime implementation. Root gates forward child module identity and compose
-child check/test/audit; do not duplicate owned source coverage. Image
+coordination, not new runtime implementation. Root gates forward selected child module identity and compose
+child check/test/audit; the default graph covers every maintained child.
+Renderer and Wayland transport choices are independent. Preserve package
+versions, fingerprints and exact child module identity. Use one repository
+and coherent small Git checkpoints, not long-lived scratch implementations.
+Scratch is for finite experiments, independent evidence and pre-commit
+proofs, not a parallel product source of truth. Image
 decoding belongs to the independent wattle-image package, not
 rendering or UI. The operator selected the exact STB 2.30 vendor snapshot;
 qualify each enabled format, keep C private, Zig owns all allocation and
@@ -43,7 +53,9 @@ and the Zig linker on the current Linux host. Consumers choose their final
 executable codegen; require LLVM for production performance qualification.
 Keep native rendering, allocation and resource ownership in Zig. Avoid C
 interop where Zig-owned mechanisms suffice; existing font-native dependencies, plus the explicitly selected STB decoder
-boundary, are not authorization to add other C glue.
+boundary, are not authorization to add unrelated C glue. The independently
+qualified libwayland window adapter is an explicit optional transport; it
+never becomes a renderer or native-window dependency.
 Measure matching CPU time and the full memory spectrum (RSS/PSS, private/
 shared, anonymous/file/shmem, virtual/peak/swap, allocation and idle state)
 before promoting a runtime change.

@@ -1,0 +1,881 @@
+//! Experimental native CPU role owner. No product policy, renderer,
+//! background thread, blocking dispatch or implicit repaint scheduling.
+const std = @import("std");
+const linux = std.os.linux;
+const resources = @import("resources");
+const protocol = @import("wire");
+const protocols = @import("protocols");
+const wl = protocols.wl;
+const xdg = protocols.xdg;
+const zwlr = protocols.zwlr;
+const wp = protocols.wp;
+const geometry = @import("geometry.zig");
+/// CPU surface model with no input owner or XKB dependency.
+pub fn Model(comptime client: type) type {
+    return model(client, void);
+}
+
+/// CPU surface model with a selected-seat input owner.
+pub fn InputModel(comptime client: type, comptime xkb: type) type {
+    return model(client, @import("input.zig").Owner(client, xkb));
+}
+
+fn model(comptime client: type, comptime Input: type) type {
+    return struct {
+        /// Checked shared logical/physical extent representation.
+        pub const Extent = geometry.Extent;
+        /// Concrete input owner type, or void for CPU-only selection.
+        pub const InputOwner = Input;
+        const Layout = geometry.Layout;
+        const scale_unit = geometry.scale_unit;
+
+        const max_outputs = 32;
+        const max_surfaces = 8;
+        const max_buffers = 4;
+
+        /// Representation limits; caller chooses the actual admitted scope.
+        pub const Limits = struct {
+            surfaces: usize,
+            buffers_per_surface: usize,
+            max_side: u32,
+            max_buffer_bytes: usize,
+            mapped_bytes: usize,
+            seat_name: if (Input == void) void else ?[]const u8 = if (Input == void) {} else null,
+            compose_locale: if (Input == void) void else ?[]const u8 = if (Input == void) {} else null,
+            cursor_mode: if (Input == void) void else @import("cursor.zig").Mode = if (Input == void) {} else .disabled,
+            ime: if (Input == void) void else bool = if (Input == void) {} else false,
+
+            fn validate(l: Limits) !void {
+                if (l.surfaces == 0 or l.surfaces > max_surfaces or
+                    l.buffers_per_surface == 0 or l.buffers_per_surface > max_buffers or
+                    l.max_side == 0 or l.max_side > 16384 or
+                    l.max_buffer_bytes == 0 or l.max_buffer_bytes > std.math.maxInt(i32) or
+                    l.mapped_bytes < l.max_buffer_bytes)
+                    return error.InvalidLimits;
+            }
+        };
+
+        const Output = struct {
+            global: u32,
+            object: wl.Output,
+            scale: u32 = scale_unit,
+            pending_scale: u32 = scale_unit,
+            name: [96]u8 = undefined,
+            name_len: usize = 0,
+        };
+
+        /// Explicit upstream role and placement policy for a new surface.
+        pub const Role = union(enum) {
+            toplevel: struct { title: [:0]const u8, app_id: [:0]const u8 },
+            layer: struct {
+                output: ?wl.Output = null,
+                namespace: [:0]const u8,
+                level: zwlr.LayerShellV1.Layer,
+                anchor: zwlr.LayerSurfaceV1.Anchor,
+                exclusive_zone: i32,
+                keyboard: zwlr.LayerSurfaceV1.KeyboardInteractivity,
+                margin: [4]i32,
+            },
+        };
+
+        /// Stable connection, discovery state, optional input and bounded surface owner.
+        pub const Display = struct {
+            allocator: std.mem.Allocator,
+            owner: client.Owner = .{},
+            conn: *client.Connection = undefined,
+            limits: Limits,
+            phase: enum { registry, properties, ready } = .registry,
+            sync: ?wl.Callback = null,
+            syncs: u64 = 0,
+            compositor: ?wl.Compositor = null,
+            shm: ?wl.Shm = null,
+            wm: ?xdg.WmBase = null,
+            layers: ?zwlr.LayerShellV1 = null,
+            viewporter: ?wp.Viewporter = null,
+            fractional_manager: ?wp.FractionalScaleManagerV1 = null,
+            manager_names: [6]?u32 = @splat(null),
+            outputs: [max_outputs]?Output = @splat(null),
+            surfaces: [max_surfaces]?*Surface = @splat(null),
+            xrgb: bool = false,
+            mapped_bytes: usize = 0,
+            peak_mapped_bytes: usize = 0,
+            input: Input = if (Input == void) {} else .{},
+            driving: bool = false,
+            painting: bool = false,
+
+            /// Create a display from caller environment authority; discovery remains asynchronous.
+            pub fn open(gpa: std.mem.Allocator, domain: *client.Domain, env: *std.process.Environ.Map, limits: Limits) !*Display {
+                try limits.validate();
+                const d = try gpa.create(Display);
+                errdefer gpa.destroy(d);
+                d.* = .{ .allocator = gpa, .limits = limits };
+                if (comptime Input != void) {
+                    try d.input.init(gpa, limits.seat_name orelse return error.SeatRequired, limits.compose_locale);
+                    // Name copied into the input owner; retain no caller slice.
+                    d.limits.seat_name = null;
+                    d.limits.compose_locale = null;
+                    d.input.cursor.mode = limits.cursor_mode;
+                    d.input.ime_requested = limits.ime;
+                }
+                errdefer if (comptime Input != void) d.input.deinit();
+                d.conn = try d.owner.connect(domain, gpa, env, .{});
+                errdefer d.owner.close() catch |err| std.debug.panic("display constructor rollback: {t}", .{err});
+                try d.start();
+                return d;
+            }
+
+            /// Same mechanism for a transferred connected socket.
+            pub fn adopt(gpa: std.mem.Allocator, domain: *client.Domain, fd: *protocol.Fd, limits: Limits) !*Display {
+                try limits.validate();
+                const d = try gpa.create(Display);
+                errdefer gpa.destroy(d);
+                d.* = .{ .allocator = gpa, .limits = limits };
+                if (comptime Input != void) {
+                    try d.input.init(gpa, limits.seat_name orelse return error.SeatRequired, limits.compose_locale);
+                    // Name copied into the input owner; retain no caller slice.
+                    d.limits.seat_name = null;
+                    d.limits.compose_locale = null;
+                    d.input.cursor.mode = limits.cursor_mode;
+                    d.input.ime_requested = limits.ime;
+                }
+                errdefer if (comptime Input != void) d.input.deinit();
+                d.conn = try d.owner.adopt(domain, gpa, fd, .{});
+                errdefer d.owner.close() catch |err| std.debug.panic("display constructor rollback: {t}", .{err});
+                try d.start();
+                return d;
+            }
+
+            fn start(d: *Display) !void {
+                const req = d.conn.requests();
+                const registry = try (wl.Display{ .id = .display, .stamp = req.display().stamp }).getRegistry(req);
+                try d.conn.setListener(registry, d, onRegistry);
+                try d.queueSync();
+            }
+
+            fn queueSync(d: *Display) !void {
+                const req = d.conn.requests();
+                const cb = try (wl.Display{ .id = .display, .stamp = req.display().stamp }).sync(req);
+                try d.conn.setListener(cb, d, onSync);
+                d.sync = cb;
+            }
+
+            /// Queue one display sync on a ready connection; caller drives completion.
+            pub fn barrier(d: *Display) !void {
+                try d.available();
+                if (d.phase != .ready) return error.NotReady;
+                if (d.sync != null) return error.SyncPending;
+                d.queueSync() catch |err| {
+                    d.conn.abandon(err);
+                    return err;
+                };
+            }
+
+            fn onSync(d: *Display, _: *client.Connection, cb: wl.Callback, _: wl.Callback.Event) !void {
+                if (d.sync == null or d.sync.?.stamp != cb.stamp) return error.InvalidSync;
+                d.sync = null;
+                d.syncs += 1;
+                switch (d.phase) {
+                    .registry => {
+                        d.phase = .properties;
+                        try d.queueSync();
+                    },
+                    .properties => {
+                        if (d.compositor == null or d.shm == null or !d.xrgb) return error.RequiredGlobals;
+                        if (comptime Input != void) {
+                            d.input.cursor.compositor = d.compositor;
+                            d.input.cursor.shm = d.shm;
+                        }
+                        d.phase = .ready;
+                    },
+                    .ready => {},
+                }
+            }
+
+            /// True only after discovery/property fences on a healthy connection.
+            pub fn ready(d: *const Display) bool {
+                return d.phase == .ready and d.conn.failure() == null;
+            }
+
+            fn available(d: *Display) !void {
+                if (d.driving or d.painting) return error.Reentrant;
+                if (d.conn.failure() != null) return error.ConnectionFailed;
+            }
+
+            /// Return the selected input owner's admissible repeat deadline.
+            pub fn repeatDeadline(d: *const Display) ?u64 {
+                if (comptime Input == void) return null;
+                if (d.conn.failure() != null) return null;
+                return d.input.repeatDeadline();
+            }
+
+            /// Arm one repeat using the exact consumed press ticket and caller rate ceiling.
+            pub fn armRepeat(d: *Display, event: @import("input.zig").Event, now: u64, max_rate: u32) !bool {
+                if (comptime Input == void) @compileError("input is disabled");
+                try d.available();
+                return d.input.armRepeat(event, now, max_rate);
+            }
+
+            /// Admit at most one due repeat using current key policy and state.
+            pub fn advanceRepeat(d: *Display, now: u64, comptime allow: fn (@import("input.zig").Key) bool) !bool {
+                if (comptime Input == void) @compileError("input is disabled");
+                try d.available();
+                return d.input.advanceRepeat(now, allow);
+            }
+
+            /// Apply a cursor choice using the exact pointer focus authority.
+            pub fn setCursor(d: *Display, focus: @import("cursor.zig").Focus, choice: @import("cursor.zig").Choice) !void {
+                if (comptime Input == void) @compileError("input is disabled");
+                try d.available();
+                try d.input.setCursor(d.conn, focus, choice);
+            }
+
+            /// Retire cursor resources only after pointer focus has left.
+            pub fn retireCursor(d: *Display) !void {
+                if (comptime Input == void) @compileError("input is disabled");
+                try d.available();
+                if (d.input.pointer_focus != null) return error.CursorFocusLive;
+                d.input.cursor.retire(d.conn) catch |err| {
+                    d.conn.abandon(err);
+                    return err;
+                };
+                d.input.cursor.mode = .disabled;
+            }
+
+            /// Enable a fresh exact field with complete context.
+            pub fn enableIme(d: *Display, focus: @import("ime.zig").Focus, state: @import("ime.zig").Context) !@import("ime.zig").Field {
+                if (comptime Input == void) @compileError("input is disabled");
+                try d.available();
+                return d.input.enableIme(d.conn, focus, state);
+            }
+
+            /// Publish the latest context if the exact field permits it.
+            pub fn updateIme(d: *Display, field: @import("ime.zig").Field, state: @import("ime.zig").Context) !bool {
+                if (comptime Input == void) @compileError("input is disabled");
+                try d.available();
+                return d.input.updateIme(d.conn, field, state);
+            }
+
+            /// Begin exact field retirement without waiting synchronously.
+            pub fn disableIme(d: *Display, field: @import("ime.zig").Field) !void {
+                if (comptime Input == void) @compileError("input is disabled");
+                try d.available();
+                try d.input.disableIme(d.conn, field);
+            }
+
+            /// Prepare one transport-specific readiness interest.
+            pub fn interest(d: *Display) !client.Owner.Interest {
+                try d.available();
+                return d.owner.interest();
+            }
+
+            /// Consume exact readiness and dispatch the resulting bounded transport turn.
+            pub fn advance(d: *Display, ready_: client.Owner.Interest) !void {
+                try d.available();
+                d.driving = true;
+                defer d.driving = false;
+                // zig-audit: acknowledge discard
+                // reason: Transport progress is accounted by the owner; the display consumes delivered state, not its backend-specific count.
+                _ = try d.owner.advance(ready_);
+            }
+
+            /// Retire an unused readiness interest, including C prepared reads.
+            pub fn cancel(d: *Display, ready_: client.Owner.Interest) !void {
+                try d.owner.cancel(ready_);
+            }
+
+            /// Attempt bounded request publication without a synchronous wait.
+            pub fn flushSome(d: *Display) !client.Connection.Progress {
+                try d.available();
+                return d.conn.flushSome();
+            }
+
+            /// Retire a display after all surface owners have been consumed.
+            pub fn destroy(d: *Display) !void {
+                if (d.driving or d.painting) return error.Reentrant;
+                for (d.surfaces) |slot| if (slot != null) return error.SurfacesLive;
+                std.debug.assert(d.mapped_bytes == 0);
+                try d.owner.close();
+                if (comptime Input != void) d.input.deinit();
+                d.allocator.destroy(d);
+            }
+
+            fn outputIndex(d: *const Display, object: wl.Output) ?usize {
+                for (d.outputs, 0..) |slot, i| {
+                    if (slot) |output| if (output.object.stamp == object.stamp) return i;
+                }
+                return null;
+            }
+
+            /// Find a live output occurrence by its exact advertised name.
+            pub fn outputNamed(d: *const Display, name: []const u8) ?wl.Output {
+                for (d.outputs) |slot| {
+                    if (slot) |output| if (std.mem.eql(u8, output.name[0..output.name_len], name)) return output.object;
+                }
+                return null;
+            }
+
+            fn refresh(d: *Display) !void {
+                for (d.surfaces) |slot| if (slot) |surface| try surface.refreshScale();
+            }
+
+            fn onRegistry(d: *Display, c: *client.Connection, registry: wl.Registry, event: wl.Registry.Event) !void {
+                if (comptime Input != void) {
+                    if (try d.input.registry(c, registry, event)) return;
+                }
+                const g = switch (event) {
+                    .global => |g| g,
+                    .global_remove => |r| {
+                        for (d.manager_names) |name| if (name == r.name) return error.RequiredGlobalRemoved;
+                        for (&d.outputs, 0..) |*slot, i| {
+                            const out = slot.* orelse continue;
+                            if (out.global != r.name) continue;
+                            try c.clearListener(out.object);
+                            try out.object.release(c.requests());
+                            slot.* = null;
+                            for (d.surfaces) |s| if (s) |surface| {
+                                surface.entered.unset(i);
+                            };
+                            try d.refresh();
+                            break;
+                        }
+                        return;
+                    },
+                };
+                const req = c.requests();
+                if (std.mem.eql(u8, g.interface, "wl_compositor") and d.compositor == null) {
+                    if (g.version < 4) return error.RequiredVersion;
+                    d.compositor = try registry.bind(req, g.name, wl.Compositor, @min(g.version, 6));
+                    d.manager_names[0] = g.name;
+                } else if (std.mem.eql(u8, g.interface, "wl_shm") and d.shm == null) {
+                    d.shm = try registry.bind(req, g.name, wl.Shm, 1);
+                    try c.setListener(d.shm.?, d, onShm);
+                    d.manager_names[1] = g.name;
+                } else if (std.mem.eql(u8, g.interface, "xdg_wm_base") and d.wm == null) {
+                    d.wm = try registry.bind(req, g.name, xdg.WmBase, 1);
+                    try c.setListener(d.wm.?, {}, onWm);
+                    d.manager_names[2] = g.name;
+                } else if (std.mem.eql(u8, g.interface, "zwlr_layer_shell_v1") and d.layers == null) {
+                    d.layers = try registry.bind(req, g.name, zwlr.LayerShellV1, 1);
+                    d.manager_names[3] = g.name;
+                } else if (std.mem.eql(u8, g.interface, "wp_viewporter") and d.viewporter == null) {
+                    d.viewporter = try registry.bind(req, g.name, wp.Viewporter, 1);
+                    d.manager_names[4] = g.name;
+                } else if (std.mem.eql(u8, g.interface, "wp_fractional_scale_manager_v1") and d.fractional_manager == null) {
+                    d.fractional_manager = try registry.bind(req, g.name, wp.FractionalScaleManagerV1, 1);
+                    d.manager_names[5] = g.name;
+                } else if (std.mem.eql(u8, g.interface, "wl_output") and g.version >= 3) {
+                    for (d.outputs) |slot| if (slot) |out| {
+                        if (out.global == g.name) return error.DuplicateOutput;
+                    };
+                    for (&d.outputs) |*slot| {
+                        if (slot.* != null) continue;
+                        const object = try registry.bind(req, g.name, wl.Output, @min(g.version, 4));
+                        slot.* = .{ .global = g.name, .object = object };
+                        try c.setListener(object, d, onOutput);
+                        return;
+                    }
+                    return error.OutputLimit;
+                }
+            }
+
+            fn onShm(d: *Display, _: *client.Connection, _: wl.Shm, e: wl.Shm.Event) void {
+                if (e.format.format == .xrgb8888) d.xrgb = true;
+                if (comptime Input != void) {
+                    if (e.format.format == .argb8888) d.input.cursor.argb = true;
+                }
+            }
+
+            fn onWm(_: void, c: *client.Connection, wm: xdg.WmBase, e: xdg.WmBase.Event) !void {
+                try wm.pong(c.requests(), e.ping.serial);
+            }
+
+            fn onOutput(d: *Display, _: *client.Connection, object: wl.Output, event: wl.Output.Event) !void {
+                const i = d.outputIndex(object) orelse return error.InvalidOutput;
+                const output = &d.outputs[i].?;
+                switch (event) {
+                    .scale => |hint| output.pending_scale = try geometry.integerScale(hint.factor),
+                    .name => |hint| {
+                        if (hint.name.len > output.name.len) return error.OutputNameLimit;
+                        @memcpy(output.name[0..hint.name.len], hint.name);
+                        output.name_len = hint.name.len;
+                    },
+                    .done => {
+                        if (output.scale != output.pending_scale) {
+                            output.scale = output.pending_scale;
+                            try d.refresh();
+                        }
+                    },
+                    else => {},
+                }
+            }
+        };
+
+        /// Scoped writable XRGB pixels with admitted logical and physical geometry.
+        pub const Frame = struct {
+            logical: Extent,
+            scale: u32,
+            layout: Layout,
+            pixels: []u32,
+        };
+        /// Outcome of one draw attempt, including independent pacing/storage fences.
+        pub const Draw = enum { not_configured, clean, frame_pending, buffers_busy, budget_busy, presented, closed };
+
+        const Buffer = struct {
+            owner: ?*Surface = null,
+            object: ?wl.Buffer = null,
+            layout: Layout = undefined,
+            memory: ?[]align(std.heap.page_size_min) u8 = null,
+            busy: bool = false,
+
+            fn released(b: *Buffer, _: *client.Connection, object: wl.Buffer, _: wl.Buffer.Event) !void {
+                if (!b.busy or b.object == null or b.object.?.stamp != object.stamp) return error.InvalidRelease;
+                b.busy = false;
+                b.owner.?.releases += 1;
+            }
+
+            fn freeLocal(b: *Buffer, d: *Display) void {
+                if (b.memory) |memory| {
+                    // zig-audit: acknowledge panic
+                    // reason: The owner increments this budget on successful mmap and decrements once per retained mapping.
+                    if (memory.len > d.mapped_bytes) @panic("mapping budget ownership corrupted");
+                    const result = linux.munmap(memory.ptr, memory.len);
+                    // zig-audit: acknowledge panic
+                    // reason: An owned page-aligned nonempty mapping must retire; never account a failed unmap as free.
+                    if (linux.errno(result) != .SUCCESS) @panic("owned surface mapping retirement failed");
+                    d.mapped_bytes -= memory.len;
+                }
+                b.* = .{};
+            }
+
+            fn retire(b: *Buffer, d: *Display) !void {
+                if (b.object) |object| {
+                    try d.conn.clearListener(object);
+                    try object.destroy(d.conn.requests());
+                }
+                b.freeLocal(d);
+            }
+
+            fn create(b: *Buffer, s: *Surface, layout: Layout) !void {
+                const d = s.display;
+                std.debug.assert(b.memory == null and b.object == null);
+                std.debug.assert(layout.bytes <= d.limits.mapped_bytes - d.mapped_bytes);
+                const rc = linux.memfd_create("wattle-cpu-buffer", linux.MFD.CLOEXEC | linux.MFD.ALLOW_SEALING);
+                if (linux.errno(rc) != .SUCCESS) return error.Memfd;
+                var fd: protocol.Fd = @intCast(rc);
+                defer if (fd >= 0) {
+                    resources.closeOwned(fd);
+                };
+                if (linux.errno(linux.ftruncate(fd, @intCast(layout.bytes))) != .SUCCESS) return error.Truncate;
+                if (linux.errno(linux.fcntl(fd, linux.F.ADD_SEALS, linux.F.SEAL_SHRINK | linux.F.SEAL_GROW | linux.F.SEAL_SEAL)) != .SUCCESS)
+                    return error.Seal;
+                const mapped = linux.mmap(null, layout.bytes, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
+                if (linux.errno(mapped) != .SUCCESS) return error.Map;
+                b.* = .{
+                    .owner = s,
+                    .layout = layout,
+                    // zig-audit: acknowledge ptr_from_int
+                    // reason: Successful mmap returns the page-aligned owned address of exactly layout.bytes.
+                    .memory = @as([*]align(std.heap.page_size_min) u8, @ptrFromInt(mapped))[0..layout.bytes],
+                };
+                d.mapped_bytes += layout.bytes;
+                d.peak_mapped_bytes = @max(d.peak_mapped_bytes, d.mapped_bytes);
+                errdefer b.freeLocal(d);
+                b.createWire(d, &fd) catch |err| {
+                    d.conn.abandon(err);
+                    return err;
+                };
+            }
+
+            fn createWire(b: *Buffer, d: *Display, fd: *protocol.Fd) !void {
+                const layout = b.layout;
+                const req = d.conn.requests();
+                const pool = try d.shm.?.createPool(req, .{ .move = fd }, @intCast(layout.bytes));
+                b.object = try pool.createBuffer(req, 0, @intCast(layout.extent.width), @intCast(layout.extent.height), @intCast(layout.stride), .xrgb8888);
+                try pool.destroy(req);
+                try d.conn.setListener(b.object.?, b, released);
+            }
+        };
+
+        /// The states admitted by XDG toplevel v1, published at the matching
+        /// xdg_surface.configure fence. Activation is not keyboard focus.
+        pub const ToplevelState = packed struct(u4) {
+            maximized: bool = false,
+            fullscreen: bool = false,
+            resizing: bool = false,
+            activated: bool = false,
+        };
+
+        /// One stable role, configure state and release-fenced buffer owner.
+        pub const Surface = struct {
+            display: *Display,
+            index: usize,
+            requested: Extent,
+            logical: ?Extent = null,
+            pending: ?Extent = null,
+            pending_state: ?ToplevelState = null,
+            toplevel_state: ToplevelState = .{},
+            scale: u32 = scale_unit,
+            fractional_preferred: ?u32 = null,
+            integer_preferred: ?u32 = null,
+            entered: std.StaticBitSet(max_outputs) = .empty,
+            viewport: ?wp.Viewport = null,
+            fractional: ?wp.FractionalScaleV1 = null,
+            surface: wl.Surface = undefined,
+            xdg_surface: ?xdg.Surface = null,
+            toplevel: ?xdg.Toplevel = null,
+            layer: ?zwlr.LayerSurfaceV1 = null,
+            buffers: [max_buffers]Buffer = @splat(.{}),
+            callback: ?wl.Callback = null,
+            dirty: bool = true,
+            closed: bool = false,
+            configures: u64 = 0,
+            frames: u64 = 0,
+            releases: u64 = 0,
+            presents: u64 = 0,
+            buffer_scale: i32 = 1,
+            last_layout: ?Layout = null,
+
+            /// Admit a role and queue its initial empty commit, without drawing.
+            pub fn create(d: *Display, requested: Extent, role: Role) !*Surface {
+                try d.available();
+                if (!d.ready()) return error.NotReady;
+                // zig-audit: acknowledge discard
+                // reason: Validate the requested logical extent before allocating a surface; final physical layout is determined by configure/scale.
+                _ = try requested.layout(d.limits.max_side, d.limits.max_buffer_bytes);
+                switch (role) {
+                    .toplevel => if (d.wm == null) return error.RoleUnavailable,
+                    .layer => |l| {
+                        if (d.layers == null) return error.RoleUnavailable;
+                        if (l.output) |target| if (d.outputIndex(target) == null) return error.InvalidOutput;
+                        // v1 layer-shell does not admit on_demand keyboard mode.
+                        if (@backingInt(l.keyboard) > 1 or @backingInt(l.level) > 3 or l.exclusive_zone < -1)
+                            return error.InvalidLayerPolicy;
+                    },
+                }
+                var index: ?usize = null;
+                for (d.surfaces[0..d.limits.surfaces], 0..) |slot, i| {
+                    if (slot == null) {
+                        index = i;
+                        break;
+                    }
+                }
+                const slot = index orelse return error.SurfaceLimit;
+                const s = try d.allocator.create(Surface);
+                errdefer d.allocator.destroy(s);
+                s.* = .{ .display = d, .index = slot, .requested = requested };
+                s.createWire(role) catch |err| {
+                    d.conn.abandon(err);
+                    return err;
+                };
+                d.surfaces[slot] = s;
+                if (comptime Input != void) d.input.register(slot, s.surface, switch (role) {
+                    .toplevel => true,
+                    .layer => |l| l.keyboard != .none,
+                });
+                return s;
+            }
+
+            fn createWire(s: *Surface, role: Role) !void {
+                const d = s.display;
+                const requested = s.requested;
+                const req = d.conn.requests();
+                s.surface = try d.compositor.?.createSurface(req);
+                try d.conn.setListener(s.surface, s, onSurface);
+                if (d.viewporter != null and d.fractional_manager != null) {
+                    s.viewport = try d.viewporter.?.getViewport(req, s.surface);
+                    s.fractional = try d.fractional_manager.?.getFractionalScale(req, s.surface);
+                    try d.conn.setListener(s.fractional.?, s, onFractional);
+                }
+                switch (role) {
+                    .toplevel => |t| {
+                        s.xdg_surface = try d.wm.?.getXdgSurface(req, s.surface);
+                        try d.conn.setListener(s.xdg_surface.?, s, onXdg);
+                        s.toplevel = try s.xdg_surface.?.getToplevel(req);
+                        try d.conn.setListener(s.toplevel.?, s, onToplevel);
+                        try s.toplevel.?.setTitle(req, t.title);
+                        try s.toplevel.?.setAppId(req, t.app_id);
+                    },
+                    .layer => |l| {
+                        s.layer = try d.layers.?.getLayerSurface(req, s.surface, l.output, l.level, l.namespace);
+                        try d.conn.setListener(s.layer.?, s, onLayer);
+                        try s.layer.?.setSize(req, requested.width, requested.height);
+                        try s.layer.?.setAnchor(req, l.anchor);
+                        try s.layer.?.setExclusiveZone(req, l.exclusive_zone);
+                        try s.layer.?.setKeyboardInteractivity(req, l.keyboard);
+                        try s.layer.?.setMargin(req, l.margin[0], l.margin[1], l.margin[2], l.margin[3]);
+                    },
+                }
+                try s.surface.commit(req);
+            }
+
+            fn admit(s: *const Surface, logical: Extent, scale: u32) !Layout {
+                const l = s.display.limits;
+                const physical = try logical.pixels(scale, l.max_side);
+                return physical.layout(l.max_side, l.max_buffer_bytes);
+            }
+
+            fn publish(s: *Surface, logical: Extent) void {
+                if (s.logical == null or !std.meta.eql(s.logical.?, logical)) {
+                    s.logical = logical;
+                    s.dirty = true;
+                }
+                s.configures += 1;
+            }
+
+            fn onXdg(s: *Surface, c: *client.Connection, object: xdg.Surface, e: xdg.Surface.Event) !void {
+                if (s.closed) return;
+                const extent = geometry.resolve(s.pending orelse .{ .width = 0, .height = 0 }, s.logical orelse s.requested);
+                // zig-audit: acknowledge discard
+                // reason: Validate configure geometry before ack; the actual buffer layout is admitted again at paint.
+                _ = try s.admit(extent, s.scale);
+                try object.ackConfigure(c.requests(), e.configure.serial);
+                if (s.pending_state) |state| {
+                    if (@as(u4, @bitCast(s.toplevel_state)) != @as(u4, @bitCast(state))) s.dirty = true;
+                    s.toplevel_state = state;
+                }
+                s.pending = null;
+                s.pending_state = null;
+                s.publish(extent);
+            }
+
+            fn onToplevel(s: *Surface, _: *client.Connection, _: xdg.Toplevel, e: xdg.Toplevel.Event) !void {
+                switch (e) {
+                    .configure => |hint| {
+                        if (hint.width < 0 or hint.height < 0) return error.InvalidExtent;
+                        if (hint.states.len % 4 != 0) return error.InvalidToplevelState;
+                        var state: ToplevelState = .{};
+                        var offset: usize = 0;
+                        while (offset < hint.states.len) : (offset += 4) {
+                            switch (std.mem.readInt(u32, hint.states[offset..][0..4], @import("builtin").cpu.arch.endian())) {
+                                1 => state.maximized = true,
+                                2 => state.fullscreen = true,
+                                3 => state.resizing = true,
+                                4 => state.activated = true,
+                                else => {}, // Later enum values are not v1 facts.
+                            }
+                        }
+                        s.pending = .{ .width = @intCast(hint.width), .height = @intCast(hint.height) };
+                        s.pending_state = state;
+                    },
+                    .close => {
+                        s.closed = true;
+                        if (comptime Input != void) try s.display.input.forget(s.display.conn, s.index);
+                    },
+                    else => {},
+                }
+            }
+
+            fn onLayer(s: *Surface, c: *client.Connection, object: zwlr.LayerSurfaceV1, e: zwlr.LayerSurfaceV1.Event) !void {
+                switch (e) {
+                    .configure => |hint| {
+                        if (s.closed) return;
+                        const extent = geometry.resolve(.{ .width = hint.width, .height = hint.height }, s.logical orelse s.requested);
+                        // zig-audit: acknowledge discard
+                        // reason: Validate configure geometry before ack; the actual buffer layout is admitted again at paint.
+                        _ = try s.admit(extent, s.scale);
+                        try object.ackConfigure(c.requests(), hint.serial);
+                        s.publish(extent);
+                    },
+                    .closed => {
+                        s.closed = true;
+                        if (comptime Input != void) try s.display.input.forget(s.display.conn, s.index);
+                    },
+                }
+            }
+
+            fn refreshScale(s: *Surface) !void {
+                if (s.closed) return;
+                var fallback: u32 = scale_unit;
+                for (s.display.outputs, 0..) |slot, i| {
+                    if (slot) |out| if (s.entered.isSet(i)) {
+                        fallback = @max(fallback, out.scale);
+                    };
+                }
+                const next = s.fractional_preferred orelse s.integer_preferred orelse fallback;
+                if (next == s.scale) return;
+                if (s.logical) |extent| {
+                    // zig-audit: acknowledge discard
+                    // reason: Refuse an inadmissible new scale before publishing it; actual allocation follows later.
+                    _ = try s.admit(extent, next);
+                }
+                s.scale = next;
+                s.dirty = true;
+            }
+
+            fn onSurface(s: *Surface, _: *client.Connection, _: wl.Surface, e: wl.Surface.Event) !void {
+                switch (e) {
+                    .enter => |hint| if (s.display.outputIndex(hint.output)) |i| {
+                        s.entered.set(i);
+                    },
+                    .leave => |hint| if (s.display.outputIndex(hint.output)) |i| {
+                        s.entered.unset(i);
+                    },
+                    .preferred_buffer_scale => |hint| s.integer_preferred = try geometry.integerScale(hint.factor),
+                    .preferred_buffer_transform => {},
+                }
+                try s.refreshScale();
+            }
+
+            fn onFractional(s: *Surface, _: *client.Connection, _: wp.FractionalScaleV1, e: wp.FractionalScaleV1.Event) !void {
+                try geometry.validateScale(e.preferred_scale.scale);
+                s.fractional_preferred = e.preferred_scale.scale;
+                try s.refreshScale();
+            }
+
+            fn onFrame(s: *Surface, _: *client.Connection, object: wl.Callback, _: wl.Callback.Event) !void {
+                if (s.callback == null or s.callback.?.stamp != object.stamp) return error.InvalidFrame;
+                s.callback = null;
+                s.frames += 1;
+            }
+
+            /// Mark content dirty; caller decides when to attempt presentation.
+            pub fn invalidate(s: *Surface) void {
+                s.dirty = true;
+            }
+
+            /// Pure readiness query for a caller-owned event loop. Retiring
+            /// stale idle mappings can make room for the next extent.
+            pub fn canDraw(s: *const Surface) bool {
+                const d = s.display;
+                if (d.conn.failure() != null or d.driving or d.painting or s.closed or s.callback != null) return false;
+                const logical = s.logical orelse return false;
+                const layout = s.admit(logical, s.scale) catch return false;
+                var available = d.limits.mapped_bytes - d.mapped_bytes;
+                var slot = false;
+                for (s.buffers[0..d.limits.buffers_per_surface]) |b| {
+                    if (b.busy) continue;
+                    slot = true;
+                    if (b.memory) |memory| {
+                        if (std.meta.eql(b.layout, layout)) return true;
+                        available += memory.len;
+                    }
+                }
+                return slot and layout.bytes <= available;
+            }
+
+            /// One synchronous writable borrow of an idle mapping. Paint failure
+            /// publishes no attach/commit; the allocated buffer remains reusable.
+            pub fn draw(
+                s: *Surface,
+                // zig-audit: acknowledge anytype
+                // reason: Caller owns the concrete paint context and its lifetime for this synchronous borrow.
+                context: anytype,
+                // zig-audit: acknowledge anytype
+                // reason: Concrete painter signature and error set are checked at its instantiation.
+                comptime paint: anytype,
+            ) !Draw {
+                const d = s.display;
+                try d.available();
+                if (s.closed) return .closed;
+                const logical = s.logical orelse return .not_configured;
+                if (!s.dirty) return .clean;
+                if (s.callback != null) return .frame_pending;
+                const layout = try s.admit(logical, s.scale);
+
+                var chosen: ?*Buffer = null;
+                var empty: ?*Buffer = null;
+                for (s.buffers[0..d.limits.buffers_per_surface]) |*b| {
+                    if (b.busy) continue;
+                    if (b.memory != null and !std.meta.eql(b.layout, layout)) {
+                        b.retire(d) catch |err| {
+                            d.conn.abandon(err);
+                            return err;
+                        };
+                    }
+                    if (b.memory == null) {
+                        if (empty == null) empty = b;
+                    } else if (chosen == null) chosen = b;
+                }
+                if (chosen == null) {
+                    const b = empty orelse return .buffers_busy;
+                    if (layout.bytes > d.limits.mapped_bytes - d.mapped_bytes) return .budget_busy;
+                    try b.create(s, layout);
+                    chosen = b;
+                }
+                const b = chosen.?;
+                d.painting = true;
+                const result = paint(context, Frame{
+                    .logical = logical,
+                    .scale = s.scale,
+                    .layout = layout,
+                    .pixels = std.mem.bytesAsSlice(u32, b.memory.?),
+                });
+                d.painting = false;
+                try result;
+
+                s.commit(b, logical, layout) catch |err| {
+                    d.conn.abandon(err);
+                    return err;
+                };
+                return .presented;
+            }
+
+            fn commit(s: *Surface, b: *Buffer, logical: Extent, layout: Layout) !void {
+                const d = s.display;
+                // No further draw after a partially admitted compound commit.
+                const req = d.conn.requests();
+                if (s.viewport) |vp| try vp.setDestination(req, @intCast(logical.width), @intCast(logical.height));
+                const scale: i32 = if (s.viewport != null) 1 else @intCast(s.scale / scale_unit);
+                if (scale != s.buffer_scale) {
+                    try s.surface.setBufferScale(req, scale);
+                    s.buffer_scale = scale;
+                }
+                if (s.xdg_surface) |xs| try xs.setWindowGeometry(req, 0, 0, @intCast(logical.width), @intCast(logical.height));
+                const cb = try s.surface.frame(req);
+                try d.conn.setListener(cb, s, onFrame);
+                try s.surface.attach(req, b.object.?, 0, 0);
+                try s.surface.damageBuffer(req, 0, 0, @intCast(layout.extent.width), @intCast(layout.extent.height));
+                try s.surface.commit(req);
+                s.callback = cb;
+                b.busy = true;
+                s.last_layout = layout;
+                s.dirty = false;
+                s.presents += 1;
+            }
+
+            /// Consumes the local surface even on wire failure; poison before
+            /// any freed callback context can be invoked. No wait for busy buffers.
+            pub fn destroy(s: *Surface) !void {
+                const d = s.display;
+                if (d.driving or d.painting) return error.Reentrant;
+                defer {
+                    for (&s.buffers) |*b| b.freeLocal(d);
+                    d.surfaces[s.index] = null;
+                    d.allocator.destroy(s);
+                }
+                if (comptime Input != void) try d.input.forget(d.conn, s.index);
+                if (d.conn.failure() != null) return;
+                s.retireWire() catch |err| {
+                    d.conn.abandon(err);
+                    return err;
+                };
+            }
+
+            fn retireWire(s: *Surface) !void {
+                const c = s.display.conn;
+                const req = c.requests();
+                if (s.callback) |cb| try c.retireCallback(cb);
+                if (s.toplevel) |top| {
+                    try c.clearListener(top);
+                    try top.destroy(req);
+                }
+                if (s.xdg_surface) |xs| {
+                    try c.clearListener(xs);
+                    try xs.destroy(req);
+                }
+                if (s.layer) |layer| {
+                    try c.clearListener(layer);
+                    try layer.destroy(req);
+                }
+                if (s.fractional) |frac| {
+                    try c.clearListener(frac);
+                    try frac.destroy(req);
+                }
+                if (s.viewport) |vp| try vp.destroy(req);
+                try c.clearListener(s.surface);
+                try s.surface.destroy(req);
+                for (&s.buffers) |*b| try b.retire(s.display);
+            }
+        };
+    };
+}

@@ -1,0 +1,9 @@
+#include <wayland-client.h>
+#include "xdg-shell.h"
+#include "layer-shell.h"
+#include "viewporter.h"
+#include "fractional-scale.h"
+#include "tablet.h"
+#include "cursor-shape.h"
+#include "text-input.h"
+#include <errno.h>

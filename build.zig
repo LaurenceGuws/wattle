@@ -1,47 +1,92 @@
 const std = @import("std");
-const ui_build = @import("wattle_ui");
+const render_build = @import("wattle_render");
 
-/// Export the exact native UI, render, icons and image modules.
+/// Select independent child roots; UI includes the exact renderer it uses.
+const Package = enum { render, image, ui, window };
+const WindowBackends = enum { all, native, libwayland };
+
+/// Forward selected child modules and their exact owned qualification graphs.
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = optimizeOption(b);
-    const backends = b.option(ui_build.BackendSet, "backends", "Included renderer backends (default: all qualified, currently cpu)") orelse .all;
-    const ui = b.dependency("wattle_ui", .{ .target = target, .optimize = optimize, .backends = backends });
-    for ([_][]const u8{ "wattle_ui", "wattle_render", "wattle_icons" }) |name| {
-        std.debug.assert(!b.modules.contains(name));
-        // zig-audit: acknowledge panic
-        // reason: Build configuration cannot recover from allocation failure.
-        b.modules.put(b.allocator, name, ui.module(name)) catch @panic("OOM");
-    }
-    const image = b.dependency("wattle_image", .{ .target = target, .optimize = optimize });
-    std.debug.assert(!b.modules.contains("wattle_image"));
-    // zig-audit: acknowledge panic
-    // reason: Build configuration cannot recover from allocation failure.
-    b.modules.put(b.allocator, "wattle_image", image.module("wattle_image")) catch @panic("OOM");
-    const test_step = b.step("test", "Run native UI, renderer and image tests");
-    const audit = b.step("audit", "Audit owned Zig source");
+    const requested: []const Package = b.option([]const Package, "packages", "Selected packages (repeat -Dpackages=NAME; default all)") orelse &.{ .render, .image, .ui, .window };
+    var selected: std.EnumSet(Package) = .empty;
+    for (requested) |pkg| selected.insert(pkg);
+    const renderer_backends = b.option(render_build.BackendSet, "renderer-backends", "Included renderer backends") orelse .all;
+    const window_backends = b.option(WindowBackends, "window-backends", "Included Wayland transports") orelse .all;
+    const window_input = b.option(bool, "window-input", "Include window input/XKB modules and tests") orelse true;
+
+    const test_step = b.step("test", "Run selected child tests");
+    const audit = b.step("audit", "Audit root and selected child source");
     const audit_command = b.addSystemCommand(&.{ "zig-audit", "check" });
     audit_command.setCwd(b.path("."));
     audit.dependOn(&audit_command.step);
     const format = b.addFmt(.{ .paths = &.{ b.path("bench"), b.path("build.zig"), b.path("build.zig.zon") }, .check = true });
-    const check = b.step("check", "Check formatting, audit, and test");
+    const check = b.step("check", "Check root and selected child qualification");
     check.dependOn(&format.step);
     check.dependOn(audit);
     check.dependOn(test_step);
-    // Child-owned gates retain the exact module and proof identities.
-    test_step.dependOn(&ui.builder.top_level_steps.get("test").?.step);
-    audit.dependOn(&ui.builder.top_level_steps.get("audit").?.step);
-    check.dependOn(&ui.builder.top_level_steps.get("check").?.step);
-    test_step.dependOn(&image.builder.top_level_steps.get("test").?.step);
-    audit.dependOn(&image.builder.top_level_steps.get("audit").?.step);
-    check.dependOn(&image.builder.top_level_steps.get("check").?.step);
     b.default_step = test_step;
-    // Host-side /proc measurement is deliberately opt-in, not a test gate.
-    if (target.result.os.tag == .linux and b.graph.host.result.os.tag == .linux and
-        target.result.cpu.arch == b.graph.host.result.cpu.arch)
-    {
-        addBenchmarks(b, target, optimize, ui.module("wattle_render"), ui.module("wattle_ui"));
+
+    var render_module: ?*std.Build.Module = null;
+    var ui_module: ?*std.Build.Module = null;
+    if (selected.contains(.ui)) {
+        const ui = b.dependency("wattle_ui", .{ .target = target, .optimize = optimize, .backends = renderer_backends });
+        for ([_][]const u8{ "wattle_ui", "wattle_render", "wattle_icons" }) |name| forward(b, name, ui.module(name));
+        compose(ui, test_step, audit, check);
+        render_module = ui.module("wattle_render");
+        ui_module = ui.module("wattle_ui");
+    } else if (selected.contains(.render)) {
+        const render = b.dependency("wattle_render", .{ .target = target, .optimize = optimize, .backends = renderer_backends });
+        render_module = render.module("wattle_render");
+        forward(b, "wattle_render", render_module.?);
+        compose(render, test_step, audit, check);
     }
+    if (selected.contains(.image)) {
+        const image = b.dependency("wattle_image", .{ .target = target, .optimize = optimize });
+        forward(b, "wattle_image", image.module("wattle_image"));
+        compose(image, test_step, audit, check);
+    }
+    if (selected.contains(.window)) {
+        const window = b.dependency("wattle_window", .{ .target = target, .optimize = optimize, .backends = window_backends, .input = window_input });
+        if (window_backends != .libwayland) {
+            forward(b, "wattle_window_native_cpu", window.module("wattle_window_native_cpu"));
+            if (window_input) forward(b, "wattle_window_native", window.module("wattle_window_native"));
+        }
+        if (window_backends != .native) {
+            forward(b, "wattle_window_libwayland_cpu", window.module("wattle_window_libwayland_cpu"));
+            if (window_input) forward(b, "wattle_window_libwayland", window.module("wattle_window_libwayland"));
+        }
+        forward(b, "wattle_window_test_support", window.module("wattle_window_test_support"));
+        compose(window, test_step, audit, check);
+        test_step.dependOn(&window.builder.top_level_steps.get("sim-test").?.step);
+        check.dependOn(&window.builder.top_level_steps.get("vendor-check").?.step);
+        // The child owns every diagnostic executable and benchmark; root
+        // only forwards their opt-in build steps, never launches a fixture.
+        b.step("window-sim", "Build selected window simulator").dependOn(&window.builder.top_level_steps.get("sim").?.step);
+        b.step("window-bench-build", "Build selected window benchmark").dependOn(&window.builder.top_level_steps.get("bench").?.step);
+    }
+    if (render_module) |render| {
+        // Host-side measurement is deliberately opt-in, not a test gate.
+        if (target.result.os.tag == .linux and b.graph.host.result.os.tag == .linux and
+            target.result.cpu.arch == b.graph.host.result.cpu.arch)
+        {
+            addBenchmarks(b, target, optimize, render, ui_module);
+        }
+    }
+}
+
+fn forward(b: *std.Build, name: []const u8, module: *std.Build.Module) void {
+    std.debug.assert(!b.modules.contains(name));
+    // zig-audit: acknowledge panic
+    // reason: Build configuration cannot recover from allocation failure.
+    b.modules.put(b.allocator, name, module) catch @panic("OOM");
+}
+
+fn compose(child: *std.Build.Dependency, test_step: *std.Build.Step, audit: *std.Build.Step, check: *std.Build.Step) void {
+    test_step.dependOn(&child.builder.top_level_steps.get("test").?.step);
+    audit.dependOn(&child.builder.top_level_steps.get("audit").?.step);
+    check.dependOn(&child.builder.top_level_steps.get("check").?.step);
 }
 
 fn addBenchmarks(
@@ -49,10 +94,15 @@ fn addBenchmarks(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     native_module: *std.Build.Module,
-    ui_module: *std.Build.Module,
+    ui_module: ?*std.Build.Module,
 ) void {
     const workloads = b.option(enum { all, synthetic, core, fractional, wallpaper, ui }, "bench-workloads", "Benchmark workload subset (default: synthetic)") orelse .synthetic;
     const compile = b.step("bench-build", "Compile the selected native LLVM benchmark executable");
+    if (workloads == .ui and ui_module == null) {
+        compile.dependOn(&b.addFail("UI benchmark requires the ui package selection").step);
+        b.step("bench", "Measure native CPU, full RAM accounting and pixels").dependOn(compile);
+        return;
+    }
     const runner = b.addSystemCommand(&.{ "python3", "-B" });
     runner.addFileArg(b.path("bench/measure.py"));
     runner.setCwd(b.path("."));
@@ -64,7 +114,7 @@ fn addBenchmarks(
         .strip = true,
     });
     root.addImport("wattle_render", native_module);
-    if (workloads == .ui) root.addImport("wattle_ui", ui_module);
+    if (workloads == .ui) root.addImport("wattle_ui", ui_module.?);
     const exe = b.addExecutable(.{
         .name = "native-bench",
         .root_module = root,

@@ -2,12 +2,14 @@
 
 Wattle gives applications their visual vocabulary.
 
-A small Zig 0.17 drawing and UI composition library, extracted from
-Wayspot's actual picker and notification renderer. Wattle is a source
+A native Zig 0.17 application foundation, extracted from actual Wayspot
+rendering and windowing requirements. Wattle is one project and source
 distribution, not a process, compositor, desktop shell, or retained widget
-framework. Renderer, UI and image decoding have independent package roots.
-The distribution root forwards their exact modules and composes their gates.
-New runtime implementation belongs in the child that owns it.
+framework. Renderer, UI, image decoding and windowing have independently
+versioned package roots. The distribution root forwards their exact modules
+and composes their selected gates. Native platform integration, beginning
+with clipboard ownership for Howl, is planned but not implemented. New
+runtime implementation belongs in the child that owns it.
 
 - `Canvas`: borrowed local coordinates and inherited clipping over one renderer.
 - `Painter`: bounded UTF-8 shaping, wrapping and renderer-local glyph textures.
@@ -15,30 +17,45 @@ New runtime implementation belongs in the child that owns it.
 - `Menu`: concrete navigation and drawing, returning candidate row indices.
 - `TextField`: committed and preedit presentation, including logical caret geometry.
 
-The application owns data, editing, input routing, invalidation, surfaces and
-presentation. Children allocate no buffers or retained command lists. The
-presenter can use immediate painting or choose a separately qualified partial
-repaint policy. Wattle does not open any display.
+The application owns data, editing, input routing, invalidation, and
+presentation policy. The drawing children allocate no window buffers or
+retained command lists. A caller may independently select wattle-window to
+own bounded Wayland connection, surface and buffer lifetimes. Renderer-only
+applications do not open displays or acquire window dependencies.
 
 ## Build
 
-Requires Zig 0.17.0, Linux and development libraries for FreeType and HarfBuzz.
-Howl Text is pinned to the exact qualified snapshot; system FreeType and
-HarfBuzz remain its native dependencies. The render-only package needs
-only Zig's standard library.
+Requires pinned Zig 0.17.0. The current qualified window host is Linux;
+render-only needs only Zig's standard library. UI requires FreeType and
+HarfBuzz, window input requires XKB, and the optional libwayland transport
+requires Wayland client development libraries. Normal builds launch no
+compositor, simulator or benchmark. The default test/check graph includes
+all maintained child packages. Select a subset with repeated `-Dpackages`:
 
 ```sh
 zig build test
 zig build check # also requires zig-audit
+zig build check -Dpackages=render
+zig build test -Dpackages=window -Dwindow-backends=native -Dwindow-input=false
+zig build window-sim -Dpackages=window -Dwindow-backends=all
 ```
 
-The ordinary build installs no executable. Consumers select modules from
-an exact pinned package dependency, passing their target and optimization.
+Selection names are `render`, `image`, `ui`, `window`. UI includes its exact
+renderer module; no duplicated renderer identity. `-Drenderer-backends`
+and `-Dwindow-backends` are independent. Child roots may be built directly.
+Consumers pass an exact immutable distribution dependency, explicitly
+choosing packages and backend options when configuring it:
 
 ```zig
-const wattle = b.dependency("wattle", .{ .target = target, .optimize = optimize });
+const wattle = b.dependency("wattle", .{
+    .target = target,
+    .optimize = optimize,
+    .packages = @as([]const []const u8, &.{ "ui", "image", "window" }),
+    .@"window-backends" = .native,
+});
 app.addImport("wattle_render", wattle.module("wattle_render"));
 app.addImport("wattle_ui", wattle.module("wattle_ui"));
+app.addImport("wattle_window", wattle.module("wattle_window_native"));
 ```
 
 ```zig
@@ -109,6 +126,23 @@ or new C glue is required by native UI.
 The child can also be built directly within the complete distribution.
 Root forwards the same module objects and composes each child-owned
 test/check/audit gate. The Noto Sans asset resides once in wattle-ui.
+
+## Native windowing
+
+[`wattle-window/`](wattle-window/README.md) owns Linux Wayland transport,
+XDG/layer roles, mutable and immutable CPU presentation, optional input,
+cursor and IME. Native Zig and libwayland are independent selectable
+transports on separate connections. The child owns actual private
+simulator and benchmark gates. The root forwards its exact selected
+modules and test/audit/check steps. CPU-only exports exclude XKB; native-only
+exports exclude libwayland-client. GPU presentation and standard Vulkan
+WSI remain separate unqualified future scope.
+
+The imported source preserves its qualified vendor and protocol notices.
+It derives from the sealed native-rendering local source checkpoint
+`84fd87e25c33a471ea931ecc87e4f6aec1b79e90`; that history is provenance, not a
+second maintained repository. Future implementation checkpoints belong in
+this repository.
 
 ## Renderer benchmark
 
