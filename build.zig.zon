@@ -20,6 +20,7 @@
         "build.zig",
         "build.zig.zon",
         "bench",
+        "zoo",
         "tools",
         "wattle-render",
         "wattle-ui",

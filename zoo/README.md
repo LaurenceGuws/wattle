@@ -1,0 +1,50 @@
+# Wattle Zoo
+
+A finite, deterministic application using Wattle's public package APIs.
+It owns scene state, seeded workload generation and pacing, not rendering,
+windowing, media decoding or platform implementations.
+
+Build the executable from the distribution root:
+
+    zig build zoo-build -Doptimize=ReleaseFast
+
+Run an offscreen workload or an explicitly selected live Wayland window:
+
+    zig-out/bin/wattle-zoo --frames 120 --dose 256 --seed 7
+    zig-out/bin/wattle-zoo --live --frames 120 --dose 256 --seed 7
+
+The initial scene combines a decoded static sprite, a changing 320x180
+RGBA raster, retained texture updates, fractional sprite placement, opacity,
+nearest/bilinear filtering, text shaping, glyph textures and a text-field
+composition display. Raster frames are synthetic: no video codec, audio,
+media clock, game engine or actual interactive IME is implied.
+
+`--frames` accepts 1..3600, `--dose` accepts 0..4096 sprites per frame,
+`--seed` accepts u32, and `--width` / `--height` accept 96..4096.
+The default is 60 frames, 64 sprites, seed 7, 720x520. Live drawing is
+paced by compositor frame callbacks and actual buffer availability. It
+does not claim a configured FPS or presentation timestamps. A JSON
+receipt on stderr identifies the final completed raster. Actual pixels
+and presentation are measured independently by the qualification host.
+
+The initial host is native Wayland CPU presentation. Other GPU and OS
+backends will consume the same workload as they become qualified; there
+is no hidden fallback. Ordinary root tests run bounded headless scene
+and CLI proofs when all required packages are selected. Building the
+library does not require a live compositor, video libraries or Python.
+
+## Private capture
+
+The existing Window simulator controller supplies the isolated,
+hash-verified compositor fixture. The opt-in `--hold` flag requires
+its explicit private environment marker and refuses inherited sockets.
+It holds the completed image for independent capture until stdin is ready
+or a bounded deadline expires. It is not an interactive application mode.
+
+    python -B zoo/proof.py --binary zig-out/bin/wattle-zoo --out /path/to/fresh/evidence
+
+Use the fixture environment described in
+[Window qualification](../wattle-window/simulation/README.md).
+The proof compares final headless pixels with the live buffer receipt
+and an independent compositor capture, then verifies idle and role
+retirement. The controller is not part of the executable.

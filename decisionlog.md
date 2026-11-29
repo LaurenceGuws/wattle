@@ -37,3 +37,13 @@ Recorded in AGENTS.md by commit `5a9f114` on 28 November 2026.
 
 > ok we can put python on ice.
 > lets bring vulkan forward, we were wating for a v2 to v3 protocol bump in snowman right?
+
+## Recorded 2026-11-29T20:30:08Z
+
+> oh we are supposed to be planning more backends? replace sdl does not mean only on linux(blushing emoji)
+
+> yes we want a kickass zig gui module, do you think the world will hate us if we make another window boarder toolkit? idk why a boarderr turns into a toolkit? I'm a bit ignorant
+>
+> lets make a tui-zoo equivelant canary runtime for ourselves.
+> 2 things I'd imagine is the quickest to get some demanding canaries is video payer widget, or we import a zig gaming module for some 2d scenes rendering?
+> then we can do obscure poison tests, all of which ca nprobably stress all the wattle mods?

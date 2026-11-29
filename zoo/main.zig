@@ -1,0 +1,172 @@
+//! Finite graphical consumer. No dependency on a particular compositor or
+//! benchmark controller beyond the explicitly private capture mode.
+const std = @import("std");
+const render = @import("wattle_render");
+const api = @import("window");
+const Window = api.Window;
+const Scene = @import("scene.zig").Scene;
+const reactor = @import("reactor");
+
+const Options = struct {
+    live: bool = false,
+    hold: bool = false,
+    width: u32 = 720,
+    height: u32 = 520,
+    frames: u32 = 60,
+    dose: u32 = 64,
+    seed: u32 = 7,
+
+    fn parse(args: []const [:0]const u8) !Options {
+        var result: Options = .{};
+        var i: usize = 0;
+        while (i < args.len) {
+            const name = args[i];
+            i += 1;
+            if (std.mem.eql(u8, name, "--live")) {
+                result.live = true;
+                continue;
+            }
+            if (std.mem.eql(u8, name, "--hold")) {
+                result.hold = true;
+                continue;
+            }
+            if (i == args.len) return error.MissingValue;
+            const value = std.fmt.parseInt(u32, args[i], 0) catch return error.InvalidValue;
+            i += 1;
+            if (std.mem.eql(u8, name, "--frames")) result.frames = value else if (std.mem.eql(u8, name, "--dose")) result.dose = value else if (std.mem.eql(u8, name, "--seed")) result.seed = value else if (std.mem.eql(u8, name, "--width")) result.width = value else if (std.mem.eql(u8, name, "--height")) result.height = value else return error.UnknownOption;
+        }
+        if (result.frames == 0 or result.frames > 3600 or result.dose > @import("scene.zig").max_dose or
+            result.width < 96 or result.width > 4096 or result.height < 96 or result.height > 4096 or
+            (result.hold and !result.live)) return error.InvalidOptions;
+        return result;
+    }
+};
+
+fn receipt(options: Options, extent: render.Extent, hash: [32]u8, frames: u64, callbacks: u64, releases: u64) void {
+    std.debug.print("{{\"schema\":\"wattle-zoo.frame/v1\",\"seed\":{d},\"dose\":{d},\"frames\":{d},\"width\":{d},\"height\":{d},\"sha256\":\"{s}\",\"callbacks\":{d},\"releases\":{d}}}\n", .{
+        options.seed, options.dose, frames, extent.width, extent.height, std.fmt.bytesToHex(hash, .lower), callbacks, releases,
+    });
+}
+
+fn digest(pixels: []const u8) [32]u8 {
+    var hash: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(pixels, &hash, .{});
+    return hash;
+}
+
+fn headless(allocator: std.mem.Allocator, options: Options, scene: *Scene) !void {
+    const bytes = try allocator.alloc(u8, @as(usize, options.width) * options.height * 4);
+    defer allocator.free(bytes);
+    const target = try render.Target.init(bytes, .{ .width_px = options.width, .height_px = options.height, .stride_bytes = options.width * 4, .max_bytes = bytes.len });
+    for (0..options.frames) |index| try scene.draw(target, options.seed, @intCast(index), options.dose);
+    receipt(options, .{ .width = options.width, .height = options.height }, digest(bytes), options.frames, 0, 0);
+}
+
+const Live = struct {
+    scene: *Scene,
+    options: Options,
+    iteration: u32 = 0,
+    extent: render.Extent = undefined,
+    hash: [32]u8 = undefined,
+
+    fn paint(self: *Live, frame: Window.Frame) !void {
+        const pixels = std.mem.sliceAsBytes(frame.pixels);
+        self.extent = .{ .width = frame.layout.extent.width, .height = frame.layout.extent.height };
+        const target = try render.Target.init(pixels, .{
+            .width_px = self.extent.width,
+            .height_px = self.extent.height,
+            .stride_bytes = frame.layout.stride,
+            .max_bytes = frame.layout.bytes,
+        });
+        try self.scene.draw(target, self.options.seed, self.iteration, self.options.dose);
+        // Final proof capture only, not part of every draw.
+        if (self.iteration + 1 == self.options.frames) self.hash = digest(pixels);
+    }
+};
+
+fn pump(display: *Window.Display, deadline: u64) !void {
+    switch (try reactor.turn(api, api, display, null, deadline, -1, false)) {
+        .timeout => return error.Deadline,
+        .control => return error.UnexpectedControl,
+        .progress, .interrupted => {},
+    }
+}
+
+fn live(init: std.process.Init, options: Options, scene: *Scene) !void {
+    if (options.hold) try @import("private_fixture").requirePrivate(init.environ_map);
+    var domain = api.Domain.init(1);
+    defer domain.deinit() catch |err| std.debug.panic("zoo domain retirement: {t}", .{err});
+    const display = try Window.Display.open(init.gpa, &domain, init.environ_map, .{
+        .surfaces = 1,
+        .buffers_per_surface = 3,
+        .max_side = 8192,
+        .max_buffer_bytes = 128 * 1024 * 1024,
+        .mapped_bytes = 256 * 1024 * 1024,
+    });
+    defer display.destroy() catch |err| std.debug.panic("zoo display retirement: {t}", .{err});
+    const ready = (try api.wait.nowNs()) + 5 * std.time.ns_per_s;
+    while (!display.ready()) try pump(display, ready);
+
+    const surface = try Window.Surface.create(display, .{ .width = options.width, .height = options.height }, .{ .toplevel = .{
+        .title = "Wattle Zoo",
+        .app_id = "wattle-zoo",
+    } });
+    defer surface.destroy() catch |err| std.debug.panic("zoo surface retirement: {t}", .{err});
+    var state: Live = .{ .scene = scene, .options = options };
+    var deadline = (try api.wait.nowNs()) + 5 * std.time.ns_per_s;
+    while (state.iteration < options.frames) {
+        surface.invalidate();
+        switch (try surface.draw(&state, Live.paint)) {
+            .presented => {
+                state.iteration += 1;
+                deadline = (try api.wait.nowNs()) + 5 * std.time.ns_per_s;
+            },
+            .closed => return error.SurfaceClosed,
+            .not_configured, .clean, .frame_pending, .buffers_busy, .budget_busy => try pump(display, deadline),
+        }
+    }
+    // A compositor may retain the last buffer indefinitely. Wait for
+    // frame completion, not release of the still displayed allocation.
+    while (surface.callback != null) {
+        if (surface.closed) return error.SurfaceClosed;
+        try pump(display, deadline);
+    }
+    receipt(options, state.extent, state.hash, surface.presents, surface.frames, surface.releases);
+    if (options.hold) {
+        const hold_deadline = (try api.wait.nowNs()) + 15 * std.time.ns_per_s;
+        while (true) {
+            if (surface.closed) return error.SurfaceClosed;
+            switch (try reactor.turn(api, api, display, null, hold_deadline, 0, false)) {
+                .control => break,
+                .timeout => return error.CaptureDeadline,
+                .progress, .interrupted => {},
+            }
+        }
+    }
+}
+
+/// Execute a finite headless or explicitly selected Wayland workload.
+pub fn main(init: std.process.Init) !void {
+    const args = (try init.minimal.args.toSlice(init.arena.allocator()))[1..];
+    const options = try Options.parse(args);
+    var scene = try Scene.init(init.gpa);
+    defer scene.deinit();
+    if (options.live) try live(init, options, &scene) else try headless(init.gpa, options, &scene);
+}
+
+test "finite bounded CLI admission" {
+    const t = std.testing;
+    try t.expectEqual(@as(u32, 1024), (try Options.parse(&.{ "--dose", "1024", "--frames", "10" })).dose);
+    try t.expectError(error.InvalidOptions, Options.parse(&.{ "--frames", "0" }));
+    try t.expectError(error.InvalidOptions, Options.parse(&.{"--hold"}));
+    try t.expectError(error.InvalidOptions, Options.parse(&.{ "--dose", "4097" }));
+    try t.expectError(error.InvalidOptions, Options.parse(&.{ "--width", "4294967295" }));
+    try t.expectError(error.MissingValue, Options.parse(&.{"--seed"}));
+    try t.expectError(error.UnknownOption, Options.parse(&.{ "--nonsense", "1" }));
+}
+
+test {
+    // zig-audit: acknowledge discard
+    // reason: Include the deterministic consumer scene proof.
+    _ = @import("scene.zig");
+}
