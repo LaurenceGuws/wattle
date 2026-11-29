@@ -47,3 +47,10 @@ Recorded in AGENTS.md by commit `5a9f114` on 28 November 2026.
 > lets make a tui-zoo equivelant canary runtime for ourselves.
 > 2 things I'd imagine is the quickest to get some demanding canaries is video payer widget, or we import a zig gaming module for some 2d scenes rendering?
 > then we can do obscure poison tests, all of which ca nprobably stress all the wattle mods?
+
+## Recorded 2026-11-29T21:03:50Z
+
+> ok so 3 runtimes 1 utils module?
+> the first should probably move to the rendering mod?
+
+> ok aligned comrade lets make a cozy simulator environment for ourselves, we can read some of tigerbeetle(dev_references)'s style and actual sim ideology for a calibraion bar

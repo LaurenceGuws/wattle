@@ -6,10 +6,12 @@ const api = @import("window");
 const Window = api.Window;
 const Scene = @import("scene.zig").Scene;
 const reactor = @import("reactor");
+const harness = @import("harness");
 
 const Options = struct {
     live: bool = false,
     hold: bool = false,
+    measure: bool = false,
     width: u32 = 720,
     height: u32 = 520,
     frames: u32 = 60,
@@ -26,6 +28,10 @@ const Options = struct {
                 result.live = true;
                 continue;
             }
+            if (std.mem.eql(u8, name, "--measure")) {
+                result.measure = true;
+                continue;
+            }
             if (std.mem.eql(u8, name, "--hold")) {
                 result.hold = true;
                 continue;
@@ -37,7 +43,7 @@ const Options = struct {
         }
         if (result.frames == 0 or result.frames > 3600 or result.dose > @import("scene.zig").max_dose or
             result.width < 96 or result.width > 4096 or result.height < 96 or result.height > 4096 or
-            (result.hold and !result.live)) return error.InvalidOptions;
+            (result.hold and !result.live) or (result.measure and result.live)) return error.InvalidOptions;
         return result;
     }
 };
@@ -54,10 +60,34 @@ fn digest(pixels: []const u8) [32]u8 {
     return hash;
 }
 
-fn headless(allocator: std.mem.Allocator, options: Options, scene: *Scene) !void {
+const MeasuredScene = struct {
+    scene: *Scene,
+    options: Options,
+    target: render.Target,
+
+    /// Report retained renderer texture bytes, separate from allocator totals.
+    pub fn payload(self: MeasuredScene) ?usize {
+        return self.scene.renderer.usage().texture_bytes;
+    }
+
+    /// Execute the ordinary deterministic scene without a second drawing path.
+    pub fn draw(self: MeasuredScene, iteration: usize) !void {
+        try self.scene.draw(self.target, self.options.seed, @intCast(iteration), self.options.dose);
+    }
+};
+
+fn headless(allocator: std.mem.Allocator, options: Options, scene: *Scene, tracker: ?*harness.Tracker) !void {
     const bytes = try allocator.alloc(u8, @as(usize, options.width) * options.height * 4);
     defer allocator.free(bytes);
     const target = try render.Target.init(bytes, .{ .width_px = options.width, .height_px = options.height, .stride_bytes = options.width * 4, .max_bytes = bytes.len });
+    if (tracker) |tracking| {
+        try harness.measure(MeasuredScene, tracking, bytes, options.frames, .{
+            .scene = scene,
+            .options = options,
+            .target = target,
+        });
+        return;
+    }
     for (0..options.frames) |index| try scene.draw(target, options.seed, @intCast(index), options.dose);
     receipt(options, .{ .width = options.width, .height = options.height }, digest(bytes), options.frames, 0, 0);
 }
@@ -149,9 +179,22 @@ fn live(init: std.process.Init, options: Options, scene: *Scene) !void {
 pub fn main(init: std.process.Init) !void {
     const args = (try init.minimal.args.toSlice(init.arena.allocator()))[1..];
     const options = try Options.parse(args);
+    if (options.measure) {
+        var tracker: harness.Tracker = .{ .backing = init.gpa };
+        try harness.stage("cold", &tracker, 0);
+        {
+            const allocator = tracker.allocator();
+            var scene = try Scene.init(allocator);
+            defer scene.deinit();
+            try headless(allocator, options, &scene, &tracker);
+        }
+        try harness.stage("released", &tracker, 0);
+        if (try harness.readByte() != 'q') return error.Protocol;
+        return;
+    }
     var scene = try Scene.init(init.gpa);
     defer scene.deinit();
-    if (options.live) try live(init, options, &scene) else try headless(init.gpa, options, &scene);
+    if (options.live) try live(init, options, &scene) else try headless(init.gpa, options, &scene, null);
 }
 
 test "finite bounded CLI admission" {
@@ -159,6 +202,8 @@ test "finite bounded CLI admission" {
     try t.expectEqual(@as(u32, 1024), (try Options.parse(&.{ "--dose", "1024", "--frames", "10" })).dose);
     try t.expectError(error.InvalidOptions, Options.parse(&.{ "--frames", "0" }));
     try t.expectError(error.InvalidOptions, Options.parse(&.{"--hold"}));
+    try t.expectError(error.InvalidOptions, Options.parse(&.{ "--live", "--measure" }));
+    try t.expect((try Options.parse(&.{"--measure"})).measure);
     try t.expectError(error.InvalidOptions, Options.parse(&.{ "--dose", "4097" }));
     try t.expectError(error.InvalidOptions, Options.parse(&.{ "--width", "4294967295" }));
     try t.expectError(error.MissingValue, Options.parse(&.{"--seed"}));

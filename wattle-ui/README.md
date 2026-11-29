@@ -58,7 +58,7 @@ frame does not roll back writes. The presenter controls publication.
 
 The standalone check composes the renderer gates and proves text/layout,
 cache lifetime, budget refusal and allocation failure. The optional
-[drawing benchmark](../bench/drawing/README.md) measures shaped-text UI.
+[Zoo qualification](../zoo/README.md) includes isolated shaped-text UI measurement.
 
 ## Optional curated icons
 

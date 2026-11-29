@@ -22,7 +22,9 @@ installed binary or remote repository.
 ./tools/package-release wattle HEAD /path/to/new-evidence
 ```
 
-Render, image and window are independent child archives. UI presently needs
+Render, image and window are independent child archives with the exact
+root Git ignore policy. Render and window include the exact committed shared `utils/` development sources for their
+standalone diagnostic builds. No production module depends on them. UI presently needs
 its sibling render package and the pinned text engine; a UI release therefore
 uses the exact root distribution archive with the UI's independent release
 name/version. Its Zig hash is the distribution hash, not a fabricated UI

@@ -20,9 +20,9 @@ boundaries narrow. Preserve vendor versions, local deltas and license notices.
 
 Use one repository with independently versioned children. A child owns
 `src/`, its manifest, README and full `test`, `audit`, `check` graph; colocate
-Zig tests with source. Keep generated metadata and fixtures with their owner;
-`bench/` holds cross-package measurement, `simulation/` child-specific callers,
-`tools/` repository operations. Root forwards exact module and gate identities.
+Zig tests with source. Keep generated metadata, benchmarks and simulations with their owner.
+`zoo/` owns integrated workloads, `utils/` shared development-only mechanisms,
+`tools/` repository operations. Follow utils/README.md for qualification. Root forwards exact module and gate identities.
 Keep optional graphs independent; no window/font/decoder dependency in render.
 
 Document each fact once at its owner: README is the project map, child README

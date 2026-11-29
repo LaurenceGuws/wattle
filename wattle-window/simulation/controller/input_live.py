@@ -2,7 +2,7 @@
 from pathlib import Path
 import argparse,hashlib,json,os,subprocess,time
 from fixture import Fixture
-from run import Pipe,sample,stop,require,dump,digest
+from support import Pipe,sample,stop,require,dump,digest
 ap=argparse.ArgumentParser();ap.add_argument("--out",type=Path,required=True);ap.add_argument("--binary",type=Path,required=True);ap.add_argument("--trace",action="store_true");ap.add_argument("--baseline",action="store_true");ap.add_argument("--previous-owner",action="store_true");ap.add_argument("--compose",action="store_true");ap.add_argument("--backend",choices=("native","libwayland"));a=ap.parse_args()
 out=a.out.resolve();out.mkdir(mode=0o700)
 binary=a.binary.resolve(strict=True)

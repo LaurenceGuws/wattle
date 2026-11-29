@@ -4,7 +4,7 @@ Request/event numbers from the pinned Snowman vendor XML (see REPORT).
 """
 import socket,struct,json,time
 from pathlib import Path
-from run import require
+from support import require
 
 def words(*values):return struct.pack('='+str(len(values))+'I',*values)
 def ints(*values):return struct.pack('='+str(len(values))+'i',*values)

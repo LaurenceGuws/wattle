@@ -8,7 +8,7 @@ pub fn Scenario(comptime api: type) type {
     return struct {
         const client = api.client;
         const window = api.Window;
-        const h = @import("harness.zig");
+        const h = @import("harness");
         const reactor = @import("reactor.zig");
         const cursor = api.cursor;
         const wait = client.wait;
@@ -91,7 +91,7 @@ pub fn Scenario(comptime api: type) type {
             if (args.len != 1) return error.InvalidArgument;
             const mode = std.meta.stringToEnum(cursor.Mode, args[0]) orelse return error.InvalidArgument;
             if (mode == .disabled) return error.InvalidArgument;
-            var tracker: h.Tracker = .{};
+            var tracker: h.Tracker = .{ .backing = std.heap.c_allocator };
             var domain = client.Domain.init(1);
             defer domain.deinit() catch |err| std.debug.panic("sim owner retirement: {t}", .{err});
             try h.stage("cold", &tracker, 0);

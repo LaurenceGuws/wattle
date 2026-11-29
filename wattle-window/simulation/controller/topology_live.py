@@ -1,6 +1,6 @@
 """Actual mixed-density and replug proof; one shared canary per lane."""
 from fixture import Fixture
-from run import Pipe,sample,stop,wait,require,dump,digest
+from support import Pipe,sample,stop,wait,require,dump,digest
 from pathlib import Path
 import argparse,hashlib,json,os,subprocess,time
 import numpy as np

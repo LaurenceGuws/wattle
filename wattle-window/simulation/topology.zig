@@ -1,6 +1,6 @@
 const std = @import("std");
 const linux = std.os.linux;
-const h = @import("harness.zig");
+const h = @import("harness");
 const reactor = @import("reactor.zig");
 
 /// Specialize the topology scenario for one public API.
@@ -131,7 +131,7 @@ pub fn Scenario(comptime api: type) type {
         /// Execute the finite private topology scenario.
         pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
             if (args.len != 0) return error.InvalidArgument;
-            var tracker: h.Tracker = .{};
+            var tracker: h.Tracker = .{ .backing = std.heap.c_allocator };
             var domain = client.Domain.init(1);
             defer domain.deinit() catch |err| std.debug.panic("sim owner retirement: {t}", .{err});
             try h.stage("cold", &tracker, 0);

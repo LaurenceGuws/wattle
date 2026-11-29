@@ -34,6 +34,15 @@ trap 'rm -rf -- "$work"' EXIT
 mkdir "$work/source"
 if [[ $scope == child ]]; then
     git -C "$repo" archive "$revision:$package" | tar -xf - -C "$work/source"
+    # Child snapshots carry the exact committed shared files declared by
+    # their manifest, without altering historical archive layouts.
+    if grep -Fq '".gitignore"' "$work/source/build.zig.zon" && [[ ! -e $work/source/.gitignore ]]; then
+        git -C "$repo" show "$revision:.gitignore" > "$work/source/.gitignore"
+    fi
+    if grep -Fq '"utils"' "$work/source/build.zig.zon"; then
+        mkdir "$work/source/utils"
+        git -C "$repo" archive "$revision:utils" | tar -xf - -C "$work/source/utils"
+    fi
 else
     git -C "$repo" archive "$revision" | tar -xf - -C "$work/source"
 fi

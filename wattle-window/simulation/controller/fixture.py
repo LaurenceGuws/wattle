@@ -1,7 +1,7 @@
 """Private frozen compositor fixture, never the physical session."""
 from pathlib import Path
 import os,shutil,signal,subprocess,tempfile,json,time,select
-from run import wait,stop,require,digest
+from support import wait,stop,require,digest
 def fixture_root():
     # The caller supplies exact frozen artifacts, never PATH discovery or
     # the physical Wayland environment. The manifest is an explicit input.

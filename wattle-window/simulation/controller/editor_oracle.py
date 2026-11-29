@@ -1,5 +1,5 @@
 """Independent UTF-8 consumer edit oracle, not windowing runtime."""
-from run import require
+from support import require
 def unhex(s):return b'' if s=='-' else bytes.fromhex(s)
 class Editor:
     # Consumer owns plain text and preedit separately. Byte slicing with

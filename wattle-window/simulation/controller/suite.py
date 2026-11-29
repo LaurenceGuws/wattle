@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from run import digest, dump, require
+from support import digest, dump, require
 
 SCENARIOS = (
     ("topology", "topology_live", ["--hash-only"]),

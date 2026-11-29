@@ -1,4 +1,6 @@
 const std = @import("std");
+/// Renderer-owned diagnostic build composition.
+pub const benchmark = @import("bench/build_steps.zig");
 
 /// Compile-time subset of qualified rendering implementations.
 pub const BackendSet = enum { all, cpu };
@@ -14,6 +16,13 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    // Standalone source archives carry utils/; a full distribution uses
+    // the one sibling source directory. No runtime module imports it.
+    const utils_dir = if (b.root.access(b.graph.io, "utils/harness.zig", .{})) |_| b.path("utils") else |err| switch (err) {
+        error.FileNotFound => b.path("../utils"),
+        else => std.debug.panic("utility source admission: {t}", .{err}),
+    };
+    benchmark.addSteps(b, target, optimize, b.path("bench"), utils_dir, null);
     const tests = b.addTest(.{ .root_module = module, .use_llvm = true, .use_lld = false });
     const test_step = b.step("test", "Execute native physical-pixel proofs");
     test_step.dependOn(&b.addRunArtifact(tests).step);
@@ -41,7 +50,7 @@ pub fn build(b: *std.Build) void {
     const audit = b.step("audit", "Audit owned render source");
     audit.dependOn(&audit_command.step);
 
-    const format = b.addFmt(.{ .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("src") }, .check = true });
+    const format = b.addFmt(.{ .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("src"), b.path("bench") }, .check = true });
     const check = b.step("check", "Check render source and execute proofs");
     check.dependOn(&format.step);
     check.dependOn(audit);

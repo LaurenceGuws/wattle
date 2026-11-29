@@ -13,7 +13,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "wattle-window/simulation/controller"))
 from fixture import Fixture
-from run import digest, dump, require, sample, stop, wait
+from support import digest, dump, require, sample, stop, wait
 
 
 def main():

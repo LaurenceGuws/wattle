@@ -1,7 +1,7 @@
 const std = @import("std");
 const render_build = @import("wattle_render");
 const window_build = @import("wattle_window");
-const drawing_bench = @import("bench/drawing/build_steps.zig");
+const drawing_bench = render_build.benchmark;
 const zoo = @import("zoo/build_steps.zig");
 
 /// Select independent child roots; UI includes the exact renderer it uses.
@@ -25,7 +25,7 @@ pub fn build(b: *std.Build) void {
     const audit_command = b.addSystemCommand(&.{ "zig-audit", "check" });
     audit_command.setCwd(b.path("."));
     audit.dependOn(&audit_command.step);
-    const format = b.addFmt(.{ .paths = &.{ b.path("bench"), b.path("zoo"), b.path("build.zig"), b.path("build.zig.zon") }, .check = true });
+    const format = b.addFmt(.{ .paths = &.{ b.path("utils"), b.path("zoo"), b.path("build.zig"), b.path("build.zig.zon") }, .check = true });
     const check = b.step("check", "Check root and selected child qualification");
     check.dependOn(&format.step);
     check.dependOn(audit);
@@ -53,8 +53,16 @@ pub fn build(b: *std.Build) void {
         b.step("window-sim-build", "Build selected window simulator").dependOn(&window.builder.top_level_steps.get("sim-build").?.step);
         b.step("window-bench-build", "Build selected window benchmark").dependOn(&window.builder.top_level_steps.get("bench-build").?.step);
     }
-    drawing_bench.addSteps(b, target, optimize);
+    drawing_bench.addSteps(b, target, optimize, b.path("wattle-render/bench"), b.path("utils"), b.path("zoo/ui_benchmark.zig"));
     zoo.addSteps(b, target, optimize, test_step);
+    if (target.result.os.tag == .linux) {
+        const utility_tests = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path("utils/harness.zig"),
+            .target = target,
+            .optimize = optimize,
+        }), .use_llvm = true, .use_lld = false });
+        test_step.dependOn(&b.addRunArtifact(utility_tests).step);
+    }
 }
 
 fn compose(b: *std.Build, child: *std.Build.Dependency, test_step: *std.Build.Step, audit: *std.Build.Step, check: *std.Build.Step) void {

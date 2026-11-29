@@ -4,12 +4,13 @@ import json
 import os
 from pathlib import Path
 import random
-import statistics
 import subprocess
 import time
 
 from fixture import Fixture
-from run import Pipe, digest, dump, require, sample, stop
+from support import Pipe, digest, dump, require, sample, stop
+from controller import freeze_binaries
+from summarize import distribution
 
 WORK = {
     "single": (2000, 1, 2000, 0, 0, 0),
@@ -42,10 +43,11 @@ def main():
     os.sched_setaffinity(0, {4})
     binaries = {lane: (a.binary_dir / ("wattle-window-bench-" + lane)).resolve(strict=True)
                 for lane in ("native", "libwayland")}
-    identity = {"schema": "wattle.window-transport-bench/v1", "result": "started", "repeats": a.repeats,
+    binaries, identities = freeze_binaries(out, binaries)
+    identity = {"schema": "wattle.window-transport-bench/v2", "result": "started", "repeats": a.repeats,
                 "instrument": a.instrument, "idle_sample": a.idle, "workloads": {k: WORK[k] for k in a.scenarios},
                 "fixture_manifest_sha256": digest(a.fixture_manifest), "affinity": {"controller": 4, "client": 5, "compositor": 3},
-                "binaries": {lane: {"path": str(path), "sha256": digest(path), "bytes": path.stat().st_size} for lane, path in binaries.items()}}
+                "binaries": identities}
     dump(out / "identity.json", identity)
     f = None
     rows = []
@@ -139,19 +141,18 @@ def main():
                 lanes = ("native", "libwayland") if (rep + i) % 2 == 0 else ("libwayland", "native")
                 for lane in lanes: execute(lane, work, rep)
         summary = {}
-        def stats(values): return dict(median=statistics.median(values), min=min(values), max=max(values))
         for work in a.scenarios:
             summary[work] = {}
             for lane in binaries:
                 selected = [r for r in rows if r["work"] == work and r["lane"] == lane]
                 require(len(selected) == a.repeats, "sample count")
-                summary[work][lane] = {key: stats([r["timing"][key] for r in selected]) for key in ("cpu_ns_per_unit", "wall_ns_per_unit")}
-                summary[work][lane]["discovery_cpu_ns"] = stats([r["discovery"]["cpu_ns"] for r in selected])
+                summary[work][lane] = {key: distribution([r["timing"][key] for r in selected]) for key in ("cpu_ns_per_unit", "wall_ns_per_unit")}
+                summary[work][lane]["discovery_cpu_ns"] = distribution([r["discovery"]["cpu_ns"] for r in selected])
                 if not a.instrument:
-                    summary[work][lane]["memory"] = {phase: {k: stats([r[phase]["proc"]["smaps"][k] for r in selected]) for k in selected[0][phase]["proc"]["smaps"]} for phase in ("cold", "ready", "warm", "post", "released")}
+                    summary[work][lane]["memory"] = {phase: {k: distribution([r[phase]["proc"]["smaps"][k] for r in selected]) for k in selected[0][phase]["proc"]["smaps"]} for phase in ("cold", "ready", "warm", "post", "released")}
             ratios = [next(r["timing"]["cpu_ns_per_unit"] for r in rows if r["work"] == work and r["rep"] == i and r["lane"] == "libwayland") /
                       next(r["timing"]["cpu_ns_per_unit"] for r in rows if r["work"] == work and r["rep"] == i and r["lane"] == "native") for i in range(a.repeats)]
-            summary[work]["paired_c_over_native_cpu"] = stats(ratios)
+            summary[work]["paired_c_over_native_cpu"] = distribution(ratios)
         dump(out / "summary.json", summary)
         identity["result"] = "pass"
     except BaseException as e:

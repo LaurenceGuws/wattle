@@ -4,6 +4,7 @@ const linux = std.os.linux;
 
 /// Track requested Zig allocation bytes, excluding native-library heaps.
 pub const Tracker = struct {
+    backing: std.mem.Allocator,
     live: usize = 0,
     peak: usize = 0,
     allocations: usize = 0,
@@ -20,7 +21,7 @@ pub const Tracker = struct {
         // zig-audit: acknowledge align_cast
         // reason: The original Tracker pointer provides the required alignment.
         const self: *Tracker = @ptrCast(@alignCast(ctx));
-        const result = std.heap.smp_allocator.rawAlloc(n, alignment, ra) orelse return null;
+        const result = self.backing.rawAlloc(n, alignment, ra) orelse return null;
         self.live += n;
         self.peak = @max(self.peak, self.live);
         self.allocations += 1;
@@ -36,7 +37,7 @@ pub const Tracker = struct {
         const self: *Tracker = @ptrCast(@alignCast(ctx));
         self.live -= bytes.len;
         self.frees += 1;
-        std.heap.smp_allocator.rawFree(bytes, alignment, ra);
+        self.backing.rawFree(bytes, alignment, ra);
     }
 };
 /// Write an exact finite protocol payload.
@@ -65,7 +66,8 @@ pub fn readByte() !u8 {
     try readAll(&byte);
     return byte[0];
 }
-fn clock(id: linux.clockid_t) !u64 {
+/// Sample the requested monotonic or process CPU clock in nanoseconds.
+pub fn clock(id: linux.clockid_t) !u64 {
     var ts: linux.timespec = undefined;
     if (linux.errno(linux.clock_gettime(id, &ts)) != .SUCCESS) return error.Clock;
     return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
@@ -98,4 +100,29 @@ pub fn measure(comptime Drawing: type, tracker: *Tracker, bytes: []const u8, rou
     if (try readByte() != 'p') return error.Protocol;
     try writeAll(bytes);
     if (try readByte() != 'd') return error.Protocol;
+}
+
+/// Emit a finite scenario receipt with a concrete compile-time format.
+pub fn record(
+    comptime fmt: []const u8,
+    // zig-audit: acknowledge anytype
+    // reason: Each workload supplies a concrete formatting tuple.
+    args: anytype,
+) !void {
+    var bytes: [1024]u8 = undefined;
+    try writeAll(try std.fmt.bufPrint(&bytes, fmt, args));
+}
+
+test "tracking counts requested bytes and exact retirement with chosen allocator" {
+    var tracker: Tracker = .{ .backing = std.testing.allocator };
+    const allocator_ = tracker.allocator();
+    const first = try allocator_.alloc(u8, 31);
+    const second = try allocator_.alloc(u32, 7);
+    try std.testing.expectEqual(@as(usize, 59), tracker.live);
+    try std.testing.expectEqual(@as(usize, 59), tracker.peak);
+    allocator_.free(first);
+    allocator_.free(second);
+    try std.testing.expectEqual(@as(usize, 0), tracker.live);
+    try std.testing.expectEqual(@as(usize, 2), tracker.allocations);
+    try std.testing.expectEqual(tracker.allocations, tracker.frees);
 }

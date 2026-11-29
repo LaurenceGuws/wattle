@@ -2,7 +2,7 @@
 from pathlib import Path
 import argparse,json,os,subprocess,time
 from fixture import Fixture
-from run import Pipe,require,sample,stop,digest,dump
+from support import Pipe,require,sample,stop,digest,dump
 from editor_oracle import Editor
 from feedback_peer import Provider
 ap=argparse.ArgumentParser();ap.add_argument('--out',type=Path,required=True);ap.add_argument('--binary',type=Path,required=True);ap.add_argument("--backend",choices=("native","libwayland"));a=ap.parse_args()

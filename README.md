@@ -60,7 +60,8 @@ Read the selected package README for its API and ownership contract.
 
 - [AGENTS.md](AGENTS.md): engineering and repository conventions.
 - [Wattle Zoo](zoo/README.md): deterministic cross-package graphical workloads.
-- [Drawing benchmark](bench/drawing/README.md): renderer/UI measurements.
+- [Renderer benchmark](wattle-render/bench/README.md): isolated drawing measurements.
+- [Qualification utilities](utils/README.md): shared measurement and simulation conventions.
 - [Window simulation and transport benchmark](wattle-window/simulation/README.md): private compositor qualification.
 - [RELEASES.md](RELEASES.md): source preparation, release identities and product pinning.
 - [decisionlog.md](decisionlog.md): immutable historical operator decisions.

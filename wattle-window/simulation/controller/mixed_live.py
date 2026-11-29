@@ -3,7 +3,7 @@ from pathlib import Path
 import argparse,hashlib,json,os,subprocess,time
 import numpy as np
 from fixture import Fixture
-from run import Pipe,sample,stop,wait,require,dump,digest
+from support import Pipe,sample,stop,wait,require,dump,digest
 
 ap=argparse.ArgumentParser()
 ap.add_argument("--out",type=Path,required=True)

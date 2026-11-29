@@ -3,7 +3,7 @@ from pathlib import Path
 import argparse, hashlib, json, os, select, subprocess, time
 import numpy as np
 from fixture import Fixture
-from run import Pipe, sample, stop, require, dump, digest, wait
+from support import Pipe, sample, stop, require, dump, digest, wait
 ap=argparse.ArgumentParser();ap.add_argument('--out',type=Path,required=True);ap.add_argument('--binary',type=Path,required=True);ap.add_argument("--backend",choices=("native","libwayland"));a=ap.parse_args()
 out=a.out.resolve();out.mkdir(mode=0o700);binary=a.binary.resolve(strict=True)
 class Actor:

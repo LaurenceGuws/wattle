@@ -1,5 +1,5 @@
 const std = @import("std");
-const harness = @import("harness.zig");
+const harness = @import("harness");
 const Tracker = harness.Tracker;
 const render = @import("wattle_render");
 const width = 720;
@@ -197,7 +197,7 @@ const SyntheticDrawing = struct {
 
 /// Execute one finite workload, synchronized with the external Linux sampler.
 pub fn main() !void {
-    var tracker: Tracker = .{};
+    var tracker: Tracker = .{ .backing = std.heap.smp_allocator };
     const allocator = tracker.allocator();
     try harness.stage("cold", &tracker, 0);
     switch (try harness.readByte()) {

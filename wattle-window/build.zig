@@ -103,6 +103,12 @@ pub fn build(b: *std.Build) void {
         }
         addTest(b, test_step, selection);
     }
+    // Full distribution and standalone archive have explicit source layouts.
+    const utils_dir = if (b.root.access(b.graph.io, "utils/harness.zig", .{})) |_| b.path("utils") else |err| switch (err) {
+        error.FileNotFound => b.path("../utils"),
+        else => std.debug.panic("utility source admission: {t}", .{err}),
+    };
+    const harness = b.createModule(.{ .root_source_file = utils_dir.path(b, "harness.zig"), .target = target, .optimize = optimize, .link_libc = true });
     const sim = b.step("sim-build", "Build the opt-in private simulated caller");
     const sim_module = b.createModule(.{ .root_source_file = b.path("simulation/main.zig"), .target = target, .optimize = optimize, .link_libc = true });
     const sim_options = b.addOptions();
@@ -110,6 +116,7 @@ pub fn build(b: *std.Build) void {
     sim_options.addOption(bool, "libwayland", backends != .native);
     sim_options.addOption(bool, "input", input_enabled);
     sim_module.addOptions("selection", sim_options);
+    sim_module.addImport("harness", harness);
     if (backends != .libwayland) {
         sim_module.addImport("native-cpu", b.modules.get("wattle_window_native_cpu").?);
         if (input_enabled) sim_module.addImport("native-input", b.modules.get("wattle_window_native").?);
@@ -131,6 +138,7 @@ pub fn build(b: *std.Build) void {
         const selected = b.modules.get(b.fmt("wattle_window_{s}_cpu", .{lane})) orelse continue;
         const bench_module = b.createModule(.{ .root_source_file = b.path("simulation/benchmark.zig"), .target = target, .optimize = optimize, .link_libc = true });
         bench_module.addImport("bench-api", selected);
+        bench_module.addImport("harness", harness);
         bench_module.addImport("resources", resources);
         const exe = b.addExecutable(.{ .name = b.fmt("wattle-window-bench-{s}", .{lane}), .root_module = bench_module, .use_llvm = true, .use_lld = false });
         bench.dependOn(&b.addInstallArtifact(exe, .{}).step);

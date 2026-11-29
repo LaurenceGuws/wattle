@@ -9,7 +9,7 @@ import time
 
 import numpy as np
 from fixture import Fixture
-from run import Pipe, digest, dump, require, sample, stop, wait
+from support import Pipe, digest, dump, require, sample, stop, wait
 
 A, B, C = "HEADLESS-2", "HEADLESS-1", "HEADLESS-3"
 COLORS = ((20, 50, 90), (70, 30, 130))

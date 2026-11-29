@@ -6,7 +6,7 @@ const client = api.client;
 const wl = api.protocols.wl;
 const zwlr = api.protocols.zwlr;
 const wire = api.wire;
-const h = @import("harness.zig");
+const h = @import("harness");
 const resources = @import("resources");
 const wait = api.wait;
 
@@ -201,7 +201,7 @@ pub fn main(init: std.process.Init) !void {
     if (args.len != 2) return error.WorkloadRequired;
     const work = std.meta.stringToEnum(Work, args[1]) orelse return error.InvalidWorkload;
     try @import("private.zig").requirePrivate(init.environ_map);
-    var tracker: h.Tracker = .{};
+    var tracker: h.Tracker = .{ .backing = std.heap.c_allocator };
     var caller: Caller = .{};
     defer caller.domain.deinit() catch |err| std.debug.panic("benchmark domain retirement: {t}", .{err});
     try h.stage("cold", &tracker, 0);

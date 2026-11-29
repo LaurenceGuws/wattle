@@ -19,7 +19,7 @@
         "decisionlog.md",
         "build.zig",
         "build.zig.zon",
-        "bench",
+        "utils",
         "zoo",
         "tools",
         "wattle-render",

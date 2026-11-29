@@ -8,7 +8,7 @@ pub fn Scenario(comptime api: type) type {
     return struct {
         const client = api.client;
         const window = api.Window;
-        const h = @import("harness.zig");
+        const h = @import("harness");
         const reactor = @import("reactor.zig");
         const input = api.input;
         const wait = client.wait;
@@ -56,7 +56,7 @@ pub fn Scenario(comptime api: type) type {
         pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
             if (args.len > 1 or (args.len == 1 and !std.mem.eql(u8, args[0], "compose"))) return error.InvalidArgument;
             const compose = args.len == 1;
-            var tracker: h.Tracker = .{};
+            var tracker: h.Tracker = .{ .backing = std.heap.c_allocator };
             var domain = client.Domain.init(1);
             defer domain.deinit() catch |err| std.debug.panic("sim owner retirement: {t}", .{err});
             try h.stage("cold", &tracker, 0);

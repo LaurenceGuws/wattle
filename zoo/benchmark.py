@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""Measure seeded Wattle Zoo dose curves with the shared lifecycle controller."""
+
+import argparse
+import os
+from pathlib import Path
+import platform
+import signal
+import sys
+import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "utils"))
+from controller import choose_affinity, dump, freeze_binaries, require, run
+from summarize import summarize
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument("--baseline", type=Path)
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--doses", nargs="+", type=int, default=[0, 16, 64, 256, 1024, 4096])
+    parser.add_argument("--frames", type=int, default=60)
+    parser.add_argument("--width", type=int, default=720)
+    parser.add_argument("--height", type=int, default=520)
+    parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--cpu", type=int)
+    parser.add_argument("--controller-cpu", type=int)
+    args = parser.parse_args()
+    require(platform.system() == "Linux", "benchmark requires Linux /proc")
+    require(1 <= args.frames <= 3600 and 1 <= args.repeats <= 20, "frame/repeat limit")
+    require(96 <= args.width <= 4096 and 96 <= args.height <= 4096, "extent limit")
+    require(0 <= args.seed <= 0xffffffff, "seed limit")
+    require(len(args.doses) == len(set(args.doses)) and all(0 <= n <= 4096 for n in args.doses), "dose selection")
+    allowed, cpu, controller = choose_affinity(args)
+    os.sched_setaffinity(0, {controller})
+    if args.out is None:
+        parent = Path("zig-out/bench/zoo")
+        parent.mkdir(parents=True, exist_ok=True)
+        output = Path(tempfile.mkdtemp(prefix="run-", dir=parent)).resolve()
+    else:
+        output = args.out.resolve()
+        output.mkdir(mode=0o700, parents=True, exist_ok=False)
+    print(f"Evidence: {output}", flush=True)
+    binaries = {"native": args.binary}
+    if args.baseline:
+        binaries["baseline"] = args.baseline
+    binaries, identities = freeze_binaries(output, binaries)
+    extent = (args.width, args.height)
+    workloads = {f"dose-{dose}": extent for dose in args.doses}
+    identity = {
+        "schema": "wattle.zoo-bench/v1", "complete": False, "binaries": identities,
+        "seed": args.seed, "frames": args.frames, "extent": extent, "doses": args.doses,
+        "repeats": args.repeats, "affinity_allowed": allowed, "benchmark_cpu": cpu,
+        "controller_cpu": controller, "platform": platform.platform(),
+        "mode": "headless", "warmup_frames": 10, "idle_seconds": 1,
+        "clock_ticks_per_second": os.sysconf("SC_CLK_TCK"), "active_sample_interval_seconds": 0.05,
+    }
+    rows = []
+    dump(output / "identity.json", identity)
+
+    def execute(name, dose, memory, rep):
+        workload = f"dose-{dose}"
+        cli = ["--measure", "--frames", str(args.frames), "--dose", str(dose),
+               "--width", str(args.width), "--height", str(args.height), "--seed", str(args.seed)]
+        row = run(binaries[name], name, workload, cpu, memory, output,
+                  rounds=args.frames, extent=extent, args=cli)
+        row["rep"] = rep
+        row["dose"] = dose
+        rows.append(row)
+        dump(output / "raw.json", rows)
+
+    try:
+        names = list(binaries)
+        for rep in range(args.repeats):
+            lanes = names if rep % 2 == 0 else list(reversed(names))
+            doses = args.doses if rep % 2 == 0 else list(reversed(args.doses))
+            for dose in doses:
+                for name in lanes:
+                    execute(name, dose, False, rep)
+        for dose in args.doses:
+            for name in reversed(names):
+                execute(name, dose, True, None)
+        result = summarize(output, rows, names, args.repeats, workloads)
+        if "baseline" in binaries:
+            require(all(result[name]["pixels_vs_baseline"]["identical"] for name in workloads), "baseline raster changed")
+        dump(output / "summary.json", result)
+        identity["complete"] = True
+    except BaseException as error:
+        identity["error"] = str(error)
+        raise
+    finally:
+        identity["completed_runs"] = len(rows)
+        dump(output / "identity.json", identity)
+
+
+def terminate(_signal, _frame):
+    raise KeyboardInterrupt
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, terminate)
+    main()

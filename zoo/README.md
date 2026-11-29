@@ -33,6 +33,28 @@ is no hidden fallback. Ordinary root tests run bounded headless scene
 and CLI proofs when all required packages are selected. Building the
 library does not require a live compositor, video libraries or Python.
 
+## Measurement
+
+From the distribution root:
+
+    zig build zoo-bench -Doptimize=ReleaseFast
+    zig build zoo-build -Doptimize=ReleaseFast
+    python -B zoo/benchmark.py --binary zig-out/bin/wattle-zoo --doses 0 16 64 256 1024 4096 --frames 60 --repeats 3
+
+The shared lifecycle controller uses the ordinary headless scene with
+`--measure`, ten warmup frames and identical seeded measured frames.
+Supply `--out` for a fresh evidence directory (default zig-out/bench/zoo),
+`--width`, `--height`, `--seed`, `--cpu` and `--controller-cpu` to select
+conditions, or `--baseline` for matched frozen executable comparison.
+The root build also accepts `-Dzoo-bench-out`, `-Dzoo-bench-frames` and
+`-Dzoo-bench-repeats`. This is headless scene cost, not compositor or
+presented-frame timing.
+
+The earlier isolated UI scene (without Window or image decoding) remains
+available from the distribution:
+
+    zig build drawing-bench -Dpackages=ui -Ddrawing-bench-workloads=ui -Doptimize=ReleaseFast
+
 ## Private capture
 
 The existing Window simulator controller supplies the isolated,

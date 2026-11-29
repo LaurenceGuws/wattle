@@ -1,6 +1,6 @@
 //! Real shaped-text picker-like scene, separate from render-only executables.
 const std = @import("std");
-const harness = @import("harness.zig");
+const harness = @import("harness");
 const ui = @import("wattle_ui");
 const render = @import("wattle_render");
 const logical_width = 720;
@@ -98,7 +98,7 @@ fn exercise(tracker: *harness.Tracker, allocator: std.mem.Allocator, extent: Ext
 
 /// Run one finite UI scene in the existing fresh-process measurement protocol.
 pub fn main() !void {
-    var tracker: harness.Tracker = .{};
+    var tracker: harness.Tracker = .{ .backing = std.heap.smp_allocator };
     try harness.stage("cold", &tracker, 0);
     const extent: Extent = switch (try harness.readByte()) {
         't' => .{ .width = 720, .height = 520 },

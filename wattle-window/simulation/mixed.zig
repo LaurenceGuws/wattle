@@ -5,7 +5,7 @@ const native_api = @import("native-cpu");
 const lib_api = @import("lib-cpu");
 const native = native_api.client;
 const lib = lib_api.client;
-const h = @import("harness.zig");
+const h = @import("harness");
 const reactor = @import("reactor.zig");
 const wait = native.wait;
 const Raw = native_api.Window;
@@ -81,7 +81,7 @@ fn describe(comptime W: type, s: *W.Surface, name: []const u8) !void {
 
 /// Run the finite mixed-domain scenario with distinct live owners.
 pub fn run(init: std.process.Init) !void {
-    var tracker: h.Tracker = .{};
+    var tracker: h.Tracker = .{ .backing = std.heap.c_allocator };
     var domain = native.Domain.init(2);
     defer domain.deinit() catch |err| std.debug.panic("sim owner retirement: {t}", .{err});
     try h.stage("cold", &tracker, 0);

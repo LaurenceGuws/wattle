@@ -128,5 +128,4 @@ and separate diagnostic readback are tested against CPU pixels. No public Vulkan
 window connection, implicit CPU fallback or presentation claim.
 
 Build with `zig build check` or consume `wattle_render` from the distribution.
-See [drawing benchmarks](../bench/drawing/README.md) for measurements within
-the full repository.
+See [drawing benchmarks](bench/README.md) for isolated measurements.
