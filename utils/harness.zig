@@ -98,6 +98,8 @@ pub fn measure(comptime Drawing: type, tracker: *Tracker, bytes: []const u8, rou
     try writeAll(try std.fmt.bufPrint(&line, "timing {d} {d} {d}\n", .{ rounds, cpu_ns, wall_ns }));
     try stage("post", tracker, drawing.payload());
     if (try readByte() != 'p') return error.Protocol;
+    // GPU diagnostics capture only after timed work has retired.
+    if (@hasDecl(Drawing, "capture")) try drawing.capture();
     try writeAll(bytes);
     if (try readByte() != 'd') return error.Protocol;
 }

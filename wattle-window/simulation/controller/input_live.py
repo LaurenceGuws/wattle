@@ -16,7 +16,6 @@ try:
  def descriptors():return {n.name:os.readlink(n) for n in (Path("/proc")/str(child.pid)/"fd").iterdir()}
  def snapshot():
   proc=sample(child.pid)
-  proc["main_task_runtime_ns"]=int((Path("/proc")/str(child.pid)/"schedstat").read_text().split()[0])
   return proc
  receipt["cold"]=pipe.stage("cold",child.pid);receipt["cold"]["descriptors"]=descriptors()
  receipt["cold_sample"]=snapshot()

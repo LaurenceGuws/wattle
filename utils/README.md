@@ -38,8 +38,10 @@ Final raster capture is outside timed work. Reports retain binary identities,
 workload parameters, raw samples, min/median/max and pixel hashes; comparison
 is valid only for equivalent work. PSS/USS/RSS are host memory, not GPU
 allocation totals. Short runs can have no periodic active sample; boundary
-samples and RSS high-water marks still apply. No per-frame latency percentile
-or actual presentation latency is implied by average frame time.
+samples and RSS high-water marks still apply. The Linux scheduler main-task runtime, where available, is sampled at
+lifecycle boundaries as an independent cross-check, not whole-process CPU
+time. No per-frame latency percentile or actual presentation latency is
+implied by average frame time.
 
 Evidence is emitted into fresh output directories, never into maintained
 source. Live fixtures require explicit isolation. Python and Linux procfs

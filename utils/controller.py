@@ -70,8 +70,15 @@ def numeric_file(path):
 
 def sample(pid):
     proc = Path("/proc") / str(pid)
+    # Scheduler execution time is an independent main-task boundary sample.
+    # Unlike the process CPU clock, it excludes other threads.
+    try:
+        main_runtime = int((proc / "schedstat").read_text().split()[0])
+    except FileNotFoundError:
+        main_runtime = None
     return {
         **stat(pid),
+        "main_task_runtime_ns": main_runtime,
         "status": numeric_file(proc / "status"),
         "smaps": numeric_file(proc / "smaps_rollup"),
         "statm_pages": [int(x) for x in (proc / "statm").read_text().split()],

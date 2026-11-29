@@ -20,10 +20,7 @@ pub fn addSteps(
         b.step("drawing-bench", "Measure native CPU, full RAM accounting and pixels").dependOn(compile);
         return;
     }
-    const runner = b.addSystemCommand(&.{ "python3", "-B" });
-    runner.addFileArg(bench_dir.path(b, "measure.py"));
-    runner.setCwd(b.path("."));
-    runner.has_side_effects = true;
+    const runner = measurementCommand(b, target, optimize, bench_dir);
     const root = b.createModule(.{
         .root_source_file = if (workloads == .ui) ui_source.? else bench_dir.path(b, "main.zig"),
         .target = target,
@@ -41,14 +38,6 @@ pub fn addSteps(
     });
     compile.dependOn(&exe.step);
     runner.addArtifactArg2(exe, .{});
-    runner.addArgs(&.{ "--zig", b.graph.zig_exe, "--optimize", @tagName(optimize) });
-    // zig-audit: acknowledge panic
-    // reason: Build configuration cannot recover from allocation failure.
-    const triple = target.query.zigTriple(b.allocator) catch @panic("OOM");
-    // zig-audit: acknowledge panic
-    // reason: Build configuration cannot recover from allocation failure.
-    const cpu_query = target.query.serializeCpuAlloc(b.allocator) catch @panic("OOM");
-    runner.addArgs(&.{ "--target", triple, "--cpu-query", cpu_query, "--cpu-model", target.result.cpu.model.name });
     if (b.option([]const u8, "drawing-bench-out", "Fresh evidence directory (default: unique zig-out/bench/render run)")) |out| {
         runner.addArgs(&.{ "--out", out });
     }
@@ -71,4 +60,22 @@ pub fn addSteps(
     const bench = b.step("drawing-bench", "Measure native CPU, full RAM accounting and pixels");
     bench.dependOn(compile);
     bench.dependOn(&runner.step);
+}
+
+/// Use the same measurement runner and exact compiler/target metadata for
+/// each renderer workload family.
+pub fn measurementCommand(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, bench_dir: std.Build.LazyPath) *std.Build.Step.Run {
+    const runner = b.addSystemCommand(&.{ "python3", "-B" });
+    runner.addFileArg(bench_dir.path(b, "measure.py"));
+    runner.setCwd(b.path("."));
+    runner.has_side_effects = true;
+    runner.addArgs(&.{ "--zig", b.graph.zig_exe, "--optimize", @tagName(optimize) });
+    // zig-audit: acknowledge panic
+    // reason: Build configuration cannot recover from allocation failure.
+    const triple = target.query.zigTriple(b.allocator) catch @panic("OOM");
+    // zig-audit: acknowledge panic
+    // reason: Build configuration cannot recover from allocation failure.
+    const cpu_query = target.query.serializeCpuAlloc(b.allocator) catch @panic("OOM");
+    runner.addArgs(&.{ "--target", triple, "--cpu-query", cpu_query, "--cpu-model", target.result.cpu.model.name });
+    return runner;
 }

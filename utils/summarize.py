@@ -77,6 +77,16 @@ def summarize(output, runs, names, repeats, target_extents):
                 "active_pss_kib_max": max((s["smaps"]["Pss_kib"] for s in memory["active_samples"]), default=None),
                 "idle_delta": memory["idle_delta"], "frame_sha256": memory["frame_sha256"],
             }
+            # Warm/post samples bracket the measured loop plus receipt I/O.
+            # Do not equate this main-thread observation with process CPU time.
+            scheduler_us = []
+            for row in timing:
+                before = row["stages"]["warm"]["memory"].get("main_task_runtime_ns")
+                after = row["stages"]["post"]["memory"].get("main_task_runtime_ns")
+                if before is not None and after is not None and after >= before:
+                    scheduler_us.append((after - before) / row["rounds"] / 1000)
+            if len(scheduler_us) == len(timing):
+                data[backend]["main_task_boundary_us"] = distribution(scheduler_us)
             print(f"{scenario:5s} {backend:8s}: {data[backend]['cpu_us']['median']:.3f} us CPU/frame, "
                   f"{phases['post']['smaps_kib_medians']['Pss_kib']} KiB PSS post, "
                   f"{phases['released']['smaps_kib_medians']['Pss_kib']} KiB PSS released", flush=True)

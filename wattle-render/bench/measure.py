@@ -26,6 +26,8 @@ SCENARIOS = {
     "image": (b"i", 80), "glyph_fractional": (b"f", 400),
     "wallpaper_down": (b"d", 40), "wallpaper_up": (b"u", 20),
     "ui_1x": (b"t", 200), "ui_1_25x": (b"v", 200),
+    "opaque_720": (b"n", 100), "upload_720": (b"u", 100),
+    "opaque_4k": (b"N", 30), "upload_4k": (b"U", 30),
 }
 WALLPAPERS = {
     "wallpaper_down": {
@@ -43,11 +45,16 @@ WALLPAPERS = {
 }
 
 
+OPAQUE_EXTENTS = {
+    "opaque_720": [720, 520], "upload_720": [720, 520],
+    "opaque_4k": [3840, 2160], "upload_4k": [3840, 2160],
+}
+
 UI_EXTENTS = {"ui_1x": [720, 520], "ui_1_25x": [900, 650]}
 
 
 def target_extent(scenario):
-    return WALLPAPERS.get(scenario, {}).get("target_extent", UI_EXTENTS.get(scenario, [720, 520]))
+    return WALLPAPERS.get(scenario, {}).get("target_extent", UI_EXTENTS.get(scenario, OPAQUE_EXTENTS.get(scenario, [720, 520])))
 
 
 def prepare_wallpapers(output, scenarios):
@@ -98,6 +105,7 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("native", type=Path)
     parser.add_argument("--reference", type=Path, help="Frozen executable using the same workload protocol; report pixel differences")
+    parser.add_argument("--require-reference-match", action="store_true", help="Require exact native/reference capture equality")
     parser.add_argument("--zig", type=Path, required=True)
     parser.add_argument("--optimize", required=True)
     parser.add_argument("--target", required=True)
@@ -108,10 +116,12 @@ def parse_args():
     parser.add_argument("--cpu", type=int)
     parser.add_argument("--controller-cpu", type=int)
     parser.add_argument("--baseline-native", type=Path)
-    parser.add_argument("--workloads", choices=("all", "synthetic", "core", "fractional", "wallpaper", "ui"), default="synthetic")
+    parser.add_argument("--workloads", choices=("all", "synthetic", "core", "fractional", "wallpaper", "ui", "opaque"), default="synthetic")
     args = parser.parse_args()
     if not 1 <= args.repeats <= 20:
         parser.error("repeats must be in 1..20")
+    if args.require_reference_match and args.reference is None:
+        parser.error("--require-reference-match requires --reference")
     return args
 
 
@@ -121,12 +131,13 @@ def main():
     require(shutil.which("taskset") is not None, "taskset is required")
     allowed, cpu, controller = choose_affinity(args)
     scenarios = {
-        "all": tuple(name for name in SCENARIOS if name not in UI_EXTENTS),
-        "synthetic": tuple(name for name in SCENARIOS if name not in WALLPAPERS and name not in UI_EXTENTS),
+        "all": tuple(name for name in SCENARIOS if name not in UI_EXTENTS and name not in OPAQUE_EXTENTS),
+        "synthetic": tuple(name for name in SCENARIOS if name not in WALLPAPERS and name not in UI_EXTENTS and name not in OPAQUE_EXTENTS),
         "core": ("solid", "glyph", "image"),
         "fractional": ("glyph_fractional",),
         "wallpaper": tuple(WALLPAPERS),
         "ui": tuple(UI_EXTENTS),
+        "opaque": tuple(OPAQUE_EXTENTS),
     }[args.workloads]
     binaries = {"native": args.native.resolve(strict=True)}
     if args.reference:
@@ -154,6 +165,7 @@ def main():
         "controller_cpu": controller, "cpu_core": cpu_core(cpu),
         "controller_core": cpu_core(controller), "clock_ticks_per_second": os.sysconf("SC_CLK_TCK"),
         "page_size_bytes": os.sysconf("SC_PAGE_SIZE"), "repeats": args.repeats,
+        "require_reference_match": args.require_reference_match,
         "workloads": {name: SCENARIOS[name][1] for name in scenarios},
         "target_extents": {name: target_extent(name) for name in scenarios},
         "wallpaper_inputs": prepare_wallpapers(output, scenarios),
@@ -187,6 +199,10 @@ def main():
         for scenario in scenarios:
             require(summary[scenario]["pixels_vs_baseline"]["identical"],
                     f"native pixel regression in {scenario}; evidence retained at {output}")
+    if args.require_reference_match:
+        for scenario in scenarios:
+            require(summary[scenario]["pixels"]["identical"],
+                    f"reference pixel mismatch in {scenario}; evidence retained at {output}")
     identity["complete"] = True
     identity["completed_runs"] = len(runs)
     dump(output / "identity.json", identity)

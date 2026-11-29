@@ -120,12 +120,27 @@ not yet part of the public Renderer contract.
 
 `zig build check -Dvulkan-tests=true` opts into the actual offscreen GPU
 tests (also from the distribution root with render or UI selected).
-Requires the Vulkan loader and a Vulkan 1.1+ graphics device with the
-admitted image and memory types. Pinned headers are acquired only for
-this graph. The private foundation owns a bounded GPU image, command
-buffer and fence; opaque physical clear/fill, shared logical projection,
-and separate diagnostic readback are tested against CPU pixels. No public Vulkan backend,
-window connection, implicit CPU fallback or presentation claim.
+Requires the Vulkan loader, a Vulkan 1.1+ graphics device with the admitted
+image and memory types, glslangValidator and spirv-val. Pinned headers
+and compiled/validated SPIR-V are acquired only for this opt-in graph.
+
+The private offscreen owner supports opaque physical fills and one optional
+fixed-size retained XRGB texture. Full initialization precedes sampling or
+partial replacement. Both directions reuse a coherent transfer allocation
+sized to the larger raster. GPU allocation admission counts the actual
+target, texture and transfer allocation requirements. A fill-only owner
+does not allocate a texture or sampling pipeline. Draw lists are bounded,
+validated before recording, and complete on an exact fence. A pending
+submission retains its resources; capture is a separate diagnostic transfer.
+
+The initial shader samples opaque nearest crops with integer physical
+geometry, bounded to 8192 pixels per side. Its rational texel selection
+matches the CPU Q16 nearest rule within those bounds. Source padding and
+the unused XRGB byte are not sampled; clipping does not change the
+sampling mapping. Alpha blending, bilinear filtering, general fractional
+sampling, multiple texture identities and asynchronous submission remain
+outside this slice. No public Vulkan backend, window connection, implicit
+CPU fallback or presentation claim.
 
 Build with `zig build check` or consume `wattle_render` from the distribution.
 See [drawing benchmarks](bench/README.md) for isolated measurements.

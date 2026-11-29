@@ -38,7 +38,7 @@ try:
     pipe=Pipe(child)
     def descriptors():return {n.name:os.readlink(n) for n in (Path('/proc')/str(child.pid)/'fd').iterdir()}
     def snap():
-        d=sample(child.pid);d['main_task_runtime_ns']=int((Path('/proc')/str(child.pid)/'schedstat').read_text().split()[0]);return d
+        return sample(child.pid)
     receipt['cold']=pipe.stage('cold',child.pid);receipt['cold']['descriptors']=descriptors();receipt['cold_sample']=snap();pipe.send(b's')
     ready=pipe.line();require(ready[0]=='ready' and len(ready)==4,'ready '+str(ready));receipt['ready']=list(map(int,ready[1:]))
     def drain(label,command=None):

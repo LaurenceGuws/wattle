@@ -31,14 +31,60 @@ pub fn build(b: *std.Build) void {
         const headers = b.dependency("vulkan_headers", .{});
         const abi = b.addTranslateC(.{ .root_source_file = headers.path("include/vulkan/vulkan.h"), .target = target, .optimize = optimize });
         abi.addSystemIncludePath(headers.path("include"));
+        const gpu = b.createModule(.{
+            .root_source_file = b.path("src/vulkan.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        gpu.addImport("wattle_render", module);
+        gpu.addImport("vulkan_abi", abi.createModule());
+        gpu.linkSystemLibrary("vulkan", .{});
+        const bench = b.step("vulkan-bench-build", "Build matched CPU and Vulkan opaque sampling benchmarks");
+        for ([_][]const u8{ "opaque.vert", "opaque.frag" }) |name| {
+            const compile = b.addSystemCommand(&.{ "glslangValidator", "-V", "--target-env", "vulkan1.1" });
+            compile.addFileArg(b.path(b.fmt("src/shaders/{s}", .{name})));
+            compile.addArg("-o");
+            const spv = compile.addOutputFileArg(b.fmt("{s}.spv", .{name}));
+            const validate = b.addSystemCommand(&.{ "spirv-val", "--target-env", "vulkan1.1" });
+            validate.addFileArg(spv);
+            gpu.addAnonymousImport(b.fmt("{s}.spv", .{name}), .{ .root_source_file = spv });
+            test_step.dependOn(&validate.step);
+            bench.dependOn(&validate.step);
+        }
         const proof = b.createModule(.{
             .root_source_file = b.path("src/vulkan_tests.zig"),
             .target = target,
             .optimize = optimize,
         });
         proof.addImport("wattle_render", module);
-        proof.addImport("vulkan_abi", abi.createModule());
-        proof.linkSystemLibrary("vulkan", .{});
+        proof.addImport("vulkan", gpu);
+        const run_bench = b.step("vulkan-bench", "Measure matched opaque sampling and full texture uploads");
+        const runner = benchmark.measurementCommand(b, target, optimize, b.path("bench"));
+        runner.addArgs(&.{ "--workloads", "opaque", "--repeats", "3", "--require-reference-match" });
+        run_bench.dependOn(bench);
+        run_bench.dependOn(&runner.step);
+        for ([_]bool{ false, true }) |use_gpu| {
+            const root = b.createModule(.{
+                .root_source_file = b.path("bench/opaque.zig"),
+                .target = target,
+                .optimize = optimize,
+            });
+            const selection = b.addOptions();
+            selection.addOption(bool, "gpu", use_gpu);
+            root.addOptions("selection", selection);
+            root.addImport("wattle_render", module);
+            root.addImport("harness", b.createModule(.{ .root_source_file = utils_dir.path(b, "harness.zig"), .target = target, .optimize = optimize }));
+            if (use_gpu) root.addImport("vulkan", gpu);
+            const executable = b.addExecutable(.{
+                .name = if (use_gpu) "wattle-opaque-vulkan" else "wattle-opaque-cpu",
+                .root_module = root,
+                .use_llvm = true,
+                .use_lld = false,
+            });
+            bench.dependOn(&b.addInstallArtifact(executable, .{}).step);
+            if (use_gpu) runner.addArg("--reference");
+            runner.addArtifactArg2(executable, .{});
+        }
         const gpu_tests = b.addTest(.{ .root_module = proof, .use_llvm = true, .use_lld = false });
         const gpu_run = b.addRunArtifact(gpu_tests);
         gpu_run.has_side_effects = true;
