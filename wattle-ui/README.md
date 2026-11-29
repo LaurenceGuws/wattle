@@ -60,6 +60,21 @@ The standalone check composes the renderer gates and proves text/layout,
 cache lifetime, budget refusal and allocation failure. The optional
 [Zoo qualification](../zoo/README.md) includes isolated shaped-text UI measurement.
 
+
+## Private GPU qualification
+
+The existing CPU Painter, Canvas and widget APIs retain their concrete
+types. `PainterFor(Owner, Canvas)` specializes the same shaping, raster,
+cache and composition implementation against a retained drawing owner.
+The owner must implement immediate logical texture revocation even if
+physical retirement is deferred. TextField.drawWith and Menu.drawRowWith
+consume the exact specialized painter/canvas pair; their CPU methods
+delegate to the same bodies. The opt-in Vulkan Zoo uses this path.
+Reset within a recorded frame preserves earlier glyph references through
+submission; new draws cannot use revoked handles. Recorded and immediate
+frame lifetimes remain distinct; no public GPU renderer selection, icon
+adapter, editing or presentation behavior is implied.
+
 ## Optional curated icons
 
 Import the sibling module `wattle_icons` from this package or Wattle's

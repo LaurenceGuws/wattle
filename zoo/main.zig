@@ -5,6 +5,7 @@ const render = @import("wattle_render");
 const api = @import("window");
 const Window = api.Window;
 const Scene = @import("scene.zig").Scene;
+const use_gpu = @import("selection").gpu;
 const reactor = @import("reactor");
 const harness = @import("harness");
 
@@ -43,7 +44,7 @@ const Options = struct {
         }
         if (result.frames == 0 or result.frames > 3600 or result.dose > @import("scene.zig").max_dose or
             result.width < 96 or result.width > 4096 or result.height < 96 or result.height > 4096 or
-            (result.hold and !result.live) or (result.measure and result.live)) return error.InvalidOptions;
+            (result.hold and !result.live) or (result.measure and result.live) or (use_gpu and result.live)) return error.InvalidOptions;
         return result;
     }
 };
@@ -74,6 +75,11 @@ const MeasuredScene = struct {
     pub fn draw(self: MeasuredScene, iteration: usize) !void {
         try self.scene.draw(self.target, self.options.seed, @intCast(iteration), self.options.dose);
     }
+
+    /// Capture once after the measured loop.
+    pub fn capture(self: MeasuredScene) !void {
+        try self.scene.capture(self.target);
+    }
 };
 
 fn headless(allocator: std.mem.Allocator, options: Options, scene: *Scene, tracker: ?*harness.Tracker) !void {
@@ -89,6 +95,7 @@ fn headless(allocator: std.mem.Allocator, options: Options, scene: *Scene, track
         return;
     }
     for (0..options.frames) |index| try scene.draw(target, options.seed, @intCast(index), options.dose);
+    try scene.capture(target);
     receipt(options, .{ .width = options.width, .height = options.height }, digest(bytes), options.frames, 0, 0);
 }
 
@@ -184,7 +191,7 @@ pub fn main(init: std.process.Init) !void {
         try harness.stage("cold", &tracker, 0);
         {
             const allocator = tracker.allocator();
-            var scene = try Scene.init(allocator);
+            var scene = try Scene.init(allocator, .{ .width = options.width, .height = options.height }, options.dose);
             defer scene.deinit();
             try headless(allocator, options, &scene, &tracker);
         }
@@ -192,9 +199,9 @@ pub fn main(init: std.process.Init) !void {
         if (try harness.readByte() != 'q') return error.Protocol;
         return;
     }
-    var scene = try Scene.init(init.gpa);
+    var scene = try Scene.init(init.gpa, .{ .width = options.width, .height = options.height }, options.dose);
     defer scene.deinit();
-    if (options.live) try live(init, options, &scene) else try headless(init.gpa, options, &scene, null);
+    if (!use_gpu and options.live) try live(init, options, &scene) else try headless(init.gpa, options, &scene, null);
 }
 
 test "finite bounded CLI admission" {
@@ -214,4 +221,9 @@ test {
     // zig-audit: acknowledge discard
     // reason: Include the deterministic consumer scene proof.
     _ = @import("scene.zig");
+    if (use_gpu) {
+        // zig-audit: acknowledge discard
+        // reason: Include the actual GPU painter retirement proof only in the GPU graph.
+        _ = @import("gpu_tests.zig");
+    }
 }

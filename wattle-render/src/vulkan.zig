@@ -9,10 +9,10 @@ const image_usage: vk.VkImageUsageFlags = vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
 const timeout_ns = 5 * std.time.ns_per_s;
 const max_devices = 16;
 const max_queues = 64;
-const max_commands = 4096;
+const max_commands = 8192;
 const max_sample_side = 8192;
 const max_textures = 4096;
-const max_mapping_coordinates = 1024 * 1024;
+const max_mapping_coordinates = 2 * 1024 * 1024;
 
 /// Admission, ownership and GPU operation failures.
 pub const Error = render.Error || std.mem.Allocator.Error || error{
@@ -961,6 +961,31 @@ pub const Offscreen = opaque {
         };
     }
 
+    /// Exact occurrence namespace shared with the CPU registry.
+    pub fn identity(self: *Offscreen) u64 {
+        return self.state().resources.identity;
+    }
+
+    /// Read-only retained image metadata, including an uninitialized image.
+    pub const TextureInfo = struct {
+        extent: render.Extent,
+        format: render.PixelFormat,
+        ready: bool,
+    };
+
+    /// Resolve an exact handle without accessing or mutating GPU memory.
+    pub fn textureInfo(self: *Offscreen, texture: render.Texture) render.Error!TextureInfo {
+        const resource = try self.state().resources.lookup(texture);
+        return .{ .extent = resource.extent, .format = resource.format, .ready = resource.ready };
+    }
+
+    /// Refuse a new recording lease while work is pending or failed.
+    pub fn requireIdle(self: *Offscreen) Error!void {
+        const impl = self.state();
+        if (impl.failed) return error.BackendFailed;
+        if (impl.pending != .none) return error.GpuBusy;
+    }
+
     /// Retry retirement of a previously timed-out submission.
     pub fn wait(self: *Offscreen) Error!void {
         try self.state().wait();
@@ -1097,12 +1122,10 @@ pub const Offscreen = opaque {
             if (!resource.ready) return error.TextureUnavailable;
             const texture_extent = resource.extent;
             if (!impl.options.composite and sample.opacity != 255) return error.CompositeUnavailable;
-            try sample.source.validate();
             if (sample.clip) |clip| try clip.validate();
-            if (sample.source.width == 0 or sample.source.height == 0 or
-                sample.source.x < 0 or sample.source.y < 0 or
-                @as(u64, @intCast(sample.source.x)) + sample.source.width > texture_extent.width or
-                @as(u64, @intCast(sample.source.y)) + sample.source.height > texture_extent.height) return error.InvalidSourceRegion;
+            // zig-audit: acknowledge discard
+            // reason: The validated explicit crop is already held in the command.
+            _ = try texture_extent.crop(sample.source);
             switch (sample.destination) {
                 .physical => |physical| {
                     try physical.validate();

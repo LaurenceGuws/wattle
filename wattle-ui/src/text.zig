@@ -22,297 +22,304 @@ const CachedGlyph = struct {
     texture: ?render.Texture,
 };
 
-/// A stable caller-serialized text owner. Destroy it before its renderer;
-/// texture handles remain private. Drawing borrows a live managed canvas.
-// zig-audit: acknowledge opaque_type
-// reason: A stable non-copyable ownership boundary for native font and renderer handles.
-pub const Painter = opaque {
-    /// Logical font size and physical raster density.
-    pub const Options = struct {
-        font_size: u16,
-        scale: f32 = 1,
-    };
+/// CPU painter retains its existing concrete API.
+pub const Painter = PainterFor(render.Renderer, render.Canvas);
 
-    fn state(self: *Painter) *State {
-        // zig-audit: acknowledge ptr_cast
-        // reason: Painter denotes the exact stable State allocated by init.
-        // zig-audit: acknowledge align_cast
-        // reason: The originating State allocation provides alignment.
-        return @ptrCast(@alignCast(self));
-    }
-
-    /// Open the embedded font at a checked density; no glyph uploads yet.
-    pub fn init(allocator: std.mem.Allocator, renderer: *render.Renderer, options: Options) !*Painter {
-        if (options.font_size == 0 or !std.math.isFinite(options.scale) or
-            options.scale < 0.125 or options.scale > 8) return error.InvalidTextScale;
-        const size = @max(1, @round(@as(f32, @floatFromInt(options.font_size)) * options.scale));
-        if (size > std.math.maxInt(u16)) return error.InvalidTextScale;
-        const font = try text.FontSet.initMemory(allocator, .{
-            .primary = font_bytes,
-            .size = .{ .pixels = @intFromFloat(size) },
-        });
-        errdefer font.deinit();
-        const shape_buffer = try text.ShapeBuffer.init(allocator, glyph_capacity);
-        errdefer shape_buffer.deinit();
-        const impl = try allocator.create(State);
-        impl.* = .{
-            .allocator = allocator,
-            .renderer = renderer,
-            .font = font,
-            .shape_buffer = shape_buffer,
-            .metrics = font.metrics(),
-            .logical_scale = options.scale,
+/// Specialize the same bounded shaping/cache owner for an exact renderer
+/// and canvas contract. The owner must support synchronous logical texture
+/// revocation; physical GPU retirement may be deferred by that owner.
+pub fn PainterFor(comptime Owner: type, comptime DrawingCanvas: type) type {
+    // A stable caller-serialized text owner. Destroy it before its renderer;
+    // texture handles remain private. Drawing borrows a live managed canvas.
+    // zig-audit: acknowledge opaque_type
+    // reason: A stable non-copyable ownership boundary for native font and renderer handles.
+    return opaque {
+        const PainterType = @This();
+        /// Exact drawing canvas for this painter specialization.
+        pub const Canvas = DrawingCanvas;
+        /// Logical font size and physical raster density.
+        pub const Options = struct {
+            font_size: u16,
+            scale: f32 = 1,
         };
-        // zig-audit: acknowledge ptr_cast
-        // reason: Hide the unique live State and its resource ownership.
-        return @ptrCast(impl);
-    }
 
-    /// Retire cached textures before releasing font, shape and owner storage.
-    pub fn deinit(self: *Painter) void {
-        const impl = self.state();
-        impl.reset();
-        impl.shape_buffer.deinit();
-        impl.font.deinit();
-        const allocator = impl.allocator;
-        allocator.destroy(impl);
-    }
-
-    /// Retire glyph textures, retaining the current font and density.
-    pub fn reset(self: *Painter) void {
-        self.state().reset();
-    }
-
-    /// Measure the shaped advance of the first 512 scalars of one line.
-    pub fn width(self: *Painter, bytes: []const u8) !f32 {
-        return self.state().width(bytes);
-    }
-
-    /// Validate a canvas's live lease and renderer before composite drawing.
-    pub fn validateCanvas(self: *Painter, canvas: render.Canvas) !void {
-        try self.state().validateCanvas(canvas);
-    }
-
-    /// Draw text at a local logical position through a live renderer canvas.
-    /// Cold glyphs may allocate; a warm glyph does not upload or expand RGBA.
-    pub fn draw(self: *Painter, canvas: render.Canvas, bytes: []const u8, color: render.Rgb, x: f32, y: f32) !void {
-        const impl = self.state();
-        try impl.validateCanvas(canvas);
-        try impl.draw(canvas, bytes, color, x, y);
-    }
-
-    /// Wrap to caller-owned logical dimensions, preserving ancestor clipping.
-    pub fn drawWrapped(self: *Painter, canvas: render.Canvas, bytes: []const u8, color: render.Rgb, x: f32, y: f32, width_px: u16, height_px: u16) !void {
-        const impl = self.state();
-        try impl.validateCanvas(canvas);
-        if (bytes.len > max_text_bytes) return error.TextTooLong;
-        if (canvas.clip == null or bytes.len == 0 or width_px == 0 or height_px == 0) return;
-        try validatePosition(x, y);
-        const step = @as(f32, @floatFromInt(impl.metrics.line_height)) / impl.logical_scale;
-        if (step <= 0) return error.FontLineHeightInvalid;
-        var start: usize = 0;
-        var line: usize = 0;
-        while (start < bytes.len and @as(f32, @floatFromInt(line)) * step < @as(f32, @floatFromInt(height_px))) : (line += 1) {
-            const result = try impl.nextLine(bytes, start, @floatFromInt(width_px));
-            if (result.end > start) {
-                try impl.draw(canvas, bytes[start..result.end], color, x, y + @as(f32, @floatFromInt(line)) * step);
-            }
-            if (result.next <= start) return error.TextWrapDidNotAdvance;
-            start = result.next;
+        fn state(self: *PainterType) *State {
+            // zig-audit: acknowledge ptr_cast
+            // reason: Painter denotes the exact stable State allocated by init.
+            // zig-audit: acknowledge align_cast
+            // reason: The originating State allocation provides alignment.
+            return @ptrCast(@alignCast(self));
         }
-    }
-};
 
-const State = struct {
-    allocator: std.mem.Allocator,
-    renderer: *render.Renderer,
-    font: *text.FontSet,
-    shape_buffer: *text.ShapeBuffer,
-    metrics: text.Metrics,
-    logical_scale: f32,
-    scalars: [scalar_capacity]u32 = undefined,
-    clusters: [scalar_capacity]u32 = undefined,
-    glyphs: [glyph_capacity]text.Glyph = undefined,
-    cache: [glyph_cache_capacity]?CachedGlyph = undefined,
-    cache_len: usize = 0,
-    next_victim: usize = 0,
-
-    fn validateCanvas(self: *const State, canvas: render.Canvas) !void {
-        try canvas.validate();
-        switch (canvas.backing) {
-            .borrowed => return error.FrameRequired,
-            .managed => |frame| if (frame.owner != self.renderer) return error.WrongOwner,
-        }
-    }
-
-    fn retire(self: *State, index: usize) void {
-        if (self.cache[index]) |entry| {
-            if (entry.texture) |texture| {
-                // zig-audit: acknowledge catch_unreachable
-                // reason: The private cache owns this exact live handle; its renderer must outlive Painter.
-                self.renderer.destroyTexture(texture) catch unreachable;
-            }
-            self.cache[index] = null;
-        }
-    }
-
-    fn reset(self: *State) void {
-        for (0..self.cache_len) |index| self.retire(index);
-        self.cache_len = 0;
-        self.next_victim = 0;
-    }
-
-    fn draw(self: *State, canvas: render.Canvas, bytes: []const u8, color: render.Rgb, x: f32, y: f32) !void {
-        if (bytes.len > max_text_bytes) return error.TextTooLong;
-        if (canvas.clip == null or bytes.len == 0) return;
-        try validatePosition(x, y);
-        const run = try self.shape(bytes);
-        var pen_x: i64 = 0;
-        var pen_y: i64 = 0;
-        for (run.glyphs) |glyph| {
-            const cached = try self.cachedGlyph(run.face_index, glyph.id);
-            if (cached.texture) |texture| {
-                // Keep the established f32 pen geometry; the native canvas
-                // then projects the represented edges through its viewport.
-                const left = x + (unit(pen_x + glyph.x_offset) + @as(f32, @floatFromInt(cached.left))) / self.logical_scale;
-                const top = y + (@as(f32, @floatFromInt(self.metrics.baseline)) -
-                    @as(f32, @floatFromInt(cached.top)) - unit(pen_y + glyph.y_offset)) / self.logical_scale;
-                try canvas.drawTextureMask(texture, .{
-                    .destination = .{
-                        .x = left,
-                        .y = top,
-                        .width = @as(f32, @floatFromInt(cached.width)) / self.logical_scale,
-                        .height = @as(f32, @floatFromInt(cached.height)) / self.logical_scale,
-                    },
-                    .filter = .linear,
-                }, color);
-            }
-            pen_x += glyph.x_advance;
-            pen_y += glyph.y_advance;
-        }
-    }
-
-    fn width(self: *State, bytes: []const u8) !f32 {
-        if (bytes.len == 0) return 0;
-        const run = try self.shape(bytes);
-        var advance: i64 = 0;
-        for (run.glyphs) |glyph| advance += glyph.x_advance;
-        return @max(0, unit(advance) / self.logical_scale);
-    }
-
-    const Line = struct { end: usize, next: usize };
-
-    fn nextLine(self: *State, input: []const u8, start: usize, limit: f32) !Line {
-        const bytes = input[0..try lineEnd(input, start)];
-        var cursor = start;
-        var accepted = start;
-        while (cursor < bytes.len) {
-            if (bytes[cursor] == '\n') return .{ .end = cursor, .next = cursor + 1 };
-            if (bytes[cursor] == '\r') return .{
-                .end = cursor,
-                .next = cursor + @as(usize, if (cursor + 1 < bytes.len and bytes[cursor + 1] == '\n') 2 else 1),
-            };
-            const word_start = cursor;
-            while (cursor < bytes.len and bytes[cursor] != ' ' and bytes[cursor] != '\t' and
-                bytes[cursor] != '\n' and bytes[cursor] != '\r')
-            {
-                cursor = try nextScalar(bytes, cursor);
-            }
-            const word_end = cursor;
-            while (cursor < bytes.len and (bytes[cursor] == ' ' or bytes[cursor] == '\t')) : (cursor += 1) {}
-            if (try self.width(bytes[start..word_end]) <= limit) {
-                accepted = cursor;
-                continue;
-            }
-            if (accepted > start) {
-                return .{ .end = std.mem.trimEnd(u8, bytes[start..accepted], " \t").len + start, .next = accepted };
-            }
-            // One long word must still make progress at UTF-8 scalar boundaries.
-            var end = word_start;
-            while (end < word_end) {
-                const next = try nextScalar(bytes, end);
-                if (end > start and try self.width(bytes[start..next]) > limit) break;
-                end = next;
-            }
-            return .{ .end = end, .next = end };
-        }
-        return .{ .end = std.mem.trimEnd(u8, bytes[start..cursor], " \t").len + start, .next = cursor };
-    }
-
-    fn shape(self: *State, bytes: []const u8) !text.Run {
-        if (bytes.len > max_text_bytes) return error.TextTooLong;
-        var offset: usize = 0;
-        var count: usize = 0;
-        // Bound shaping to 512 scalars even when a caller supplies a huge
-        // label. The caller owns the visible clip and text lifetime.
-        while (offset < bytes.len and count < scalar_capacity) {
-            const next = try nextScalar(bytes, offset);
-            var codepoint = try std.unicode.utf8Decode(bytes[offset..next]);
-            if (codepoint == '\t' or codepoint == '\n' or codepoint == '\r') codepoint = ' ';
-            self.scalars[count] = codepoint;
-            self.clusters[count] = @intCast(offset);
-            count += 1;
-            offset = next;
-        }
-        if (count == 0) return .{ .face_index = 0, .glyphs = &.{} };
-        const input: text.Text = .{
-            .codepoints = self.scalars[0..count],
-            .clusters = self.clusters[0..count],
-        };
-        return self.font.shape(self.shape_buffer, input, &self.glyphs) catch |err| switch (err) {
-            error.MissingGlyph => blk: {
-                // The embedded primary font has finite coverage. Keep other
-                // text visible rather than discarding an entire mixed string.
-                for (self.scalars[0..count]) |*scalar| {
-                    if (try self.font.faceFor(&.{scalar.*}) == null) scalar.* = '?';
-                }
-                break :blk try self.font.shape(self.shape_buffer, input, &self.glyphs);
-            },
-            else => return err,
-        };
-    }
-
-    fn cachedGlyph(self: *State, face: u8, id: u32) !CachedGlyph {
-        var empty: ?usize = null;
-        for (self.cache[0..self.cache_len], 0..) |entry, index| {
-            if (entry) |item| {
-                if (item.face == face and item.id == id) return item;
-            } else if (empty == null) {
-                empty = index;
-            }
-        }
-        var raster = try self.font.rasterize(self.allocator, face, id);
-        defer raster.deinit();
-        const index = empty orelse if (self.cache_len < self.cache.len) self.cache_len else self.next_victim;
-        if (empty == null and self.cache_len == self.cache.len) {
-            // Retire first: a renderer budget of exactly 192 glyph slots
-            // must support eviction. Failure leaves an empty, reusable slot.
-            self.retire(index);
-            self.next_victim = (index + 1) % self.cache.len;
-        }
-        const texture: ?render.Texture = if (raster.width != 0 and raster.height != 0) blk: {
-            const view = try render.PixelView.init(raster.pixels, .{
-                .extent = .{ .width = raster.width, .height = raster.height },
-                .stride_bytes = raster.width,
-                .max_bytes = raster.pixels.len,
-                .format = .alpha8,
+        /// Open the embedded font at a checked density; no glyph uploads yet.
+        pub fn init(allocator: std.mem.Allocator, renderer: *Owner, options: Options) !*PainterType {
+            if (options.font_size == 0 or !std.math.isFinite(options.scale) or
+                options.scale < 0.125 or options.scale > 8) return error.InvalidTextScale;
+            const size = @max(1, @round(@as(f32, @floatFromInt(options.font_size)) * options.scale));
+            if (size > std.math.maxInt(u16)) return error.InvalidTextScale;
+            const font = try text.FontSet.initMemory(allocator, .{
+                .primary = font_bytes,
+                .size = .{ .pixels = @intFromFloat(size) },
             });
-            break :blk try self.renderer.createTexture(view);
-        } else null;
-        const result: CachedGlyph = .{
-            .face = face,
-            .id = id,
-            .width = raster.width,
-            .height = raster.height,
-            .left = raster.left,
-            .top = raster.top,
-            .texture = texture,
+            errdefer font.deinit();
+            const shape_buffer = try text.ShapeBuffer.init(allocator, glyph_capacity);
+            errdefer shape_buffer.deinit();
+            const impl = try allocator.create(State);
+            impl.* = .{
+                .allocator = allocator,
+                .renderer = renderer,
+                .font = font,
+                .shape_buffer = shape_buffer,
+                .metrics = font.metrics(),
+                .logical_scale = options.scale,
+            };
+            // zig-audit: acknowledge ptr_cast
+            // reason: Hide the unique live State and its resource ownership.
+            return @ptrCast(impl);
+        }
+
+        /// Retire cached textures before releasing font, shape and owner storage.
+        pub fn deinit(self: *PainterType) void {
+            const impl = self.state();
+            impl.reset();
+            impl.shape_buffer.deinit();
+            impl.font.deinit();
+            const allocator = impl.allocator;
+            allocator.destroy(impl);
+        }
+
+        /// Retire glyph textures, retaining the current font and density.
+        pub fn reset(self: *PainterType) void {
+            self.state().reset();
+        }
+
+        /// Measure the shaped advance of the first 512 scalars of one line.
+        pub fn width(self: *PainterType, bytes: []const u8) !f32 {
+            return self.state().width(bytes);
+        }
+
+        /// Validate a canvas's live lease and renderer before composite drawing.
+        pub fn validateCanvas(self: *PainterType, canvas: DrawingCanvas) !void {
+            try self.state().validateCanvas(canvas);
+        }
+
+        /// Draw text at a local logical position through a live renderer canvas.
+        /// Cold glyphs may allocate; a warm glyph does not upload or expand RGBA.
+        pub fn draw(self: *PainterType, canvas: DrawingCanvas, bytes: []const u8, color: render.Rgb, x: f32, y: f32) !void {
+            const impl = self.state();
+            try impl.validateCanvas(canvas);
+            try impl.draw(canvas, bytes, color, x, y);
+        }
+
+        /// Wrap to caller-owned logical dimensions, preserving ancestor clipping.
+        pub fn drawWrapped(self: *PainterType, canvas: DrawingCanvas, bytes: []const u8, color: render.Rgb, x: f32, y: f32, width_px: u16, height_px: u16) !void {
+            const impl = self.state();
+            try impl.validateCanvas(canvas);
+            if (bytes.len > max_text_bytes) return error.TextTooLong;
+            if (canvas.clip == null or bytes.len == 0 or width_px == 0 or height_px == 0) return;
+            try validatePosition(x, y);
+            const step = @as(f32, @floatFromInt(impl.metrics.line_height)) / impl.logical_scale;
+            if (step <= 0) return error.FontLineHeightInvalid;
+            var start: usize = 0;
+            var line: usize = 0;
+            while (start < bytes.len and @as(f32, @floatFromInt(line)) * step < @as(f32, @floatFromInt(height_px))) : (line += 1) {
+                const result = try impl.nextLine(bytes, start, @floatFromInt(width_px));
+                if (result.end > start) {
+                    try impl.draw(canvas, bytes[start..result.end], color, x, y + @as(f32, @floatFromInt(line)) * step);
+                }
+                if (result.next <= start) return error.TextWrapDidNotAdvance;
+                start = result.next;
+            }
+        }
+
+        const State = struct {
+            allocator: std.mem.Allocator,
+            renderer: *Owner,
+            font: *text.FontSet,
+            shape_buffer: *text.ShapeBuffer,
+            metrics: text.Metrics,
+            logical_scale: f32,
+            scalars: [scalar_capacity]u32 = undefined,
+            clusters: [scalar_capacity]u32 = undefined,
+            glyphs: [glyph_capacity]text.Glyph = undefined,
+            cache: [glyph_cache_capacity]?CachedGlyph = undefined,
+            cache_len: usize = 0,
+            next_victim: usize = 0,
+
+            fn validateCanvas(self: *const State, canvas: DrawingCanvas) !void {
+                try canvas.validateOwner(self.renderer);
+            }
+
+            fn retire(self: *State, index: usize) void {
+                if (self.cache[index]) |entry| {
+                    if (entry.texture) |texture| {
+                        // zig-audit: acknowledge catch_unreachable
+                        // reason: The private cache owns this exact live handle; its renderer must outlive Painter.
+                        self.renderer.destroyTexture(texture) catch unreachable;
+                    }
+                    self.cache[index] = null;
+                }
+            }
+
+            fn reset(self: *State) void {
+                for (0..self.cache_len) |index| self.retire(index);
+                self.cache_len = 0;
+                self.next_victim = 0;
+            }
+
+            fn draw(self: *State, canvas: DrawingCanvas, bytes: []const u8, color: render.Rgb, x: f32, y: f32) !void {
+                if (bytes.len > max_text_bytes) return error.TextTooLong;
+                if (canvas.clip == null or bytes.len == 0) return;
+                try validatePosition(x, y);
+                const run = try self.shape(bytes);
+                var pen_x: i64 = 0;
+                var pen_y: i64 = 0;
+                for (run.glyphs) |glyph| {
+                    const cached = try self.cachedGlyph(run.face_index, glyph.id);
+                    if (cached.texture) |texture| {
+                        // Keep the established f32 pen geometry; the native canvas
+                        // then projects the represented edges through its viewport.
+                        const left = x + (unit(pen_x + glyph.x_offset) + @as(f32, @floatFromInt(cached.left))) / self.logical_scale;
+                        const top = y + (@as(f32, @floatFromInt(self.metrics.baseline)) -
+                            @as(f32, @floatFromInt(cached.top)) - unit(pen_y + glyph.y_offset)) / self.logical_scale;
+                        try canvas.drawTextureMask(texture, .{
+                            .destination = .{
+                                .x = left,
+                                .y = top,
+                                .width = @as(f32, @floatFromInt(cached.width)) / self.logical_scale,
+                                .height = @as(f32, @floatFromInt(cached.height)) / self.logical_scale,
+                            },
+                            .filter = .linear,
+                        }, color);
+                    }
+                    pen_x += glyph.x_advance;
+                    pen_y += glyph.y_advance;
+                }
+            }
+
+            fn width(self: *State, bytes: []const u8) !f32 {
+                if (bytes.len == 0) return 0;
+                const run = try self.shape(bytes);
+                var advance: i64 = 0;
+                for (run.glyphs) |glyph| advance += glyph.x_advance;
+                return @max(0, unit(advance) / self.logical_scale);
+            }
+
+            const Line = struct { end: usize, next: usize };
+
+            fn nextLine(self: *State, input: []const u8, start: usize, limit: f32) !Line {
+                const bytes = input[0..try lineEnd(input, start)];
+                var cursor = start;
+                var accepted = start;
+                while (cursor < bytes.len) {
+                    if (bytes[cursor] == '\n') return .{ .end = cursor, .next = cursor + 1 };
+                    if (bytes[cursor] == '\r') return .{
+                        .end = cursor,
+                        .next = cursor + @as(usize, if (cursor + 1 < bytes.len and bytes[cursor + 1] == '\n') 2 else 1),
+                    };
+                    const word_start = cursor;
+                    while (cursor < bytes.len and bytes[cursor] != ' ' and bytes[cursor] != '\t' and
+                        bytes[cursor] != '\n' and bytes[cursor] != '\r')
+                    {
+                        cursor = try nextScalar(bytes, cursor);
+                    }
+                    const word_end = cursor;
+                    while (cursor < bytes.len and (bytes[cursor] == ' ' or bytes[cursor] == '\t')) : (cursor += 1) {}
+                    if (try self.width(bytes[start..word_end]) <= limit) {
+                        accepted = cursor;
+                        continue;
+                    }
+                    if (accepted > start) {
+                        return .{ .end = std.mem.trimEnd(u8, bytes[start..accepted], " \t").len + start, .next = accepted };
+                    }
+                    // One long word must still make progress at UTF-8 scalar boundaries.
+                    var end = word_start;
+                    while (end < word_end) {
+                        const next = try nextScalar(bytes, end);
+                        if (end > start and try self.width(bytes[start..next]) > limit) break;
+                        end = next;
+                    }
+                    return .{ .end = end, .next = end };
+                }
+                return .{ .end = std.mem.trimEnd(u8, bytes[start..cursor], " \t").len + start, .next = cursor };
+            }
+
+            fn shape(self: *State, bytes: []const u8) !text.Run {
+                if (bytes.len > max_text_bytes) return error.TextTooLong;
+                var offset: usize = 0;
+                var count: usize = 0;
+                // Bound shaping to 512 scalars even when a caller supplies a huge
+                // label. The caller owns the visible clip and text lifetime.
+                while (offset < bytes.len and count < scalar_capacity) {
+                    const next = try nextScalar(bytes, offset);
+                    var codepoint = try std.unicode.utf8Decode(bytes[offset..next]);
+                    if (codepoint == '\t' or codepoint == '\n' or codepoint == '\r') codepoint = ' ';
+                    self.scalars[count] = codepoint;
+                    self.clusters[count] = @intCast(offset);
+                    count += 1;
+                    offset = next;
+                }
+                if (count == 0) return .{ .face_index = 0, .glyphs = &.{} };
+                const input: text.Text = .{
+                    .codepoints = self.scalars[0..count],
+                    .clusters = self.clusters[0..count],
+                };
+                return self.font.shape(self.shape_buffer, input, &self.glyphs) catch |err| switch (err) {
+                    error.MissingGlyph => blk: {
+                        // The embedded primary font has finite coverage. Keep other
+                        // text visible rather than discarding an entire mixed string.
+                        for (self.scalars[0..count]) |*scalar| {
+                            if (try self.font.faceFor(&.{scalar.*}) == null) scalar.* = '?';
+                        }
+                        break :blk try self.font.shape(self.shape_buffer, input, &self.glyphs);
+                    },
+                    else => return err,
+                };
+            }
+
+            fn cachedGlyph(self: *State, face: u8, id: u32) !CachedGlyph {
+                var empty: ?usize = null;
+                for (self.cache[0..self.cache_len], 0..) |entry, index| {
+                    if (entry) |item| {
+                        if (item.face == face and item.id == id) return item;
+                    } else if (empty == null) {
+                        empty = index;
+                    }
+                }
+                var raster = try self.font.rasterize(self.allocator, face, id);
+                defer raster.deinit();
+                const index = empty orelse if (self.cache_len < self.cache.len) self.cache_len else self.next_victim;
+                if (empty == null and self.cache_len == self.cache.len) {
+                    // Retire first: a renderer budget of exactly 192 glyph slots
+                    // must support eviction. Failure leaves an empty, reusable slot.
+                    self.retire(index);
+                    self.next_victim = (index + 1) % self.cache.len;
+                }
+                const texture: ?render.Texture = if (raster.width != 0 and raster.height != 0) blk: {
+                    const view = try render.PixelView.init(raster.pixels, .{
+                        .extent = .{ .width = raster.width, .height = raster.height },
+                        .stride_bytes = raster.width,
+                        .max_bytes = raster.pixels.len,
+                        .format = .alpha8,
+                    });
+                    break :blk try self.renderer.createTexture(view);
+                } else null;
+                const result: CachedGlyph = .{
+                    .face = face,
+                    .id = id,
+                    .width = raster.width,
+                    .height = raster.height,
+                    .left = raster.left,
+                    .top = raster.top,
+                    .texture = texture,
+                };
+                self.cache[index] = result;
+                if (index == self.cache_len) self.cache_len += 1;
+                return result;
+            }
         };
-        self.cache[index] = result;
-        if (index == self.cache_len) self.cache_len += 1;
-        return result;
-    }
-};
+    };
+}
 
 fn validatePosition(x: f32, y: f32) !void {
     const limit: f32 = 1 << 24;

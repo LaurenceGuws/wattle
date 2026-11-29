@@ -4,6 +4,10 @@ const std = @import("std");
 const render = @import("wattle_render");
 const image = @import("wattle_image");
 const ui = @import("wattle_ui");
+const use_gpu = @import("selection").gpu;
+const gpu = if (use_gpu) @import("wattle_render_vulkan_frame") else struct {};
+const Renderer = if (use_gpu) gpu.Renderer else render.Renderer;
+const Painter = if (use_gpu) ui.PainterFor(gpu.Renderer, gpu.Canvas) else ui.Painter;
 
 /// Fixed logical composition; resize changes only its viewport.
 pub const logical: render.Extent = .{ .width = 720, .height = 520 };
@@ -28,23 +32,35 @@ fn view(bytes: []const u8, extent: render.Extent) render.Error!render.PixelView 
 /// The streamed raster is generated deterministically, not codec output.
 pub const Scene = struct {
     allocator: std.mem.Allocator,
-    renderer: *render.Renderer,
+    renderer: *Renderer,
     raster: []u8,
     video_texture: render.Texture,
     sprite: render.Texture,
-    painter: ?*ui.Painter = null,
+    painter: ?*Painter = null,
     scale: f32 = 0,
 
     /// Decode a tiny independent sprite and allocate one reusable raster.
-    pub fn init(allocator: std.mem.Allocator) !Scene {
-        const renderer = try render.Renderer.init(allocator, .{
+    pub fn init(allocator: std.mem.Allocator, extent: render.Extent, dose: u32) !Scene {
+        try extent.validate();
+        if (dose > max_dose) return error.DoseLimit;
+        if (use_gpu and (extent.width > 4096 or extent.height > 4096)) return error.InvalidExtent;
+        const scale_bound = @min((extent.width + logical.width - 1) / logical.width, (extent.height + logical.height - 1) / logical.height);
+        const renderer = if (use_gpu) try Renderer.init(allocator, .{
+            .extent = extent,
+            .max_textures = ui.glyph_cache_capacity * 2 + 2,
+            .max_texture_bytes = 1024 * 1024,
+            .max_allocation_bytes = 192 * 1024 * 1024,
+            .max_commands = dose + 1024,
+            .mapping_coordinates = 65536 + dose * 72 * scale_bound,
+            .composite = true,
+        }) else try Renderer.init(allocator, .{
             .limits = .{
                 .max_textures = ui.glyph_cache_capacity + 2,
                 .max_texture_bytes = 1024 * 1024,
                 .max_total_texture_bytes = 16 * 1024 * 1024,
             },
         });
-        errdefer renderer.deinit();
+        errdefer if (use_gpu) renderer.deinit() catch |err| std.debug.panic("GPU constructor retirement: {t}", .{err}) else renderer.deinit();
         var sprite = try image.decode(allocator, .pnm, sprite_ppm, .{
             .max_encoded_bytes = sprite_ppm.len,
             .max_side = 4,
@@ -65,7 +81,7 @@ pub const Scene = struct {
     /// Release the painter before its renderer and free the producer storage.
     pub fn deinit(self: *Scene) void {
         if (self.painter) |painter| painter.deinit();
-        self.renderer.deinit();
+        if (use_gpu) self.renderer.deinit() catch |err| std.debug.panic("GPU retirement: {t}", .{err}) else self.renderer.deinit();
         self.allocator.free(self.raster);
         self.* = undefined;
     }
@@ -76,7 +92,7 @@ pub const Scene = struct {
         const viewport = try render.Viewport.fit(target, logical);
         const scale = @min(@as(f32, @floatFromInt(viewport.physical.width)) / logical.width, @as(f32, @floatFromInt(viewport.physical.height)) / logical.height);
         if (self.painter == null or self.scale != scale) {
-            const painter = try ui.Painter.init(self.allocator, self.renderer, .{ .font_size = 18, .scale = scale });
+            const painter = try Painter.init(self.allocator, self.renderer, .{ .font_size = 18, .scale = scale });
             if (self.painter) |old| old.deinit();
             self.painter = painter;
             self.scale = scale;
@@ -129,8 +145,13 @@ pub const Scene = struct {
         const status = try std.fmt.bufPrint(&label, "frame {d} | seed {d} | sprites {d}", .{ iteration, seed, dose });
         try painter.draw(root, status, color(210, 230, 215), 8, 452);
         const field: ui.TextField = .{ .bounds = .{ .x = 8, .y = 476, .width = 704, .height = 36 } };
-        try field.draw(root, painter, .{ .committed = "lambda λ", .display = "ignored", .preedit = "é", .cursor = .{ 8, 1 } });
+        try field.drawWith(Painter, root, painter, .{ .committed = "lambda λ", .display = "ignored", .preedit = "é", .cursor = .{ 8, 1 } });
         try frame.end();
+    }
+
+    /// Capture the completed GPU image explicitly outside measured work.
+    pub fn capture(self: *Scene, target: render.Target) !void {
+        if (use_gpu) try self.renderer.capture(target);
     }
 };
 
@@ -145,17 +166,23 @@ test "seeded scene is repeatable, dose sensitive, and invalid dose preserves pix
     const opts: render.Target.Options = .{ .width_px = extent.width, .height_px = extent.height, .stride_bytes = extent.width * 4, .max_bytes = len };
     const a = try render.Target.init(first, opts);
     const b = try render.Target.init(second, opts);
-    var scene = try Scene.init(allocator);
+    var scene = try Scene.init(allocator, extent, max_dose);
     defer scene.deinit();
     try scene.draw(a, 19, 3, 16);
+    try scene.capture(a);
     try scene.draw(b, 19, 3, 16);
+    try scene.capture(b);
     try std.testing.expectEqualSlices(u8, first, second);
     try scene.draw(b, 19, 3, 17);
+    try scene.capture(b);
     try std.testing.expect(!std.mem.eql(u8, first, second));
     try scene.draw(b, 19, 3, 16);
+    try scene.capture(b);
     try std.testing.expectError(error.DoseLimit, scene.draw(b, 19, 3, max_dose + 1));
     try std.testing.expectEqualSlices(u8, first, second);
     try scene.draw(a, std.math.maxInt(u32), 3600, 0);
+    try scene.capture(a);
     try scene.draw(b, std.math.maxInt(u32), 3600, 0);
+    try scene.capture(b);
     try std.testing.expectEqualSlices(u8, first, second);
 }

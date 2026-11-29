@@ -27,7 +27,10 @@ does not claim a configured FPS or presentation timestamps. A JSON
 receipt on stderr identifies the final completed raster. Actual pixels
 and presentation are measured independently by the qualification host.
 
-The initial host is native Wayland CPU presentation. Other GPU and OS
+The live host is native Wayland CPU presentation. The opt-in private
+Vulkan lane uses the same scene and UI painter offscreen, with a fixed
+target extent, explicit completion and final diagnostic readback. It
+rejects --live and --hold; it is not GPU presentation. Other GPU and OS
 backends will consume the same workload as they become qualified; there
 is no hidden fallback. Ordinary root tests run bounded headless scene
 and CLI proofs when all required packages are selected. Building the
@@ -49,6 +52,21 @@ conditions, or `--baseline` for matched frozen executable comparison.
 The root build also accepts `-Dzoo-bench-out`, `-Dzoo-bench-frames` and
 `-Dzoo-bench-repeats`. This is headless scene cost, not compositor or
 presented-frame timing.
+
+
+For actual CPU/Vulkan comparisons, build both lanes with the explicit
+hardware qualification gate:
+
+    zig build zoo-build -Dvulkan-tests=true -Doptimize=ReleaseFast
+    zig build zoo-vulkan-bench -Dvulkan-tests=true -Doptimize=ReleaseFast
+    python -B zoo/benchmark.py --binary zig-out/bin/wattle-zoo --reference zig-out/bin/wattle-zoo-vulkan --width 3840 --height 2160 --frames 20 --doses 0 64 1024 4096 --repeats 3
+
+The comparison requires byte-identical final captures and records both
+frozen executable identities. Vulkan timing includes command recording,
+coordinate preparation, texture upload and fence completion, excluding
+the diagnostic readback. GPU host-target pages need not be resident during
+timing; host PSS is not total GPU memory. The sprite and text workloads
+and their input generation are shared, not two renderer-specific scenes.
 
 The earlier isolated UI scene (without Window or image decoding) remains
 available from the distribution:

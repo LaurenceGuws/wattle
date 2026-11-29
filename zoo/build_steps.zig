@@ -26,6 +26,9 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     root.addImport("window", window.?);
     root.addImport("reactor", b.createModule(.{ .root_source_file = b.path("wattle-window/simulation/reactor.zig"), .target = target, .optimize = optimize }));
     root.addImport("private_fixture", b.createModule(.{ .root_source_file = b.path("wattle-window/simulation/private.zig"), .target = target, .optimize = optimize }));
+    const selection = b.addOptions();
+    selection.addOption(bool, "gpu", false);
+    root.addOptions("selection", selection);
     const exe = b.addExecutable(.{ .name = "wattle-zoo", .root_module = root, .use_llvm = true, .use_lld = false });
     build_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
     const runner = b.addSystemCommand(&.{ "python3", "-B" });
@@ -34,10 +37,43 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     runner.addArtifactArg2(exe, .{});
     runner.setCwd(b.path("."));
     runner.has_side_effects = true;
-    if (b.option([]const u8, "zoo-bench-out", "Fresh evidence directory")) |out| runner.addArgs(&.{ "--out", out });
-    if (b.option(u32, "zoo-bench-frames", "Measured frames per workload (default 60)")) |frames| runner.addArgs(&.{ "--frames", b.fmt("{d}", .{frames}) });
-    if (b.option(u32, "zoo-bench-repeats", "Timing repetitions (default 3)")) |repeats| runner.addArgs(&.{ "--repeats", b.fmt("{d}", .{repeats}) });
+    const out = b.option([]const u8, "zoo-bench-out", "Fresh evidence directory");
+    const frames = b.option(u32, "zoo-bench-frames", "Measured frames per workload (default 60)");
+    const repeats = b.option(u32, "zoo-bench-repeats", "Timing repetitions (default 3)");
+    if (out) |path| runner.addArgs(&.{ "--out", path });
+    if (frames) |count| runner.addArgs(&.{ "--frames", b.fmt("{d}", .{count}) });
+    if (repeats) |count| runner.addArgs(&.{ "--repeats", b.fmt("{d}", .{count}) });
     bench.dependOn(&runner.step);
+    if (b.modules.get("wattle_render_vulkan_frame")) |gpu| {
+        const gpu_root = b.createModule(.{ .root_source_file = b.path("zoo/main.zig"), .target = target, .optimize = optimize });
+        var imports = root.import_table.iterator();
+        while (imports.next()) |entry| {
+            if (!std.mem.eql(u8, entry.key_ptr.*, "selection")) gpu_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
+        }
+        const gpu_selection = b.addOptions();
+        gpu_selection.addOption(bool, "gpu", true);
+        gpu_root.addOptions("selection", gpu_selection);
+        gpu_root.addImport("wattle_render_vulkan_frame", gpu);
+        const gpu_exe = b.addExecutable(.{ .name = "wattle-zoo-vulkan", .root_module = gpu_root, .use_llvm = true, .use_lld = false });
+        build_step.dependOn(&b.addInstallArtifact(gpu_exe, .{}).step);
+        const gpu_bench = b.step("zoo-vulkan-bench", "Measure matched actual CPU/Vulkan Zoo scenes");
+        const gpu_runner = b.addSystemCommand(&.{ "python3", "-B" });
+        gpu_runner.addFileArg(b.path("zoo/benchmark.py"));
+        gpu_runner.addArg("--binary");
+        gpu_runner.addArtifactArg2(exe, .{});
+        gpu_runner.addArg("--reference");
+        gpu_runner.addArtifactArg2(gpu_exe, .{});
+        gpu_runner.setCwd(b.path("."));
+        gpu_runner.has_side_effects = true;
+        if (out) |path| gpu_runner.addArgs(&.{ "--out", path });
+        if (frames) |count| gpu_runner.addArgs(&.{ "--frames", b.fmt("{d}", .{count}) });
+        if (repeats) |count| gpu_runner.addArgs(&.{ "--repeats", b.fmt("{d}", .{count}) });
+        gpu_bench.dependOn(&gpu_runner.step);
+        const gpu_tests = b.addTest(.{ .name = "zoo-vulkan-tests", .root_module = gpu_root, .use_llvm = true, .use_lld = false });
+        const gpu_run = b.addRunArtifact(gpu_tests);
+        gpu_run.has_side_effects = true;
+        test_step.dependOn(&gpu_run.step);
+    }
     const tests = b.addTest(.{ .root_module = root, .use_llvm = true, .use_lld = false });
     test_step.dependOn(&b.addRunArtifact(tests).step);
 }

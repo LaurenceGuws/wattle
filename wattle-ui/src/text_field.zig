@@ -51,6 +51,11 @@ pub const TextField = struct {
 
     /// Paint one field through inherited Canvas clips.
     pub fn draw(self: TextField, root: Canvas, painter: *Painter, value: Content) !void {
+        try self.drawWith(Painter, root, painter, value);
+    }
+
+    /// Compose through the exact canvas of a specialized painter.
+    pub fn drawWith(self: TextField, comptime PainterType: type, root: PainterType.Canvas, painter: *PainterType, value: Content) !void {
         const content_bounds = try self.contentBounds();
         try painter.validateCanvas(root);
         const panel = try root.child(self.bounds);

@@ -65,6 +65,11 @@ pub const Menu = struct {
     /// A single concrete row, not a retained widget object. The caller owns
     /// the row data and decides whether the resulting choice is actionable.
     pub fn drawRow(self: Menu, panel: Canvas, painter: *Painter, index: usize, item: Row) !void {
+        try self.drawRowWith(Painter, panel, painter, index, item);
+    }
+
+    /// Compose through the exact canvas of a specialized painter.
+    pub fn drawRowWith(self: Menu, comptime PainterType: type, panel: PainterType.Canvas, painter: *PainterType, index: usize, item: Row) !void {
         const bounds = self.layout.row(index) orelse return error.MenuRowOutOfBounds;
         try painter.validateCanvas(panel);
         const row = try panel.child(bounds);

@@ -135,6 +135,17 @@ pub const Extent = struct {
     pub fn bounds(self: Extent) Rect {
         return .{ .x = 0, .y = 0, .width = self.width, .height = self.height };
     }
+
+    /// Admit a nonempty crop contained in this source extent.
+    pub fn crop(self: Extent, region: ?Rect) Error!Rect {
+        try self.validate();
+        const source_bounds = self.bounds();
+        const result = region orelse source_bounds;
+        try result.validate();
+        if (result.width == 0 or result.height == 0 or
+            !source_bounds.containsRect(result)) return error.InvalidSourceRegion;
+        return result;
+    }
 };
 
 /// Finite fractional geometry in logical units, with checked signed edges.
@@ -313,6 +324,12 @@ pub const Geometry = struct {
         }
     }
 
+    /// Validate a storage-independent geometry against its target.
+    pub fn validate(self: Geometry, extent: Extent) Error!void {
+        try extent.validate();
+        try self.validateBounds(extent.bounds());
+    }
+
     /// Derive a child without changing its requested origin or escaping the clip.
     pub fn child(self: Geometry, extent: Extent, local: Rect) Error!Geometry {
         try extent.validate();
@@ -423,12 +440,7 @@ pub const PixelView = struct {
     }
 
     fn crop(self: PixelView, region: ?Rect) Error!Rect {
-        const bounds = self.extent.bounds();
-        const result = region orelse bounds;
-        try result.validate();
-        if (result.width == 0 or result.height == 0 or
-            !bounds.containsRect(result)) return error.InvalidSourceRegion;
-        return result;
+        return self.extent.crop(region);
     }
 };
 
@@ -592,6 +604,15 @@ pub const Canvas = struct {
         // zig-audit: acknowledge discard
         // reason: A validation-only caller does not borrow the underlying pixels.
         _ = try self.validatedTarget();
+    }
+
+    /// Require a managed canvas belonging to the exact retained owner.
+    pub fn validateOwner(self: Canvas, owner: *Renderer) Error!void {
+        try self.validate();
+        switch (self.backing) {
+            .borrowed => return error.FrameRequired,
+            .managed => |frame| if (frame.owner != owner) return error.WrongOwner,
+        }
     }
 
     /// Compose a child coordinate space without allocation or mutable clip state.

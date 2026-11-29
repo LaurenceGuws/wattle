@@ -181,7 +181,7 @@ test "mapping capacity admission and preparation allocation rollback" {
         .extent = extent,
         .max_textures = 1,
         .max_texture_bytes = 256,
-        .mapping_coordinates = 1024 * 1024 + 1,
+        .mapping_coordinates = 2 * 1024 * 1024 + 1,
         .max_commands = 2,
         .max_allocation_bytes = 8 * 1024 * 1024,
     };

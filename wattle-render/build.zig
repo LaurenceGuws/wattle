@@ -54,6 +54,17 @@ pub fn build(b: *std.Build) void {
             test_step.dependOn(&validate.step);
             bench.dependOn(&validate.step);
         }
+        const frame = b.addModule("wattle_render_vulkan_frame", .{
+            .root_source_file = b.path("src/vulkan_frame.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        frame.addImport("wattle_render", module);
+        frame.addImport("vulkan", gpu);
+        const frame_tests = b.addTest(.{ .name = "vulkan-frame-tests", .root_module = frame, .use_llvm = true, .use_lld = false });
+        const frame_run = b.addRunArtifact(frame_tests);
+        frame_run.has_side_effects = true;
+        test_step.dependOn(&frame_run.step);
         const run_bench = b.step("vulkan-bench", "Measure matched opaque and alpha-aware sampling and uploads");
         const runner = benchmark.measurementCommand(b, target, optimize, b.path("bench"));
         runner.addArgs(&.{ "--workloads", "sampled", "--repeats", "3", "--require-reference-match" });

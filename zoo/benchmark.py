@@ -18,6 +18,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--baseline", type=Path)
+    parser.add_argument("--reference", type=Path, help="Matched second renderer; require exact final capture equality")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--doses", nargs="+", type=int, default=[0, 16, 64, 256, 1024, 4096])
     parser.add_argument("--frames", type=int, default=60)
@@ -46,6 +47,8 @@ def main():
     binaries = {"native": args.binary}
     if args.baseline:
         binaries["baseline"] = args.baseline
+    if args.reference:
+        binaries["reference"] = args.reference
     binaries, identities = freeze_binaries(output, binaries)
     extent = (args.width, args.height)
     workloads = {f"dose-{dose}": extent for dose in args.doses}
@@ -83,6 +86,8 @@ def main():
             for name in reversed(names):
                 execute(name, dose, True, None)
         result = summarize(output, rows, names, args.repeats, workloads)
+        if "reference" in binaries:
+            require(all(result[name]["pixels"]["identical"] for name in workloads), "reference raster changed")
         if "baseline" in binaries:
             require(all(result[name]["pixels_vs_baseline"]["identical"] for name in workloads), "baseline raster changed")
         dump(output / "summary.json", result)

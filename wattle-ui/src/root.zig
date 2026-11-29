@@ -1,5 +1,5 @@
 //! Concrete native UI composition. Application state and presentation belong
-//! to the caller. Drawing uses the renderer's exact Canvas, not an adapter.
+//! to the caller. The CPU painter uses the renderer's exact Canvas.
 const render = @import("wattle_render");
 
 /// The renderer's borrowed, clipped canvas.
@@ -12,6 +12,8 @@ pub const FractionalRect = render.FractionalRect;
 pub const Rgb = render.Rgb;
 /// Density-specific shaped text and retained Alpha8 glyph owner.
 pub const Painter = @import("text.zig").Painter;
+/// Compile-time specialization of the same shaping and glyph owner.
+pub const PainterFor = @import("text.zig").PainterFor;
 /// Maximum cached glyph occurrences per painter.
 pub const glyph_cache_capacity = @import("text.zig").glyph_cache_capacity;
 /// Maximum bytes in one text operation.

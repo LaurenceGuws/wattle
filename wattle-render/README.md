@@ -174,9 +174,26 @@ fractional renderer or implicit CPU rasterization.
 The hardware proof suites have independent process lifetimes. On the
 qualified NVIDIA driver a minimal instance-only create/destroy probe
 fails at the 27th consecutive instance creation in one process; unlimited
-owner recreation is not qualified. Asynchronous submission, integration
-with the public Renderer and UI painter, and presentation remain outside
-this slice. No window connection or implicit CPU fallback.
+owner recreation is not qualified. Asynchronous submission, integration with the public Renderer and
+presentation remain outside this slice. No window connection or implicit
+CPU fallback.
+
+The opt-in qualification graph also exports a private retained-only
+frame recorder, `wattle_render_vulkan_frame`. Its fixed physical target,
+command list, logical destination storage and retirement capacity are
+admitted at construction. A live frame requires an explicit clear;
+drawing queues operations without touching the host target. Clear
+discards previously queued operations, end submits once and waits for the
+exact fence, and abort discards unsubmitted operations. Capture is
+explicit and separate from end. Texture updates are permitted between
+frames only; cold texture creation during recording is synchronous.
+Logical destruction immediately revokes the handle but retains its
+physical image until previously recorded work retires. Revoked images
+consume residency capacity until drained at a safe boundary; no hidden
+flush or capacity growth. An error from submission requires aborting the
+lease, without retrying the draw or concealing pending GPU ownership.
+This is the Zoo/UI qualification specialization, not a complete public
+Renderer replacement or presentation backend.
 
 Build with `zig build check` or consume `wattle_render` from the distribution.
 See [drawing benchmarks](bench/README.md) for isolated measurements.

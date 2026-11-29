@@ -27,6 +27,7 @@ pub fn build(b: *std.Build) void {
     module.addImport("howl_text", text.module("howl_text"));
     module.addAnonymousImport("NotoSans-Regular.ttf", .{ .root_source_file = font });
     forward(b, "wattle_render", render.module("wattle_render"));
+    if (vulkan_tests) forward(b, "wattle_render_vulkan_frame", render.module("wattle_render_vulkan_frame"));
 
     const icons = b.addModule("wattle_icons", .{
         .root_source_file = b.path("src/icons.zig"),
