@@ -71,3 +71,7 @@ Recorded in AGENTS.md by commit `5a9f114` on 28 November 2026.
 ## Recorded 2026-11-30T09:59:29Z
 
 > nonono you are being to cut throat, I did not mean stop persuing differrent techniques, I meant make sure we dont end up with 20 elaborate incompatible git trees.
+
+## Recorded 2026-11-30T10:29:23Z
+
+> ok happy comrade now lets go count the bits and the instructions, dogma up to the brim, I at least think we have the most explicit control we can have with boundries over to c, anyway, les abuse our environemnt and runtime as far as we can, patching std is not outlawed aswell
