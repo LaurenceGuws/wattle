@@ -67,3 +67,7 @@ Recorded in AGENTS.md by commit `5a9f114` on 28 November 2026.
 
 > ok that sounds fine, well done.
 > as long as we keep an eye out for when to retire vs promote workstream based src we can contniue
+
+## Recorded 2026-11-30T09:59:29Z
+
+> nonono you are being to cut throat, I did not mean stop persuing differrent techniques, I meant make sure we dont end up with 20 elaborate incompatible git trees.
