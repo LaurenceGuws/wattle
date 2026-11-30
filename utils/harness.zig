@@ -87,11 +87,14 @@ pub fn measure(comptime Drawing: type, tracker: *Tracker, bytes: []const u8, rou
     try stage("ready", tracker, drawing.payload());
     if (try readByte() != 'w') return error.Protocol;
     for (0..10) |i| try drawing.draw(i);
+    if (@hasDecl(Drawing, "finish")) try drawing.finish();
     try stage("warm", tracker, drawing.payload());
     if (try readByte() != 'r') return error.Protocol;
     const wall = try clock(.MONOTONIC);
     const cpu = try clock(.PROCESS_CPUTIME_ID);
     for (0..rounds) |i| try drawing.draw(i);
+    // The last GPU completion belongs inside the measured interval.
+    if (@hasDecl(Drawing, "finish")) try drawing.finish();
     const cpu_ns = try clock(.PROCESS_CPUTIME_ID) - cpu;
     const wall_ns = try clock(.MONOTONIC) - wall;
     var line: [256]u8 = undefined;

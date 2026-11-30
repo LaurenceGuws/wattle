@@ -8,6 +8,8 @@ const use_gpu = @import("selection").gpu;
 const gpu = if (use_gpu) @import("wattle_render_vulkan_frame") else struct {};
 const Renderer = if (use_gpu) gpu.Renderer else render.Renderer;
 const Painter = if (use_gpu) ui.PainterFor(gpu.Renderer, gpu.Canvas) else ui.Painter;
+/// GPU drawing uses its owned extent; CPU drawing borrows actual pixels.
+pub const DrawTarget = if (use_gpu) void else render.Target;
 
 /// Fixed logical composition; resize changes only its viewport.
 pub const logical: render.Extent = .{ .width = 720, .height = 520 };
@@ -38,6 +40,8 @@ pub const Scene = struct {
     sprite: render.Texture,
     painter: ?*Painter = null,
     scale: f32 = 0,
+    asynchronous: bool = false,
+    pending: if (use_gpu) ?gpu.Submission else void = if (use_gpu) null else {},
 
     /// Decode a tiny independent sprite and allocate one reusable raster.
     pub fn init(allocator: std.mem.Allocator, extent: render.Extent, dose: u32) !Scene {
@@ -86,10 +90,11 @@ pub const Scene = struct {
         self.* = undefined;
     }
 
-    /// Draw one complete, deterministic semantic frame with bounded dose.
-    pub fn draw(self: *Scene, target: render.Target, seed: u32, iteration: u32, dose: u32) !void {
+    /// Draw one deterministic semantic frame. Async mode submits the
+    /// frame; the caller explicitly drains the final completion.
+    pub fn draw(self: *Scene, target: DrawTarget, seed: u32, iteration: u32, dose: u32) !void {
         if (dose > max_dose) return error.DoseLimit;
-        const viewport = try render.Viewport.fit(target, logical);
+        const viewport = if (use_gpu) try render.Viewport.fitExtent(self.renderer.extent(), logical) else try render.Viewport.fit(target, logical);
         const scale = @min(@as(f32, @floatFromInt(viewport.physical.width)) / logical.width, @as(f32, @floatFromInt(viewport.physical.height)) / logical.height);
         if (self.painter == null or self.scale != scale) {
             const painter = try Painter.init(self.allocator, self.renderer, .{ .font_size = 18, .scale = scale });
@@ -111,9 +116,12 @@ pub const Scene = struct {
                 };
             }
         }
+        // In the async lane the CPU producer above can run while the
+        // preceding GPU frame is pending. Reuse begins only after its fence.
+        try self.finish();
         try self.renderer.updateTexture(self.video_texture, .{ .x = 0, .y = 0 }, try view(self.raster, video));
 
-        const frame = try self.renderer.begin(target, viewport);
+        const frame = if (use_gpu) try self.renderer.begin(viewport) else try self.renderer.begin(target, viewport);
         errdefer frame.abort() catch |err| std.debug.panic("zoo frame retirement: {t}", .{err});
         try frame.clear(color(16, 21, 28));
         const root = try frame.canvas();
@@ -146,7 +154,19 @@ pub const Scene = struct {
         try painter.draw(root, status, color(210, 230, 215), 8, 452);
         const field: ui.TextField = .{ .bounds = .{ .x = 8, .y = 476, .width = 704, .height = 36 } };
         try field.drawWith(Painter, root, painter, .{ .committed = "lambda λ", .display = "ignored", .preedit = "é", .cursor = .{ 8, 1 } });
-        try frame.end();
+        if (use_gpu and self.asynchronous) {
+            self.pending = try frame.submit();
+        } else try frame.end();
+    }
+
+    /// Drain the last submitted semantic frame before idle or capture.
+    pub fn finish(self: *Scene) !void {
+        if (use_gpu) {
+            if (self.pending) |submission| {
+                try submission.wait();
+                self.pending = null;
+            }
+        }
     }
 
     /// Capture the completed GPU image explicitly outside measured work.
@@ -168,21 +188,45 @@ test "seeded scene is repeatable, dose sensitive, and invalid dose preserves pix
     const b = try render.Target.init(second, opts);
     var scene = try Scene.init(allocator, extent, max_dose);
     defer scene.deinit();
-    try scene.draw(a, 19, 3, 16);
+    try scene.draw(if (use_gpu) {} else a, 19, 3, 16);
     try scene.capture(a);
-    try scene.draw(b, 19, 3, 16);
+    try scene.draw(if (use_gpu) {} else b, 19, 3, 16);
     try scene.capture(b);
     try std.testing.expectEqualSlices(u8, first, second);
-    try scene.draw(b, 19, 3, 17);
+    try scene.draw(if (use_gpu) {} else b, 19, 3, 17);
     try scene.capture(b);
     try std.testing.expect(!std.mem.eql(u8, first, second));
-    try scene.draw(b, 19, 3, 16);
+    try scene.draw(if (use_gpu) {} else b, 19, 3, 16);
     try scene.capture(b);
-    try std.testing.expectError(error.DoseLimit, scene.draw(b, 19, 3, max_dose + 1));
+    try std.testing.expectError(error.DoseLimit, scene.draw(if (use_gpu) {} else b, 19, 3, max_dose + 1));
     try std.testing.expectEqualSlices(u8, first, second);
-    try scene.draw(a, std.math.maxInt(u32), 3600, 0);
+    try scene.draw(if (use_gpu) {} else a, std.math.maxInt(u32), 3600, 0);
     try scene.capture(a);
-    try scene.draw(b, std.math.maxInt(u32), 3600, 0);
+    try scene.draw(if (use_gpu) {} else b, std.math.maxInt(u32), 3600, 0);
     try scene.capture(b);
     try std.testing.expectEqualSlices(u8, first, second);
+}
+
+test "async Zoo completes the same frame sequence as synchronous Zoo" {
+    if (!use_gpu) return;
+    const allocator = std.testing.allocator;
+    const extent: render.Extent = .{ .width = 360, .height = 260 };
+    const len = extent.width * extent.height * 4;
+    const a = try allocator.alloc(u8, len);
+    defer allocator.free(a);
+    const b = try allocator.alloc(u8, len);
+    defer allocator.free(b);
+    const opts: render.Target.Options = .{ .width_px = extent.width, .height_px = extent.height, .stride_bytes = extent.width * 4, .max_bytes = len };
+    const first = try render.Target.init(a, opts);
+    const second = try render.Target.init(b, opts);
+    var scene = try Scene.init(allocator, extent, 64);
+    defer scene.deinit();
+    for (0..12) |iteration| try scene.draw({}, 19, @intCast(iteration), 64);
+    try scene.capture(first);
+    scene.asynchronous = true;
+    for (0..12) |iteration| try scene.draw({}, 19, @intCast(iteration), 64);
+    try std.testing.expectError(error.GpuBusy, scene.capture(second));
+    try scene.finish();
+    try scene.capture(second);
+    try std.testing.expectEqualSlices(u8, a, b);
 }

@@ -22,6 +22,12 @@ const State = struct {
     used: usize = 0,
     next_serial: u64 = 1,
     active: ?Active = null,
+    pending_serial: ?u64 = null,
+
+    fn requireIdle(self: *State) vulkan.Error!void {
+        if (self.pending_serial != null) return error.GpuBusy;
+        try self.gpu.requireIdle();
+    }
 
     fn metadata(self: *State, texture: render.Texture) render.Error!vulkan.Offscreen.TextureInfo {
         const info = try self.gpu.textureInfo(texture);
@@ -98,6 +104,11 @@ pub const Renderer = opaque {
         allocator.destroy(impl);
     }
 
+    /// Fixed physical extent; no host storage is implied.
+    pub fn extent(self: *Renderer) render.Extent {
+        return self.state().extent;
+    }
+
     /// Actual retained payload, including deferred physical retirements.
     pub fn usage(self: *Renderer) render.Usage {
         const allocations = self.state().gpu.info();
@@ -114,6 +125,7 @@ pub const Renderer = opaque {
     pub fn createTexture(self: *Renderer, source: render.PixelView) vulkan.Error!render.Texture {
         const impl = self.state();
         try source.validate();
+        try impl.requireIdle();
         if (impl.active) |active| {
             if (active.failed) return error.BackendFailed;
         } else try impl.drain();
@@ -134,6 +146,7 @@ pub const Renderer = opaque {
         // reason: Validate the logical identity before updating raw GPU storage.
         _ = try impl.metadata(texture);
         if (impl.active != null) return error.FrameActive;
+        try impl.requireIdle();
         try impl.gpu.updateTexture(texture, origin, source);
     }
 
@@ -147,16 +160,14 @@ pub const Renderer = opaque {
         impl.revoke(texture);
     }
 
-    /// Admit a cleared-frame lease. The target is validated for matching
-    /// extent only; no CPU writes or implicit readback occur.
-    pub fn begin(self: *Renderer, target: render.Target, viewport: ?render.Viewport) vulkan.Error!Frame {
+    /// Admit a cleared-frame lease on the owner's fixed GPU extent.
+    /// No host pixel target or implicit readback is required.
+    pub fn begin(self: *Renderer, viewport: ?render.Viewport) vulkan.Error!Frame {
         const impl = self.state();
         if (impl.active != null) return error.FrameActive;
-        try target.validate();
-        if (target.width_px != impl.extent.width or target.height_px != impl.extent.height) return error.InvalidExtent;
         const geometry = try render.Geometry.root(impl.extent, viewport);
         if (impl.next_serial == std.math.maxInt(u64)) return error.IdentityExhausted;
-        try impl.gpu.requireIdle();
+        try impl.requireIdle();
         try impl.drain();
         const serial = impl.next_serial;
         impl.next_serial += 1;
@@ -169,7 +180,20 @@ pub const Renderer = opaque {
     pub fn capture(self: *Renderer, target: render.Target) vulkan.Error!void {
         const impl = self.state();
         if (impl.active != null) return error.FrameActive;
+        try impl.requireIdle();
         try impl.gpu.readback(target);
+    }
+
+    /// Explicitly recover a timed-out synchronous operation after its
+    /// frame lease has been aborted. Async submissions have their own
+    /// exact token and cannot be consumed through this operation.
+    pub fn recover(self: *Renderer) vulkan.Error!void {
+        const impl = self.state();
+        if (impl.active != null) return error.FrameActive;
+        if (impl.pending_serial != null) return error.GpuBusy;
+        try impl.gpu.wait();
+        try impl.gpu.requireIdle();
+        try impl.drain();
     }
 };
 
@@ -206,16 +230,35 @@ pub const Frame = struct {
         impl.active.?.background = color;
     }
 
-    /// Submit once, wait for its exact fence, then drain revoked textures.
-    /// On failure abort the lease; a pending GPU submission remains owned.
-    pub fn end(self: Frame) vulkan.Error!void {
+    fn queueRecorded(self: Frame) vulkan.Error!*State {
         const impl = try self.recording();
         errdefer impl.active.?.failed = true;
         const background = impl.active.?.background orelse return error.ImageUnavailable;
-        try impl.gpu.draw(background, impl.commands[0..impl.used]);
+        try impl.gpu.submitDraw(background, impl.commands[0..impl.used]);
+        return impl;
+    }
+
+    /// Submit once, wait for its exact fence, then drain revoked textures.
+    /// On failure abort the lease; a pending GPU submission remains owned.
+    pub fn end(self: Frame) vulkan.Error!void {
+        const impl = try self.queueRecorded();
+        errdefer impl.active.?.failed = true;
+        try impl.gpu.wait();
         try impl.drain();
         impl.used = 0;
         impl.active = null;
+    }
+
+    /// Submit once without waiting and consume the recording lease.
+    /// The returned token owns completion of this exact submission.
+    /// On admission/queue failure the failed lease still needs abort.
+    pub fn submit(self: Frame) vulkan.Error!Submission {
+        const impl = try self.queueRecorded();
+        std.debug.assert(impl.pending_serial == null);
+        impl.pending_serial = self.serial;
+        impl.used = 0;
+        impl.active = null;
+        return .{ .owner = self.owner, .owner_identity = self.owner_identity, .serial = self.serial };
     }
 
     /// Discard unsubmitted commands or close a failed lease. Does not
@@ -224,6 +267,45 @@ pub const Frame = struct {
         const impl = try self.live();
         impl.used = 0;
         impl.active = null;
+    }
+};
+
+/// Copyable identity of one pending submission, not an extra ownership
+/// pin. Successful completion consumes all copies. Caller serializes
+/// access and keeps the renderer live; no compositor release is implied.
+pub const Submission = struct {
+    owner: *Renderer,
+    owner_identity: u64,
+    serial: u64,
+
+    fn live(self: Submission) vulkan.Error!*State {
+        const impl = self.owner.state();
+        if (self.owner_identity != impl.gpu.identity()) return error.WrongOwner;
+        if (impl.pending_serial != self.serial) return error.StaleFrame;
+        return impl;
+    }
+
+    fn retire(self: Submission, blocking: bool) vulkan.Error!bool {
+        const impl = try self.live();
+        if (blocking) {
+            try impl.gpu.wait();
+        } else if (!try impl.gpu.poll()) return false;
+        try impl.gpu.requireIdle();
+        try impl.drain();
+        impl.pending_serial = null;
+        return true;
+    }
+
+    /// Nonblocking fence observation; false leaves the same token live.
+    pub fn poll(self: Submission) vulkan.Error!bool {
+        return self.retire(false);
+    }
+
+    /// Wait up to the owner's bounded fence deadline, then retire revoked
+    /// textures. Timeout leaves the token live for a subsequent attempt.
+    pub fn wait(self: Submission) vulkan.Error!void {
+        const retired = try self.retire(true);
+        std.debug.assert(retired);
     }
 };
 
@@ -334,7 +416,7 @@ test "recorded texture revocation protects earlier draws and rejects new use" {
     const a = try owner.createTexture(red);
     var bytes: [16]u8 = @splat(0x4d);
     const target = try render.Target.init(&bytes, .{ .width_px = 4, .height_px = 1, .stride_bytes = 16, .max_bytes = 16 });
-    const frame = try owner.begin(target, null);
+    const frame = try owner.begin(null);
     const canvas = try frame.canvas();
     const black: render.Rgb = .{ .red = 0, .green = 0, .blue = 0 };
     try frame.clear(black);
@@ -358,14 +440,14 @@ test "recorded texture revocation protects earlier draws and rejects new use" {
     const c = try owner.createTexture(red);
     try std.testing.expectEqual(a.slot, c.slot);
     try std.testing.expect(a.generation != c.generation);
-    const second = try owner.begin(target, null);
+    const second = try owner.begin(null);
     try second.clear(black);
     try (try second.canvas()).drawTexture(c, left);
     try owner.destroyTexture(c);
     try second.abort();
     try owner.capture(target);
     try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255, 0, 0, 0, 255, 0, 0, 255, 0, 0, 0, 255, 0, 0 }, &bytes);
-    const third = try owner.begin(target, null);
+    const third = try owner.begin(null);
     try std.testing.expectEqual(@as(u32, 1), owner.usage().textures);
     try third.clear(black);
     try third.end();
@@ -390,7 +472,7 @@ test "recorded command refusal and exact owner validation" {
     defer other.deinit() catch |err| std.debug.panic("test retirement: {t}", .{err});
     var bytes: [4]u8 = @splat(0x4d);
     const target = try render.Target.init(&bytes, .{ .width_px = 1, .height_px = 1, .stride_bytes = 4, .max_bytes = 4 });
-    const frame = try owner.begin(target, null);
+    const frame = try owner.begin(null);
     const canvas = try frame.canvas();
     const color: render.Rgb = .{ .red = 11, .green = 19, .blue = 31 };
     try std.testing.expectError(error.WrongOwner, canvas.validateOwner(other));
@@ -443,13 +525,13 @@ test "refused recorded submission closes only by abort and preserves last captur
     const texture = try owner.createTexture(source);
     var bytes: [8]u8 = undefined;
     const target = try render.Target.init(&bytes, .{ .width_px = 2, .height_px = 1, .stride_bytes = 8, .max_bytes = 8 });
-    const first = try owner.begin(target, null);
+    const first = try owner.begin(null);
     const prior: render.Rgb = .{ .red = 3, .green = 5, .blue = 7 };
     try first.clear(prior);
     try first.end();
     try owner.capture(target);
     const before = bytes;
-    const second = try owner.begin(target, null);
+    const second = try owner.begin(null);
     try second.clear(.{ .red = 0, .green = 0, .blue = 0 });
     const canvas = try second.canvas();
     try canvas.drawTexture(texture, .{ .destination = .{ .x = 0, .y = 0, .width = 2, .height = 1 }, .filter = .linear });
@@ -459,9 +541,115 @@ test "refused recorded submission closes only by abort and preserves last captur
     try second.abort();
     try owner.capture(target);
     try std.testing.expectEqualSlices(u8, &before, &bytes);
-    const third = try owner.begin(target, null);
+    const third = try owner.begin(null);
     try third.clear(prior);
     try third.end();
     try owner.capture(target);
     try std.testing.expectEqualSlices(u8, &before, &bytes);
+}
+
+test "submission owns the pending frame and revoked resources until observed completion" {
+    const allocator = std.testing.allocator;
+    const extent_: render.Extent = .{ .width = 7, .height = 3 };
+    const options: vulkan.Options = .{
+        .extent = extent_,
+        .max_commands = 4,
+        .max_textures = 2,
+        .max_texture_bytes = 4,
+        .mapping_coordinates = 64,
+        .max_allocation_bytes = 1024 * 1024,
+        .composite = true,
+    };
+    const owner = try Renderer.init(allocator, options);
+    defer owner.deinit() catch |err| std.debug.panic("proof retirement: {t}", .{err});
+    const other = try Renderer.init(allocator, options);
+    defer other.deinit() catch |err| std.debug.panic("proof retirement: {t}", .{err});
+    try std.testing.expectEqual(extent_, owner.extent());
+    const source = try render.PixelView.init(&.{ 255, 0, 0, 255 }, .{
+        .extent = .{ .width = 1, .height = 1 },
+        .stride_bytes = 4,
+        .max_bytes = 4,
+        .format = .rgba8,
+    });
+    const texture = try owner.createTexture(source);
+    const first = try owner.begin(null);
+    const black: render.Rgb = .{ .red = 0, .green = 0, .blue = 0 };
+    const green: render.Rgb = .{ .red = 0, .green = 255, .blue = 0 };
+    try first.clear(black);
+    const canvas = try first.canvas();
+    try canvas.drawTexture(texture, .{
+        .destination = .{ .x = 0, .y = 0, .width = 7, .height = 3 },
+        .filter = .linear,
+    });
+    const submitted = try first.submit();
+    try std.testing.expectError(error.StaleFrame, first.end());
+    try std.testing.expectError(error.StaleFrame, canvas.fill(green));
+    var bytes: [3 * (7 * 4 + 3) + 2]u8 = @splat(0x55);
+    const target = try render.Target.init(&bytes, .{
+        .width_px = 7,
+        .height_px = 3,
+        .stride_bytes = 31,
+        .max_bytes = 93,
+    });
+    // The hardware may have signaled already; owner authority remains
+    // pending until the exact token observes the fence.
+    try std.testing.expectError(error.GpuBusy, owner.begin(null));
+    try std.testing.expectError(error.GpuBusy, owner.createTexture(source));
+    try std.testing.expectError(error.GpuBusy, owner.updateTexture(texture, .{ .x = 0, .y = 0 }, source));
+    try std.testing.expectError(error.GpuBusy, owner.capture(target));
+    try std.testing.expectError(error.GpuBusy, owner.recover());
+    try std.testing.expectEqualSlices(u8, &(@as([bytes.len]u8, @splat(0x55))), &bytes);
+    try owner.destroyTexture(texture);
+    try std.testing.expectError(error.StaleTexture, owner.destroyTexture(texture));
+    try std.testing.expectEqual(@as(u32, 1), owner.usage().textures);
+    var foreign = submitted;
+    foreign.owner = other;
+    try std.testing.expectError(error.WrongOwner, foreign.poll());
+    var forged = submitted;
+    forged.serial += 1;
+    try std.testing.expectError(error.StaleFrame, forged.wait());
+    if (!try submitted.poll()) {
+        try std.testing.expectError(error.GpuBusy, owner.begin(null));
+        try submitted.wait();
+    }
+    try std.testing.expectError(error.StaleFrame, submitted.poll());
+    try std.testing.expectEqual(@as(u32, 0), owner.usage().textures);
+    try owner.capture(target);
+    for (0..3) |row| {
+        for (0..7) |x| try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255, 0 }, bytes[row * 31 + x * 4 ..][0..4]);
+        try std.testing.expectEqualSlices(u8, &.{ 0x55, 0x55, 0x55 }, bytes[row * 31 + 28 ..][0..3]);
+    }
+    try std.testing.expectEqualSlices(u8, &.{ 0x55, 0x55 }, bytes[93..]);
+    const replacement = try owner.createTexture(source);
+    try std.testing.expectEqual(texture.slot, replacement.slot);
+    try std.testing.expect(texture.generation != replacement.generation);
+    const second = try owner.begin(null);
+    try second.clear(green);
+    const next = try second.submit();
+    try std.testing.expectError(error.StaleFrame, submitted.wait());
+    try std.testing.expectError(error.GpuBusy, owner.begin(null));
+    try next.wait();
+    try owner.capture(target);
+    for (0..3) |row| {
+        for (0..7) |x| try std.testing.expectEqualSlices(u8, &.{ 0, 255, 0, 0 }, bytes[row * 31 + x * 4 ..][0..4]);
+    }
+}
+
+test "renderer destruction drains an outstanding submitted frame" {
+    const owner = try Renderer.init(std.testing.allocator, .{
+        .extent = .{ .width = 16, .height = 16 },
+        .max_commands = 2,
+        .max_textures = 1,
+        .max_texture_bytes = 4,
+        .mapping_coordinates = 64,
+        .max_allocation_bytes = 1024 * 1024,
+        .composite = true,
+    });
+    errdefer owner.deinit() catch |err| std.debug.panic("proof retirement: {t}", .{err});
+    const frame = try owner.begin(null);
+    try frame.clear(.{ .red = 11, .green = 22, .blue = 33 });
+    // zig-audit: acknowledge discard
+    // reason: Owner destruction is explicitly the terminal retirement path.
+    _ = try frame.submit();
+    try owner.deinit();
 }

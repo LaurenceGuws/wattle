@@ -199,29 +199,35 @@ pub const Viewport = struct {
     /// An odd spare pixel stays on the right or bottom.
     pub fn fit(target: Target, logical: Extent) Error!Viewport {
         try target.validate();
+        return fitExtent(.{ .width = target.width_px, .height = target.height_px }, logical);
+    }
+
+    /// Aspect-fit a physical extent without requiring host pixel storage.
+    pub fn fitExtent(extent: Extent, logical: Extent) Error!Viewport {
+        try extent.validate();
         try logical.validate();
-        const width_limited = @as(u64, target.width_px) * logical.height <=
-            @as(u64, target.height_px) * logical.width;
+        const width_limited = @as(u64, extent.width) * logical.height <=
+            @as(u64, extent.height) * logical.width;
         const width_px: u32 = if (width_limited)
-            target.width_px
+            extent.width
         else
-            @intCast(@as(u64, target.height_px) * logical.width / logical.height);
+            @intCast(@as(u64, extent.height) * logical.width / logical.height);
         const height_px: u32 = if (width_limited)
-            @intCast(@as(u64, target.width_px) * logical.height / logical.width)
+            @intCast(@as(u64, extent.width) * logical.height / logical.width)
         else
-            target.height_px;
+            extent.height;
         if (width_px == 0 or height_px == 0) return error.InvalidExtent;
 
         const viewport: Viewport = .{
             .logical = logical,
             .physical = .{
-                .x = @intCast((target.width_px - width_px) / 2),
-                .y = @intCast((target.height_px - height_px) / 2),
+                .x = @intCast((extent.width - width_px) / 2),
+                .y = @intCast((extent.height - height_px) / 2),
                 .width = width_px,
                 .height = height_px,
             },
         };
-        try viewport.validate(target.bounds());
+        try viewport.validate(extent.bounds());
         return viewport;
     }
 

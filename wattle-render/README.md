@@ -174,26 +174,35 @@ fractional renderer or implicit CPU rasterization.
 The hardware proof suites have independent process lifetimes. On the
 qualified NVIDIA driver a minimal instance-only create/destroy probe
 fails at the 27th consecutive instance creation in one process; unlimited
-owner recreation is not qualified. Asynchronous submission, integration with the public Renderer and
-presentation remain outside this slice. No window connection or implicit
-CPU fallback.
+owner recreation is not qualified. Persistent device ownership across
+render targets, integration with the public Renderer and presentation
+remain outside this slice. No window connection or implicit CPU fallback.
 
 The opt-in qualification graph also exports a private retained-only
 frame recorder, `wattle_render_vulkan_frame`. Its fixed physical target,
 command list, logical destination storage and retirement capacity are
-admitted at construction. A live frame requires an explicit clear;
-drawing queues operations without touching the host target. Clear
-discards previously queued operations, end submits once and waits for the
-exact fence, and abort discards unsubmitted operations. Capture is
-explicit and separate from end. Texture updates are permitted between
-frames only; cold texture creation during recording is synchronous.
-Logical destruction immediately revokes the handle but retains its
-physical image until previously recorded work retires. Revoked images
-consume residency capacity until drained at a safe boundary; no hidden
-flush or capacity growth. An error from submission requires aborting the
-lease, without retrying the draw or concealing pending GPU ownership.
-This is the Zoo/UI qualification specialization, not a complete public
-Renderer replacement or presentation backend.
+admitted at construction. Frame admission uses the owned GPU extent,
+not a host Target; Viewport.fitExtent supplies the shared aspect-fit
+mapping. A live frame requires an explicit clear. Clear discards queued
+operations, abort discards unsubmitted operations, and end submits once
+and waits for the exact fence. Capture is explicit and separate.
+
+Alternatively, Frame.submit consumes the recording lease and returns
+one Submission identified by its owner occurrence and frame serial.
+Submission.poll observes the fence with zero wait budget;
+Submission.wait waits up to five seconds. False/timeout retains the
+same pending ownership. Successful observed completion consumes every
+copy of the token and drains revoked textures. Until then, new frame
+admission, texture creation/update and capture refuse pending work even
+if the physical fence has already signaled. Logical destruction remains
+possible; physical images stay resident until retirement. No extra
+framebuffer, command buffer, transfer allocation, implicit retry or
+background thread is introduced. Owner destruction explicitly drains
+outstanding work. A failed synchronous frame lease must be aborted;
+Renderer.recover can retire its pending work without resubmission, but
+cannot consume an asynchronous token. Cold uploads during recording
+remain synchronous. This single-flight Zoo/UI specialization is not a
+complete public Renderer replacement or presentation backend.
 
 Build with `zig build check` or consume `wattle_render` from the distribution.
 See [drawing benchmarks](bench/README.md) for isolated measurements.

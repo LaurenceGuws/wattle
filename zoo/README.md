@@ -29,7 +29,8 @@ and presentation are measured independently by the qualification host.
 
 The live host is native Wayland CPU presentation. The opt-in private
 Vulkan lane uses the same scene and UI painter offscreen, with a fixed
-target extent, explicit completion and final diagnostic readback. It
+target extent, explicit completion and final diagnostic readback. The
+ordinary headless GPU lane allocates host pixels only for its final capture. It
 rejects --live and --hold; it is not GPU presentation. Other GPU and OS
 backends will consume the same workload as they become qualified; there
 is no hidden fallback. Ordinary root tests run bounded headless scene
@@ -67,6 +68,17 @@ coordinate preparation, texture upload and fence completion, excluding
 the diagnostic readback. GPU host-target pages need not be resident during
 timing; host PSS is not total GPU memory. The sprite and text workloads
 and their input generation are shared, not two renderer-specific scenes.
+
+The GPU executable also accepts `--async`. This overlaps CPU generation
+of the next raster with the previous frame's GPU submission. Texture
+upload and new recording still wait for the exact previous completion.
+The last fence is included in warmup and measured work, before idle or
+diagnostic capture. Compare the same executable under both policies:
+
+    python -B zoo/benchmark.py --binary zig-out/bin/wattle-zoo-vulkan --reference zig-out/bin/wattle-zoo-vulkan --reference-async --doses 0 64 1024 4096 --frames 100 --repeats 5
+
+No extra frame in flight, frame skipping, presentation or automatic
+selection is implied. The CPU executable refuses --async.
 
 The earlier isolated UI scene (without Window or image decoding) remains
 available from the distribution:

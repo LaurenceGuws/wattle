@@ -34,7 +34,9 @@ Controllers may add domain-specific checkers but not another sampler.
 
 The drawing lifecycle is cold, ready, warm, measured work, post, released.
 It separates timing repetitions from active-memory and idle samples.
-Final raster capture is outside timed work. Reports retain binary identities,
+Any workload finish hook drains pending work before warm and post receipts;
+the final timed completion is included in the measured interval. Final
+raster capture is outside timed work. Reports retain binary identities,
 workload parameters, raw samples, min/median/max and pixel hashes; comparison
 is valid only for equivalent work. PSS/USS/RSS are host memory, not GPU
 allocation totals. Short runs can have no periodic active sample; boundary

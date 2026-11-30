@@ -19,6 +19,7 @@ def main():
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--reference", type=Path, help="Matched second renderer; require exact final capture equality")
+    parser.add_argument("--reference-async", action="store_true", help="Use explicit async submission in the reference GPU executable")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--doses", nargs="+", type=int, default=[0, 16, 64, 256, 1024, 4096])
     parser.add_argument("--frames", type=int, default=60)
@@ -29,6 +30,7 @@ def main():
     parser.add_argument("--cpu", type=int)
     parser.add_argument("--controller-cpu", type=int)
     args = parser.parse_args()
+    require(not args.reference_async or args.reference is not None, "--reference-async requires --reference")
     require(platform.system() == "Linux", "benchmark requires Linux /proc")
     require(1 <= args.frames <= 3600 and 1 <= args.repeats <= 20, "frame/repeat limit")
     require(96 <= args.width <= 4096 and 96 <= args.height <= 4096, "extent limit")
@@ -57,7 +59,7 @@ def main():
         "seed": args.seed, "frames": args.frames, "extent": extent, "doses": args.doses,
         "repeats": args.repeats, "affinity_allowed": allowed, "benchmark_cpu": cpu,
         "controller_cpu": controller, "platform": platform.platform(),
-        "mode": "headless", "warmup_frames": 10, "idle_seconds": 1,
+        "mode": "headless", "reference_async": args.reference_async, "warmup_frames": 10, "idle_seconds": 1,
         "clock_ticks_per_second": os.sysconf("SC_CLK_TCK"), "active_sample_interval_seconds": 0.05,
     }
     rows = []
@@ -67,6 +69,8 @@ def main():
         workload = f"dose-{dose}"
         cli = ["--measure", "--frames", str(args.frames), "--dose", str(dose),
                "--width", str(args.width), "--height", str(args.height), "--seed", str(args.seed)]
+        if name == "reference" and args.reference_async:
+            cli.append("--async")
         row = run(binaries[name], name, workload, cpu, memory, output,
                   rounds=args.frames, extent=extent, args=cli)
         row["rep"] = rep

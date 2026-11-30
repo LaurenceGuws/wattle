@@ -11,7 +11,7 @@ fn paint(comptime Owner: type, comptime Painter: type, owner: *Owner, target: re
         .logical = .{ .width = 160, .height = 100 },
         .physical = .{ .x = 2, .y = 3, .width = 200, .height = 125 },
     };
-    const frame = try owner.begin(target, viewport);
+    const frame = if (Owner == gpu.Renderer) try owner.begin(viewport) else try owner.begin(target, viewport);
     errdefer frame.abort() catch |err| std.debug.panic("proof abort: {t}", .{err});
     try frame.clear(.{ .red = 19, .green = 31, .blue = 47 });
     const canvas = try frame.canvas();

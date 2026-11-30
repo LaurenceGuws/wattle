@@ -817,26 +817,29 @@ const State = struct {
         try checked(vk.vkBeginCommandBuffer(self.command, &info));
     }
 
-    fn submit(self: *State, kind: Pending) Error!void {
+    fn queue(self: *State, kind: Pending) Error!void {
         std.debug.assert(self.pending == .none and kind != .none);
-        {
-            errdefer self.failed = true;
-            try checked(vk.vkEndCommandBuffer(self.command));
-            try checked(vk.vkResetFences(self.device.logical, 1, &self.fence));
-            const info: vk.VkSubmitInfo = .{
-                .sType = vk.VK_STRUCTURE_TYPE_SUBMIT_INFO,
-                .commandBufferCount = 1,
-                .pCommandBuffers = &self.command,
-            };
-            try checked(vk.vkQueueSubmit(self.device.queue, 1, &info, self.fence));
-        }
+        errdefer self.failed = true;
+        try checked(vk.vkEndCommandBuffer(self.command));
+        try checked(vk.vkResetFences(self.device.logical, 1, &self.fence));
+        const info: vk.VkSubmitInfo = .{
+            .sType = vk.VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1,
+            .pCommandBuffers = &self.command,
+        };
+        try checked(vk.vkQueueSubmit(self.device.queue, 1, &info, self.fence));
         self.pending = kind;
+    }
+
+    fn submit(self: *State, kind: Pending) Error!void {
+        try self.queue(kind);
         try self.wait();
     }
 
-    fn wait(self: *State) Error!void {
-        if (self.pending == .none) return;
-        const result = vk.vkWaitForFences(self.device.logical, 1, &self.fence, vk.VK_TRUE, timeout_ns);
+    fn complete(self: *State, budget_ns: u64) Error!bool {
+        if (self.pending == .none) return true;
+        const result = vk.vkWaitForFences(self.device.logical, 1, &self.fence, vk.VK_TRUE, budget_ns);
+        if (result == vk.VK_TIMEOUT) return false;
         if (result == vk.VK_ERROR_DEVICE_LOST) {
             self.failed = true;
             self.ready = false;
@@ -846,6 +849,11 @@ const State = struct {
         if (self.pending == .draw) self.ready = true;
         if (self.pending == .upload) self.resources.slots[self.pending.upload].?.ready = true;
         self.pending = .none;
+        return true;
+    }
+
+    fn wait(self: *State) Error!void {
+        if (!try self.complete(timeout_ns)) return error.GpuTimeout;
     }
 };
 
@@ -986,7 +994,15 @@ pub const Offscreen = opaque {
         if (impl.pending != .none) return error.GpuBusy;
     }
 
-    /// Retry retirement of a previously timed-out submission.
+    /// Observe the exact current submission without blocking. A signaled
+    /// fence is consumed here; false retains every pending resource.
+    pub fn poll(self: *Offscreen) Error!bool {
+        const impl = self.state();
+        if (impl.failed) return error.BackendFailed;
+        return impl.complete(0);
+    }
+
+    /// Retry retirement of the current submission.
     pub fn wait(self: *Offscreen) Error!void {
         try self.state().wait();
     }
@@ -1106,6 +1122,14 @@ pub const Offscreen = opaque {
     /// Clear, then execute the complete painter-ordered list on the GPU.
     /// Admit every operation before recording and wait for the exact fence.
     pub fn draw(self: *Offscreen, background: render.Rgb, commands: []const Command) Error!void {
+        try self.submitDraw(background, commands);
+        try self.wait();
+    }
+
+    /// Admit, record and submit a single draw without waiting. Host command
+    /// and geometry borrows end on return; GPU storage remains exclusively
+    /// owned until the caller polls or waits successfully.
+    pub fn submitDraw(self: *Offscreen, background: render.Rgb, commands: []const Command) Error!void {
         const impl = self.state();
         if (impl.failed) return error.BackendFailed;
         if (impl.pending != .none) return error.GpuBusy;
@@ -1191,7 +1215,7 @@ pub const Offscreen = opaque {
         vk.vkCmdBeginRenderPass(impl.command, &begin, vk.VK_SUBPASS_CONTENTS_INLINE);
         impl.sampling.record(impl.command, impl.options, impl.resources.slots, commands, impl.prepared);
         vk.vkCmdEndRenderPass(impl.command);
-        try impl.submit(.draw);
+        try impl.queue(.draw);
     }
 
     /// Explicit diagnostic GPU-to-host transfer, preserving target padding.
