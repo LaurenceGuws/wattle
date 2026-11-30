@@ -17,8 +17,10 @@ fallback or live transport switch.
 - Explicit CPU-only and input-enabled module selections. The native-only
   link graph excludes libwayland-client; CPU-only excludes XKB runtime.
 
-Pre-release CPU API. GPU presentation, standard Vulkan WSI and a complete
-Wayland protocol implementation are outside the current contract.
+Pre-release CPU API. The libwayland transport additionally provides a
+private WSI ABI seam for the opt-in renderer qualification; the public
+GPU API, Zig-owned DMA-BUF presentation and complete Wayland protocol
+implementation remain outside the current contract.
 
 ## Build and consume
 
@@ -61,6 +63,26 @@ Input entrypoints additionally export selected-seat input, IME and cursor
 facts. Keep one owning connection/domain; borrow typed APIs, retire exact
 readiness interests and preserve buffer/role ownership. A persistent caller
 must define its own reopen policy; inherited descriptor adoption is single-use.
+
+For the private WSI seam, an explicit external-presentation XDG role
+admits no CPU attachment or Wattle-owned viewport. Its actual C proxy
+table pins the exact surface stamp and lease serial; direct proxy
+destruction and connection close refuse live pins. Foreign turns exclude
+prepared reads, dispatch and adapter requests. Ordinary turns flush
+tracked requests before admission, then reconcile real libwayland
+writable readiness on exit, including foreign bytes outside the adapter
+counter. An exclusive retirement turn remains available to the exact
+pin on a failed connection. The caller must retire foreign Vulkan
+objects before consuming the pin. This adds no Vulkan link dependency
+to either window transport.
+
+An exact prepared-frame token identifies one callback under its surface
+pin. Retry a refused GPU admission with that token; consume it only
+after an accepted enqueue. Abandon after GPU obligations retire is
+terminal for the role, preventing unbounded uncommitted callbacks.
+Recreate the role rather than silently reuse it. Native Zig transport
+refuses the WSI role; it does not fabricate libwayland objects. The
+actual private XDG qualification is documented by Zoo.
 
 The opt-in [simulator and benchmark](simulation/README.md) exercise real private
 compositor behavior, independent pixel oracles and matched transport cost.

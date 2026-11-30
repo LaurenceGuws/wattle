@@ -112,6 +112,7 @@ const Entry = struct {
     iface: ?*const Interface = null,
     version: u32 = 0,
     proxy: ?Proxy = null,
+    wsi_pin: ?u64 = null,
     // zig-audit: acknowledge anyopaque
     // reason: Per-entry context is an erased borrowed pointer, never a separately owned allocation.
     context: ?*anyopaque = null,
@@ -133,6 +134,10 @@ const State = struct {
     failure: ?anyerror = null,
     lib_error: c_int = 0,
     dispatching: bool = false,
+    foreign_epoch: u64 = 0,
+    wsi_epoch: u64 = 0,
+    foreign_turn: ?u64 = null,
+    foreign_pending: bool = false,
     pending_bytes: usize = 0,
     pending_fds: usize = 0,
     lease_serial: u64 = 0,
@@ -164,7 +169,7 @@ const State = struct {
     }
 
     fn reserve(s: *State, iface: *const Interface, version: u32) RequestError!Handle {
-        if (s.failure != null or s.prepared != null) return error.SessionFailed;
+        if (s.failure != null or s.prepared != null or s.foreign_turn != null) return error.SessionFailed;
         const abi = abiInterface(iface) orelse return error.UnsupportedVersion;
         if (version == 0 or version > iface.version or version > abi.version) return error.UnsupportedVersion;
         // Incoming descriptors are admitted only for the exact pinned
@@ -249,11 +254,12 @@ const State = struct {
     };
 
     fn request(s: *State, object: Handle, comptime iface: *const Interface, comptime opcode: u16, args: []const RequestArg) RequestError!void {
-        if (s.failure != null or s.prepared != null) return error.SessionFailed;
+        if (s.failure != null or s.prepared != null or s.foreign_turn != null) return error.SessionFailed;
         const sig = comptime iface.requests[opcode];
         var checked: protocol.request.Checked(sig, RequestResolver) = undefined;
         try protocol.request.check(RequestResolver{ .state = s }, object, iface, opcode, args, &checked);
         const entry = checked.receiver.*;
+        if (sig.destructor and entry.wsi_pin != null) return error.InvalidObject;
         const size = checked.size;
         std.debug.assert(s.pending_bytes <= s.limits.outgoing_bytes);
         std.debug.assert(s.pending_fds <= s.limits.outgoing_fds);
@@ -356,6 +362,12 @@ const State = struct {
         // reason: C exposes the implementation cookie as const; the original State is mutable and owned by this reactor.
         const s: *State = @ptrCast(@alignCast(@constCast(implementation.?)));
         if (s.failure != null) return 0;
+        // WSI must use its own event queue. A foreign callback into our
+        // registered default-queue owner is not an admitted dispatch.
+        if (s.foreign_turn != null) {
+            s.poison(error.ForeignDispatch);
+            return 0;
+        }
         // zig-audit: acknowledge ptr_cast
         // reason: Pinned dispatch_event supplies &proxy->object, the first member of wl_proxy. deliver checks the proxy slot before use.
         s.deliver(@ptrCast(target orelse {
@@ -448,7 +460,7 @@ const State = struct {
 
     fn dispatch(s: *State) !usize {
         try s.healthy();
-        if (s.dispatching or s.prepared != null) return error.Reentrant;
+        if (s.dispatching or s.prepared != null or s.foreign_turn != null) return error.Reentrant;
         s.dispatching = true;
         defer s.dispatching = false;
         const result = c.wl_display_dispatch_pending(s.display);
@@ -459,11 +471,12 @@ const State = struct {
 
     fn flush(s: *State) !Connection.Progress {
         try s.healthy();
-        if (s.dispatching) return error.Reentrant;
+        if (s.dispatching or s.foreign_turn != null) return error.Reentrant;
         const result = c.wl_display_flush(s.display);
         if (result >= 0) {
             s.pending_bytes = 0;
             s.pending_fds = 0;
+            s.foreign_pending = false;
             return if (result == 0) .idle else .transferred;
         }
         switch (errno()) {
@@ -480,6 +493,7 @@ const State = struct {
     }
 
     fn destroy(s: *State) void {
+        std.debug.assert(s.foreign_turn == null);
         if (s.prepared != null) s.cancelPrepared();
         s.assertLeaseBalance();
         for (s.entries.items[2..]) |entry| if (entry.proxy) |p| c.wl_proxy_destroy(p);
@@ -521,6 +535,7 @@ pub const Requests = opaque {
     /// Discard only an unmaterialized reservation of the exact occurrence.
     pub fn abortReservation(r: *Requests, h: Handle) void {
         const s = r.inner();
+        if (s.foreign_turn != null) return;
         const entry = s.lookup(h, null, false) catch return;
         if (entry.proxy == null) s.discard(@backingInt(h.id));
     }
@@ -580,6 +595,113 @@ pub const Connection = opaque {
     pub fn dispatchPending(conn: *Connection) !usize {
         return conn.inner().dispatch();
     }
+    /// Diagnostic WSI ABI borrow of the actual connection and exact surface.
+    pub const WsiHandles = struct {
+        display: *c.wl_display,
+        surface: *c.wl_surface,
+    };
+
+    /// Exact proxy-table pin. Copying the receipt does not extend its lifetime.
+    pub const WsiLease = struct {
+        handles: WsiHandles,
+        surface_stamp: u64,
+        serial: u64,
+    };
+
+    /// Pin the exact surface at the actual C proxy owner.
+    pub fn pinWsi(conn: *Connection, surface: wl.Surface) !WsiLease {
+        const s = conn.inner();
+        try s.healthy();
+        if (s.prepared != null or s.dispatching or s.foreign_turn != null) return error.Reentrant;
+        const entry = try s.lookup(protocol.handle(surface), &wl.Surface.interface, true);
+        if (entry.wsi_pin != null) return error.RoleUnavailable;
+        if (s.wsi_epoch == std.math.maxInt(u64)) return error.IdentityExhausted;
+        s.wsi_epoch += 1;
+        entry.wsi_pin = s.wsi_epoch;
+        return .{
+            // zig-audit: acknowledge ptr_cast
+            // reason: Exact live wl_surface proxy checked by the typed request table.
+            .handles = .{ .display = s.display, .surface = @ptrCast(entry.proxy.?) },
+            .surface_stamp = surface.stamp,
+            .serial = s.wsi_epoch,
+        };
+    }
+
+    /// Validate a live occurrence even after connection failure.
+    pub fn checkWsi(conn: *Connection, surface: wl.Surface, lease: WsiLease) !void {
+        const s = conn.inner();
+        const entry = s.lookup(protocol.handle(surface), &wl.Surface.interface, true) catch return error.StaleWsiLease;
+        if (lease.surface_stamp != surface.stamp or entry.wsi_pin != lease.serial) return error.StaleWsiLease;
+    }
+
+    /// The proxy table is the single lifetime authority.
+    pub fn wsiPinned(conn: *Connection, surface: wl.Surface) bool {
+        const entry = conn.inner().lookup(protocol.handle(surface), &wl.Surface.interface, true) catch return false;
+        return entry.wsi_pin != null;
+    }
+
+    /// Consume the pin only after foreign objects have retired.
+    pub fn unpinWsi(conn: *Connection, surface: wl.Surface, lease: WsiLease) !void {
+        try conn.checkWsi(surface, lease);
+        const s = conn.inner();
+        if (s.prepared != null or s.dispatching or s.foreign_turn != null) return error.Reentrant;
+        const entry = try s.lookup(protocol.handle(surface), &wl.Surface.interface, true);
+        entry.wsi_pin = null;
+    }
+
+    /// Exact occurrence and serial of one exclusive foreign C API turn.
+    pub const ForeignTurn = struct {
+        occurrence: u64,
+        serial: u64,
+    };
+
+    /// Query the actual transport owner, never a duplicate window flag.
+    pub fn foreignActive(conn: *Connection) bool {
+        return conn.inner().foreign_turn != null;
+    }
+
+    /// Admit one foreign WSI turn only after flushing our tracked requests
+    /// and with no live prepared read or callback dispatch.
+    pub fn beginForeign(conn: *Connection) !ForeignTurn {
+        const s = conn.inner();
+        try s.healthy();
+        if (s.dispatching or s.prepared != null or s.foreign_turn != null) return error.Reentrant;
+        if (s.foreign_epoch == std.math.maxInt(u64)) return error.IdentityExhausted;
+        switch (try s.flush()) {
+            .idle, .transferred => {},
+            .blocked, .interrupted => return error.ForeignFlushPending,
+        }
+        return conn.admitForeign();
+    }
+
+    fn admitForeign(conn: *Connection) !ForeignTurn {
+        const s = conn.inner();
+        if (s.dispatching or s.prepared != null or s.foreign_turn != null) return error.Reentrant;
+        if (s.foreign_epoch == std.math.maxInt(u64)) return error.IdentityExhausted;
+        s.foreign_epoch += 1;
+        s.foreign_turn = s.foreign_epoch;
+        return .{ .occurrence = s.prefix | 1, .serial = s.foreign_epoch };
+    }
+
+    /// Exclusive teardown authority for a still-pinned foreign surface.
+    /// Does not require a healthy socket or successful outbound flush.
+    /// Caller may only recover or destroy its foreign objects in this turn.
+    pub fn beginForeignRetirement(conn: *Connection, surface: wl.Surface, lease: WsiLease) !ForeignTurn {
+        try conn.checkWsi(surface, lease);
+        return conn.admitForeign();
+    }
+
+    /// Consume this exact turn even if the post-foreign flush fails.
+    /// Driver-private queued bytes cannot be counted by the adapter:
+    /// retain a writable interest until libwayland confirms their flush.
+    pub fn endForeign(conn: *Connection, turn: ForeignTurn) !Progress {
+        const s = conn.inner();
+        if (turn.occurrence != s.prefix | 1 or s.foreign_turn != turn.serial) return error.StaleForeignTurn;
+        s.foreign_turn = null;
+        s.foreign_pending = true;
+        return s.flush();
+    }
+
     /// Register a concrete typed callback and stable context for an exact live handle.
     pub fn setListener(
         conn: *Connection,
@@ -594,7 +716,7 @@ pub const Connection = opaque {
         comptime handler: anytype,
     ) !void {
         const s = conn.inner();
-        if (s.failure != null or s.prepared != null) return error.InvalidObject;
+        if (s.failure != null or s.prepared != null or s.foreign_turn != null) return error.InvalidObject;
         const T = @TypeOf(object);
         const Ctx = @TypeOf(context);
         const entry = try s.lookup(protocol.handle(object), &T.interface, true);
@@ -633,7 +755,9 @@ pub const Connection = opaque {
     // reason: Generated handle extraction also permits a wrong-interface handle to be refused before local retirement.
     pub fn retireCallback(conn: *Connection, object: anytype) !void {
         const s = conn.inner();
-        if (s.failure != null or s.prepared != null) return error.InvalidObject;
+        // Local proxy destruction is valid even after a poisoned connection.
+        // No request is sent and no future dispatch may reach this listener.
+        if (s.prepared != null or s.foreign_turn != null) return error.InvalidObject;
         const h = protocol.handle(object);
         const entry = try s.lookup(h, &wl.Callback.interface, true);
         c.wl_proxy_destroy(entry.proxy.?);
@@ -645,7 +769,7 @@ pub const Connection = opaque {
     // reason: Concrete generated object type supplies the interface for exact occurrence lookup.
     pub fn clearListener(conn: *Connection, object: anytype) !void {
         const s = conn.inner();
-        if (s.failure != null or s.prepared != null) return error.InvalidObject;
+        if (s.failure != null or s.prepared != null or s.foreign_turn != null) return error.InvalidObject;
         const entry = try s.lookup(protocol.handle(object), &@TypeOf(object).interface, true);
         entry.listener = null;
         entry.context = null;
@@ -726,7 +850,7 @@ pub const Owner = struct {
     pub fn interest(o: *Owner) !Interest {
         const s = try o.live();
         try s.healthy();
-        if (s.dispatching or s.prepared != null) return error.Reentrant;
+        if (s.dispatching or s.prepared != null or s.foreign_turn != null) return error.Reentrant;
         if (s.lease_serial == std.math.maxInt(u64)) return error.IdentityExhausted;
         if (c.wl_display_prepare_read(s.display) != 0) {
             if (errno() == c.EAGAIN) return error.PendingEvents;
@@ -740,7 +864,7 @@ pub const Owner = struct {
         s.assertLeaseBalance();
         return .{ .occurrence = s.prefix | 1, .lease = s.lease_serial, .poll = .{
             .fd = s.claim.fd,
-            .events = linux.POLL.IN | (if (s.pending_bytes != 0) @as(i16, linux.POLL.OUT) else 0),
+            .events = linux.POLL.IN | (if (s.pending_bytes != 0 or s.foreign_pending) @as(i16, linux.POLL.OUT) else 0),
             .revents = 0,
         } };
     }
@@ -809,7 +933,8 @@ pub const Owner = struct {
         try o.check();
         const s = o.state orelse return;
         if (s.owner != o) return error.InvalidOwner;
-        if (s.dispatching) return error.Reentrant;
+        if (s.dispatching or s.foreign_turn != null) return error.Reentrant;
+        for (s.entries.items) |entry| if (entry.wsi_pin != null) return error.ForeignSurfacesLive;
         o.state = null;
         s.domain.unlink(&s.claim);
         s.destroy();
@@ -1618,4 +1743,156 @@ test "abandon, poll invalid and actual flush failure retire exactly one C prepar
         try testing.expectEqual(@as(usize, 0), domain.count);
     }
     try testing.expectEqual(before, try fdCount());
+}
+
+test "foreign turns exclude prepared reads dispatch requests and exact owner retirement" {
+    const sockets = try pair();
+    defer fixture.close(sockets[1]);
+    var domain = Domain.init(1);
+    defer domain.deinit() catch |err| std.debug.panic("foreign fixture retirement: {t}", .{err});
+    var owner: Owner = .{};
+    defer owner.close() catch |err| std.debug.panic("foreign fixture retirement: {t}", .{err});
+    var fd = sockets[0];
+    const conn = try owner.adopt(&domain, testing.allocator, &fd, .{});
+    const read = try owner.interest();
+    try testing.expectError(error.Reentrant, conn.beginForeign());
+    try owner.cancel(read);
+    // A real admitted request must be flushed before the foreign API turn.
+    const callback = try sync(conn);
+    try testing.expect(owner.state.?.pending_bytes != 0);
+    const first = try conn.beginForeign();
+    try testing.expectEqual(@as(usize, 0), owner.state.?.pending_bytes);
+    try testing.expect(conn.foreignActive());
+    try testing.expectError(error.Reentrant, conn.beginForeign());
+    try testing.expectError(error.Reentrant, owner.interest());
+    try testing.expectError(error.Reentrant, owner.close());
+    try testing.expectError(error.Reentrant, conn.dispatchPending());
+    try testing.expectError(error.Reentrant, conn.flushSome());
+    try testing.expectError(error.SessionFailed, sync(conn));
+    try testing.expectError(error.InvalidObject, conn.retireCallback(callback));
+    const progress_first = try conn.endForeign(first);
+    try testing.expect(progress_first == .idle or progress_first == .transferred);
+    try testing.expect(!conn.foreignActive());
+    try testing.expect(!owner.state.?.foreign_pending);
+    try testing.expectError(error.StaleForeignTurn, conn.endForeign(first));
+    const second = try conn.beginForeign();
+    try testing.expectError(error.StaleForeignTurn, conn.endForeign(first));
+    try testing.expect(conn.foreignActive());
+    const progress_second = try conn.endForeign(second);
+    try testing.expect(progress_second == .idle or progress_second == .transferred);
+    try conn.retireCallback(callback);
+    const stats = try owner.leaseStats();
+    try testing.expectEqual(stats.prepared, stats.completed + stats.cancelled);
+}
+
+test "foreign queued bytes retain writable interest despite zero adapter accounting" {
+    const sockets = try pair();
+    defer fixture.close(sockets[1]);
+    var domain = Domain.init(1);
+    defer domain.deinit() catch |err| std.debug.panic("foreign fixture retirement: {t}", .{err});
+    var owner: Owner = .{};
+    defer owner.close() catch |err| std.debug.panic("foreign fixture retirement: {t}", .{err});
+    var fd = sockets[0];
+    const conn = try owner.adopt(&domain, testing.allocator, &fd, .{});
+    const snd: c_int = 2048;
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.setsockopt(sockets[0], linux.SOL.SOCKET, linux.SO.SNDBUF, std.mem.asBytes(&snd).ptr, @sizeOf(c_int))));
+    const req = conn.requests();
+    const display: wl.Display = .{ .id = .display, .stamp = req.display().stamp };
+    const registry = try display.getRegistry(req);
+    const compositor = try registry.bind(req, 1, wl.Compositor, 4);
+    const region = try compositor.createRegion(req);
+    const entry = try owner.state.?.lookup(protocol.handle(region), &wl.Region.interface, true);
+    // zig-audit: acknowledge ptr_cast
+    // reason: Exact wl_region proxy; simulate foreign bytes outside the adapter counter.
+    const raw: *c.wl_region = @ptrCast(entry.proxy.?);
+    const initial_bytes = owner.state.?.pending_bytes;
+    const foreign = try conn.beginForeign();
+    const request_count = 1800;
+    for (0..request_count) |i| c.wl_region_add(raw, @intCast(i), 0, 64, 32);
+    try testing.expectEqual(Connection.Progress.blocked, try conn.endForeign(foreign));
+    try testing.expectEqual(@as(usize, 0), owner.state.?.pending_bytes);
+    try testing.expect(owner.state.?.foreign_pending);
+    const interest = try owner.interest();
+    try testing.expect(interest.poll.events & linux.POLL.OUT != 0);
+    try owner.cancel(interest);
+    try testing.expectError(error.ForeignFlushPending, conn.beginForeign());
+    var total: usize = 0;
+    const expected = initial_bytes + request_count * 24;
+    var bytes: [257]u8 = undefined;
+    for (0..8192) |_| {
+        const n = linux.recvfrom(sockets[1], &bytes, bytes.len, linux.MSG.DONTWAIT, null, null);
+        switch (linux.errno(n)) {
+            .SUCCESS => total += n,
+            .AGAIN => {},
+            else => return error.ReadFailed,
+        }
+        switch (try conn.flushSome()) {
+            .idle, .transferred => try testing.expect(!owner.state.?.foreign_pending),
+            .blocked, .interrupted => try testing.expect(owner.state.?.foreign_pending),
+        }
+        if (total == expected and !owner.state.?.foreign_pending) break;
+    }
+    try testing.expectEqual(expected, total);
+    try testing.expect(!owner.state.?.foreign_pending);
+    const next = try conn.beginForeign();
+    const progress = try conn.endForeign(next);
+    try testing.expect(progress == .idle or progress == .transferred);
+    try region.destroy(req);
+}
+
+test "actual proxy pin survives poisoned connection and admits exclusive retirement" {
+    const baseline = try fdCount();
+    {
+        const sockets = try pair();
+        var peer_open = true;
+        defer if (peer_open) fixture.close(sockets[1]);
+        var domain = Domain.init(1);
+        defer domain.deinit() catch |err| std.debug.panic("pin fixture retirement: {t}", .{err});
+        var owner: Owner = .{};
+        defer owner.close() catch |err| std.debug.panic("pin fixture retirement: {t}", .{err});
+        var fd = sockets[0];
+        const conn = try owner.adopt(&domain, testing.allocator, &fd, .{});
+        const req = conn.requests();
+        const display: wl.Display = .{ .id = .display, .stamp = req.display().stamp };
+        const registry = try display.getRegistry(req);
+        const compositor = try registry.bind(req, 1, wl.Compositor, 4);
+        const surface = try compositor.createSurface(req);
+        const cb = try surface.frame(req);
+        const first = try conn.pinWsi(surface);
+        try testing.expectError(error.RoleUnavailable, conn.pinWsi(surface));
+        try testing.expectError(error.InvalidObject, surface.destroy(req));
+        try testing.expectError(error.ForeignSurfacesLive, owner.close());
+        try conn.unpinWsi(surface, first);
+        const pin = try conn.pinWsi(surface);
+        try testing.expectError(error.StaleWsiLease, conn.unpinWsi(surface, first));
+        const read = try owner.interest();
+        try testing.expectError(error.Reentrant, conn.beginForeignRetirement(surface, pin));
+        try testing.expectError(error.Reentrant, conn.unpinWsi(surface, pin));
+        try owner.cancel(read);
+        const turn = try conn.beginForeign();
+        // A real foreign request is queued outside the adapter counter.
+        c.wl_surface_damage(pin.handles.surface, 0, 0, 1, 1);
+        fixture.close(sockets[1]);
+        peer_open = false;
+        try testing.expectError(error.LibwaylandError, conn.endForeign(turn));
+        try testing.expect(!conn.foreignActive());
+        try testing.expectError(error.ConnectionFailed, conn.beginForeign());
+        try testing.expectError(error.ForeignSurfacesLive, owner.close());
+        try testing.expectError(error.ConnectionFailed, owner.interest());
+        try conn.checkWsi(surface, pin);
+        const retirement = try conn.beginForeignRetirement(surface, pin);
+        try testing.expectError(error.Reentrant, conn.unpinWsi(surface, pin));
+        try testing.expectError(error.Reentrant, owner.close());
+        try testing.expectError(error.SessionFailed, sync(conn));
+        try testing.expectError(error.ConnectionFailed, conn.endForeign(retirement));
+        try testing.expect(!conn.foreignActive());
+        try testing.expectError(error.StaleForeignTurn, conn.endForeign(retirement));
+        try conn.retireCallback(cb);
+        try testing.expectError(error.InvalidObject, conn.retireCallback(cb));
+        try conn.unpinWsi(surface, pin);
+        try testing.expect(!conn.wsiPinned(surface));
+        try owner.close();
+        try testing.expectEqual(@as(usize, 0), domain.count);
+    }
+    try testing.expectEqual(baseline, try fdCount());
 }

@@ -27,15 +27,59 @@ does not claim a configured FPS or presentation timestamps. A JSON
 receipt on stderr identifies the final completed raster. Actual pixels
 and presentation are measured independently by the qualification host.
 
-The live host uses Wayland CPU presentation. The opt-in private
-Vulkan raster and compute lanes use the same scene and UI painter offscreen, with explicit
-target extent, completion and final diagnostic readback. The
-ordinary headless GPU lane allocates host pixels only for its final capture. It
-rejects --live and --hold; it is not GPU presentation. Other GPU and OS
-backends will consume the same workload as they become qualified; there
-is no hidden fallback. Ordinary root tests run bounded headless scene
-and CLI proofs when all required packages are selected. Building the
-library does not require a live compositor, video libraries or Python.
+The ordinary live host uses Wayland CPU presentation. The opt-in private
+Vulkan raster and compute lanes use the same scene and UI painter offscreen,
+with explicit target extent, completion and final diagnostic readback.
+Those headless GPU executables reject `--live` and `--hold`. The separate
+explicit WSI lane below presents actual GPU images. Ordinary root tests
+run bounded headless scene and CLI proofs when all required packages are
+selected. Building the library does not require a live compositor, video
+libraries or Python.
+
+## Private live WSI
+
+Build the actual private WSI raster/compute canaries and matched
+libwayland CPU caller, without changing a desktop or product pin:
+
+```sh
+zig build zoo-wsi-build -Dvulkan-tests=true -Dvulkan-compute-tests=true \
+  -Dvulkan-wsi=true -Doptimize=ReleaseFast
+python -B zoo/live_benchmark.py --binary-dir zig-out/bin \
+  --fixture-root /path/to/frozen-snowman \
+  --fixture-manifest /path/to/four-file-fixture.sha256 \
+  --scratch /path/to/short-owned-scratch --render-node /dev/dri/renderD128 \
+  --out /path/to/new-evidence --doses 128 1024 4096 --repeats 3
+```
+
+The manifest and isolated environment use the existing
+[window fixture contract](../wattle-window/simulation/README.md).
+The render node is explicit, never selected by a physical-session fallback.
+Controller, compositor and client use distinct admitted CPUs (defaults
+0, 3 and 11; override with the corresponding `--*-cpu` flags).
+Every run starts a fresh private GLES2 headless compositor, verifies
+its loaded native library and retires exact child processes. Python,
+NumPy, grim and Linux procfs are diagnostic dependencies only.
+
+All three lanes use the same libwayland transport, scene, seed and
+compositor callback pacing. Twelve warmup frames include initial
+configure/resize. At the verified 1280x720 extent, time 120 frames
+with no readback, validation or wire tracing; then draw one untimed
+sentinel frame. Verify that independent CPU render, client and actual
+compositor capture agree exactly. Record individual draw, publication
+and subsequent callback-observation spans, process CPU/wall clocks,
+warm/post process and compositor residency, one-second idle ticks,
+logical WSI payload and explicit renderer allocation receipts. The
+callback interval is not display latency, and client PSS is not GPU
+VRAM. The CPU publication span covers buffer admission/commit and the
+GPU publication span also covers acquire, on-GPU copy and presentation
+fence retirement. The separate diagnostic fault/ABI studies must not
+be mixed into the ordinary timing cohorts.
+
+The WSI canaries also support the finite no-argument private lifecycle
+proof (12 frames, actual initial resize, terminal callback abandon,
+controlled stdin holds). They refuse inherited or unmarked Wayland
+authority. These are qualification executables, not a general public
+GPU surface API.
 
 ## Measurement
 

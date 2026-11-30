@@ -29,6 +29,8 @@ pub fn build(b: *std.Build) void {
 
     const vulkan_tests = b.option(bool, "vulkan-tests", "Qualify the offscreen Vulkan foundation on an actual GPU") orelse false;
     const compute_tests = b.option(bool, "vulkan-compute-tests", "Also qualify the private compute executor") orelse false;
+    const wsi_enabled = b.option(bool, "vulkan-wsi", "Include private Wayland WSI presentation") orelse false;
+    if (wsi_enabled and (!vulkan_tests or target.result.os.tag != .linux)) test_step.dependOn(&b.addFail("WSI requires Linux and -Dvulkan-tests=true").step);
     if (compute_tests and !vulkan_tests) {
         test_step.dependOn(&b.addFail("Compute tests require -Dvulkan-tests=true").step);
     }
@@ -36,6 +38,7 @@ pub fn build(b: *std.Build) void {
         const headers = b.dependency("vulkan_headers", .{});
         const abi = b.addTranslateC(.{ .root_source_file = headers.path("include/vulkan/vulkan.h"), .target = target, .optimize = optimize });
         abi.addSystemIncludePath(headers.path("include"));
+        if (wsi_enabled) abi.defineCMacro("VK_USE_PLATFORM_WAYLAND_KHR", "1");
         const gpu = b.createModule(.{
             .root_source_file = b.path("src/vulkan.zig"),
             .target = target,
@@ -43,6 +46,7 @@ pub fn build(b: *std.Build) void {
         });
         const executor_selection = b.addOptions();
         executor_selection.addOption(bool, "compute_enabled", compute_tests);
+        executor_selection.addOption(bool, "wsi_enabled", wsi_enabled);
         const executor_module = executor_selection.createModule();
         gpu.addImport("executor_selection", executor_module);
         gpu.addImport("wattle_render", module);

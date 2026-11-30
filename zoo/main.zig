@@ -10,6 +10,7 @@ const use_sdl = @import("selection").sdl != .none;
 const offscreen = use_gpu or use_sdl;
 const reactor = @import("reactor");
 const harness = @import("harness");
+const live_profile = @import("live_profile.zig");
 
 const Resize = enum { none, density, letterbox };
 
@@ -17,6 +18,7 @@ const Options = struct {
     live: bool = false,
     hold: bool = false,
     measure: bool = false,
+    profile: bool = false,
     asynchronous: bool = false,
     resize: Resize = .none,
     width: u32 = 720,
@@ -48,6 +50,10 @@ const Options = struct {
                 result.measure = true;
                 continue;
             }
+            if (std.mem.eql(u8, name, "--profile")) {
+                result.profile = true;
+                continue;
+            }
             if (std.mem.eql(u8, name, "--hold")) {
                 result.hold = true;
                 continue;
@@ -61,6 +67,7 @@ const Options = struct {
             result.width < 96 or result.width > 4096 or result.height < 96 or result.height > 4096 or
             (result.hold and !result.live) or (result.measure and result.live) or (offscreen and result.live) or (!use_gpu and result.asynchronous) or
             (result.resize != .none and (use_sdl or result.live or result.width < 192 or result.height < 192 or result.frames % 2 != 0))) return error.InvalidOptions;
+        if (result.profile and (!result.live or !result.hold or result.measure or result.frames != live_profile.total_frames)) return error.InvalidOptions;
         if (result.resize == .letterbox) {
             // zig-audit: acknowledge discard
             // reason: Admit the alternate extent before constructing the scene.
@@ -177,6 +184,8 @@ const Live = struct {
     iteration: u32 = 0,
     extent: render.Extent = undefined,
     hash: [32]u8 = undefined,
+    measuring: bool = false,
+    paint_ns: u64 = 0,
 
     fn paint(self: *Live, frame: Window.Frame) !void {
         const pixels = std.mem.sliceAsBytes(frame.pixels);
@@ -187,7 +196,9 @@ const Live = struct {
             .stride_bytes = frame.layout.stride,
             .max_bytes = frame.layout.bytes,
         });
+        const start = if (self.measuring) try harness.clock(.MONOTONIC) else 0;
         try self.scene.draw(target, self.options.seed, self.iteration, self.options.dose);
+        if (self.measuring) self.paint_ns = (try harness.clock(.MONOTONIC)) - start;
         // Final proof capture only, not part of every draw.
         if (self.iteration + 1 == self.options.frames) self.hash = digest(pixels);
     }
@@ -222,6 +233,10 @@ fn live(init: std.process.Init, options: Options, scene: *Scene) !void {
     } });
     defer surface.destroy() catch |err| std.debug.panic("zoo surface retirement: {t}", .{err});
     var state: Live = .{ .scene = scene, .options = options };
+    if (options.profile) {
+        try profileLive(display, surface, &state);
+        return;
+    }
     var deadline = (try api.wait.nowNs()) + 5 * std.time.ns_per_s;
     while (state.iteration < options.frames) {
         surface.invalidate();
@@ -252,6 +267,51 @@ fn live(init: std.process.Init, options: Options, scene: *Scene) !void {
             }
         }
     }
+}
+
+fn profileHold(display: *Window.Display) !void {
+    const deadline = (try api.wait.nowNs()) + 15 * std.time.ns_per_s;
+    while (true) switch (try reactor.turn(api, api, display, null, deadline, 0, false)) {
+        .control => break,
+        .timeout => return error.Deadline,
+        .progress, .interrupted => {},
+    };
+    if (try harness.readByte() != 'n') return error.Protocol;
+}
+
+fn profileLive(display: *Window.Display, surface: *Window.Surface, state: *Live) !void {
+    var profile: live_profile.Profile = .{};
+    for (0..live_profile.total_frames) |index| {
+        if (index == live_profile.warmup_frames) {
+            try harness.record("WARM {{\"width\":{d},\"height\":{d},\"frames\":{d},\"mapped_bytes\":{d},\"explicit_bytes\":0,\"logical_bytes\":0,\"reservation_bytes\":0}}\n", .{ state.extent.width, state.extent.height, surface.frames, display.mapped_bytes });
+            try profileHold(display);
+            try profile.begin(state.extent);
+        }
+        if (index == live_profile.warmup_frames + live_profile.measured_frames) {
+            try profile.finish();
+            try profileHold(display);
+        }
+        state.measuring = index >= live_profile.warmup_frames and index < live_profile.warmup_frames + live_profile.measured_frames;
+        state.paint_ns = 0;
+        const start = if (state.measuring) try harness.clock(.MONOTONIC) else 0;
+        const deadline = (try api.wait.nowNs()) + 5 * std.time.ns_per_s;
+        surface.invalidate();
+        while (true) switch (try surface.draw(state, Live.paint)) {
+            .presented => break,
+            .closed => return error.SurfaceClosed,
+            .not_configured, .clean, .frame_pending, .buffers_busy, .budget_busy => try pump(display, deadline),
+        };
+        const published = if (state.measuring) try harness.clock(.MONOTONIC) else 0;
+        while (surface.callback != null) {
+            if (surface.closed) return error.SurfaceClosed;
+            try pump(display, deadline);
+        }
+        if (state.measuring) try profile.append(state.extent, state.paint_ns, published - start - state.paint_ns, (try harness.clock(.MONOTONIC)) - published);
+        state.iteration += 1;
+        if (surface.frames != state.iteration or surface.presents != state.iteration) return error.FrameAccounting;
+    }
+    try harness.record("CAPTURE {{\"frame\":{d},\"width\":{d},\"height\":{d},\"callbacks\":{d},\"mapped_bytes\":{d},\"sha256\":\"{s}\"}}\n", .{ state.iteration, state.extent.width, state.extent.height, surface.frames, display.mapped_bytes, std.fmt.bytesToHex(state.hash, .lower) });
+    try profileHold(display);
 }
 
 /// Execute a finite headless or explicitly selected Wayland workload.

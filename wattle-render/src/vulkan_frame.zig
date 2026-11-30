@@ -8,6 +8,18 @@ const vulkan = @import("vulkan");
 pub const TargetId = vulkan.TargetId;
 /// Read-only extent, allocation and completion metadata.
 pub const TargetInfo = vulkan.TargetInfo;
+/// Diagnostic foreign Wayland ABI borrow, owned by the window caller.
+pub const WaylandSurface = vulkan.WaylandSurface;
+/// Logical WSI budget, not a physical allocation ceiling.
+pub const SwapchainLimits = vulkan.SwapchainLimits;
+/// Snapshot of the exact currently admitted WSI generation.
+pub const SwapchainInfo = vulkan.SwapchainInfo;
+/// Exact completed diagnostic WSI presentation receipt.
+pub const PresentInfo = vulkan.PresentInfo;
+/// Exact rejected enqueue, after its resource fences have retired.
+pub const PresentRejection = vulkan.PresentRejection;
+/// Accepted or rejected completed enqueue, distinct from an admission error.
+pub const PresentOutcome = vulkan.PresentOutcome;
 
 const Active = struct {
     serial: u64,
@@ -256,6 +268,27 @@ pub const Renderer = opaque {
         const list = try impl.gpu.beginOverlapList();
         impl.active = .{ .serial = list.serial, .viewport = geometry.viewport, .list = list, .overlap = true };
         return .{ .owner = self, .owner_identity = list.owner_identity, .serial = list.serial };
+    }
+
+    /// Separate admitted swapchain payload and reservation.
+    pub fn swapchainInfo(self: *Renderer) vulkan.Error!SwapchainInfo {
+        return self.state().gpu.swapchainInfo();
+    }
+
+    /// Present the selected completed GPU image using the explicit WSI lane.
+    pub fn presentWsi(self: *Renderer) vulkan.Error!PresentOutcome {
+        const impl = self.state();
+        if (impl.active != null) return error.FrameActive;
+        try impl.requireIdle();
+        return impl.gpu.presentWsi();
+    }
+
+    /// Retire a known outstanding presentation or cancel an acquired image.
+    /// A completed enqueue returns its exact accepted or rejected receipt.
+    pub fn recoverWsi(self: *Renderer) vulkan.Error!?PresentOutcome {
+        const impl = self.state();
+        if (impl.active != null or impl.pending_serial != null) return error.GpuBusy;
+        return impl.gpu.recoverWsi();
     }
 
     /// Explicit diagnostic readback, never part of frame completion.

@@ -236,8 +236,8 @@ The hardware proof suites have independent process lifetimes. On the
 qualified NVIDIA driver a minimal instance-only create/destroy probe
 fails at the 27th consecutive instance creation in one process; unlimited
 owner recreation is not qualified. Successive and independently retained target images can use one persistent
-device, as described below. Public Renderer integration and presentation
-remain outside this slice. No window connection or implicit CPU fallback.
+device, as described below. Public Renderer integration remains outside this slice. Offscreen execution
+does not acquire a window connection or implicitly fall back to CPU.
 
 The opt-in qualification graph also exports a private retained-only
 frame recorder, `wattle_render_vulkan_frame`. Its initial physical
@@ -293,8 +293,7 @@ may wait for the earlier physical fence without consuming its token;
 later upload failure cannot be mistaken for that draw's completion.
 Revoked images stay resident until no host list or submission can
 reference them. No second GPU flight, implicit queue or worker thread.
-This private Zoo/UI specialization is not a public Renderer replacement
-or presentation backend.
+This private Zoo/UI specialization is not a public Renderer replacement.
 
 Target ownership and replacement are explicit. The default
 `max_targets = 1` retains the single-target contract. An owner may admit
@@ -334,6 +333,53 @@ until destruction; create/resize refuse requirements outside it. There
 is no hidden growth, fallback or additional per-target transfer allocation.
 Command and mapping limits remain fixed; callers must admit sufficient
 capacity for their extents and scenes.
+
+### Private Wayland WSI qualification
+
+The explicitly selected Linux graph `-Dvulkan-tests=true -Dvulkan-wsi=true`
+admits one opaque scale-one XDG surface per GPU owner. It requires
+Vulkan KHR Wayland surface, surface maintenance1, swapchain and swapchain
+maintenance1 support, including present fences. The caller supplies actual
+libwayland ABI objects with a lifetime pin and exclusive foreign-call
+turns; the renderer neither owns the connection nor depends on the window
+package. The selected ready retained image is copied on-GPU into an
+admitted BGRA FIFO swapchain image. No CPU image upload, implicit
+fallback, alpha presentation, fractional WSI or independent swapchains
+are implied. Without this build selection the offscreen graph includes
+no Wayland WSI imports or WSI state.
+
+`WaylandSurface.limits` explicitly admits a maximum image count (1..8)
+and maximum combined logical BGRA payload of the current and candidate
+swapchain. Before replacement, reserve the old admitted image payload
+plus the maximum accepted new image count times its tight extent.
+A budget refusal does not retire the old swapchain. Vulkan may allocate
+more images than requested; an inadmissible returned count refuses and
+destroys the replacement, and the previous chain is already retired by
+the create attempt. `swapchainInfo` reports current admitted generation,
+count, logical bytes, limits and peak reservation. These are **not**
+physical device-memory commitments: Vulkan owns swapchain allocations,
+padding and old displayed-generation retention. `Info` and
+`max_allocation_bytes` continue to describe only Wattle's explicit
+device-memory allocations and reservations, not driver-owned storage.
+
+`presentWsi` consumes the idle execution lane and a completed target.
+It observes the exact copy and presentation-resource fences before
+returning an accepted or rejected enqueue receipt; neither receipt
+asserts scanout or presentation time. An admission error can retain an
+acquired image, queued copy or enqueued present. `recoverWsi` explicitly
+retires the outstanding phase; null indicates no completed enqueue.
+Cancellation drains the owned semaphore on the queue and waits for
+its fence before releasing the exact image. Unknown release results
+retire the fully synchronized chain rather than issue a second release.
+A timeout preserves the exact outstanding phase and refuses mutation.
+An unresolved enqueue does not admit unsafe destruction. Surface loss
+is terminal for this presentation surface; device loss is terminal
+for the GPU owner. The finite private diagnostic controller bounds
+process lifetime; individual foreign WSI calls may block. No
+queue/device-wide idle fallback or implicit scheduling. See the
+[Zoo live benchmark](../zoo/README.md#private-live-wsi) for actual
+qualification. Genuine device loss and other driver families are not
+yet physically qualified.
 
 Build with `zig build check` or consume `wattle_render` from the distribution.
 See [drawing benchmarks](bench/README.md) for isolated measurements.

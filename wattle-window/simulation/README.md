@@ -58,8 +58,9 @@ output retirement/replug and exact backing/FD retirement.
 The shared reactor services one display or native+C, unrelated readiness
 and absolute deadlines. Retire every C preparation before unrelated work;
 no general multi-C claim. Socket tests cover interrupted waits, timeout,
-peer closure and resource retirement. These are diagnostic consumers, not
-proof of a migrated C application or Vulkan WSI/GPU support.
+peer closure and resource retirement. These transport scenarios are diagnostic consumers, not proof of a
+migrated C application. The separate single-output, explicit render-node
+GPU fixture is used by the [Zoo live WSI benchmark](../../zoo/README.md#private-live-wsi).
 
 ## Transport benchmark
 

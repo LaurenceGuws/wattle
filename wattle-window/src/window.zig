@@ -198,6 +198,9 @@ fn model(comptime client: type, comptime Input: type) type {
 
             fn available(d: *Display) !void {
                 if (d.driving or d.painting) return error.Reentrant;
+                if (comptime @hasDecl(client.Connection, "foreignActive")) {
+                    if (d.conn.foreignActive()) return error.Reentrant;
+                }
                 if (d.conn.failure() != null) return error.ConnectionFailed;
             }
 
@@ -533,10 +536,25 @@ fn model(comptime client: type, comptime Input: type) type {
             releases: u64 = 0,
             presents: u64 = 0,
             buffer_scale: i32 = 1,
+            // WSI exclusively owns buffer attach/commit for this role.
+            external_presentation: bool = false,
+            wsi_frame_prepared: bool = false,
+            wsi_abandoned: bool = false,
             last_layout: ?Layout = null,
 
             /// Admit a role and queue its initial empty commit, without drawing.
             pub fn create(d: *Display, requested: Extent, role: Role) !*Surface {
+                return createMode(d, requested, role, false);
+            }
+
+            /// Diagnostic libwayland role without CPU attach or viewport ownership.
+            pub fn createWsi(d: *Display, requested: Extent, role: Role) !*Surface {
+                if (comptime !@hasDecl(client.Connection, "WsiHandles")) return error.BackendUnavailable;
+                if (role != .toplevel) return error.RoleUnavailable;
+                return createMode(d, requested, role, true);
+            }
+
+            fn createMode(d: *Display, requested: Extent, role: Role, external: bool) !*Surface {
                 try d.available();
                 if (!d.ready()) return error.NotReady;
                 // zig-audit: acknowledge discard
@@ -562,7 +580,7 @@ fn model(comptime client: type, comptime Input: type) type {
                 const slot = index orelse return error.SurfaceLimit;
                 const s = try d.allocator.create(Surface);
                 errdefer d.allocator.destroy(s);
-                s.* = .{ .display = d, .index = slot, .requested = requested };
+                s.* = .{ .display = d, .index = slot, .requested = requested, .external_presentation = external };
                 s.createWire(role) catch |err| {
                     d.conn.abandon(err);
                     return err;
@@ -581,7 +599,7 @@ fn model(comptime client: type, comptime Input: type) type {
                 const req = d.conn.requests();
                 s.surface = try d.compositor.?.createSurface(req);
                 try d.conn.setListener(s.surface, s, onSurface);
-                if (d.viewporter != null and d.fractional_manager != null) {
+                if (!s.external_presentation and d.viewporter != null and d.fractional_manager != null) {
                     s.viewport = try d.viewporter.?.getViewport(req, s.surface);
                     s.fractional = try d.fractional_manager.?.getFractionalScale(req, s.surface);
                     try d.conn.setListener(s.fractional.?, s, onFractional);
@@ -723,9 +741,133 @@ fn model(comptime client: type, comptime Input: type) type {
             }
 
             fn onFrame(s: *Surface, _: *client.Connection, object: wl.Callback, _: wl.Callback.Event) !void {
-                if (s.callback == null or s.callback.?.stamp != object.stamp) return error.InvalidFrame;
+                if (s.callback == null or s.callback.?.stamp != object.stamp or s.wsi_frame_prepared) return error.InvalidFrame;
                 s.callback = null;
                 s.frames += 1;
+            }
+
+            /// Exact lifetime pin owned by the transport's proxy table.
+            pub const WsiLease = if (@hasDecl(client.Connection, "WsiLease")) client.Connection.WsiLease else void;
+
+            /// One exact exclusive transport turn, independent of lifetime pin.
+            pub const WsiTurn = if (@hasDecl(client.Connection, "ForeignTurn")) client.Connection.ForeignTurn else void;
+
+            /// Exact prepared-frame occurrence. A prior frame cannot settle a newer callback.
+            pub const WsiFrame = struct {
+                surface_stamp: u64,
+                lease_serial: u64,
+                callback_stamp: u64,
+            };
+
+            fn checkWsi(s: *Surface, lease: WsiLease) !void {
+                if (comptime !@hasDecl(client.Connection, "WsiLease")) return error.BackendUnavailable;
+                if (!s.external_presentation) return error.StaleWsiLease;
+                try s.display.conn.checkWsi(s.surface, lease);
+            }
+
+            /// Pin a live external-presentation surface until Vulkan retires.
+            pub fn acquireWsi(s: *Surface) !WsiLease {
+                if (comptime !@hasDecl(client.Connection, "WsiLease")) return error.BackendUnavailable;
+                try s.display.available();
+                if (!s.external_presentation or s.closed or s.wsi_abandoned) return error.RoleUnavailable;
+                return s.display.conn.pinWsi(s.surface);
+            }
+
+            /// End the exact foreign lifetime pin after Vulkan destruction.
+            /// An outstanding callback makes this a terminal role retirement.
+            pub fn releaseWsi(s: *Surface, lease: WsiLease) !void {
+                try s.checkWsi(lease);
+                if (comptime @hasDecl(client.Connection, "foreignActive")) {
+                    if (s.display.conn.foreignActive()) return error.Reentrant;
+                }
+                if (s.callback) |cb| {
+                    try s.display.conn.retireCallback(cb);
+                    s.callback = null;
+                    s.wsi_abandoned = true;
+                    s.wsi_frame_prepared = false;
+                }
+                try s.display.conn.unpinWsi(s.surface, lease);
+            }
+
+            /// Bracket foreign Vulkan calls without a live adapter read lease.
+            pub fn beginWsiTurn(s: *Surface, lease: WsiLease) !WsiTurn {
+                if (comptime !@hasDecl(client.Connection, "beginForeign")) return error.BackendUnavailable;
+                try s.checkWsi(lease);
+                try s.display.available();
+                if (s.wsi_abandoned or s.closed) return error.RoleUnavailable;
+                return s.display.conn.beginForeign();
+            }
+
+            /// Teardown remains admissible even on a poisoned connection.
+            /// No drawing or new foreign object construction in this turn.
+            pub fn beginWsiRetirement(s: *Surface, lease: WsiLease) !WsiTurn {
+                if (comptime !@hasDecl(client.Connection, "beginForeignRetirement")) return error.BackendUnavailable;
+                try s.checkWsi(lease);
+                if (s.display.driving or s.display.painting) return error.Reentrant;
+                return s.display.conn.beginForeignRetirement(s.surface, lease);
+            }
+
+            /// Consume a foreign turn and reconcile outbound C queue readiness.
+            pub fn endWsiTurn(s: *Surface, lease: WsiLease, turn: WsiTurn) !client.Connection.Progress {
+                if (comptime !@hasDecl(client.Connection, "endForeign")) return error.BackendUnavailable;
+                try s.checkWsi(lease);
+                return s.display.conn.endForeign(turn);
+            }
+
+            /// Queue geometry and one callback; WSI alone commits the buffer.
+            /// Retrying a refused present retains this token, not a new callback.
+            pub fn prepareWsi(s: *Surface, lease: WsiLease) !WsiFrame {
+                if (comptime !@hasDecl(client.Connection, "WsiLease")) return error.BackendUnavailable;
+                try s.checkWsi(lease);
+                try s.display.available();
+                if (s.closed or s.wsi_abandoned or s.callback != null or s.wsi_frame_prepared) return error.InvalidFrame;
+                const logical = s.logical orelse return error.NotReady;
+                if (s.scale != scale_unit) return error.UnsupportedScale;
+                s.prepareWsiWire(logical) catch |err| {
+                    s.display.conn.abandon(err);
+                    return err;
+                };
+                return .{ .surface_stamp = s.surface.stamp, .lease_serial = lease.serial, .callback_stamp = s.callback.?.stamp };
+            }
+
+            fn prepareWsiWire(s: *Surface, logical: Extent) !void {
+                const d = s.display;
+                const req = d.conn.requests();
+                if (s.xdg_surface) |xs| try xs.setWindowGeometry(req, 0, 0, @intCast(logical.width), @intCast(logical.height));
+                const cb = try s.surface.frame(req);
+                s.callback = cb;
+                s.wsi_frame_prepared = true;
+                try d.conn.setListener(cb, s, onFrame);
+            }
+
+            fn checkWsiFrame(s: *Surface, lease: WsiLease, frame: WsiFrame) !void {
+                if (comptime !@hasDecl(client.Connection, "WsiLease")) return error.BackendUnavailable;
+                try s.checkWsi(lease);
+                const cb = s.callback orelse return error.StaleWsiFrame;
+                if (frame.surface_stamp != s.surface.stamp or frame.lease_serial != lease.serial or frame.callback_stamp != cb.stamp)
+                    return error.StaleWsiFrame;
+            }
+
+            /// Consume the exact prepared frame only after actual present admission.
+            pub fn presentedWsi(s: *Surface, lease: WsiLease, frame: WsiFrame) !void {
+                try s.checkWsiFrame(lease, frame);
+                try s.display.available();
+                if (!s.wsi_frame_prepared) return error.InvalidFrame;
+                s.wsi_frame_prepared = false;
+                s.presents += 1;
+                s.dirty = false;
+            }
+
+            /// Abandon an exact unresolved callback after GPU retirement.
+            /// Terminal for this role: never accumulate server-side uncommitted
+            /// callbacks through repeated abandon/prepare. Recreate the role.
+            pub fn abandonWsi(s: *Surface, lease: WsiLease, frame: WsiFrame) !void {
+                try s.checkWsiFrame(lease, frame);
+                if (s.display.driving or s.display.painting) return error.Reentrant;
+                try s.display.conn.retireCallback(s.callback.?);
+                s.callback = null;
+                s.wsi_frame_prepared = false;
+                s.wsi_abandoned = true;
             }
 
             /// Mark content dirty; caller decides when to attempt presentation.
@@ -737,7 +879,7 @@ fn model(comptime client: type, comptime Input: type) type {
             /// stale idle mappings can make room for the next extent.
             pub fn canDraw(s: *const Surface) bool {
                 const d = s.display;
-                if (d.conn.failure() != null or d.driving or d.painting or s.closed or s.callback != null) return false;
+                if (s.external_presentation or d.conn.failure() != null or d.driving or d.painting or s.closed or s.callback != null) return false;
                 const logical = s.logical orelse return false;
                 const layout = s.admit(logical, s.scale) catch return false;
                 var available = d.limits.mapped_bytes - d.mapped_bytes;
@@ -766,6 +908,7 @@ fn model(comptime client: type, comptime Input: type) type {
             ) !Draw {
                 const d = s.display;
                 try d.available();
+                if (s.external_presentation) return error.RoleUnavailable;
                 if (s.closed) return .closed;
                 const logical = s.logical orelse return .not_configured;
                 if (!s.dirty) return .clean;
@@ -838,6 +981,10 @@ fn model(comptime client: type, comptime Input: type) type {
             pub fn destroy(s: *Surface) !void {
                 const d = s.display;
                 if (d.driving or d.painting) return error.Reentrant;
+                if (comptime @hasDecl(client.Connection, "wsiPinned")) {
+                    if (d.conn.wsiPinned(s.surface)) return error.SurfaceBorrowed;
+                    if (d.conn.foreignActive()) return error.Reentrant;
+                }
                 defer {
                     for (&s.buffers) |*b| b.freeLocal(d);
                     d.surfaces[s.index] = null;

@@ -3,6 +3,7 @@
 const std = @import("std");
 const render = @import("wattle_render");
 const vk = @import("vulkan_abi");
+const wsi_enabled = @import("executor_selection").wsi_enabled;
 
 const format = vk.VK_FORMAT_B8G8R8A8_UNORM;
 const image_usage: vk.VkImageUsageFlags = vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
@@ -31,6 +32,11 @@ pub const Error = render.Error || std.mem.Allocator.Error || error{
     GpuTimeout,
     GpuBusy,
     ImageUnavailable,
+    PresentationUnavailable,
+    SwapchainBudget,
+    PresentationRetirementUnknown,
+    SwapchainOutOfDate,
+    SurfaceLost,
     TargetLimit,
     StaleTarget,
     TargetActive,
@@ -40,6 +46,69 @@ pub const Error = render.Error || std.mem.Allocator.Error || error{
     MappingBudget,
     BackendFailed,
 };
+
+/// Caller-admitted logical image budget. Not a physical VRAM limit:
+/// WSI owns storage and may retain a displayed retired generation.
+pub const SwapchainLimits = struct {
+    max_images: u32,
+    max_live_payload_bytes: u64,
+
+    fn validate(self: SwapchainLimits) Error!void {
+        if (self.max_images == 0 or self.max_images > max_swapchain_images or self.max_live_payload_bytes == 0)
+            return error.SwapchainBudget;
+    }
+
+    fn admit(self: SwapchainLimits, old_bytes: u64, size: render.Extent, minimum: u32, maximum: u32) Error!SwapchainPlan {
+        try self.validate();
+        const count = if (maximum == 0) self.max_images else @min(maximum, self.max_images);
+        if (minimum == 0 or minimum > count) return error.SwapchainBudget;
+        const bytes = try swapchainPayload(size, count);
+        if (old_bytes > self.max_live_payload_bytes or bytes > self.max_live_payload_bytes - old_bytes)
+            return error.SwapchainBudget;
+        return .{
+            .requested = if (minimum < count) minimum + 1 else minimum,
+            .maximum = count,
+            .reserved_bytes = old_bytes + bytes,
+        };
+    }
+};
+
+const max_swapchain_images = 8;
+const SwapchainPlan = struct {
+    requested: u32,
+    maximum: u32,
+    reserved_bytes: u64,
+
+    fn accept(self: SwapchainPlan, actual: u32) Error!void {
+        if (actual < self.requested or actual > self.maximum) return error.SwapchainBudget;
+    }
+};
+
+fn swapchainPayload(size: render.Extent, count: u32) Error!u64 {
+    const pixels = std.math.mul(u64, size.width, size.height) catch return error.ArithmeticOverflow;
+    const bytes = std.math.mul(u64, pixels, 4) catch return error.ArithmeticOverflow;
+    return std.math.mul(u64, bytes, count) catch return error.ArithmeticOverflow;
+}
+
+/// Current admitted logical payload and reservation, independent of Info's
+/// explicit device allocations. No inference about retained driver memory.
+pub const SwapchainInfo = struct {
+    limits: SwapchainLimits,
+    extent: render.Extent,
+    image_count: u32,
+    payload_bytes: u64,
+    generation: u32,
+    peak_reserved_payload_bytes: u64,
+    surface_lost: bool,
+};
+
+/// Explicit borrowed libwayland ABI pair, held until Vulkan surface retirement.
+/// Diagnostic WSI only; the window owner retains both proxy lifetimes.
+pub const WaylandSurface = if (wsi_enabled) struct {
+    display: @typeInfo(@FieldType(vk.VkWaylandSurfaceCreateInfoKHR, "display")).optional.child,
+    surface: @typeInfo(@FieldType(vk.VkWaylandSurfaceCreateInfoKHR, "surface")).optional.child,
+    limits: SwapchainLimits,
+} else struct {};
 
 /// Initial image extent, actual allocation budget and bounded command list.
 /// Allocation budget covers all targets, resident textures and reusable
@@ -68,6 +137,7 @@ pub const Options = struct {
     /// Zero selects only the physical integer path.
     mapping_coordinates: u32 = 0,
     device_index: u32 = 0,
+    wayland: ?WaylandSurface = null,
     /// Explicit private compute execution, with no fallback.
     compute_tiles: bool = false,
     /// Reserve one full-image staged update for explicit compute overlap.
@@ -166,7 +236,10 @@ fn checked(result: vk.VkResult) Error!void {
         vk.VK_ERROR_DEVICE_LOST => return error.DeviceLost,
         vk.VK_ERROR_OUT_OF_DEVICE_MEMORY => return error.DeviceMemoryExhausted,
         vk.VK_ERROR_OUT_OF_HOST_MEMORY => return error.HostMemoryExhausted,
-        vk.VK_TIMEOUT => return error.GpuTimeout,
+        vk.VK_TIMEOUT, vk.VK_NOT_READY => return error.GpuTimeout,
+        vk.VK_ERROR_OUT_OF_DATE_KHR => return error.SwapchainOutOfDate,
+        vk.VK_ERROR_SURFACE_LOST_KHR => return error.SurfaceLost,
+        vk.VK_ERROR_EXTENSION_NOT_PRESENT => return error.PresentationUnavailable,
         else => {
             std.log.err("Vulkan result {d}", .{result});
             return error.VulkanFailure;
@@ -176,6 +249,7 @@ fn checked(result: vk.VkResult) Error!void {
 
 const Device = struct {
     instance: vk.VkInstance = null,
+    surface: if (wsi_enabled) vk.VkSurfaceKHR else void = if (wsi_enabled) null else {},
     physical: vk.VkPhysicalDevice = null,
     logical: vk.VkDevice = null,
     queue: vk.VkQueue = null,
@@ -183,21 +257,40 @@ const Device = struct {
     properties: vk.VkPhysicalDeviceProperties = undefined,
     memory: vk.VkPhysicalDeviceMemoryProperties = undefined,
 
-    fn init(index: u32, compute: bool) Error!Device {
+    fn init(index: u32, compute: bool, wayland: ?WaylandSurface) Error!Device {
         var self: Device = .{};
+        if (!wsi_enabled and wayland != null) return error.PresentationUnavailable;
         errdefer self.deinit();
         const app: vk.VkApplicationInfo = .{
             .sType = vk.VK_STRUCTURE_TYPE_APPLICATION_INFO,
             .pApplicationName = "wattle",
             .apiVersion = if (compute) vk.VK_API_VERSION_1_2 else vk.VK_API_VERSION_1_1,
         };
+        const instance_extensions = if (wsi_enabled) [_][*c]const u8{
+            vk.VK_KHR_SURFACE_EXTENSION_NAME,
+            vk.VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME,
+            vk.VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME,
+            vk.VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME,
+        } else [_][*c]const u8{};
         const instance_info: vk.VkInstanceCreateInfo = .{
             .sType = vk.VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
             .pApplicationInfo = &app,
+            .enabledExtensionCount = if (wayland != null) instance_extensions.len else 0,
+            .ppEnabledExtensionNames = if (wayland != null) &instance_extensions else null,
         };
         var instance: vk.VkInstance = null;
         try checked(vk.vkCreateInstance(&instance_info, null, &instance));
         self.instance = instance;
+        if (wsi_enabled) if (wayland) |handles| {
+            const surface_info: vk.VkWaylandSurfaceCreateInfoKHR = .{
+                .sType = vk.VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR,
+                .display = handles.display,
+                .surface = handles.surface,
+            };
+            var surface: vk.VkSurfaceKHR = null;
+            try checked(vk.vkCreateWaylandSurfaceKHR(instance, &surface_info, null, &surface));
+            self.surface = surface;
+        };
         var devices: [max_devices]vk.VkPhysicalDevice = undefined;
         var count: u32 = devices.len;
         const result = vk.vkEnumeratePhysicalDevices(self.instance, &count, &devices);
@@ -215,8 +308,14 @@ const Device = struct {
         var queues: [max_queues]vk.VkQueueFamilyProperties = undefined;
         vk.vkGetPhysicalDeviceQueueFamilyProperties(self.physical, &queue_count, &queues);
         self.family = for (queues[0..queue_count], 0..) |queue, family| {
-            if (queue.queueCount > 0 and queue.queueFlags & vk.VK_QUEUE_GRAPHICS_BIT != 0 and (!compute or queue.queueFlags & vk.VK_QUEUE_COMPUTE_BIT != 0))
-                break @intCast(family);
+            if (queue.queueCount == 0 or queue.queueFlags & vk.VK_QUEUE_GRAPHICS_BIT == 0 or (compute and queue.queueFlags & vk.VK_QUEUE_COMPUTE_BIT == 0)) continue;
+            if (wsi_enabled) if (wayland) |handles| {
+                const index_: u32 = @intCast(family);
+                var support: vk.VkBool32 = vk.VK_FALSE;
+                try checked(vk.vkGetPhysicalDeviceSurfaceSupportKHR(self.physical, index_, self.surface, &support));
+                if (support != vk.VK_TRUE or vk.vkGetPhysicalDeviceWaylandPresentationSupportKHR(self.physical, index_, handles.display) != vk.VK_TRUE) continue;
+            };
+            break @intCast(family);
         } else return error.QueueUnavailable;
         const priority: f32 = 1;
         const queue_info: vk.VkDeviceQueueCreateInfo = .{
@@ -225,10 +324,23 @@ const Device = struct {
             .queueCount = 1,
             .pQueuePriorities = &priority,
         };
+        var maintenance: vk.VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR = .{
+            .sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_KHR,
+        };
+        if (wayland != null) {
+            // zig-audit: acknowledge ptr_cast
+            // reason: Query the exact standardized present-fence feature.
+            var query: vk.VkPhysicalDeviceFeatures2 = .{ .sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = @ptrCast(&maintenance) };
+            vk.vkGetPhysicalDeviceFeatures2(self.physical, &query);
+            if (maintenance.swapchainMaintenance1 != vk.VK_TRUE) return error.PresentationUnavailable;
+        }
         var enabled12: vk.VkPhysicalDeviceVulkan12Features = .{
             .sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
             .shaderSampledImageArrayNonUniformIndexing = vk.VK_TRUE,
             .descriptorBindingPartiallyBound = vk.VK_TRUE,
+            // zig-audit: acknowledge ptr_cast
+            // reason: Preserve the exact compute feature chain plus explicit WSI.
+            .pNext = if (wayland != null) @ptrCast(&maintenance) else null,
         };
         const enabled: vk.VkPhysicalDeviceFeatures = .{ .shaderInt64 = vk.VK_TRUE };
         if (compute) {
@@ -241,15 +353,24 @@ const Device = struct {
                 supported12.shaderSampledImageArrayNonUniformIndexing != vk.VK_TRUE or
                 supported12.descriptorBindingPartiallyBound != vk.VK_TRUE) return error.DeviceUnavailable;
         }
-        const info: vk.VkDeviceCreateInfo = .{
+        const device_extensions = [_][*c]const u8{ vk.VK_KHR_SWAPCHAIN_EXTENSION_NAME, vk.VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME };
+        var info: vk.VkDeviceCreateInfo = .{
             .sType = vk.VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
             .queueCreateInfoCount = 1,
             .pQueueCreateInfos = &queue_info,
             .pEnabledFeatures = if (compute) &enabled else null,
-            // zig-audit: acknowledge ptr_cast
-            // reason: Exact Vulkan feature enable chain.
-            .pNext = if (compute) @ptrCast(&enabled12) else null,
+            .enabledExtensionCount = if (wayland != null) device_extensions.len else 0,
+            .ppEnabledExtensionNames = if (wayland != null) &device_extensions else null,
         };
+        if (compute) {
+            // zig-audit: acknowledge ptr_cast
+            // reason: Exact Vulkan compute feature enable chain.
+            info.pNext = @ptrCast(&enabled12);
+        } else if (wayland != null) {
+            // zig-audit: acknowledge ptr_cast
+            // reason: Exact Vulkan swapchain-maintenance feature enable chain.
+            info.pNext = @ptrCast(&maintenance);
+        }
         var logical: vk.VkDevice = null;
         try checked(vk.vkCreateDevice(self.physical, &info, null, &logical));
         self.logical = logical;
@@ -260,6 +381,7 @@ const Device = struct {
 
     fn deinit(self: *Device) void {
         if (self.logical != null) vk.vkDestroyDevice(self.logical, null);
+        if (wsi_enabled) if (self.surface != null) vk.vkDestroySurfaceKHR(self.instance, self.surface, null);
         if (self.instance != null) vk.vkDestroyInstance(self.instance, null);
     }
 
@@ -270,6 +392,391 @@ const Device = struct {
                 return @intCast(index);
         }
         return error.MemoryTypeUnavailable;
+    }
+};
+
+/// Diagnostic WSI receipt. Fences prove resource retirement, not scanout.
+pub const PresentInfo = struct {
+    extent: render.Extent,
+    image_count: u32,
+    format: vk.VkFormat,
+    generation: u32,
+    image_index: u32,
+    suboptimal: bool,
+};
+
+/// A rejected queue operation still consumed the acquired image and its
+/// synchronization obligations. This receipt is not an admission error.
+pub const PresentRejection = struct {
+    reason: enum { out_of_date, surface_lost, full_screen_lost, timing_queue_full },
+    generation: u32,
+    image_index: u32,
+};
+
+/// Result of an enqueued and retired presentation operation, not scanout.
+pub const PresentOutcome = union(enum) {
+    accepted: PresentInfo,
+    rejected: PresentRejection,
+};
+
+const Wsi = struct {
+    const max_images = max_swapchain_images;
+    const Phase = enum {
+        idle,
+        acquired,
+        copy_submitted,
+        cancellation_submitted,
+        release_ready,
+        present_enqueued,
+        lost,
+        unknown,
+    };
+    const Enqueue = enum { accepted, rejected, refused, lost, unknown };
+
+    fn classifyPresent(result: vk.VkResult) Enqueue {
+        return switch (result) {
+            vk.VK_SUCCESS, vk.VK_SUBOPTIMAL_KHR => .accepted,
+            vk.VK_ERROR_OUT_OF_DATE_KHR, vk.VK_ERROR_SURFACE_LOST_KHR, vk.VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT, vk.VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT => .rejected,
+            vk.VK_ERROR_OUT_OF_HOST_MEMORY, vk.VK_ERROR_OUT_OF_DEVICE_MEMORY => .refused,
+            vk.VK_ERROR_DEVICE_LOST => .lost,
+            else => .unknown,
+        };
+    }
+    limits: SwapchainLimits = .{ .max_images = 0, .max_live_payload_bytes = 0 },
+    peak_reserved_payload_bytes: u64 = 0,
+    swapchain: vk.VkSwapchainKHR = null,
+    images: [max_images]vk.VkImage = @splat(null),
+    image_count: u32 = 0,
+    extent: render.Extent = .{ .width = 0, .height = 0 },
+    format: vk.VkFormat = vk.VK_FORMAT_UNDEFINED,
+    generation: u32 = 0,
+    available: vk.VkSemaphore = null,
+    finished: vk.VkSemaphore = null,
+    present_fence: vk.VkFence = null,
+    phase: Phase = .idle,
+    acquired_index: u32 = 0,
+    present_result: vk.VkResult = vk.VK_SUCCESS,
+    release_images: vk.PFN_vkReleaseSwapchainImagesKHR = null,
+    surface_lost: bool = false,
+    suboptimal: bool = false,
+
+    fn init(device: vk.VkDevice, limits: SwapchainLimits) Error!Wsi {
+        try limits.validate();
+        var self: Wsi = .{ .limits = limits };
+        errdefer self.deinit(device);
+        // The loader need not export extension commands as global symbols.
+        // zig-audit: acknowledge ptr_cast
+        // reason: The Vulkan device dispatch lookup names the exact function ABI.
+        self.release_images = @ptrCast(vk.vkGetDeviceProcAddr(device, "vkReleaseSwapchainImagesKHR"));
+        if (self.release_images == null) return error.PresentationUnavailable;
+        const si: vk.VkSemaphoreCreateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+        const fi: vk.VkFenceCreateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+        var semaphore: vk.VkSemaphore = null;
+        try checked(vk.vkCreateSemaphore(device, &si, null, &semaphore));
+        self.available = semaphore;
+        try checked(vk.vkCreateSemaphore(device, &si, null, &semaphore));
+        self.finished = semaphore;
+        var fence: vk.VkFence = null;
+        try checked(vk.vkCreateFence(device, &fi, null, &fence));
+        self.present_fence = fence;
+        return self;
+    }
+
+    fn deinit(self: *Wsi, device: vk.VkDevice) void {
+        std.debug.assert(self.phase == .idle or self.phase == .lost);
+        if (self.swapchain != null) vk.vkDestroySwapchainKHR(device, self.swapchain, null);
+        if (self.present_fence != null) vk.vkDestroyFence(device, self.present_fence, null);
+        if (self.finished != null) vk.vkDestroySemaphore(device, self.finished, null);
+        if (self.available != null) vk.vkDestroySemaphore(device, self.available, null);
+    }
+
+    fn configure(self: *Wsi, device: *const Device, size: render.Extent) Error!void {
+        std.debug.assert(self.phase == .idle);
+        if (self.surface_lost) return error.SurfaceLost;
+        if (self.swapchain != null and std.meta.eql(self.extent, size) and !self.suboptimal) return;
+        if (self.generation == std.math.maxInt(u32)) return error.IdentityExhausted;
+        var caps: vk.VkSurfaceCapabilitiesKHR = undefined;
+        try checked(vk.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(device.physical, device.surface, &caps));
+        if (caps.supportedUsageFlags & vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT == 0 or
+            caps.supportedCompositeAlpha & vk.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR == 0 or
+            caps.currentTransform != vk.VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) return error.PresentationUnavailable;
+        if (size.width < caps.minImageExtent.width or size.height < caps.minImageExtent.height or
+            size.width > caps.maxImageExtent.width or size.height > caps.maxImageExtent.height) return error.InvalidExtent;
+        if (caps.currentExtent.width != std.math.maxInt(u32) and
+            (caps.currentExtent.width != size.width or caps.currentExtent.height != size.height)) return error.SwapchainOutOfDate;
+        const plan = try self.limits.admit(try swapchainPayload(self.extent, self.image_count), size, caps.minImageCount, caps.maxImageCount);
+
+        var format_count: u32 = 0;
+        try checked(vk.vkGetPhysicalDeviceSurfaceFormatsKHR(device.physical, device.surface, &format_count, null));
+        var formats: [128]vk.VkSurfaceFormatKHR = undefined;
+        if (format_count == 0 or format_count > formats.len) return error.FormatUnavailable;
+        try checked(vk.vkGetPhysicalDeviceSurfaceFormatsKHR(device.physical, device.surface, &format_count, &formats));
+        var chosen: vk.VkFormat = vk.VK_FORMAT_UNDEFINED;
+        // Both Wattle executors produce B,G,R,0 bytes. A raw 32-bit
+        // image copy into these BGRA swapchain formats preserves them.
+        for ([_]vk.VkFormat{ vk.VK_FORMAT_B8G8R8A8_UNORM, vk.VK_FORMAT_B8G8R8A8_SRGB }) |candidate| {
+            for (formats[0..format_count]) |available| {
+                if (available.colorSpace == vk.VK_COLOR_SPACE_SRGB_NONLINEAR_KHR and available.format == candidate) {
+                    chosen = candidate;
+                    break;
+                }
+            }
+            if (chosen != vk.VK_FORMAT_UNDEFINED) break;
+        }
+        if (chosen == vk.VK_FORMAT_UNDEFINED) return error.FormatUnavailable;
+        const ci: vk.VkSwapchainCreateInfoKHR = .{
+            .sType = vk.VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+            .surface = device.surface,
+            .minImageCount = plan.requested,
+            .imageFormat = chosen,
+            .imageColorSpace = vk.VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+            .imageExtent = .{ .width = size.width, .height = size.height },
+            .imageArrayLayers = 1,
+            .imageUsage = vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            .imageSharingMode = vk.VK_SHARING_MODE_EXCLUSIVE,
+            .preTransform = caps.currentTransform,
+            .compositeAlpha = vk.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+            .presentMode = vk.VK_PRESENT_MODE_FIFO_KHR,
+            .clipped = vk.VK_TRUE,
+            .oldSwapchain = self.swapchain,
+        };
+        // Old swapchain is retired by the attempt, even if creation fails.
+        // All past present fences have retired; no image remains acquired.
+        self.peak_reserved_payload_bytes = @max(self.peak_reserved_payload_bytes, plan.reserved_bytes);
+        const old = self.swapchain;
+        self.swapchain = null;
+        self.image_count = 0;
+        self.extent = .{ .width = 0, .height = 0 };
+        self.format = vk.VK_FORMAT_UNDEFINED;
+        self.images = @splat(null);
+        defer if (old != null) vk.vkDestroySwapchainKHR(device.logical, old, null);
+        var replacement: vk.VkSwapchainKHR = null;
+        try checked(vk.vkCreateSwapchainKHR(device.logical, &ci, null, &replacement));
+        errdefer vk.vkDestroySwapchainKHR(device.logical, replacement, null);
+        var actual: u32 = 0;
+        try checked(vk.vkGetSwapchainImagesKHR(device.logical, replacement, &actual, null));
+        try plan.accept(actual);
+        var images: [max_images]vk.VkImage = @splat(null);
+        try checked(vk.vkGetSwapchainImagesKHR(device.logical, replacement, &actual, &images));
+        try plan.accept(actual);
+        self.images = images;
+        self.swapchain = replacement;
+        self.image_count = actual;
+        self.extent = size;
+        self.format = chosen;
+        self.generation += 1;
+        self.suboptimal = false;
+    }
+
+    fn present(self: *Wsi, impl: *State) Error!PresentOutcome {
+        const device = &impl.device;
+        const target = impl.target();
+        try self.configure(device, target.extent);
+        // Fences are reset before acquisition where possible, so any
+        // failure cannot create an unrepresented acquired obligation.
+        const fences = [_]vk.VkFence{ impl.fence, self.present_fence };
+        try checked(vk.vkResetFences(device.logical, fences.len, &fences));
+        var index: u32 = 0;
+        const acquired = vk.vkAcquireNextImageKHR(device.logical, self.swapchain, timeout_ns, self.available, null, &index);
+        if (acquired == vk.VK_ERROR_OUT_OF_DATE_KHR) {
+            self.suboptimal = true;
+            return error.SwapchainOutOfDate;
+        }
+        if (acquired != vk.VK_SUBOPTIMAL_KHR) try checked(acquired);
+        self.phase = .acquired;
+        self.acquired_index = index;
+        self.suboptimal = acquired == vk.VK_SUBOPTIMAL_KHR;
+        if (index >= self.image_count) {
+            self.phase = .unknown;
+            return error.PresentationRetirementUnknown;
+        }
+        // No queue work has been submitted by these recording calls.
+        // A failure still owns the acquired image and acquire semaphore.
+        try checked(vk.vkResetCommandBuffer(impl.command, 0));
+        const begin_info: vk.VkCommandBufferBeginInfo = .{
+            .sType = vk.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            .flags = vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+        };
+        try checked(vk.vkBeginCommandBuffer(impl.command, &begin_info));
+        var barrier: vk.VkImageMemoryBarrier = .{
+            .sType = vk.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .oldLayout = vk.VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout = vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .dstAccessMask = vk.VK_ACCESS_TRANSFER_WRITE_BIT,
+            .srcQueueFamilyIndex = vk.VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = vk.VK_QUEUE_FAMILY_IGNORED,
+            .image = self.images[index],
+            .subresourceRange = .{ .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1 },
+        };
+        vk.vkCmdPipelineBarrier(impl.command, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, null, 0, null, 1, &barrier);
+        const region: vk.VkImageCopy = .{
+            .srcSubresource = .{ .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1 },
+            .dstSubresource = .{ .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1 },
+            .extent = .{ .width = target.extent.width, .height = target.extent.height, .depth = 1 },
+        };
+        vk.vkCmdCopyImage(impl.command, target.image.handle, vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, self.images[index], vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        barrier.srcAccessMask = vk.VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = 0;
+        barrier.oldLayout = vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        barrier.newLayout = vk.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        vk.vkCmdPipelineBarrier(impl.command, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, null, 0, null, 1, &barrier);
+        try checked(vk.vkEndCommandBuffer(impl.command));
+        const stage: vk.VkPipelineStageFlags = vk.VK_PIPELINE_STAGE_TRANSFER_BIT;
+        const copy_submit: vk.VkSubmitInfo = .{
+            .sType = vk.VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .waitSemaphoreCount = 1,
+            .pWaitSemaphores = &self.available,
+            .pWaitDstStageMask = &stage,
+            .commandBufferCount = 1,
+            .pCommandBuffers = &impl.command,
+            .signalSemaphoreCount = 1,
+            .pSignalSemaphores = &self.finished,
+        };
+        try self.submit(impl, &copy_submit, impl.fence, .copy_submitted);
+        const present_fence: vk.VkSwapchainPresentFenceInfoKHR = .{
+            .sType = vk.VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR,
+            .swapchainCount = 1,
+            .pFences = &self.present_fence,
+        };
+        const info: vk.VkPresentInfoKHR = .{
+            .sType = vk.VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+            // zig-audit: acknowledge ptr_cast
+            // reason: Exact standardized presentation fence chain.
+            .pNext = @ptrCast(&present_fence),
+            .waitSemaphoreCount = 1,
+            .pWaitSemaphores = &self.finished,
+            .swapchainCount = 1,
+            .pSwapchains = &self.swapchain,
+            .pImageIndices = &index,
+        };
+        const presented = vk.vkQueuePresentKHR(device.queue, &info);
+        switch (classifyPresent(presented)) {
+            .accepted, .rejected => {
+                self.present_result = presented;
+                self.phase = .present_enqueued;
+                return (try self.recover(impl)).?;
+            },
+            .refused => return if (presented == vk.VK_ERROR_OUT_OF_HOST_MEMORY) error.HostMemoryExhausted else error.DeviceMemoryExhausted,
+            .lost => return error.DeviceLost,
+            .unknown => {
+                self.phase = .unknown;
+                return error.PresentationRetirementUnknown;
+            },
+        }
+    }
+    fn submit(self: *Wsi, impl: *State, info: *const vk.VkSubmitInfo, fence: vk.VkFence, next: Phase) Error!void {
+        const result = vk.vkQueueSubmit(impl.device.queue, 1, info, fence);
+        switch (result) {
+            vk.VK_SUCCESS => self.phase = next,
+            vk.VK_ERROR_OUT_OF_HOST_MEMORY, vk.VK_ERROR_OUT_OF_DEVICE_MEMORY, vk.VK_ERROR_DEVICE_LOST => try checked(result),
+            else => {
+                self.phase = .unknown;
+                return error.PresentationRetirementUnknown;
+            },
+        }
+    }
+
+    // The exact phase identifies which semaphore is still ours. A refused
+    // present has not consumed the copy-finished semaphore. A refused copy
+    // has not consumed the acquire semaphore. Drain either without drawing.
+    fn recover(self: *Wsi, impl: *State) Error!?PresentOutcome {
+        const device = impl.device.logical;
+        switch (self.phase) {
+            .idle => return null,
+            .lost => return error.DeviceLost,
+            .unknown => return error.PresentationRetirementUnknown,
+            .present_enqueued => {
+                const fences = [_]vk.VkFence{ impl.fence, self.present_fence };
+                try checked(vk.vkWaitForFences(device, fences.len, &fences, vk.VK_TRUE, timeout_ns));
+                self.phase = .idle;
+                self.suboptimal = self.suboptimal or self.present_result == vk.VK_SUBOPTIMAL_KHR or self.present_result == vk.VK_ERROR_OUT_OF_DATE_KHR;
+                if (self.present_result == vk.VK_ERROR_SURFACE_LOST_KHR) self.surface_lost = true;
+                switch (self.present_result) {
+                    vk.VK_SUCCESS, vk.VK_SUBOPTIMAL_KHR => return .{ .accepted = .{
+                        .extent = self.extent,
+                        .image_count = self.image_count,
+                        .format = self.format,
+                        .generation = self.generation,
+                        .image_index = self.acquired_index,
+                        .suboptimal = self.suboptimal,
+                    } },
+                    else => {
+                        const rejection: PresentRejection = .{
+                            .reason = switch (self.present_result) {
+                                vk.VK_ERROR_OUT_OF_DATE_KHR => .out_of_date,
+                                vk.VK_ERROR_SURFACE_LOST_KHR => .surface_lost,
+                                vk.VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT => .full_screen_lost,
+                                vk.VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT => .timing_queue_full,
+                                // zig-audit: acknowledge unreachable
+                                // reason: Only accepted or rejected enqueues enter this phase.
+                                else => unreachable,
+                            },
+                            .generation = self.generation,
+                            .image_index = self.acquired_index,
+                        };
+                        return .{ .rejected = rejection };
+                    },
+                }
+            },
+            .acquired, .copy_submitted => {
+                // No other work may use the presentation fence. If the
+                // copy was submitted, its signal covers the acquire wait
+                // and all image writes. The cancellation wait is empty.
+                const semaphore = if (self.phase == .acquired) self.available else self.finished;
+                const stage: vk.VkPipelineStageFlags = vk.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+                const drain: vk.VkSubmitInfo = .{
+                    .sType = vk.VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                    .waitSemaphoreCount = 1,
+                    .pWaitSemaphores = &semaphore,
+                    .pWaitDstStageMask = &stage,
+                };
+                try checked(vk.vkResetFences(device, 1, &self.present_fence));
+                // Copy-fence completion is implied by queue order of the
+                // later wait-only fence, which covers all earlier submits.
+                try self.submit(impl, &drain, self.present_fence, .cancellation_submitted);
+            },
+            .cancellation_submitted, .release_ready => {},
+        }
+        if (self.phase == .cancellation_submitted) {
+            try checked(vk.vkWaitForFences(device, 1, &self.present_fence, vk.VK_TRUE, timeout_ns));
+            self.phase = .release_ready;
+        }
+        std.debug.assert(self.phase == .release_ready);
+        const info: vk.VkReleaseSwapchainImagesInfoKHR = .{
+            .sType = vk.VK_STRUCTURE_TYPE_RELEASE_SWAPCHAIN_IMAGES_INFO_KHR,
+            .swapchain = self.swapchain,
+            .imageIndexCount = 1,
+            .pImageIndices = &self.acquired_index,
+        };
+        const result = self.release_images.?(device, &info);
+        if (result != vk.VK_SUCCESS) {
+            // No copy, wait or prior presentation still uses this chain.
+            // Release failure does not justify retrying an ambiguous image
+            // acquisition. Retire the entire swapchain instead.
+            vk.vkDestroySwapchainKHR(device, self.swapchain, null);
+            self.swapchain = null;
+            self.image_count = 0;
+            self.images = @splat(null);
+            self.extent = .{ .width = 0, .height = 0 };
+            self.format = vk.VK_FORMAT_UNDEFINED;
+            self.surface_lost = result == vk.VK_ERROR_SURFACE_LOST_KHR;
+            self.phase = .idle;
+            try checked(result);
+        }
+        self.phase = .idle;
+        return null;
+    }
+
+    fn noteError(self: *Wsi, impl: *State, err: Error) void {
+        if (err == error.DeviceLost) {
+            self.phase = .lost;
+            impl.failed = true;
+            impl.target().ready = false;
+        } else if (err == error.SurfaceLost) {
+            self.surface_lost = true;
+        } else if (self.phase == .unknown) {
+            impl.failed = true;
+        }
     }
 };
 
@@ -1405,6 +1912,7 @@ const State = struct {
     command: vk.VkCommandBuffer = null,
     fence: vk.VkFence = null,
     pending: Pending = .none,
+    wsi: if (wsi_enabled) Wsi else void = if (wsi_enabled) .{} else {},
     failed: bool = false,
 
     fn targetSlot(self: *State, index: u32) *?TargetImage {
@@ -1485,6 +1993,7 @@ const State = struct {
     fn deinit(self: *State) void {
         std.debug.assert(self.pending == .none);
         const device = self.device.logical;
+        if (wsi_enabled) self.wsi.deinit(device);
         if (self.fence != null) vk.vkDestroyFence(device, self.fence, null);
         if (self.pool != null) vk.vkDestroyCommandPool(device, self.pool, null);
         self.sampling.deinit(device);
@@ -1719,6 +2228,9 @@ pub const Offscreen = opaque {
         if (@import("builtin").cpu.arch.endian() != .little) return error.BackendUnavailable;
         const extent = options.extent;
         try extent.validate();
+        if (wsi_enabled) if (options.wayland) |surface| {
+            try surface.limits.validate();
+        };
         const pixels = std.math.mul(usize, extent.width, extent.height) catch return error.ArithmeticOverflow;
         const bytes = std.math.mul(usize, pixels, 4) catch return error.ArithmeticOverflow;
         if (options.max_targets == 0 or options.max_targets > max_targets) return error.TargetLimit;
@@ -1757,7 +2269,7 @@ pub const Offscreen = opaque {
             errdefer allocator.destroy(allocation);
             const resources = try Registry.init(allocator, options.max_textures);
             errdefer resources.deinit(allocator);
-            allocation.* = .{ .allocator = allocator, .options = options, .resources = resources, .device = try Device.init(options.device_index, options.compute_tiles) };
+            allocation.* = .{ .allocator = allocator, .options = options, .resources = resources, .device = try Device.init(options.device_index, options.compute_tiles, options.wayland) };
             break :blk allocation;
         };
         errdefer impl.deinit();
@@ -1815,6 +2327,9 @@ pub const Offscreen = opaque {
         var fence: vk.VkFence = null;
         try checked(vk.vkCreateFence(impl.device.logical, &fence_info, null, &fence));
         impl.fence = fence;
+        if (wsi_enabled) if (options.wayland) |surface| {
+            impl.wsi = try Wsi.init(impl.device.logical, surface.limits);
+        };
         // zig-audit: acknowledge ptr_cast
         // reason: Hide the stable allocation from callers.
         return @ptrCast(impl);
@@ -1824,6 +2339,17 @@ pub const Offscreen = opaque {
     /// remains live and the caller can retry. Device loss permits retirement.
     pub fn deinit(self: *Offscreen) Error!void {
         const impl = self.state();
+        // Destruction may explicitly cancel a known acquired image or
+        // finish an enqueued present. A timeout keeps this owner alive.
+        if (wsi_enabled) {
+            // zig-audit: acknowledge discard
+            // reason: Terminal destruction consumes any recovered presentation receipt.
+            _ = impl.wsi.recover(impl) catch |err| blk: {
+                impl.wsi.noteError(impl, err);
+                if (impl.wsi.phase != .idle and impl.wsi.phase != .lost) return err;
+                break :blk null;
+            };
+        }
         impl.wait() catch |err| switch (err) {
             error.DeviceLost => {},
             else => return err,
@@ -2012,7 +2538,7 @@ pub const Offscreen = opaque {
     pub fn requireIdle(self: *Offscreen) Error!void {
         const impl = self.state();
         if (impl.failed) return error.BackendFailed;
-        if (impl.pending != .none) return error.GpuBusy;
+        if (impl.pending != .none or (wsi_enabled and impl.wsi.phase != .idle)) return error.GpuBusy;
     }
 
     /// Observe the exact current submission without blocking. A signaled
@@ -2020,12 +2546,15 @@ pub const Offscreen = opaque {
     pub fn poll(self: *Offscreen) Error!bool {
         const impl = self.state();
         if (impl.failed) return error.BackendFailed;
+        if (wsi_enabled and impl.wsi.phase != .idle) return error.GpuBusy;
         return impl.complete(0);
     }
 
     /// Retry retirement of the current submission.
     pub fn wait(self: *Offscreen) Error!void {
-        try self.state().wait();
+        const impl = self.state();
+        if (wsi_enabled and impl.wsi.phase != .idle) return error.GpuBusy;
+        try impl.wait();
     }
 
     /// Allocate one image and descriptor with an explicit identity. Its
@@ -2034,7 +2563,7 @@ pub const Offscreen = opaque {
     pub fn allocateTexture(self: *Offscreen, extent: render.Extent, pixel_format: render.PixelFormat) Error!render.Texture {
         const impl = self.state();
         if (impl.failed) return error.BackendFailed;
-        if (impl.pending != .none) return error.GpuBusy;
+        if (impl.pending != .none or (wsi_enabled and impl.wsi.phase != .idle)) return error.GpuBusy;
         if (impl.list) |active| {
             if (active.work != null) return error.FrameActive;
         }
@@ -2118,7 +2647,7 @@ pub const Offscreen = opaque {
     pub fn destroyTexture(self: *Offscreen, texture: render.Texture) Error!void {
         const impl = self.state();
         if (impl.failed) return error.BackendFailed;
-        if (impl.pending != .none) return error.GpuBusy;
+        if (impl.pending != .none or (wsi_enabled and impl.wsi.phase != .idle)) return error.GpuBusy;
         if (impl.list != null) return error.FrameActive;
         const resource = try impl.resources.lookup(texture);
         if (!impl.options.compute_tiles) checked(vk.vkFreeDescriptorSets(impl.device.logical, impl.sampling.pool, 1, &resource.set)) catch |err| {
@@ -2139,7 +2668,7 @@ pub const Offscreen = opaque {
     pub fn updateTexture(self: *Offscreen, texture: render.Texture, origin: render.Offset, source: render.PixelView) Error!void {
         const impl = self.state();
         if (impl.failed) return error.BackendFailed;
-        if (impl.pending != .none) return error.GpuBusy;
+        if (impl.pending != .none or (wsi_enabled and impl.wsi.phase != .idle)) return error.GpuBusy;
         const resource = try impl.resources.lookup(texture);
         if (resource.staged) return error.TextureUnavailable;
         // Only first upload of an unreferenced image can occur during
@@ -2217,8 +2746,54 @@ pub const Offscreen = opaque {
         const impl = self.state();
         if (impl.failed) return error.BackendFailed;
         if (impl.options.overlap_upload_bytes == 0) return error.BackendUnavailable;
-        if (impl.pending != .none and impl.pending != .draw) return error.GpuBusy;
+        if ((wsi_enabled and impl.wsi.phase != .idle) or (impl.pending != .none and impl.pending != .draw)) return error.GpuBusy;
         return impl.openList(self, true);
+    }
+
+    /// Snapshot the separate logical WSI admission contract.
+    pub fn swapchainInfo(self: *Offscreen) Error!SwapchainInfo {
+        if (comptime !wsi_enabled) return error.PresentationUnavailable;
+        const impl = self.state();
+        if (impl.device.surface == null) return error.PresentationUnavailable;
+        const wsi = &impl.wsi;
+        return .{
+            .limits = wsi.limits,
+            .extent = wsi.extent,
+            .image_count = wsi.image_count,
+            .payload_bytes = try swapchainPayload(wsi.extent, wsi.image_count),
+            .generation = wsi.generation,
+            .peak_reserved_payload_bytes = wsi.peak_reserved_payload_bytes,
+            .surface_lost = wsi.surface_lost,
+        };
+    }
+
+    /// Present the selected, completed image using an explicitly configured
+    /// diagnostic WSI device. The copy and present fences both retire here.
+    pub fn presentWsi(self: *Offscreen) Error!PresentOutcome {
+        if (comptime !wsi_enabled) return error.PresentationUnavailable;
+        const impl = self.state();
+        try self.requireIdle();
+        if (impl.list != null) return error.FrameActive;
+        if (impl.device.surface == null) return error.PresentationUnavailable;
+        if (!impl.target().ready) return error.ImageUnavailable;
+        return impl.wsi.present(impl) catch |err| {
+            impl.wsi.noteError(impl, err);
+            return err;
+        };
+    }
+
+    /// Explicitly retire the outstanding WSI phase. Null means no queued
+    /// presentation was completed (including successful cancellation).
+    /// A rejected enqueue returns a typed receipt, never an admission error.
+    /// Timeout preserves the exact phase for another recovery attempt.
+    pub fn recoverWsi(self: *Offscreen) Error!?PresentOutcome {
+        if (comptime !wsi_enabled) return error.PresentationUnavailable;
+        const impl = self.state();
+        if (impl.device.surface == null) return error.PresentationUnavailable;
+        return impl.wsi.recover(impl) catch |err| {
+            impl.wsi.noteError(impl, err);
+            return err;
+        };
     }
 
     /// Explicit diagnostic GPU-to-host transfer, preserving target padding.
@@ -2230,7 +2805,7 @@ pub const Offscreen = opaque {
         if (target.width_px != extent.width or target.height_px != extent.height) return error.InvalidExtent;
         if (impl.list != null) return error.FrameActive;
         if (impl.failed) return error.BackendFailed;
-        if (impl.pending != .none) return error.GpuBusy;
+        if (impl.pending != .none or (wsi_enabled and impl.wsi.phase != .idle)) return error.GpuBusy;
         if (!impl.target().ready) return error.ImageUnavailable;
         try impl.begin();
         const copy: vk.VkBufferImageCopy = .{
@@ -2498,4 +3073,46 @@ test "arena memory type is constrained by actual image requirements" {
     try std.testing.expectEqual(@as(u32, 0), try TextureMemory.selectType(&device, 0b11111));
     try std.testing.expectError(error.MemoryTypeUnavailable, TextureMemory.selectType(&device, 0b01110));
     try std.testing.expectError(error.MemoryTypeUnavailable, TextureMemory.selectType(&device, 0));
+}
+
+test "WSI present results preserve exact enqueue obligations" {
+    const cases = [_]struct { result: vk.VkResult, expected: Wsi.Enqueue }{
+        .{ .result = vk.VK_SUCCESS, .expected = .accepted },
+        .{ .result = vk.VK_SUBOPTIMAL_KHR, .expected = .accepted },
+        .{ .result = vk.VK_ERROR_OUT_OF_DATE_KHR, .expected = .rejected },
+        .{ .result = vk.VK_ERROR_SURFACE_LOST_KHR, .expected = .rejected },
+        .{ .result = vk.VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT, .expected = .rejected },
+        .{ .result = vk.VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT, .expected = .rejected },
+        .{ .result = vk.VK_ERROR_OUT_OF_HOST_MEMORY, .expected = .refused },
+        .{ .result = vk.VK_ERROR_OUT_OF_DEVICE_MEMORY, .expected = .refused },
+        .{ .result = vk.VK_ERROR_DEVICE_LOST, .expected = .lost },
+        .{ .result = vk.VK_ERROR_UNKNOWN, .expected = .unknown },
+        .{ .result = vk.VK_ERROR_VALIDATION_FAILED, .expected = .unknown },
+    };
+    for (cases) |case| try std.testing.expectEqual(case.expected, Wsi.classifyPresent(case.result));
+}
+
+test "logical swapchain reservation bounds both generations and returned image count" {
+    const extent: render.Extent = .{ .width = 1280, .height = 720 };
+    const old = try swapchainPayload(.{ .width = 640, .height = 480 }, 3);
+    const next = try swapchainPayload(extent, 4);
+    const exact = old + next;
+    const limits: SwapchainLimits = .{ .max_images = 4, .max_live_payload_bytes = exact };
+    const plan = try limits.admit(old, extent, 2, 0);
+    try std.testing.expectEqual(@as(u32, 3), plan.requested);
+    try std.testing.expectEqual(@as(u32, 4), plan.maximum);
+    try std.testing.expectEqual(exact, plan.reserved_bytes);
+    try plan.accept(3);
+    try plan.accept(4);
+    try std.testing.expectError(error.SwapchainBudget, plan.accept(2));
+    try std.testing.expectError(error.SwapchainBudget, plan.accept(5));
+    const capped = try limits.admit(old, extent, 2, 2);
+    try std.testing.expectEqual(@as(u32, 2), capped.requested);
+    try std.testing.expectEqual(@as(u32, 2), capped.maximum);
+    try std.testing.expectError(error.SwapchainBudget, limits.admit(old, extent, 5, 0));
+    try std.testing.expectError(error.SwapchainBudget, limits.admit(old, extent, 0, 0));
+    const smaller: SwapchainLimits = .{ .max_images = 4, .max_live_payload_bytes = exact - 1 };
+    try std.testing.expectError(error.SwapchainBudget, smaller.admit(old, extent, 2, 0));
+    try std.testing.expectError(error.SwapchainBudget, limits.admit(exact + 1, extent, 2, 0));
+    try std.testing.expectError(error.ArithmeticOverflow, swapchainPayload(.{ .width = std.math.maxInt(u32), .height = std.math.maxInt(u32) }, 8));
 }

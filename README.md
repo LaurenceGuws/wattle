@@ -27,7 +27,8 @@ obligation. SDL remains a comparison reference where capabilities overlap.
 
 Platform integration starts with clipboard ownership for Howl. It is planned,
 not a shipped package. CPU drawing and presentation are implemented; GPU
-rendering and presentation are not implied by the current exports.
+rendering and presentation are not implied by the public exports. The
+private GPU and WSI qualification graphs are explicit opt-in Zoo paths.
 
 ## Build
 

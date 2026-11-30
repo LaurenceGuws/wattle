@@ -1,6 +1,6 @@
 """Private frozen compositor fixture, never the physical session."""
 from pathlib import Path
-import os,shutil,signal,subprocess,tempfile,json,time,select
+import os,shutil,signal,stat,subprocess,tempfile,json,time,select
 from support import wait,stop,require,digest
 def fixture_root():
     # The caller supplies exact frozen artifacts, never PATH discovery or
@@ -18,7 +18,7 @@ def fixture_root():
     return root
 
 class Fixture:
-    def __init__(self,out,text_input=False):
+    def __init__(self,out,text_input=False,*,single_output=False,gpu_render_node=None,server_cpu=3):
         self.out=out
         base=fixture_root()
         scratch=Path(os.environ["WATTLE_SIM_SCRATCH"]).resolve(strict=True)
@@ -42,6 +42,11 @@ class Fixture:
                          "scale":{"numerator":1,"denominator":1},"at":{"x":0,"y":0}},
                        {"name":"HEADLESS-1","mode":{"width":1536,"height":960,"refresh_mhz":60000},
                          "scale":{"numerator":3,"denominator":2},"at":{"x":1280,"y":0}}]}
+        if single_output:
+            # Match the finite live Zoo control: initial toplevel configure,
+            # then the compositor's ordinary full-output replacement.
+            self.config={"backend":{"driver":"headless","input":"none","headless_outputs":1},
+                         "publish_session_environment":False,"children":[]}
         if text_input:self.config["experimental_text_input"]=True
         path=self.root/"snowman.json";path.write_text(json.dumps(self.config))
         self.env={"PATH":"/usr/bin:/bin","LANG":"C.UTF-8","HOME":str(self.root/"h"),
@@ -49,10 +54,18 @@ class Fixture:
              "XDG_DATA_DIRS":"/usr/share","XDG_CACHE_HOME":str(self.root/"cache"),
              "XDG_STATE_HOME":str(self.root/"state"),"XDG_RUNTIME_DIR":str(runtime)}
         try:
+            if gpu_render_node is not None:
+                node=Path(gpu_render_node).resolve(strict=True)
+                require(node.parent==Path("/dev/dri") and node.name.startswith("renderD") and stat.S_ISCHR(node.stat().st_mode),"explicit DRM render node")
+                self.env.update(WLR_RENDERER="gles2",WLR_RENDER_DRM_DEVICE=str(node))
             with (out/"compositor.log").open("wb") as log:
-                self.server=subprocess.Popen(["taskset","-c","3",str(self.snow),"--config",str(path)],env=self.env,
+                self.server=subprocess.Popen(["taskset","-c",str(server_cpu),str(self.snow),"--config",str(path)],env=self.env,
                     stdin=subprocess.DEVNULL,stdout=log,stderr=log,start_new_session=True)
             wait(lambda:self.server.poll() is None and (runtime/"snowman-command-wayland-0.sock").is_socket(),"private compositor startup")
+            if gpu_render_node is not None:
+                native=base/"lib/snowman/dev/libwlroots-0.20-snowman.so"
+                mappings={line.split(maxsplit=5)[-1].strip() for line in Path(f"/proc/{self.server.pid}/maps").read_text().splitlines() if "libwlroots-0.20-snowman.so" in line}
+                require(mappings=={str(native)},f"unexpected native mappings {mappings}")
             self.env["WAYLAND_DISPLAY"]="wayland-0"
             self.env["WATTLE_SIM_RUNTIME"]=str(runtime)
         except BaseException:
