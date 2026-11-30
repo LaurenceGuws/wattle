@@ -230,15 +230,14 @@ viewport-centre tables. Targets are bounded to 4096 per side, resident
 textures to 512; sampled source extents retain the 8192-side bound.
 Pairs of adjacent output pixels share list traversal and exact sampling
 neighbourhoods, preserving independent prior colour and one-round
-source-over. No raster pass/framebuffer or additional target is used.
+source-over. No raster pass/framebuffer is used.
 
 The hardware proof suites have independent process lifetimes. On the
 qualified NVIDIA driver a minimal instance-only create/destroy probe
 fails at the 27th consecutive instance creation in one process; unlimited
-owner recreation is not qualified. Successive target extents can use
-one persistent device, as described below; simultaneous independent
-targets, public Renderer integration and presentation remain outside
-this slice. No window connection or implicit CPU fallback.
+owner recreation is not qualified. Successive and independently retained target images can use one persistent
+device, as described below. Public Renderer integration and presentation
+remain outside this slice. No window connection or implicit CPU fallback.
 
 The opt-in qualification graph also exports a private retained-only
 frame recorder, `wattle_render_vulkan_frame`. Its initial physical
@@ -297,28 +296,44 @@ reference them. No second GPU flight, implicit queue or worker thread.
 This private Zoo/UI specialization is not a public Renderer replacement
 or presentation backend.
 
-Target replacement is explicit and transactional. `resize` requires an
-idle owner with no recording lease or unobserved submission, including
-same-size requests. A different extent replaces only the image/view and
-raster framebuffer if present, the coherent transfer allocation and
-compute host work if their required capacities change. The device,
-pipeline, raster render pass, descriptor pool and texture identities
-stay live. All fallible allocation and framebuffer admission precedes
-rebinding existing descriptor sets and retiring old storage. Actual simultaneous old and replacement
-allocations count against the same byte budget and device allocation-count
-limit. Ordinary rejection preserves the previous extent and completed
-raster; device loss is still terminal. Success invalidates the old
-raster until another draw completes. Same extent preserves it.
+Target ownership and replacement are explicit. The default
+`max_targets = 1` retains the single-target contract. An owner may admit
+up to 64 targets including its initial target. Each has an exact
+owner/slot/generation identity, extent, owned image/view, raster framebuffer
+when applicable, and completed-image state. All targets share the device,
+pipeline, textures, transfer allocation, command storage and one execution
+lane. `currentTarget` and `targetInfo` identify and inspect exact targets;
+`createTarget` adds an uninitialized image without changing selection.
+`selectTarget` binds the selected view without copying, clearing, drawing
+or allocating execution storage. Raster composite descriptor bindings are
+updated for live textures; compute rebinds its storage-image descriptor.
+There is no implicit scheduling or concurrent GPU flight. The caller must
+retire every recording lease and exact submission before any target
+lifecycle operation, even when acting on an unselected image.
+
+`resizeTarget` transactionally replaces one exact target while preserving
+its identity; `resize` replaces the selected target. Same-size requests
+preserve pixels. On success only the resized target becomes uninitialized.
+`destroyTarget` retires an unselected target and invalidates its identity;
+the caller must explicitly select a different target before retiring the
+selected one. The initial slot is reusable. All fallible allocation and
+framebuffer admission precedes rebinding or retiring old storage. The
+aggregate byte budget and device allocation-count limit include every
+retained target and simultaneous old/replacement allocations.
+`Info.image_bytes` sums actual target allocations; `target_count` counts
+live targets. Ordinary refusal preserves existing images and selection;
+device loss is terminal.
 
 `reserve_transfer_bytes` is an explicit minimum capacity (default zero)
-for upload, coordinates and diagnostic readback. Reserving the known
-larger target size avoids repeated coherent allocation on shrink/grow.
-Compute also accepts `reserve_tile_extent` for the minimum host tile
-work and corresponding transfer capacity of a known extent. Both
-reservations retain their memory while smaller targets are live; a
-larger requirement is admitted transactionally. No automatic budget
-expansion, retained extra target or unbounded high-water policy. Command and mapping limits remain fixed; callers
-must admit sufficient capacity for the extents and scenes they choose.
+for upload, coordinates and diagnostic readback. Compute also accepts
+`reserve_tile_extent` for minimum host tile work and corresponding transfer
+capacity. Single-target resize may transactionally replace execution
+allocations when their required capacities change. Multi-target owners
+retain the initial execution reservation, including these explicit minima,
+until destruction; create/resize refuse requirements outside it. There
+is no hidden growth, fallback or additional per-target transfer allocation.
+Command and mapping limits remain fixed; callers must admit sufficient
+capacity for their extents and scenes.
 
 Build with `zig build check` or consume `wattle_render` from the distribution.
 See [drawing benchmarks](bench/README.md) for isolated measurements.

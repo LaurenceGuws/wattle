@@ -50,12 +50,17 @@ pub const Scene = struct {
 
     /// Decode a tiny independent sprite and allocate one reusable raster.
     pub fn init(allocator: std.mem.Allocator, extent: render.Extent, dose: u32) !Scene {
+        return initWithTargets(allocator, extent, dose, 1);
+    }
+
+    fn initWithTargets(allocator: std.mem.Allocator, extent: render.Extent, dose: u32, count: u32) !Scene {
         try extent.validate();
         if (dose > max_dose) return error.DoseLimit;
         if (offscreen and (extent.width > 4096 or extent.height > 4096)) return error.InvalidExtent;
         const scale_bound = @min((extent.width + logical.width - 1) / logical.width, (extent.height + logical.height - 1) / logical.height);
         const renderer = if (use_gpu) try Renderer.init(allocator, .{
             .extent = extent,
+            .max_targets = count,
             .max_textures = ui.glyph_cache_capacity * 2 + 2,
             .max_texture_bytes = 1024 * 1024,
             .reserve_transfer_bytes = @as(usize, extent.width) * extent.height * 4,
@@ -343,4 +348,202 @@ test "real painter retains cold glyphs after an abandoned GPU frame" {
     try frame.end();
     try scene.capture(target);
     try std.testing.expectEqualSlices(u8, cpu, actual);
+}
+
+fn panelTarget(bytes: []u8, extent: render.Extent) !render.Target {
+    return render.Target.init(bytes, .{
+        .width_px = extent.width,
+        .height_px = extent.height,
+        .stride_bytes = extent.width * 4 + 3,
+        .max_bytes = bytes.len,
+    });
+}
+
+fn paintPanel(comptime Owner: type, comptime PanelPainter: type, owner: *Owner, painter: *PanelPainter, target: render.Target, sprite_handle: render.Texture, label: []const u8, ink: render.Rgb) !void {
+    const frame = if (Owner == gpu.Renderer) try owner.begin(null) else try owner.begin(target, null);
+    errdefer frame.abort() catch |err| std.debug.panic("panel retirement: {t}", .{err});
+    try frame.clear(color(21, 29, 41));
+    const canvas = try frame.canvas();
+    try canvas.drawTexture(sprite_handle, .{
+        .destination = .{ .x = 4.25, .y = 4.5, .width = 29, .height = 29 },
+        .filter = .linear,
+        .opacity = 193,
+    });
+    try painter.draw(canvas, label, ink, 38, 6);
+    try frame.end();
+    if (Owner == gpu.Renderer) try owner.capture(target);
+}
+
+test "actual Zoo animation occasional panel and idle panel share one independent target owner" {
+    if (!use_gpu) return;
+    const allocator = std.testing.allocator;
+    const extent: render.Extent = .{ .width = 360, .height = 260 };
+    const idle_size: render.Extent = .{ .width = 160, .height = 48 };
+    const small_panel: render.Extent = .{ .width = 144, .height = 48 };
+    const large_panel: render.Extent = .{ .width = 192, .height = 64 };
+    var scene = try Scene.initWithTargets(allocator, extent, 64, 3);
+    defer scene.deinit();
+    scene.asynchronous = true;
+    const owner = scene.renderer;
+    const primary = owner.currentTarget();
+    const idle = try owner.createTarget(idle_size);
+    var panel = try owner.createTarget(small_panel);
+    const initial_info = owner.info();
+    try std.testing.expectEqual(@as(u32, 3), initial_info.target_count);
+    try std.testing.expectEqual(primary, owner.currentTarget());
+    try std.testing.expectError(error.TargetLimit, owner.createTarget(idle_size));
+
+    const primary_len = extent.width * extent.height * 4;
+    const first = try allocator.alloc(u8, primary_len);
+    defer allocator.free(first);
+    const second = try allocator.alloc(u8, primary_len);
+    defer allocator.free(second);
+    const primary_opts: render.Target.Options = .{
+        .width_px = extent.width,
+        .height_px = extent.height,
+        .stride_bytes = extent.width * 4,
+        .max_bytes = primary_len,
+    };
+    const before = try render.Target.init(first, primary_opts);
+    const after = try render.Target.init(second, primary_opts);
+    const panel_len = (large_panel.width * 4 + 3) * large_panel.height;
+    const expected = try allocator.alloc(u8, panel_len);
+    defer allocator.free(expected);
+    const actual = try allocator.alloc(u8, panel_len);
+    defer allocator.free(actual);
+    const idle_pixels = try allocator.alloc(u8, panel_len);
+    defer allocator.free(idle_pixels);
+    @memset(expected, 0x75);
+    @memset(actual, 0x75);
+    @memset(idle_pixels, 0x75);
+
+    // The continuously changing scene owns the shared painter and textures.
+    try scene.draw({}, 19, 0, 64);
+    try std.testing.expectError(error.GpuBusy, owner.selectTarget(idle));
+    try std.testing.expectError(error.GpuBusy, owner.resizeTarget(panel, large_panel));
+    try std.testing.expectError(error.GpuBusy, owner.destroyTarget(panel));
+    try scene.finish();
+    const painter = scene.painter.?;
+    const cpu = try render.Renderer.init(allocator, .{
+        .limits = .{ .max_textures = ui.glyph_cache_capacity + 1, .max_texture_bytes = 1024 * 1024, .max_total_texture_bytes = 16 * 1024 * 1024 },
+    });
+    defer cpu.deinit();
+    const cpu_painter = try ui.Painter.init(allocator, cpu, .{ .font_size = 18, .scale = scene.scale });
+    defer cpu_painter.deinit();
+    var decoded = try image.decode(allocator, .pnm, sprite_ppm, .{
+        .max_encoded_bytes = sprite_ppm.len,
+        .max_side = 4,
+        .max_pixels = 16,
+        .max_output_bytes = 64,
+        .max_allocated_bytes = 64 * 1024,
+        .max_chunks = 16,
+    });
+    defer decoded.deinit();
+    const cpu_sprite = try cpu.createTexture(try view(decoded.pixels, .{ .width = decoded.width, .height = decoded.height }));
+    const idle_ink = color(210, 230, 215);
+    const idle_label = "Wattle Zoo";
+    const warm_usage = owner.usage();
+    try owner.selectTarget(idle);
+    try std.testing.expectError(error.ImageUnavailable, owner.capture(try panelTarget(idle_pixels, idle_size)));
+    try paintPanel(gpu.Renderer, Painter, owner, painter, try panelTarget(idle_pixels, idle_size), scene.sprite, idle_label, idle_ink);
+    try paintPanel(render.Renderer, ui.Painter, cpu, cpu_painter, try panelTarget(expected, idle_size), cpu_sprite, idle_label, idle_ink);
+    try std.testing.expectEqualSlices(u8, expected, idle_pixels);
+    // All label glyphs already belong to the animated scene's cache.
+    try std.testing.expectEqual(warm_usage, owner.usage());
+    const idle_info = try owner.targetInfo(idle);
+    try owner.selectTarget(primary);
+
+    for (1..49) |iteration| {
+        try scene.draw({}, 19, @intCast(iteration), 64);
+        if (iteration % 8 != 0) continue;
+        try scene.finish();
+        try scene.capture(before);
+        const primary_info = try owner.targetInfo(primary);
+        const size = if (iteration % 16 == 0) small_panel else large_panel;
+        if (iteration == 24) {
+            const retired = panel;
+            try owner.destroyTarget(retired);
+            panel = try owner.createTarget(size);
+            try std.testing.expectEqual(retired.slot, panel.slot);
+            try std.testing.expect(retired.generation != panel.generation);
+            try std.testing.expectError(error.StaleTarget, owner.selectTarget(retired));
+            try std.testing.expectError(error.StaleTarget, owner.resizeTarget(retired, size));
+        } else {
+            try owner.resizeTarget(panel, size);
+        }
+        try std.testing.expectEqual(primary, owner.currentTarget());
+        try std.testing.expectEqual(primary_info, try owner.targetInfo(primary));
+        try std.testing.expectEqual(idle_info, try owner.targetInfo(idle));
+        try std.testing.expect(!(try owner.targetInfo(panel)).ready);
+        try owner.selectTarget(panel);
+        @memset(expected, 0x75);
+        @memset(actual, 0x75);
+        var label_buffer: [48]u8 = undefined;
+        const label = try std.fmt.bufPrint(&label_buffer, "frame {d} | λ", .{iteration});
+        const ink = color(117, 228, 245);
+        try paintPanel(gpu.Renderer, Painter, owner, painter, try panelTarget(actual, size), scene.sprite, label, ink);
+        try paintPanel(render.Renderer, ui.Painter, cpu, cpu_painter, try panelTarget(expected, size), cpu_sprite, label, ink);
+        try std.testing.expectEqualSlices(u8, expected, actual);
+        try owner.selectTarget(primary);
+        try scene.capture(after);
+        try std.testing.expectEqualSlices(u8, first, second);
+        try std.testing.expectEqual(painter, scene.painter.?);
+        try std.testing.expectEqual(initial_info.transfer_bytes, owner.info().transfer_bytes);
+    }
+
+    const shared_info = owner.info();
+    const panel_info = try owner.targetInfo(panel);
+    const primary_info = try owner.targetInfo(primary);
+    try std.testing.expectEqual(primary_info.image_bytes + idle_info.image_bytes + panel_info.image_bytes, shared_info.image_bytes);
+
+    // Render equivalent final panel content on lean independent owners.
+    // The primary already has its own execution reservation. These actual
+    // independent allocations measure the added commitment, not driver heaps.
+    var separate_panel_bytes: u64 = 0;
+    for ([_]render.Extent{ idle_size, small_panel }, [_][]const u8{ idle_label, "frame 48 | λ" }, [_]render.Rgb{ idle_ink, color(117, 228, 245) }) |size, label, ink| {
+        const separate = try gpu.Renderer.init(allocator, .{
+            .extent = size,
+            .max_textures = 64,
+            .max_texture_bytes = 64 * 1024,
+            .max_allocation_bytes = 4 * 1024 * 1024,
+            .max_commands = 128,
+            .mapping_coordinates = 4096,
+            .composite = true,
+            .cold_upload_bytes = 16 * 1024,
+            .texture_pool_bytes = 64 * 1024,
+            .compute_tiles = compute,
+        });
+        defer separate.deinit() catch |err| std.debug.panic("independent panel retirement: {t}", .{err});
+        const sprite = try separate.createTexture(try view(decoded.pixels, .{ .width = decoded.width, .height = decoded.height }));
+        const independent_painter = try Painter.init(allocator, separate, .{ .font_size = 18, .scale = scene.scale });
+        defer independent_painter.deinit();
+        @memset(expected, 0x75);
+        @memset(actual, 0x75);
+        try paintPanel(gpu.Renderer, Painter, separate, independent_painter, try panelTarget(expected, size), sprite, label, ink);
+        try owner.selectTarget(if (std.meta.eql(size, idle_size)) idle else panel);
+        try owner.capture(try panelTarget(actual, size));
+        try std.testing.expectEqualSlices(u8, expected, actual);
+        const info = separate.info();
+        separate_panel_bytes += info.image_bytes + info.transfer_bytes + info.texture_bytes;
+    }
+    const shared_bytes = shared_info.image_bytes + shared_info.transfer_bytes + shared_info.texture_bytes;
+    const separate_bytes = primary_info.image_bytes + shared_info.transfer_bytes + shared_info.texture_bytes + separate_panel_bytes;
+    try std.testing.expect(shared_bytes < separate_bytes);
+    std.debug.print("three targets: shared={d} separate={d} image={d} transfer={d} textures={d} texture_count={d}\n", .{
+        shared_bytes, separate_bytes, shared_info.image_bytes, shared_info.transfer_bytes, shared_info.texture_bytes, shared_info.texture_count,
+    });
+
+    // This target has not been rendered again since its first completion.
+    try owner.selectTarget(idle);
+    @memset(actual, 0x75);
+    try owner.capture(try panelTarget(actual, idle_size));
+    try std.testing.expectEqualSlices(u8, idle_pixels, actual);
+    try owner.selectTarget(primary);
+    try std.testing.expectError(error.TargetActive, owner.destroyTarget(primary));
+    try owner.destroyTarget(panel);
+    try owner.destroyTarget(idle);
+    try std.testing.expectEqual(@as(u32, 1), owner.info().target_count);
+    try std.testing.expectEqual((try owner.targetInfo(primary)).image_bytes, owner.info().image_bytes);
+    try scene.capture(after);
+    try std.testing.expectEqualSlices(u8, first, second);
 }

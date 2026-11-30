@@ -110,7 +110,15 @@ reserves the corresponding tile work. The time includes
 target replacement and any cold glyph uploads; this is not a claim
 about compositor resize behavior. Async resize retires the previous
 submission explicitly before changing the target. No live GPU surface
-or multi-target execution is implied.
+is implied.
+
+The private GPU test graph also runs a three-target scene: the ordinary
+animated Zoo, an occasional panel and a once-drawn idle panel share one
+owner, sprite and real painter. It checks independent parked-target resize
+and retirement, exact CPU panel pixels including padding, retained primary
+content across switches, idle image preservation, glyph reuse and fixed
+execution reservation. Cadence is application policy; the renderer admits
+no additional flight or implicit redraw.
 
 The earlier isolated UI scene (without Window or image decoding) remains
 available from the distribution:

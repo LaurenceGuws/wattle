@@ -274,3 +274,88 @@ test "shared texture arena participates in constructor budget and rollback" {
     tight.max_allocation_bytes = options.texture_pool_bytes;
     try std.testing.expectError(error.MemoryBudget, support.init(std.testing.allocator, tight));
 }
+
+test "independent targets reserve actual simultaneous image budget and retire exact generations" {
+    const allocator = std.testing.allocator;
+    const extent: render.Extent = .{ .width = 32, .height = 16 };
+    var options: vulkan.Options = .{
+        .extent = extent,
+        .max_targets = 3,
+        .max_commands = 2,
+        .max_allocation_bytes = 8 * 1024 * 1024,
+    };
+    var invalid = options;
+    invalid.max_targets = 0;
+    try std.testing.expectError(error.TargetLimit, support.init(allocator, invalid));
+    invalid.max_targets = 65;
+    try std.testing.expectError(error.TargetLimit, support.init(allocator, invalid));
+    const probe = try support.init(allocator, options);
+    const measured = probe.info();
+    try probe.deinit();
+    options.max_allocation_bytes = measured.image_bytes * 2 + measured.transfer_bytes;
+    const owner = try support.init(allocator, options);
+    defer support.retire(owner);
+    const initial = owner.currentTarget();
+    const parked = try owner.createTarget(extent);
+    const full = owner.info();
+    const list = try owner.beginList();
+    try std.testing.expectError(error.FrameActive, owner.createTarget(extent));
+    try std.testing.expectError(error.FrameActive, owner.selectTarget(parked));
+    try std.testing.expectError(error.FrameActive, owner.resizeTarget(parked, extent));
+    try std.testing.expectError(error.FrameActive, owner.destroyTarget(parked));
+    try list.abort();
+    try std.testing.expectError(error.MemoryBudget, owner.createTarget(.{ .width = 4096, .height = 4096 }));
+    try std.testing.expectEqual(full, owner.info());
+    try std.testing.expectEqual(@as(u32, 2), full.target_count);
+    try std.testing.expectEqual(measured.image_bytes * 2, full.image_bytes);
+    try std.testing.expectEqual(options.max_allocation_bytes, full.image_bytes + full.transfer_bytes);
+    try std.testing.expectError(error.MemoryBudget, owner.createTarget(extent));
+    try std.testing.expectEqual(full, owner.info());
+
+    const red: render.Rgb = .{ .red = 255, .green = 0, .blue = 0 };
+    const blue: render.Rgb = .{ .red = 0, .green = 0, .blue = 255 };
+    try owner.draw(red, &.{});
+    try owner.selectTarget(parked);
+    try owner.draw(blue, &.{});
+    try owner.selectTarget(initial);
+    const initial_info = try owner.targetInfo(initial);
+    const parked_info = try owner.targetInfo(parked);
+    try owner.resizeTarget(initial, extent);
+    try std.testing.expectEqual(initial_info, try owner.targetInfo(initial));
+    try std.testing.expectError(error.MemoryBudget, owner.resizeTarget(parked, .{ .width = 16, .height = 16 }));
+    try std.testing.expectEqual(initial_info, try owner.targetInfo(initial));
+    try std.testing.expectEqual(parked_info, try owner.targetInfo(parked));
+    try std.testing.expectEqual(full, owner.info());
+    var pixels: [32 * 16 * 4]u8 = undefined;
+    const capture = try render.Target.init(&pixels, .{ .width_px = 32, .height_px = 16, .stride_bytes = 128, .max_bytes = pixels.len });
+    try owner.readback(capture);
+    for (0..32 * 16) |index| try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255, 0 }, pixels[index * 4 ..][0..4]);
+
+    // Initial slot is not a privileged permanent image.
+    try owner.selectTarget(parked);
+    try owner.destroyTarget(initial);
+    const next = try owner.createTarget(extent);
+    try std.testing.expectEqual(initial.slot, next.slot);
+    try std.testing.expect(initial.generation != next.generation);
+    try std.testing.expectError(error.StaleTarget, owner.targetInfo(initial));
+    try std.testing.expectError(error.StaleTarget, owner.destroyTarget(initial));
+    try std.testing.expectError(error.WrongOwner, owner.selectTarget(.{
+        .owner_identity = next.owner_identity +% 1,
+        .slot = next.slot,
+        .generation = next.generation,
+    }));
+    try owner.readback(capture);
+    for (0..32 * 16) |index| try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 0 }, pixels[index * 4 ..][0..4]);
+    try owner.selectTarget(next);
+    try std.testing.expectError(error.ImageUnavailable, owner.readback(capture));
+    try owner.destroyTarget(parked);
+    try std.testing.expectEqual(@as(u32, 1), owner.info().target_count);
+    try owner.draw(red, &.{});
+    try owner.resizeTarget(next, .{ .width = 16, .height = 16 });
+    try std.testing.expect(!(try owner.targetInfo(next)).ready);
+    try std.testing.expectEqual(next, owner.currentTarget());
+    try owner.draw(blue, &.{});
+    const smaller = try render.Target.init(pixels[0 .. 16 * 16 * 4], .{ .width_px = 16, .height_px = 16, .stride_bytes = 64, .max_bytes = 16 * 16 * 4 });
+    try owner.readback(smaller);
+    for (0..16 * 16) |index| try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 0 }, pixels[index * 4 ..][0..4]);
+}

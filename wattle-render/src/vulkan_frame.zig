@@ -4,6 +4,11 @@ const std = @import("std");
 const render = @import("wattle_render");
 const vulkan = @import("vulkan");
 
+/// Copyable identity of an independently owned GPU target.
+pub const TargetId = vulkan.TargetId;
+/// Read-only extent, allocation and completion metadata.
+pub const TargetInfo = vulkan.TargetInfo;
+
 const Active = struct {
     serial: u64,
     viewport: render.Viewport,
@@ -54,7 +59,7 @@ const State = struct {
     }
 };
 
-/// Private renderer specialization with an independently replaceable target.
+/// Private renderer specialization with independently owned targets.
 /// Retired textures remain physically resident until queued work retires.
 // zig-audit: acknowledge opaque_type
 // reason: The frame recorder owns unique fixed-capacity storage and one GPU owner.
@@ -103,6 +108,48 @@ pub const Renderer = opaque {
         if (impl.active != null) return error.FrameActive;
         try impl.requireIdle();
         try impl.gpu.resize(size);
+    }
+
+    /// Identify the selected target without creating a new lease.
+    pub fn currentTarget(self: *Renderer) TargetId {
+        return self.state().gpu.currentTarget();
+    }
+
+    /// Inspect an exact live target without changing selection.
+    pub fn targetInfo(self: *Renderer, id: TargetId) vulkan.Error!TargetInfo {
+        return self.state().gpu.targetInfo(id);
+    }
+
+    /// Create an independent uninitialized target within the owner budget.
+    pub fn createTarget(self: *Renderer, size: render.Extent) vulkan.Error!TargetId {
+        const impl = self.state();
+        if (impl.active != null) return error.FrameActive;
+        try impl.requireIdle();
+        return impl.gpu.createTarget(size);
+    }
+
+    /// Select an exact target after recording and submission retirement.
+    pub fn selectTarget(self: *Renderer, id: TargetId) vulkan.Error!void {
+        const impl = self.state();
+        if (impl.active != null) return error.FrameActive;
+        try impl.requireIdle();
+        try impl.gpu.selectTarget(id);
+    }
+
+    /// Transactionally replace one target while preserving all other targets.
+    pub fn resizeTarget(self: *Renderer, id: TargetId, size: render.Extent) vulkan.Error!void {
+        const impl = self.state();
+        if (impl.active != null) return error.FrameActive;
+        try impl.requireIdle();
+        try impl.gpu.resizeTarget(id, size);
+    }
+
+    /// Retire an idle unselected target and invalidate its identity.
+    pub fn destroyTarget(self: *Renderer, id: TargetId) vulkan.Error!void {
+        const impl = self.state();
+        if (impl.active != null) return error.FrameActive;
+        try impl.requireIdle();
+        try impl.gpu.destroyTarget(id);
     }
 
     /// Actual retained payload, including deferred physical retirements.

@@ -12,6 +12,7 @@ const max_queues = 64;
 const max_commands = 8192;
 const max_sample_side = 8192;
 const max_textures = 4096;
+const max_targets = 64;
 const max_mapping_coordinates = 2 * 1024 * 1024;
 
 /// Admission, ownership and GPU operation failures.
@@ -30,6 +31,9 @@ pub const Error = render.Error || std.mem.Allocator.Error || error{
     GpuTimeout,
     GpuBusy,
     ImageUnavailable,
+    TargetLimit,
+    StaleTarget,
+    TargetActive,
     TextureUnavailable,
     CompositeUnavailable,
     MappingUnavailable,
@@ -38,12 +42,15 @@ pub const Error = render.Error || std.mem.Allocator.Error || error{
 };
 
 /// Initial image extent, actual allocation budget and bounded command list.
-/// Allocation budget covers the target, resident textures and reusable
+/// Allocation budget covers all targets, resident textures and reusable
 /// coherent transfer buffer, including simultaneous replacement allocations
 /// during resize, not driver overhead.
 pub const Options = struct {
     extent: render.Extent,
     max_allocation_bytes: u64,
+    /// Includes the initial target. Above one, execution storage is fixed
+    /// at the initial extent plus explicit transfer/tile reservations.
+    max_targets: u32 = 1,
     /// Maximum total physical fills and sampled draws per submission.
     max_commands: usize,
     /// Maximum resident images, with one reusable transfer allocation.
@@ -127,7 +134,9 @@ pub const Info = struct {
     device_id: u32,
     api_version: u32,
     queue_family: u32,
+    /// Aggregate actual allocation size of all independently owned targets.
     image_bytes: u64,
+    target_count: u32,
     transfer_bytes: u64,
     texture_bytes: u64,
     /// Budget reserved for the arena, including before physical allocation.
@@ -135,6 +144,20 @@ pub const Info = struct {
     texture_pool_memory_type: ?u32,
     texture_count: u32,
     texture_payload_bytes: usize,
+};
+
+/// Copyable identity of one exact independently owned target.
+pub const TargetId = struct {
+    owner_identity: u64,
+    slot: u32,
+    generation: u64,
+};
+
+/// Allocation and last completed image state of one exact target.
+pub const TargetInfo = struct {
+    extent: render.Extent,
+    image_bytes: u64,
+    ready: bool,
 };
 
 fn checked(result: vk.VkResult) Error!void {
@@ -867,8 +890,7 @@ const Sampling = struct {
         if (self.sampler != null) vk.vkDestroySampler(device, self.sampler, null);
     }
 
-    fn record(self: *const Sampling, command: vk.VkCommandBuffer, options: Options, resources: []const ?Resource, commands: []const Prepared) void {
-        const extent = options.extent;
+    fn record(self: *const Sampling, command: vk.VkCommandBuffer, options: Options, extent: render.Extent, resources: []const ?Resource, commands: []const Prepared) void {
         var overlap: Overlap = .{};
         var bound_slot: ?u32 = null;
         for (commands) |*operation| {
@@ -1113,7 +1135,7 @@ const Tiles = struct {
     }
 
     fn prepare(impl: *State, commands: []const Prepared, coordinate_count: u32, background: render.Rgb) Error!Work {
-        const size = impl.options.extent;
+        const size = impl.target().extent;
         const cells = grid(size);
         const count: usize = @as(usize, cells.width) * cells.height;
         const command_start: usize = coordinate_count;
@@ -1122,7 +1144,7 @@ const Tiles = struct {
         const capacity: usize = @intCast(workBytes(impl.options, size) / 4);
         std.debug.assert(capacity * 4 <= impl.transfer.capacity and link_start <= capacity);
         const words = impl.tiles.work;
-        std.debug.assert(words.len == capacity);
+        std.debug.assert(words.len >= capacity);
         {
             const headers = words[header_start..link_start];
             @memset(headers, 0);
@@ -1228,7 +1250,7 @@ const Tiles = struct {
             @memcpy(ptr[cold_end..][0..upload_bytes], impl.tiles.upload[0..upload_bytes]);
         }
         try impl.begin();
-        impl.ready = false;
+        impl.target().ready = false;
         impl.recordCold(used_bytes);
         if (upload) |u| {
             const resource = &impl.resources.slots[u.slot].?;
@@ -1241,7 +1263,7 @@ const Tiles = struct {
             .newLayout = vk.VK_IMAGE_LAYOUT_GENERAL,
             .srcQueueFamilyIndex = vk.VK_QUEUE_FAMILY_IGNORED,
             .dstQueueFamilyIndex = vk.VK_QUEUE_FAMILY_IGNORED,
-            .image = impl.image.handle,
+            .image = impl.target().image.handle,
             .subresourceRange = .{ .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1 },
         };
         vk.vkCmdPipelineBarrier(impl.command, vk.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, null, 0, null, 1, &before);
@@ -1345,12 +1367,27 @@ const ColdUploads = struct {
 
 const Pending = union(enum) { none, draw, readback, upload: u32, cold };
 
+const TargetImage = struct {
+    slot: u32,
+    generation: u64,
+    extent: render.Extent,
+    payload_bytes: usize,
+    image: Image,
+    ready: bool = false,
+};
+
 const State = struct {
     allocator: std.mem.Allocator,
     options: Options,
-    payload_bytes: usize,
     device: Device,
-    image: Image = .{},
+    // The initial slot is inline; single-target owners pay no table
+    // allocation. Additional slots are allocated once at construction.
+    initial_target: ?TargetImage = null,
+    extra_targets: []?TargetImage = &.{},
+    selected_target: ?*TargetImage = null,
+    next_target_generation: u64 = 2,
+    target_bytes: u64 = 0,
+    target_count: u32 = 0,
     pass: vk.VkRenderPass = null,
     transfer: Transfer = .{},
     resources: Registry,
@@ -1368,8 +1405,82 @@ const State = struct {
     command: vk.VkCommandBuffer = null,
     fence: vk.VkFence = null,
     pending: Pending = .none,
-    ready: bool = false,
     failed: bool = false,
+
+    fn targetSlot(self: *State, index: u32) *?TargetImage {
+        std.debug.assert(index < self.options.max_targets);
+        return if (index == 0) &self.initial_target else &self.extra_targets[index - 1];
+    }
+
+    fn target(self: *State) *TargetImage {
+        // Slot storage never moves and a selected entry cannot be retired.
+        // This exact pointer is the selection authority, not a second index.
+        return self.selected_target.?;
+    }
+
+    fn lookupTarget(self: *State, id: TargetId) Error!*TargetImage {
+        if (id.owner_identity != self.resources.identity) return error.WrongOwner;
+        if (id.slot >= self.options.max_targets) return error.StaleTarget;
+        if (self.targetSlot(id.slot).*) |*entry| {
+            if (entry.generation == id.generation) return entry;
+        }
+        return error.StaleTarget;
+    }
+
+    fn targetPayload(self: *State, size: render.Extent) Error!usize {
+        try size.validate();
+        if (self.options.compute_tiles) {
+            if (size.width > 4096 or size.height > 4096) return error.InvalidExtent;
+            try Tiles.validateExtent(&self.device, size);
+        }
+        if (self.options.max_textures != 0 and (size.width > max_sample_side or size.height > max_sample_side))
+            return error.InvalidExtent;
+        const pixels = std.math.mul(usize, size.width, size.height) catch return error.ArithmeticOverflow;
+        return std.math.mul(usize, pixels, 4) catch return error.ArithmeticOverflow;
+    }
+
+    fn textureAllocationCount(self: *const State) u64 {
+        return if (self.texture_memory.capacity != 0) 1 else self.usage.textures;
+    }
+
+    fn targetBudget(self: *const State) u64 {
+        return self.options.max_allocation_bytes - self.target_bytes - self.transfer.bytes - self.texture_commitment;
+    }
+
+    fn checkTargetCapacity(self: *const State, size: render.Extent, bytes: usize) Error!void {
+        if (Transfer.requiredCapacity(self.options, size, bytes) > self.transfer.capacity) return error.MemoryBudget;
+        if (self.options.compute_tiles and Tiles.workBytes(self.options, size) / 4 > self.tiles.work.len) return error.MappingBudget;
+    }
+
+    fn newTargetImage(self: *State, size: render.Extent, budget: u64) Error!Image {
+        var image = Image.init(&self.device, size, budget, .{ .target = self.options.composite }, self.options.compute_tiles, null) catch |err| {
+            if (err == error.DeviceLost) self.failed = true;
+            return err;
+        };
+        errdefer image.deinit(self.device.logical);
+        if (!self.options.compute_tiles) {
+            image.createFramebuffer(self.device.logical, size, self.pass) catch |err| {
+                if (err == error.DeviceLost) self.failed = true;
+                return err;
+            };
+        }
+        return image;
+    }
+
+    fn bindTarget(self: *State, view: vk.VkImageView, transfer: Transfer, replace_transfer: bool) void {
+        if (self.options.compute_tiles) {
+            self.tiles.bindTarget(self.device.logical, view, transfer);
+        } else if (self.options.composite or (replace_transfer and self.options.mapping_coordinates != 0)) {
+            const coordinates: ?vk.VkDescriptorBufferInfo = if (self.options.mapping_coordinates != 0) .{
+                .buffer = transfer.buffer,
+                .range = @as(u64, self.options.mapping_coordinates) * 4,
+            } else null;
+            for (self.resources.slots) |slot| {
+                const resource = slot orelse continue;
+                self.sampling.writeSet(self.device.logical, resource.set, resource.image.view, if (self.options.composite) view else null, coordinates);
+            }
+        }
+    }
 
     fn deinit(self: *State) void {
         std.debug.assert(self.pending == .none);
@@ -1386,7 +1497,11 @@ const State = struct {
         self.resources.deinit(self.allocator);
         self.allocator.free(self.prepared);
         self.transfer.deinit(device);
-        self.image.deinit(device);
+        if (self.initial_target) |*entry| entry.image.deinit(device);
+        for (self.extra_targets) |*slot| {
+            if (slot.*) |*entry| entry.image.deinit(device);
+        }
+        self.allocator.free(self.extra_targets);
         if (self.pass != null) vk.vkDestroyRenderPass(device, self.pass, null);
         self.device.deinit();
         self.allocator.destroy(self);
@@ -1414,7 +1529,7 @@ const State = struct {
 
     fn admitFill(self: *State, fill: Fill) Error!void {
         try fill.rect.validate();
-        const visible = fill.rect.intersect(self.options.extent.bounds()) orelse return;
+        const visible = fill.rect.intersect(self.target().extent.bounds()) orelse return;
         try self.append(.{ .fill = .{ .rect = visible, .color = fill.color } }, 0);
     }
 
@@ -1448,13 +1563,13 @@ const State = struct {
             .physical => |physical| {
                 try physical.validate();
                 if (physical.width > max_sample_side or physical.height > max_sample_side) return error.InvalidGeometry;
-                entry.rect = physical.intersect(self.options.extent.bounds()) orelse return;
+                entry.rect = physical.intersect(self.target().extent.bounds()) orelse return;
                 if (sample.clip) |clip| entry.rect = entry.rect.intersect(clip) orelse return;
                 entry.mapping.destination = .{ physical.x, physical.y, @intCast(physical.width), @intCast(physical.height) };
             },
             .logical => |logical| {
                 if (self.options.mapping_coordinates == 0) return error.MappingUnavailable;
-                var projection = (try logical.geometry.samplingProjection(self.options.extent, logical.rect)) orelse return;
+                var projection = (try logical.geometry.samplingProjection(self.target().extent, logical.rect)) orelse return;
                 if (sample.clip) |clip| projection.visible = projection.visible.intersect(clip) orelse return;
                 const visible = projection.visible;
                 entry.rect = visible;
@@ -1551,11 +1666,11 @@ const State = struct {
         if (result == vk.VK_TIMEOUT) return false;
         if (result == vk.VK_ERROR_DEVICE_LOST) {
             self.failed = true;
-            self.ready = false;
+            self.target().ready = false;
             self.pending = .none;
         }
         try checked(result);
-        if (self.pending == .draw) self.ready = true;
+        if (self.pending == .draw) self.target().ready = true;
         if (self.pending == .upload) self.resources.slots[self.pending.upload].?.ready = true;
         if (self.pending == .draw or self.pending == .cold) {
             for (self.cold.entries[0..self.cold.count]) |entry| {
@@ -1606,6 +1721,7 @@ pub const Offscreen = opaque {
         try extent.validate();
         const pixels = std.math.mul(usize, extent.width, extent.height) catch return error.ArithmeticOverflow;
         const bytes = std.math.mul(usize, pixels, 4) catch return error.ArithmeticOverflow;
+        if (options.max_targets == 0 or options.max_targets > max_targets) return error.TargetLimit;
         if (options.max_textures > max_textures) return error.TextureLimit;
         if (options.max_textures == 0) {
             if (options.composite or options.max_texture_bytes != 0 or options.mapping_coordinates != 0) return error.TextureUnavailable;
@@ -1641,12 +1757,16 @@ pub const Offscreen = opaque {
             errdefer allocator.destroy(allocation);
             const resources = try Registry.init(allocator, options.max_textures);
             errdefer resources.deinit(allocator);
-            allocation.* = .{ .allocator = allocator, .options = options, .payload_bytes = bytes, .resources = resources, .device = try Device.init(options.device_index, options.compute_tiles) };
+            allocation.* = .{ .allocator = allocator, .options = options, .resources = resources, .device = try Device.init(options.device_index, options.compute_tiles) };
             break :blk allocation;
         };
         errdefer impl.deinit();
         const texture_allocations: u64 = if (options.texture_pool_bytes != 0) 1 else options.max_textures;
-        if (texture_allocations + 2 > impl.device.properties.limits.maxMemoryAllocationCount) return error.TextureLimit;
+        if (texture_allocations + options.max_targets + 1 > impl.device.properties.limits.maxMemoryAllocationCount) return error.TextureLimit;
+        if (options.max_targets > 1) {
+            impl.extra_targets = try allocator.alloc(?TargetImage, options.max_targets - 1);
+            @memset(impl.extra_targets, null);
+        }
         if (mapping_bytes > impl.device.properties.limits.maxStorageBufferRange) return error.MappingBudget;
         if (options.compute_tiles) {
             try Tiles.validateExtent(&impl.device, extent);
@@ -1656,14 +1776,23 @@ pub const Offscreen = opaque {
         impl.cold = try ColdUploads.init(allocator, options.cold_upload_bytes, options.max_textures);
         impl.texture_memory = try TextureMemory.init(allocator, options.texture_pool_bytes, options.max_textures);
         impl.texture_commitment = options.texture_pool_bytes;
-        impl.image = try Image.init(&impl.device, extent, initial_budget, .{ .target = options.composite }, options.compute_tiles, null);
+        impl.initial_target = .{
+            .slot = 0,
+            .generation = 1,
+            .extent = extent,
+            .payload_bytes = bytes,
+            .image = try Image.init(&impl.device, extent, initial_budget, .{ .target = options.composite }, options.compute_tiles, null),
+        };
+        impl.selected_target = &impl.initial_target.?;
+        impl.target_count = 1;
+        impl.target_bytes = impl.target().image.bytes;
         if (!options.compute_tiles) {
             impl.pass = try Image.createPass(impl.device.logical, options.composite);
-            try impl.image.createFramebuffer(impl.device.logical, extent, impl.pass);
+            try impl.target().image.createFramebuffer(impl.device.logical, extent, impl.pass);
         }
-        impl.transfer = try Transfer.init(&impl.device, transfer_bytes, initial_budget - impl.image.bytes, mapping_bytes != 0 or options.compute_tiles);
+        impl.transfer = try Transfer.init(&impl.device, transfer_bytes, initial_budget - impl.target().image.bytes, mapping_bytes != 0 or options.compute_tiles);
         if (options.compute_tiles) {
-            impl.tiles = try Tiles.init(allocator, &impl.device, impl.image.view, impl.transfer, tile_bytes / 4, options.overlap_upload_bytes);
+            impl.tiles = try Tiles.init(allocator, &impl.device, impl.target().image.view, impl.transfer, tile_bytes / 4, options.overlap_upload_bytes);
         } else if (options.max_textures != 0) {
             impl.sampling = try Sampling.init(impl.device.logical, impl.pass, options.max_textures, options.composite, mapping_bytes != 0);
         }
@@ -1711,7 +1840,8 @@ pub const Offscreen = opaque {
             .device_id = impl.device.properties.deviceID,
             .api_version = impl.device.properties.apiVersion,
             .queue_family = impl.device.family,
-            .image_bytes = impl.image.bytes,
+            .image_bytes = impl.target_bytes,
+            .target_count = impl.target_count,
             .transfer_bytes = impl.transfer.bytes,
             .texture_bytes = if (impl.texture_memory.capacity != 0 and impl.texture_memory.memory == null) 0 else impl.texture_commitment,
             .texture_pool_bytes = impl.texture_memory.capacity,
@@ -1723,50 +1853,109 @@ pub const Offscreen = opaque {
 
     /// Current physical target extent, independent of texture residency.
     pub fn targetExtent(self: *Offscreen) render.Extent {
-        return self.state().options.extent;
+        return self.state().target().extent;
     }
 
-    /// Replace the idle target transactionally, retaining the exact device,
-    /// render pass, pipeline, descriptors and texture identities. The old
-    /// target and transfer allocations count against the same budget until
-    /// the replacements are admitted. On success a new draw is required;
-    /// ordinary refusal leaves the last completed image intact.
-    pub fn resize(self: *Offscreen, size: render.Extent) Error!void {
+    /// Exact current target; selection does not change its identity.
+    pub fn currentTarget(self: *Offscreen) TargetId {
+        const impl = self.state();
+        return .{ .owner_identity = impl.resources.identity, .slot = impl.target().slot, .generation = impl.target().generation };
+    }
+
+    /// Read-only metadata, without changing selection or consuming a fence.
+    pub fn targetInfo(self: *Offscreen, id: TargetId) Error!TargetInfo {
+        const entry = try self.state().lookupTarget(id);
+        return .{ .extent = entry.extent, .image_bytes = entry.image.bytes, .ready = entry.ready };
+    }
+
+    /// Admit a new independent image without changing the selected target.
+    /// Multi-target execution scratch is reserved once, never grown here.
+    pub fn createTarget(self: *Offscreen, size: render.Extent) Error!TargetId {
         const impl = self.state();
         try self.requireIdle();
         if (impl.list != null) return error.FrameActive;
-        try size.validate();
-        if (std.meta.eql(size, impl.options.extent)) return;
+        if (impl.target_count == impl.options.max_targets) return error.TargetLimit;
+        if (impl.next_target_generation == std.math.maxInt(u64)) return error.IdentityExhausted;
+        const bytes = try impl.targetPayload(size);
+        try impl.checkTargetCapacity(size, bytes);
+        if (impl.textureAllocationCount() + impl.target_count + 2 > impl.device.properties.limits.maxMemoryAllocationCount)
+            return error.MemoryBudget;
+        const budget = impl.targetBudget();
+        if (bytes > budget) return error.MemoryBudget;
+        const index: u32 = for (0..impl.options.max_targets) |i| {
+            const slot: u32 = @intCast(i);
+            if (impl.targetSlot(slot).* == null) break slot;
+        } else {
+            // zig-audit: acknowledge unreachable
+            // reason: Count admission guarantees one vacant slot.
+            unreachable;
+        };
+        const image = try impl.newTargetImage(size, budget);
+        const generation = impl.next_target_generation;
+        impl.targetSlot(index).* = .{ .slot = index, .generation = generation, .extent = size, .payload_bytes = bytes, .image = image };
+        impl.next_target_generation += 1;
+        impl.target_count += 1;
+        impl.target_bytes += image.bytes;
+        return .{ .owner_identity = impl.resources.identity, .slot = index, .generation = generation };
+    }
+
+    /// Bind the exact idle target to the shared execution lane. No image
+    /// copy, allocation, submission or redraw is implied.
+    pub fn selectTarget(self: *Offscreen, id: TargetId) Error!void {
+        const impl = self.state();
+        try self.requireIdle();
+        if (impl.list != null) return error.FrameActive;
+        const entry = try impl.lookupTarget(id);
+        if (entry == impl.target()) return;
+        impl.bindTarget(entry.image.view, impl.transfer, false);
+        impl.selected_target = entry;
+    }
+
+    /// Retire an unselected exact target after the shared execution lane
+    /// is idle. The selected target must be changed explicitly first.
+    pub fn destroyTarget(self: *Offscreen, id: TargetId) Error!void {
+        const impl = self.state();
+        try self.requireIdle();
+        if (impl.list != null) return error.FrameActive;
+        const entry = try impl.lookupTarget(id);
+        if (entry == impl.target()) return error.TargetActive;
+        impl.target_bytes -= entry.image.bytes;
+        impl.target_count -= 1;
+        entry.image.deinit(impl.device.logical);
+        impl.targetSlot(id.slot).* = null;
+    }
+
+    /// Replace the selected idle target. Single-target owners retain the
+    /// existing transactional execution-scratch replacement contract.
+    pub fn resize(self: *Offscreen, size: render.Extent) Error!void {
+        try self.resizeTarget(self.currentTarget(), size);
+    }
+
+    /// Replace one exact target independently. Other targets, textures,
+    /// and their completion state remain intact. In multi-target mode
+    /// the shared execution reservation cannot be resized implicitly.
+    pub fn resizeTarget(self: *Offscreen, id: TargetId, size: render.Extent) Error!void {
+        const impl = self.state();
+        try self.requireIdle();
+        if (impl.list != null) return error.FrameActive;
+        const entry = try impl.lookupTarget(id);
+        const bytes = try impl.targetPayload(size);
+        if (std.meta.eql(size, entry.extent)) return;
         const compute = impl.options.compute_tiles;
-        if (compute) {
-            if (size.width > 4096 or size.height > 4096) return error.InvalidExtent;
-            try Tiles.validateExtent(&impl.device, size);
-        }
-        if (impl.options.max_textures != 0 and (size.width > max_sample_side or size.height > max_sample_side)) return error.InvalidExtent;
-        const pixels = std.math.mul(usize, size.width, size.height) catch return error.ArithmeticOverflow;
-        const bytes = std.math.mul(usize, pixels, 4) catch return error.ArithmeticOverflow;
+        const multi = impl.options.max_targets > 1;
+        if (multi) try impl.checkTargetCapacity(size, bytes);
         const mapping_bytes = @as(u64, impl.options.mapping_coordinates) * 4;
         const tile_bytes = if (compute) Tiles.workBytes(impl.options, size) else 0;
         const capacity = Transfer.requiredCapacity(impl.options, size, bytes);
         if (compute and capacity > impl.device.properties.limits.maxStorageBufferRange) return error.MappingBudget;
-        const replace_transfer = capacity != impl.transfer.capacity;
-        const texture_allocations: u64 = if (impl.texture_memory.capacity != 0) 1 else impl.usage.textures;
-        const allocation_count = texture_allocations + 3 + @intFromBool(replace_transfer);
+        const replace_transfer = !multi and capacity != impl.transfer.capacity;
+        const allocation_count = impl.textureAllocationCount() + impl.target_count + 2 + @intFromBool(replace_transfer);
         if (allocation_count > impl.device.properties.limits.maxMemoryAllocationCount) return error.MemoryBudget;
-        const budget = impl.options.max_allocation_bytes - impl.image.bytes - impl.transfer.bytes - impl.texture_commitment;
+        const budget = impl.targetBudget();
         if (bytes > budget or (replace_transfer and capacity > budget - bytes)) return error.MemoryBudget;
 
-        var replacement = Image.init(&impl.device, size, budget, .{ .target = impl.options.composite }, impl.options.compute_tiles, null) catch |err| {
-            if (err == error.DeviceLost) impl.failed = true;
-            return err;
-        };
+        var replacement = try impl.newTargetImage(size, budget);
         errdefer replacement.deinit(impl.device.logical);
-        if (!compute) {
-            replacement.createFramebuffer(impl.device.logical, size, impl.pass) catch |err| {
-                if (err == error.DeviceLost) impl.failed = true;
-                return err;
-            };
-        }
         var transfer: Transfer = .{};
         errdefer transfer.deinit(impl.device.logical);
         if (replace_transfer) {
@@ -1775,29 +1964,18 @@ pub const Offscreen = opaque {
                 return err;
             };
         }
-        // Cached work is independent of the coherent transfer buffer.
-        // Allocate the exact new bounded capacity before committing any
-        // target/descriptor change, even when the buffer itself is reused.
-        const replace_work = compute and tile_bytes / 4 != impl.tiles.work.len;
+        const replace_work = !multi and compute and tile_bytes / 4 != impl.tiles.work.len;
         const work: []u32 = if (replace_work) try impl.allocator.alloc(u32, tile_bytes / 4) else &.{};
         errdefer impl.allocator.free(work);
-        // All fallible admissions are complete. No pending command can
-        // reference the old bindings. Update existing sets before retiring
-        // the old attachment and buffer; no texture is copied or reuploaded.
-        const coordinates: ?vk.VkDescriptorBufferInfo = if (mapping_bytes != 0) .{
-            .buffer = if (replace_transfer) transfer.buffer else impl.transfer.buffer,
-            .range = mapping_bytes,
-        } else null;
-        if (compute) {
-            impl.tiles.bindTarget(impl.device.logical, replacement.view, if (replace_transfer) transfer else impl.transfer);
-        } else if (impl.options.composite or (replace_transfer and mapping_bytes != 0)) {
-            for (impl.resources.slots) |slot| {
-                const resource = slot orelse continue;
-                impl.sampling.writeSet(impl.device.logical, resource.set, resource.image.view, if (impl.options.composite) replacement.view else null, coordinates);
-            }
-        }
-        impl.image.deinit(impl.device.logical);
-        impl.image = replacement;
+        // All fallible admission is complete. Only the selected target
+        // has bound descriptors; replacing a parked image does not touch
+        // the selected execution state.
+        if (entry == impl.target())
+            impl.bindTarget(replacement.view, if (replace_transfer) transfer else impl.transfer, replace_transfer);
+        impl.target_bytes -= entry.image.bytes;
+        entry.image.deinit(impl.device.logical);
+        entry.image = replacement;
+        impl.target_bytes += replacement.bytes;
         if (replace_transfer) {
             impl.transfer.deinit(impl.device.logical);
             impl.transfer = transfer;
@@ -1806,9 +1984,9 @@ pub const Offscreen = opaque {
             impl.allocator.free(impl.tiles.work);
             impl.tiles.work = work;
         }
-        impl.options.extent = size;
-        impl.payload_bytes = bytes;
-        impl.ready = false;
+        entry.extent = size;
+        entry.payload_bytes = bytes;
+        entry.ready = false;
     }
 
     /// Exact occurrence namespace shared with the CPU registry.
@@ -1872,7 +2050,7 @@ pub const Offscreen = opaque {
         // Roll back a newly committed arena after image/descriptor cleanup
         // if the first texture cannot be published. Established arenas stay.
         errdefer if (first_commit) impl.texture_memory.uncommit(impl.device.logical);
-        const budget = if (shared) |arena| arena.capacity else impl.options.max_allocation_bytes - impl.image.bytes - impl.transfer.bytes - impl.texture_commitment;
+        const budget = if (shared) |arena| arena.capacity else impl.targetBudget();
         if (payload > budget) return error.MemoryBudget;
         var image = Image.init(&impl.device, extent, budget, .{ .texture = pixel_format }, false, shared) catch |err| {
             if (err == error.DeviceLost) impl.failed = true;
@@ -1882,7 +2060,7 @@ pub const Offscreen = opaque {
         const set = if (impl.options.compute_tiles) blk: {
             impl.tiles.bindTexture(impl.device.logical, handle.slot, image.view);
             break :blk null;
-        } else impl.sampling.allocateSet(impl.device.logical, image.view, if (impl.options.composite) impl.image.view else null, if (impl.options.mapping_coordinates != 0) .{ .buffer = impl.transfer.buffer, .range = @as(u64, impl.options.mapping_coordinates) * 4 } else null) catch |err| {
+        } else impl.sampling.allocateSet(impl.device.logical, image.view, if (impl.options.composite) impl.target().image.view else null, if (impl.options.mapping_coordinates != 0) .{ .buffer = impl.transfer.buffer, .range = @as(u64, impl.options.mapping_coordinates) * 4 } else null) catch |err| {
             if (err == error.DeviceLost) impl.failed = true;
             return err;
         };
@@ -2048,18 +2226,18 @@ pub const Offscreen = opaque {
     pub fn readback(self: *Offscreen, target: render.Target) Error!void {
         const impl = self.state();
         try target.validate();
-        const extent = impl.options.extent;
+        const extent = impl.target().extent;
         if (target.width_px != extent.width or target.height_px != extent.height) return error.InvalidExtent;
         if (impl.list != null) return error.FrameActive;
         if (impl.failed) return error.BackendFailed;
         if (impl.pending != .none) return error.GpuBusy;
-        if (!impl.ready) return error.ImageUnavailable;
+        if (!impl.target().ready) return error.ImageUnavailable;
         try impl.begin();
         const copy: vk.VkBufferImageCopy = .{
             .imageSubresource = .{ .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1 },
             .imageExtent = .{ .width = extent.width, .height = extent.height, .depth = 1 },
         };
-        vk.vkCmdCopyImageToBuffer(impl.command, impl.image.handle, vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, impl.transfer.buffer, 1, &copy);
+        vk.vkCmdCopyImageToBuffer(impl.command, impl.target().image.handle, vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, impl.transfer.buffer, 1, &copy);
         const barrier: vk.VkBufferMemoryBarrier = .{
             .sType = vk.VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
             .srcAccessMask = vk.VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -2067,14 +2245,14 @@ pub const Offscreen = opaque {
             .srcQueueFamilyIndex = vk.VK_QUEUE_FAMILY_IGNORED,
             .dstQueueFamilyIndex = vk.VK_QUEUE_FAMILY_IGNORED,
             .buffer = impl.transfer.buffer,
-            .size = impl.payload_bytes,
+            .size = impl.target().payload_bytes,
         };
         vk.vkCmdPipelineBarrier(impl.command, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_PIPELINE_STAGE_HOST_BIT, 0, 0, null, 1, &barrier, 0, null);
         try impl.submit(.readback);
         // zig-audit: acknowledge anyopaque
         // reason: Vulkan returns the host-visible allocation through its void** ABI.
         var mapped: ?*anyopaque = null;
-        checked(vk.vkMapMemory(impl.device.logical, impl.transfer.memory, 0, impl.payload_bytes, 0, &mapped)) catch |err| {
+        checked(vk.vkMapMemory(impl.device.logical, impl.transfer.memory, 0, impl.target().payload_bytes, 0, &mapped)) catch |err| {
             if (err == error.DeviceLost) impl.failed = true;
             return err;
         };
@@ -2124,7 +2302,7 @@ pub const Recording = struct {
     /// Project and admit a logical fill without a second validation pass.
     pub fn fillLogical(self: Recording, geometry: render.Geometry, local: render.FractionalRect, color: render.Rgb) Error!void {
         const impl = try self.writable();
-        const rect = (try geometry.project(impl.options.extent, local)) orelse return;
+        const rect = (try geometry.project(impl.target().extent, local)) orelse return;
         try impl.append(.{ .fill = .{ .rect = rect, .color = color } }, 0);
     }
 
@@ -2228,20 +2406,20 @@ pub const Recording = struct {
             }
         }
         try impl.begin();
-        impl.ready = false;
+        impl.target().ready = false;
         impl.recordCold(coordinate_bytes);
-        const extent = impl.options.extent;
+        const extent = impl.target().extent;
         const clear_value = clearColor(background);
         const begin: vk.VkRenderPassBeginInfo = .{
             .sType = vk.VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
             .renderPass = impl.pass,
-            .framebuffer = impl.image.framebuffer,
+            .framebuffer = impl.target().image.framebuffer,
             .renderArea = .{ .extent = .{ .width = extent.width, .height = extent.height } },
             .clearValueCount = 1,
             .pClearValues = &clear_value,
         };
         vk.vkCmdBeginRenderPass(impl.command, &begin, vk.VK_SUBPASS_CONTENTS_INLINE);
-        impl.sampling.record(impl.command, impl.options, impl.resources.slots, commands);
+        impl.sampling.record(impl.command, impl.options, extent, impl.resources.slots, commands);
         vk.vkCmdEndRenderPass(impl.command);
         try impl.queue(.draw);
         impl.list = null;
