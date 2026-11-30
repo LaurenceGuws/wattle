@@ -8,6 +8,10 @@ const vulkan = @import("vulkan");
 pub const TargetId = vulkan.TargetId;
 /// Read-only extent, allocation and completion metadata.
 pub const TargetInfo = vulkan.TargetInfo;
+/// Exact target-bound surface occurrence, independent of swapchain generation.
+pub const PresentationId = vulkan.PresentationId;
+/// Aggregate logical WSI reservations, not physical driver residency.
+pub const PresentationUsage = vulkan.PresentationUsage;
 /// Diagnostic foreign Wayland ABI borrow, owned by the window caller.
 pub const WaylandSurface = vulkan.WaylandSurface;
 /// Logical WSI budget, not a physical allocation ceiling.
@@ -268,6 +272,52 @@ pub const Renderer = opaque {
         const list = try impl.gpu.beginOverlapList();
         impl.active = .{ .serial = list.serial, .viewport = geometry.viewport, .list = list, .overlap = true };
         return .{ .owner = self, .owner_identity = list.owner_identity, .serial = list.serial };
+    }
+
+    /// Exact selected binding, if present.
+    pub fn currentPresentation(self: *Renderer) ?PresentationId {
+        return self.state().gpu.currentPresentation();
+    }
+
+    /// Attach an exact idle target to a pinned Wayland surface.
+    pub fn attachWsi(self: *Renderer, target: TargetId, handles: WaylandSurface) vulkan.Error!PresentationId {
+        const impl = self.state();
+        if (impl.active != null) return error.FrameActive;
+        try impl.requireIdle();
+        return impl.gpu.attachWsi(target, handles);
+    }
+
+    /// Detach an exact binding without retiring its image or textures.
+    pub fn detachWsi(self: *Renderer, id: PresentationId) vulkan.Error!void {
+        const impl = self.state();
+        if (impl.active != null) return error.FrameActive;
+        try impl.requireIdle();
+        try impl.gpu.detachWsi(id);
+    }
+
+    /// Aggregate live binding reservations and payload.
+    pub fn presentationUsage(self: *Renderer) vulkan.Error!PresentationUsage {
+        return self.state().gpu.presentationUsage();
+    }
+
+    /// Inspect a parked or selected binding without changing selection.
+    pub fn presentationInfo(self: *Renderer, id: PresentationId) vulkan.Error!SwapchainInfo {
+        return self.state().gpu.presentationInfo(id);
+    }
+
+    /// Present an exact selected binding after draw completion.
+    pub fn presentSurface(self: *Renderer, id: PresentationId) vulkan.Error!PresentOutcome {
+        const impl = self.state();
+        if (impl.active != null) return error.FrameActive;
+        try impl.requireIdle();
+        return impl.gpu.presentSurface(id);
+    }
+
+    /// Retire an exact selected presentation, without consuming another binding.
+    pub fn recoverSurface(self: *Renderer, id: PresentationId) vulkan.Error!?PresentOutcome {
+        const impl = self.state();
+        if (impl.active != null or impl.pending_serial != null) return error.GpuBusy;
+        return impl.gpu.recoverSurface(id);
     }
 
     /// Separate admitted swapchain payload and reservation.

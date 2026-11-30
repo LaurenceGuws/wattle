@@ -337,20 +337,54 @@ capacity for their extents and scenes.
 ### Private Wayland WSI qualification
 
 The explicitly selected Linux graph `-Dvulkan-tests=true -Dvulkan-wsi=true`
-admits one opaque scale-one XDG surface per GPU owner. It requires
+admits independent opaque scale-one XDG surfaces on one GPU owner. It requires
 Vulkan KHR Wayland surface, surface maintenance1, swapchain and swapchain
 maintenance1 support, including present fences. The caller supplies actual
 libwayland ABI objects with a lifetime pin and exclusive foreign-call
 turns; the renderer neither owns the connection nor depends on the window
 package. The selected ready retained image is copied on-GPU into an
 admitted BGRA FIFO swapchain image. No CPU image upload, implicit
-fallback, alpha presentation, fractional WSI or independent swapchains
-are implied. Without this build selection the offscreen graph includes
-no Wayland WSI imports or WSI state.
+fallback, alpha presentation or fractional WSI are implied. Without
+this build selection the offscreen graph includes no Wayland WSI imports
+or per-surface presentation storage.
+
+Each admitted presentation binding owns its VkSurfaceKHR, swapchain,
+semaphores and presentation fence on the exact retained target. The
+initial surface bootstraps device/queue selection. Added surfaces must
+support that same selected queue and belong to the same live libwayland
+connection as the other bindings. Duplicate proxy and target bindings
+refuse. `attachWsi` does not select or draw the target. Its exact
+`PresentationId` combines the target occurrence and a monotonic binding
+serial; detach/rebind never revives an older receipt, even if the target
+is retained. `detachWsi` retires a binding without altering its target
+or texture resources; destroyTarget refuses a bound target. The caller
+holds the corresponding exact surface pin and foreign-call turn until
+the binding is retired. For terminal whole-owner teardown all its live
+surface pins must remain valid and the shared connection's exclusive
+retirement turn must cover destruction.
+
+Only the selected binding can submit or recover work. No selection,
+target mutation or binding lifecycle operation is admitted while the
+shared command lane has outstanding GPU obligations. A parked binding
+is idle in that lane even if the compositor has not sent its frame
+callback. Applications may maintain independent frame callbacks and
+cadence; this is not concurrent GPU flight or implicit scheduling.
+`presentSurface` and `recoverSurface` require the exact selected binding;
+accepted/rejected enqueue receipts identify it. `currentPresentation`,
+`presentWsi`, `recoverWsi` and `swapchainInfo` operate on the selected
+binding; `presentationInfo` also inspects a parked occurrence. Surface
+loss is a terminal binding fact, not automatic device loss; a failed
+shared Wayland connection is terminal for every role on it.
 
 `WaylandSurface.limits` explicitly admits a maximum image count (1..8)
 and maximum combined logical BGRA payload of the current and candidate
-swapchain. Before replacement, reserve the old admitted image payload
+swapchain. The owner-wide `Options.max_wsi_payload_bytes` bounds the sum
+of live bindings' entire reservations (null admits only the initial
+surface's reservation). Attach refuses before creating a Vulkan surface
+if the sum would exceed the limit. Detach returns the reservation.
+`presentationUsage` reports aggregate binding count, reserved bytes
+and currently admitted payload, separate from explicit allocation sizes.
+Before replacement, reserve the old admitted image payload
 plus the maximum accepted new image count times its tight extent.
 A budget refusal does not retire the old swapchain. Vulkan may allocate
 more images than requested; an inadmissible returned count refuses and
@@ -377,8 +411,8 @@ is terminal for this presentation surface; device loss is terminal
 for the GPU owner. The finite private diagnostic controller bounds
 process lifetime; individual foreign WSI calls may block. No
 queue/device-wide idle fallback or implicit scheduling. See the
-[Zoo live benchmark](../zoo/README.md#private-live-wsi) for actual
-qualification. Genuine device loss and other driver families are not
+[Zoo live benchmark](../zoo/README.md#private-live-wsi) and its
+independent-surface qualification for actual proofs. Genuine device loss and other driver families are not
 yet physically qualified.
 
 Build with `zig build check` or consume `wattle_render` from the distribution.

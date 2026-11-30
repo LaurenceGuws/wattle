@@ -81,6 +81,53 @@ controlled stdin holds). They refuse inherited or unmarked Wayland
 authority. These are qualification executables, not a general public
 GPU surface API.
 
+### Independent live surfaces
+
+The same opt-in build produces `wattle-zoo-wsi-multi-raster` and
+`wattle-zoo-wsi-multi-compute`. The maintained multi-surface controller
+uses the exact frozen compositor fixture, three explicit scale-one
+headless outputs and its existing private virtual-input actor; it never
+addresses the physical session.
+
+```sh
+python -B zoo/live_multi.py --binary zig-out/bin/wattle-zoo-wsi-multi-compute \
+  --cpu-reference zig-out/bin/wattle-zoo --mode shared --timing \
+  --fixture-root /path/to/frozen-snowman \
+  --fixture-manifest /path/to/four-file-fixture.sha256 \
+  --scratch /path/to/short-owned-scratch --render-node /dev/dri/renderD128 \
+  --out /path/to/new-evidence
+```
+
+Repeat with `--mode separate` for three independent devices in the same
+process, on the same Wayland connection and with the same content.
+Use the raster executable to compare that executor. The controller
+freezes input binaries, records CPU affinities and fixture identity,
+and rotates no policy behind the caller's back. Without `--timing`,
+it enables Vulkan synchronization validation and per-role wire
+lifetime census instead of treating those measurements as timings.
+
+After each role's two mapping/settlement frames, two epochs render
+120 primary frames and 15 occasional updates each; the idle role
+never redraws. Independently resize the occasional output and recreate
+its role. In shared mode this rebinds the same retained target with a
+fresh presentation identity. Four checkpoints verify all three actual
+displayed images against independent CPU and GPU captures. The timed
+epochs exclude fixture control and diagnostic readback; record process
+CPU/wall clocks, actual callback overlap observations, PSS, descriptor
+count, explicit allocation bytes and logical WSI reservations. Sample
+one-second held idle intervals separately. Host PSS is not VRAM and
+frame callbacks are not scanout receipts. Same-process comparisons
+account for shared driver state rather than multiplying per-process
+measurements.
+
+Optional private diagnostic fault modes require an explicit matching
+interposer (except `cross_connection`); they are not timing runs.
+The workstream evidence contains the qualified fault libraries and
+their sources. The traced healthy proof checks per-surface attachment,
+commit, buffer and explicit-sync timeline identity through numeric
+Wayland object ID reuse. A cross-connection trace uses aggregate
+counts because numeric proxy IDs are connection-local.
+
 ## Measurement
 
 From the distribution root:

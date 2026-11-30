@@ -90,6 +90,11 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
                 }
                 const wsi_exe = b.addExecutable(.{ .name = if (compute) "wattle-zoo-wsi-compute" else "wattle-zoo-wsi-raster", .root_module = wsi_root, .use_llvm = true, .use_lld = false });
                 wsi_build.dependOn(&b.addInstallArtifact(wsi_exe, .{}).step);
+                const multi_root = b.createModule(.{ .root_source_file = b.path("zoo/wsi_multi.zig"), .target = target, .optimize = optimize });
+                var multi_imports = wsi_root.import_table.iterator();
+                while (multi_imports.next()) |entry| multi_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
+                const multi_exe = b.addExecutable(.{ .name = if (compute) "wattle-zoo-wsi-multi-compute" else "wattle-zoo-wsi-multi-raster", .root_module = multi_root, .use_llvm = true, .use_lld = false });
+                wsi_build.dependOn(&b.addInstallArtifact(multi_exe, .{}).step);
             };
             if (!compute) vulkan_exe = gpu_exe;
             const gpu_bench = b.step(if (compute) "zoo-vulkan-compute-bench" else "zoo-vulkan-bench", "Measure matched actual CPU/Vulkan Zoo scenes");

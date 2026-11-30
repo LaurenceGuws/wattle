@@ -34,6 +34,10 @@ pub const Error = render.Error || std.mem.Allocator.Error || error{
     ImageUnavailable,
     PresentationUnavailable,
     SwapchainBudget,
+    PresentationBound,
+    StalePresentation,
+    PresentationNotSelected,
+    PresentationConnection,
     PresentationRetirementUnknown,
     SwapchainOutOfDate,
     SurfaceLost,
@@ -138,6 +142,9 @@ pub const Options = struct {
     mapping_coordinates: u32 = 0,
     device_index: u32 = 0,
     wayland: ?WaylandSurface = null,
+    /// Aggregate logical reservations of all live presentation bindings.
+    /// Null reserves only the initial surface limit; no implicit growth.
+    max_wsi_payload_bytes: ?u64 = null,
     /// Explicit private compute execution, with no fallback.
     compute_tiles: bool = false,
     /// Reserve one full-image staged update for explicit compute overlap.
@@ -223,6 +230,20 @@ pub const TargetId = struct {
     generation: u64,
 };
 
+/// Exact presentation occurrence, independent of swapchain generations.
+pub const PresentationId = struct {
+    target: TargetId,
+    serial: u64,
+};
+
+/// Aggregate logical reservations, excluding physical driver residency.
+pub const PresentationUsage = struct {
+    count: u32 = 0,
+    limit_bytes: u64 = 0,
+    reserved_bytes: u64 = 0,
+    payload_bytes: u64 = 0,
+};
+
 /// Allocation and last completed image state of one exact target.
 pub const TargetInfo = struct {
     extent: render.Extent,
@@ -249,7 +270,9 @@ fn checked(result: vk.VkResult) Error!void {
 
 const Device = struct {
     instance: vk.VkInstance = null,
-    surface: if (wsi_enabled) vk.VkSurfaceKHR else void = if (wsi_enabled) null else {},
+    // Constructor rollback owns this until the initial Wsi adopts it.
+    seed_surface: if (wsi_enabled) vk.VkSurfaceKHR else void = if (wsi_enabled) null else {},
+    presentation_capable: bool = false,
     physical: vk.VkPhysicalDevice = null,
     logical: vk.VkDevice = null,
     queue: vk.VkQueue = null,
@@ -282,14 +305,7 @@ const Device = struct {
         try checked(vk.vkCreateInstance(&instance_info, null, &instance));
         self.instance = instance;
         if (wsi_enabled) if (wayland) |handles| {
-            const surface_info: vk.VkWaylandSurfaceCreateInfoKHR = .{
-                .sType = vk.VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR,
-                .display = handles.display,
-                .surface = handles.surface,
-            };
-            var surface: vk.VkSurfaceKHR = null;
-            try checked(vk.vkCreateWaylandSurfaceKHR(instance, &surface_info, null, &surface));
-            self.surface = surface;
+            self.seed_surface = try self.createSurface(handles);
         };
         var devices: [max_devices]vk.VkPhysicalDevice = undefined;
         var count: u32 = devices.len;
@@ -312,7 +328,7 @@ const Device = struct {
             if (wsi_enabled) if (wayland) |handles| {
                 const index_: u32 = @intCast(family);
                 var support: vk.VkBool32 = vk.VK_FALSE;
-                try checked(vk.vkGetPhysicalDeviceSurfaceSupportKHR(self.physical, index_, self.surface, &support));
+                try checked(vk.vkGetPhysicalDeviceSurfaceSupportKHR(self.physical, index_, self.seed_surface, &support));
                 if (support != vk.VK_TRUE or vk.vkGetPhysicalDeviceWaylandPresentationSupportKHR(self.physical, index_, handles.display) != vk.VK_TRUE) continue;
             };
             break @intCast(family);
@@ -376,12 +392,33 @@ const Device = struct {
         self.logical = logical;
         vk.vkGetDeviceQueue(self.logical, self.family, 0, &self.queue);
         if (self.queue == null) return error.QueueUnavailable;
+        self.presentation_capable = wayland != null;
         return self;
+    }
+
+    fn createSurface(self: *const Device, handles: WaylandSurface) Error!vk.VkSurfaceKHR {
+        if (comptime !wsi_enabled) return error.PresentationUnavailable;
+        const info: vk.VkWaylandSurfaceCreateInfoKHR = .{
+            .sType = vk.VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR,
+            .display = handles.display,
+            .surface = handles.surface,
+        };
+        var surface: vk.VkSurfaceKHR = null;
+        try checked(vk.vkCreateWaylandSurfaceKHR(self.instance, &info, null, &surface));
+        return surface;
+    }
+
+    fn admitSurface(self: *const Device, handles: WaylandSurface, surface: vk.VkSurfaceKHR) Error!void {
+        if (comptime !wsi_enabled) return error.PresentationUnavailable;
+        var support: vk.VkBool32 = vk.VK_FALSE;
+        try checked(vk.vkGetPhysicalDeviceSurfaceSupportKHR(self.physical, self.family, surface, &support));
+        if (support != vk.VK_TRUE or vk.vkGetPhysicalDeviceWaylandPresentationSupportKHR(self.physical, self.family, handles.display) != vk.VK_TRUE)
+            return error.QueueUnavailable;
     }
 
     fn deinit(self: *Device) void {
         if (self.logical != null) vk.vkDestroyDevice(self.logical, null);
-        if (wsi_enabled) if (self.surface != null) vk.vkDestroySurfaceKHR(self.instance, self.surface, null);
+        if (wsi_enabled) if (self.seed_surface != null) vk.vkDestroySurfaceKHR(self.instance, self.seed_surface, null);
         if (self.instance != null) vk.vkDestroyInstance(self.instance, null);
     }
 
@@ -397,6 +434,7 @@ const Device = struct {
 
 /// Diagnostic WSI receipt. Fences prove resource retirement, not scanout.
 pub const PresentInfo = struct {
+    presentation: PresentationId,
     extent: render.Extent,
     image_count: u32,
     format: vk.VkFormat,
@@ -408,6 +446,7 @@ pub const PresentInfo = struct {
 /// A rejected queue operation still consumed the acquired image and its
 /// synchronization obligations. This receipt is not an admission error.
 pub const PresentRejection = struct {
+    presentation: PresentationId,
     reason: enum { out_of_date, surface_lost, full_screen_lost, timing_queue_full },
     generation: u32,
     image_index: u32,
@@ -442,7 +481,9 @@ const Wsi = struct {
             else => .unknown,
         };
     }
-    limits: SwapchainLimits = .{ .max_images = 0, .max_live_payload_bytes = 0 },
+    handles: WaylandSurface,
+    id: PresentationId,
+    surface: vk.VkSurfaceKHR = null,
     peak_reserved_payload_bytes: u64 = 0,
     swapchain: vk.VkSwapchainKHR = null,
     images: [max_images]vk.VkImage = @splat(null),
@@ -460,34 +501,37 @@ const Wsi = struct {
     surface_lost: bool = false,
     suboptimal: bool = false,
 
-    fn init(device: vk.VkDevice, limits: SwapchainLimits) Error!Wsi {
-        try limits.validate();
-        var self: Wsi = .{ .limits = limits };
+    // Caller owns surface until the complete synchronization owner exists.
+    fn init(device: *const Device, handles: WaylandSurface, id: PresentationId, surface: vk.VkSurfaceKHR) Error!Wsi {
+        try handles.limits.validate();
+        var self: Wsi = .{ .handles = handles, .id = id };
         errdefer self.deinit(device);
         // The loader need not export extension commands as global symbols.
         // zig-audit: acknowledge ptr_cast
         // reason: The Vulkan device dispatch lookup names the exact function ABI.
-        self.release_images = @ptrCast(vk.vkGetDeviceProcAddr(device, "vkReleaseSwapchainImagesKHR"));
+        self.release_images = @ptrCast(vk.vkGetDeviceProcAddr(device.logical, "vkReleaseSwapchainImagesKHR"));
         if (self.release_images == null) return error.PresentationUnavailable;
         const si: vk.VkSemaphoreCreateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
         const fi: vk.VkFenceCreateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
         var semaphore: vk.VkSemaphore = null;
-        try checked(vk.vkCreateSemaphore(device, &si, null, &semaphore));
+        try checked(vk.vkCreateSemaphore(device.logical, &si, null, &semaphore));
         self.available = semaphore;
-        try checked(vk.vkCreateSemaphore(device, &si, null, &semaphore));
+        try checked(vk.vkCreateSemaphore(device.logical, &si, null, &semaphore));
         self.finished = semaphore;
         var fence: vk.VkFence = null;
-        try checked(vk.vkCreateFence(device, &fi, null, &fence));
+        try checked(vk.vkCreateFence(device.logical, &fi, null, &fence));
         self.present_fence = fence;
+        self.surface = surface;
         return self;
     }
 
-    fn deinit(self: *Wsi, device: vk.VkDevice) void {
+    fn deinit(self: *Wsi, device: *const Device) void {
         std.debug.assert(self.phase == .idle or self.phase == .lost);
-        if (self.swapchain != null) vk.vkDestroySwapchainKHR(device, self.swapchain, null);
-        if (self.present_fence != null) vk.vkDestroyFence(device, self.present_fence, null);
-        if (self.finished != null) vk.vkDestroySemaphore(device, self.finished, null);
-        if (self.available != null) vk.vkDestroySemaphore(device, self.available, null);
+        if (self.swapchain != null) vk.vkDestroySwapchainKHR(device.logical, self.swapchain, null);
+        if (self.present_fence != null) vk.vkDestroyFence(device.logical, self.present_fence, null);
+        if (self.finished != null) vk.vkDestroySemaphore(device.logical, self.finished, null);
+        if (self.available != null) vk.vkDestroySemaphore(device.logical, self.available, null);
+        if (self.surface != null) vk.vkDestroySurfaceKHR(device.instance, self.surface, null);
     }
 
     fn configure(self: *Wsi, device: *const Device, size: render.Extent) Error!void {
@@ -496,7 +540,7 @@ const Wsi = struct {
         if (self.swapchain != null and std.meta.eql(self.extent, size) and !self.suboptimal) return;
         if (self.generation == std.math.maxInt(u32)) return error.IdentityExhausted;
         var caps: vk.VkSurfaceCapabilitiesKHR = undefined;
-        try checked(vk.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(device.physical, device.surface, &caps));
+        try checked(vk.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(device.physical, self.surface, &caps));
         if (caps.supportedUsageFlags & vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT == 0 or
             caps.supportedCompositeAlpha & vk.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR == 0 or
             caps.currentTransform != vk.VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) return error.PresentationUnavailable;
@@ -504,13 +548,13 @@ const Wsi = struct {
             size.width > caps.maxImageExtent.width or size.height > caps.maxImageExtent.height) return error.InvalidExtent;
         if (caps.currentExtent.width != std.math.maxInt(u32) and
             (caps.currentExtent.width != size.width or caps.currentExtent.height != size.height)) return error.SwapchainOutOfDate;
-        const plan = try self.limits.admit(try swapchainPayload(self.extent, self.image_count), size, caps.minImageCount, caps.maxImageCount);
+        const plan = try self.handles.limits.admit(try swapchainPayload(self.extent, self.image_count), size, caps.minImageCount, caps.maxImageCount);
 
         var format_count: u32 = 0;
-        try checked(vk.vkGetPhysicalDeviceSurfaceFormatsKHR(device.physical, device.surface, &format_count, null));
+        try checked(vk.vkGetPhysicalDeviceSurfaceFormatsKHR(device.physical, self.surface, &format_count, null));
         var formats: [128]vk.VkSurfaceFormatKHR = undefined;
         if (format_count == 0 or format_count > formats.len) return error.FormatUnavailable;
-        try checked(vk.vkGetPhysicalDeviceSurfaceFormatsKHR(device.physical, device.surface, &format_count, &formats));
+        try checked(vk.vkGetPhysicalDeviceSurfaceFormatsKHR(device.physical, self.surface, &format_count, &formats));
         var chosen: vk.VkFormat = vk.VK_FORMAT_UNDEFINED;
         // Both Wattle executors produce B,G,R,0 bytes. A raw 32-bit
         // image copy into these BGRA swapchain formats preserves them.
@@ -526,7 +570,7 @@ const Wsi = struct {
         if (chosen == vk.VK_FORMAT_UNDEFINED) return error.FormatUnavailable;
         const ci: vk.VkSwapchainCreateInfoKHR = .{
             .sType = vk.VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
-            .surface = device.surface,
+            .surface = self.surface,
             .minImageCount = plan.requested,
             .imageFormat = chosen,
             .imageColorSpace = vk.VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
@@ -693,6 +737,7 @@ const Wsi = struct {
                 if (self.present_result == vk.VK_ERROR_SURFACE_LOST_KHR) self.surface_lost = true;
                 switch (self.present_result) {
                     vk.VK_SUCCESS, vk.VK_SUBOPTIMAL_KHR => return .{ .accepted = .{
+                        .presentation = self.id,
                         .extent = self.extent,
                         .image_count = self.image_count,
                         .format = self.format,
@@ -702,6 +747,7 @@ const Wsi = struct {
                     } },
                     else => {
                         const rejection: PresentRejection = .{
+                            .presentation = self.id,
                             .reason = switch (self.present_result) {
                                 vk.VK_ERROR_OUT_OF_DATE_KHR => .out_of_date,
                                 vk.VK_ERROR_SURFACE_LOST_KHR => .surface_lost,
@@ -1881,6 +1927,7 @@ const TargetImage = struct {
     payload_bytes: usize,
     image: Image,
     ready: bool = false,
+    wsi: if (wsi_enabled) ?Wsi else void = if (wsi_enabled) null else {},
 };
 
 const State = struct {
@@ -1912,7 +1959,8 @@ const State = struct {
     command: vk.VkCommandBuffer = null,
     fence: vk.VkFence = null,
     pending: Pending = .none,
-    wsi: if (wsi_enabled) Wsi else void = if (wsi_enabled) .{} else {},
+    next_wsi_serial: u64 = 1,
+    wsi_budget: u64 = 0,
     failed: bool = false,
 
     fn targetSlot(self: *State, index: u32) *?TargetImage {
@@ -1933,6 +1981,72 @@ const State = struct {
             if (entry.generation == id.generation) return entry;
         }
         return error.StaleTarget;
+    }
+
+    fn targetId(self: *const State, entry: *const TargetImage) TargetId {
+        return .{ .owner_identity = self.resources.identity, .slot = entry.slot, .generation = entry.generation };
+    }
+
+    fn selectedWsi(self: *State) ?*Wsi {
+        if (comptime !wsi_enabled) return null;
+        const entry = self.selected_target orelse return null;
+        if (entry.wsi) |*wsi| return wsi;
+        return null;
+    }
+
+    // Selection cannot change until the selected binding's shared-lane
+    // obligations retire. Parked bindings are necessarily idle.
+    fn wsiBusy(self: *State) bool {
+        if (comptime !wsi_enabled) return false;
+        const wsi = self.selectedWsi() orelse return false;
+        return wsi.phase != .idle;
+    }
+
+    fn lookupWsi(self: *State, id: PresentationId) Error!*Wsi {
+        if (comptime !wsi_enabled) return error.PresentationUnavailable;
+        const entry = self.lookupTarget(id.target) catch |err| switch (err) {
+            error.StaleTarget => return error.StalePresentation,
+            else => return err,
+        };
+        if (entry.wsi) |*wsi| if (wsi.id.serial == id.serial) return wsi;
+        return error.StalePresentation;
+    }
+
+    fn wsiUsage(self: *State) Error!PresentationUsage {
+        var result: PresentationUsage = .{ .limit_bytes = self.wsi_budget };
+        if (comptime !wsi_enabled) return result;
+        for (0..self.options.max_targets) |index| {
+            const entry = self.targetSlot(@intCast(index)).* orelse continue;
+            const wsi = entry.wsi orelse continue;
+            result.count += 1;
+            result.reserved_bytes += wsi.handles.limits.max_live_payload_bytes;
+            result.payload_bytes += try swapchainPayload(wsi.extent, wsi.image_count);
+        }
+        return result;
+    }
+
+    fn attach(self: *State, entry: *TargetImage, handles: WaylandSurface, seed: bool) Error!PresentationId {
+        if (comptime !wsi_enabled) return error.PresentationUnavailable;
+        if (!self.device.presentation_capable) return error.PresentationUnavailable;
+        if (entry.wsi != null) return error.PresentationBound;
+        try handles.limits.validate();
+        if (self.next_wsi_serial == std.math.maxInt(u64)) return error.IdentityExhausted;
+        const usage = try self.wsiUsage();
+        if (handles.limits.max_live_payload_bytes > self.wsi_budget - usage.reserved_bytes) return error.SwapchainBudget;
+        for (0..self.options.max_targets) |index| {
+            const live = self.targetSlot(@intCast(index)).* orelse continue;
+            const wsi = live.wsi orelse continue;
+            if (wsi.handles.display != handles.display) return error.PresentationConnection;
+            if (wsi.handles.surface == handles.surface) return error.PresentationBound;
+        }
+        const surface = if (seed) self.device.seed_surface else try self.device.createSurface(handles);
+        errdefer if (!seed) vk.vkDestroySurfaceKHR(self.device.instance, surface, null);
+        if (!seed) try self.device.admitSurface(handles, surface);
+        const id: PresentationId = .{ .target = self.targetId(entry), .serial = self.next_wsi_serial };
+        entry.wsi = try Wsi.init(&self.device, handles, id, surface);
+        if (seed) self.device.seed_surface = null;
+        self.next_wsi_serial += 1;
+        return id;
     }
 
     fn targetPayload(self: *State, size: render.Extent) Error!usize {
@@ -1993,7 +2107,12 @@ const State = struct {
     fn deinit(self: *State) void {
         std.debug.assert(self.pending == .none);
         const device = self.device.logical;
-        if (wsi_enabled) self.wsi.deinit(device);
+        if (wsi_enabled) {
+            if (self.initial_target) |*entry| if (entry.wsi) |*wsi| wsi.deinit(&self.device);
+            for (self.extra_targets) |*slot| {
+                if (slot.*) |*entry| if (entry.wsi) |*wsi| wsi.deinit(&self.device);
+            }
+        }
         if (self.fence != null) vk.vkDestroyFence(device, self.fence, null);
         if (self.pool != null) vk.vkDestroyCommandPool(device, self.pool, null);
         self.sampling.deinit(device);
@@ -2228,9 +2347,13 @@ pub const Offscreen = opaque {
         if (@import("builtin").cpu.arch.endian() != .little) return error.BackendUnavailable;
         const extent = options.extent;
         try extent.validate();
-        if (wsi_enabled) if (options.wayland) |surface| {
-            try surface.limits.validate();
-        };
+        if (wsi_enabled) {
+            if (options.wayland) |surface| {
+                try surface.limits.validate();
+                if ((options.max_wsi_payload_bytes orelse surface.limits.max_live_payload_bytes) < surface.limits.max_live_payload_bytes)
+                    return error.SwapchainBudget;
+            } else if (options.max_wsi_payload_bytes != null) return error.PresentationUnavailable;
+        } else if (options.wayland != null or options.max_wsi_payload_bytes != null) return error.PresentationUnavailable;
         const pixels = std.math.mul(usize, extent.width, extent.height) catch return error.ArithmeticOverflow;
         const bytes = std.math.mul(usize, pixels, 4) catch return error.ArithmeticOverflow;
         if (options.max_targets == 0 or options.max_targets > max_targets) return error.TargetLimit;
@@ -2328,7 +2451,12 @@ pub const Offscreen = opaque {
         try checked(vk.vkCreateFence(impl.device.logical, &fence_info, null, &fence));
         impl.fence = fence;
         if (wsi_enabled) if (options.wayland) |surface| {
-            impl.wsi = try Wsi.init(impl.device.logical, surface.limits);
+            impl.wsi_budget = options.max_wsi_payload_bytes orelse surface.limits.max_live_payload_bytes;
+            // zig-audit: acknowledge discard
+            // reason: The initial exact occurrence is available via currentPresentation.
+            _ = try impl.attach(impl.target(), surface, true);
+            // The bootstrap pair is now owned only by the binding.
+            impl.options.wayland = null;
         };
         // zig-audit: acknowledge ptr_cast
         // reason: Hide the stable allocation from callers.
@@ -2341,15 +2469,15 @@ pub const Offscreen = opaque {
         const impl = self.state();
         // Destruction may explicitly cancel a known acquired image or
         // finish an enqueued present. A timeout keeps this owner alive.
-        if (wsi_enabled) {
+        if (wsi_enabled) if (impl.selectedWsi()) |wsi| {
             // zig-audit: acknowledge discard
             // reason: Terminal destruction consumes any recovered presentation receipt.
-            _ = impl.wsi.recover(impl) catch |err| blk: {
-                impl.wsi.noteError(impl, err);
-                if (impl.wsi.phase != .idle and impl.wsi.phase != .lost) return err;
+            _ = wsi.recover(impl) catch |err| blk: {
+                wsi.noteError(impl, err);
+                if (wsi.phase != .idle and wsi.phase != .lost) return err;
                 break :blk null;
             };
-        }
+        };
         impl.wait() catch |err| switch (err) {
             error.DeviceLost => {},
             else => return err,
@@ -2385,7 +2513,7 @@ pub const Offscreen = opaque {
     /// Exact current target; selection does not change its identity.
     pub fn currentTarget(self: *Offscreen) TargetId {
         const impl = self.state();
-        return .{ .owner_identity = impl.resources.identity, .slot = impl.target().slot, .generation = impl.target().generation };
+        return impl.targetId(impl.target());
     }
 
     /// Read-only metadata, without changing selection or consuming a fence.
@@ -2445,6 +2573,7 @@ pub const Offscreen = opaque {
         if (impl.list != null) return error.FrameActive;
         const entry = try impl.lookupTarget(id);
         if (entry == impl.target()) return error.TargetActive;
+        if (wsi_enabled and entry.wsi != null) return error.PresentationBound;
         impl.target_bytes -= entry.image.bytes;
         impl.target_count -= 1;
         entry.image.deinit(impl.device.logical);
@@ -2538,7 +2667,7 @@ pub const Offscreen = opaque {
     pub fn requireIdle(self: *Offscreen) Error!void {
         const impl = self.state();
         if (impl.failed) return error.BackendFailed;
-        if (impl.pending != .none or (wsi_enabled and impl.wsi.phase != .idle)) return error.GpuBusy;
+        if (impl.pending != .none or impl.wsiBusy()) return error.GpuBusy;
     }
 
     /// Observe the exact current submission without blocking. A signaled
@@ -2546,14 +2675,14 @@ pub const Offscreen = opaque {
     pub fn poll(self: *Offscreen) Error!bool {
         const impl = self.state();
         if (impl.failed) return error.BackendFailed;
-        if (wsi_enabled and impl.wsi.phase != .idle) return error.GpuBusy;
+        if (impl.wsiBusy()) return error.GpuBusy;
         return impl.complete(0);
     }
 
     /// Retry retirement of the current submission.
     pub fn wait(self: *Offscreen) Error!void {
         const impl = self.state();
-        if (wsi_enabled and impl.wsi.phase != .idle) return error.GpuBusy;
+        if (impl.wsiBusy()) return error.GpuBusy;
         try impl.wait();
     }
 
@@ -2563,7 +2692,7 @@ pub const Offscreen = opaque {
     pub fn allocateTexture(self: *Offscreen, extent: render.Extent, pixel_format: render.PixelFormat) Error!render.Texture {
         const impl = self.state();
         if (impl.failed) return error.BackendFailed;
-        if (impl.pending != .none or (wsi_enabled and impl.wsi.phase != .idle)) return error.GpuBusy;
+        if (impl.pending != .none or impl.wsiBusy()) return error.GpuBusy;
         if (impl.list) |active| {
             if (active.work != null) return error.FrameActive;
         }
@@ -2647,7 +2776,7 @@ pub const Offscreen = opaque {
     pub fn destroyTexture(self: *Offscreen, texture: render.Texture) Error!void {
         const impl = self.state();
         if (impl.failed) return error.BackendFailed;
-        if (impl.pending != .none or (wsi_enabled and impl.wsi.phase != .idle)) return error.GpuBusy;
+        if (impl.pending != .none or impl.wsiBusy()) return error.GpuBusy;
         if (impl.list != null) return error.FrameActive;
         const resource = try impl.resources.lookup(texture);
         if (!impl.options.compute_tiles) checked(vk.vkFreeDescriptorSets(impl.device.logical, impl.sampling.pool, 1, &resource.set)) catch |err| {
@@ -2668,7 +2797,7 @@ pub const Offscreen = opaque {
     pub fn updateTexture(self: *Offscreen, texture: render.Texture, origin: render.Offset, source: render.PixelView) Error!void {
         const impl = self.state();
         if (impl.failed) return error.BackendFailed;
-        if (impl.pending != .none or (wsi_enabled and impl.wsi.phase != .idle)) return error.GpuBusy;
+        if (impl.pending != .none or impl.wsiBusy()) return error.GpuBusy;
         const resource = try impl.resources.lookup(texture);
         if (resource.staged) return error.TextureUnavailable;
         // Only first upload of an unreferenced image can occur during
@@ -2746,18 +2875,53 @@ pub const Offscreen = opaque {
         const impl = self.state();
         if (impl.failed) return error.BackendFailed;
         if (impl.options.overlap_upload_bytes == 0) return error.BackendUnavailable;
-        if ((wsi_enabled and impl.wsi.phase != .idle) or (impl.pending != .none and impl.pending != .draw)) return error.GpuBusy;
+        if (impl.wsiBusy() or (impl.pending != .none and impl.pending != .draw)) return error.GpuBusy;
         return impl.openList(self, true);
     }
 
-    /// Snapshot the separate logical WSI admission contract.
-    pub fn swapchainInfo(self: *Offscreen) Error!SwapchainInfo {
+    /// Exact current presentation occurrence, if the selected target is bound.
+    pub fn currentPresentation(self: *Offscreen) ?PresentationId {
+        const wsi = self.state().selectedWsi() orelse return null;
+        return wsi.id;
+    }
+
+    /// Attach one exact idle target without changing selection.
+    /// Caller holds the exact Wayland pin and exclusive foreign turn.
+    pub fn attachWsi(self: *Offscreen, target: TargetId, handles: WaylandSurface) Error!PresentationId {
         if (comptime !wsi_enabled) return error.PresentationUnavailable;
         const impl = self.state();
-        if (impl.device.surface == null) return error.PresentationUnavailable;
-        const wsi = &impl.wsi;
+        try self.requireIdle();
+        if (impl.list != null) return error.FrameActive;
+        const entry = try impl.lookupTarget(target);
+        return impl.attach(entry, handles, false) catch |err| {
+            if (err == error.DeviceLost) impl.failed = true;
+            return err;
+        };
+    }
+
+    /// Retire an exact idle binding without destroying its render target.
+    /// Caller must retire the corresponding Wayland lifetime pin afterward.
+    pub fn detachWsi(self: *Offscreen, id: PresentationId) Error!void {
+        if (comptime !wsi_enabled) return error.PresentationUnavailable;
+        const impl = self.state();
+        try self.requireIdle();
+        if (impl.list != null) return error.FrameActive;
+        const wsi = try impl.lookupWsi(id);
+        wsi.deinit(&impl.device);
+        const entry = try impl.lookupTarget(id.target);
+        entry.wsi = null;
+    }
+
+    /// Aggregate logical reservations for all independently bound surfaces.
+    pub fn presentationUsage(self: *Offscreen) Error!PresentationUsage {
+        return self.state().wsiUsage();
+    }
+
+    /// Snapshot an exact binding without selecting or mutating it.
+    pub fn presentationInfo(self: *Offscreen, id: PresentationId) Error!SwapchainInfo {
+        const wsi = try self.state().lookupWsi(id);
         return .{
-            .limits = wsi.limits,
+            .limits = wsi.handles.limits,
             .extent = wsi.extent,
             .image_count = wsi.image_count,
             .payload_bytes = try swapchainPayload(wsi.extent, wsi.image_count),
@@ -2767,33 +2931,49 @@ pub const Offscreen = opaque {
         };
     }
 
-    /// Present the selected, completed image using an explicitly configured
-    /// diagnostic WSI device. The copy and present fences both retire here.
-    pub fn presentWsi(self: *Offscreen) Error!PresentOutcome {
+    /// Snapshot the selected binding's separate logical WSI admission.
+    pub fn swapchainInfo(self: *Offscreen) Error!SwapchainInfo {
+        return self.presentationInfo(self.currentPresentation() orelse return error.PresentationUnavailable);
+    }
+
+    /// Present the exact selected binding and completed image.
+    /// The copy and presentation-resource fences retire before the receipt.
+    pub fn presentSurface(self: *Offscreen, id: PresentationId) Error!PresentOutcome {
         if (comptime !wsi_enabled) return error.PresentationUnavailable;
         const impl = self.state();
         try self.requireIdle();
         if (impl.list != null) return error.FrameActive;
-        if (impl.device.surface == null) return error.PresentationUnavailable;
+        const wsi = try impl.lookupWsi(id);
+        if (impl.selectedWsi() != wsi) return error.PresentationNotSelected;
         if (!impl.target().ready) return error.ImageUnavailable;
-        return impl.wsi.present(impl) catch |err| {
-            impl.wsi.noteError(impl, err);
+        return wsi.present(impl) catch |err| {
+            wsi.noteError(impl, err);
             return err;
         };
     }
 
-    /// Explicitly retire the outstanding WSI phase. Null means no queued
-    /// presentation was completed (including successful cancellation).
-    /// A rejected enqueue returns a typed receipt, never an admission error.
-    /// Timeout preserves the exact phase for another recovery attempt.
-    pub fn recoverWsi(self: *Offscreen) Error!?PresentOutcome {
+    /// Present the selected completed target's attached surface.
+    pub fn presentWsi(self: *Offscreen) Error!PresentOutcome {
+        return self.presentSurface(self.currentPresentation() orelse return error.PresentationUnavailable);
+    }
+
+    /// Retire the exact selected binding's outstanding phase. Null means
+    /// no completed enqueue; timeout retains the original obligations.
+    pub fn recoverSurface(self: *Offscreen, id: PresentationId) Error!?PresentOutcome {
         if (comptime !wsi_enabled) return error.PresentationUnavailable;
         const impl = self.state();
-        if (impl.device.surface == null) return error.PresentationUnavailable;
-        return impl.wsi.recover(impl) catch |err| {
-            impl.wsi.noteError(impl, err);
+        if (impl.list != null or impl.pending != .none) return error.GpuBusy;
+        const wsi = try impl.lookupWsi(id);
+        if (impl.selectedWsi() != wsi) return error.PresentationNotSelected;
+        return wsi.recover(impl) catch |err| {
+            wsi.noteError(impl, err);
             return err;
         };
+    }
+
+    /// Explicitly retire the selected binding's outstanding presentation.
+    pub fn recoverWsi(self: *Offscreen) Error!?PresentOutcome {
+        return self.recoverSurface(self.currentPresentation() orelse return error.PresentationUnavailable);
     }
 
     /// Explicit diagnostic GPU-to-host transfer, preserving target padding.
@@ -2805,7 +2985,7 @@ pub const Offscreen = opaque {
         if (target.width_px != extent.width or target.height_px != extent.height) return error.InvalidExtent;
         if (impl.list != null) return error.FrameActive;
         if (impl.failed) return error.BackendFailed;
-        if (impl.pending != .none or (wsi_enabled and impl.wsi.phase != .idle)) return error.GpuBusy;
+        if (impl.pending != .none or impl.wsiBusy()) return error.GpuBusy;
         if (!impl.target().ready) return error.ImageUnavailable;
         try impl.begin();
         const copy: vk.VkBufferImageCopy = .{

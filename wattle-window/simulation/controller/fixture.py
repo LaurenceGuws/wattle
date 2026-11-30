@@ -18,7 +18,9 @@ def fixture_root():
     return root
 
 class Fixture:
-    def __init__(self,out,text_input=False,*,single_output=False,gpu_render_node=None,server_cpu=3):
+    def __init__(self,out,text_input=False,*,single_output=False,gpu_render_node=None,server_cpu=3,output_specs=None):
+        if output_specs is not None:
+            require(not single_output and 1 <= len(output_specs) <= 8,"explicit fixture output count")
         self.out=out
         base=fixture_root()
         scratch=Path(os.environ["WATTLE_SIM_SCRATCH"]).resolve(strict=True)
@@ -42,6 +44,10 @@ class Fixture:
                          "scale":{"numerator":1,"denominator":1},"at":{"x":0,"y":0}},
                        {"name":"HEADLESS-1","mode":{"width":1536,"height":960,"refresh_mhz":60000},
                          "scale":{"numerator":3,"denominator":2},"at":{"x":1280,"y":0}}]}
+        if output_specs is not None:
+            self.config={"backend":{"driver":"headless","input":"none","headless_outputs":len(output_specs)},
+                         "publish_session_environment":False,"children":[],
+                         "private":{"display_control":True,"second_seat":True},"initial_workspaces":len(output_specs),"outputs":output_specs}
         if single_output:
             # Match the finite live Zoo control: initial toplevel configure,
             # then the compositor's ordinary full-output replacement.
