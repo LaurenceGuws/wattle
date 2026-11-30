@@ -86,7 +86,8 @@ pub const LogicalDestination = struct {
 /// changing the original sampling mapping.
 pub const Sample = struct {
     texture: render.Texture,
-    source: render.Rect,
+    /// Null selects the entire admitted source image.
+    source: ?render.Rect = null,
     destination: Destination,
     clip: ?render.Rect = null,
     filter: render.Filter = .nearest,
@@ -439,9 +440,27 @@ const Transfer = struct {
     }
 };
 
-const Prepared = struct {
-    projection: render.SamplingProjection,
-    offset: u32,
+// These records never leave the owning State. Admission resolves identity,
+// crop, exact clipped coverage and all shader inputs once.
+const Prepared = union(enum) {
+    fill: Fill,
+    sample: PreparedSample,
+};
+const PreparedSample = struct {
+    rect: render.Rect,
+    slot: u32,
+    mapping: Sampling.Mapping,
+    axes: ?struct {
+        mapping: render.sampling_mapping.Mapping,
+        x: u32,
+        y: u32,
+    } = null,
+};
+const ActiveList = struct {
+    serial: u64,
+    background: ?render.Rgb = null,
+    used: usize = 0,
+    coordinates: u32 = 0,
 };
 
 // Bounded exact coverage of the current dependency group. An intersecting
@@ -688,39 +707,19 @@ const Sampling = struct {
         if (self.sampler != null) vk.vkDestroySampler(device, self.sampler, null);
     }
 
-    fn record(self: *const Sampling, command: vk.VkCommandBuffer, options: Options, resources: []const ?Resource, commands: []const Command, prepared: []const ?Prepared) void {
+    fn record(self: *const Sampling, command: vk.VkCommandBuffer, options: Options, resources: []const ?Resource, commands: []const Prepared) void {
         const extent = options.extent;
         var overlap: Overlap = .{};
         var bound_slot: ?u32 = null;
-        for (commands, 0..) |operation, index| {
-            var mapped = false;
-            var destination: [4]i32 = undefined;
-            const rect = switch (operation) {
-                .fill => |fill| fill.rect.intersect(extent.bounds()) orelse continue,
-                .sample => |sample| blk: {
-                    if (sample.opacity == 0) continue;
-                    switch (sample.destination) {
-                        .physical => |physical| {
-                            var visible = physical.intersect(extent.bounds()) orelse continue;
-                            if (sample.clip) |clip| visible = visible.intersect(clip) orelse continue;
-                            destination = .{ physical.x, physical.y, @intCast(physical.width), @intCast(physical.height) };
-                            break :blk visible;
-                        },
-                        .logical => {
-                            const entry = prepared[index] orelse continue;
-                            const visible = entry.projection.visible;
-                            // Both visible sides fit 14 bits.
-                            destination = .{ visible.x, visible.y, @bitCast(visible.width | (visible.height << 16)), @intCast(entry.offset) };
-                            mapped = true;
-                            break :blk visible;
-                        },
-                    }
-                },
+        for (commands) |*operation| {
+            const rect = switch (operation.*) {
+                .fill => |fill| fill.rect,
+                .sample => |sample| sample.rect,
             };
             // Leading clears/fills need only rasterization order. The first
             // sample must see all those writes. After that, track every
             // attachment access, including fills, across dependency groups.
-            if (options.composite and (operation == .sample or bound_slot != null)) {
+            if (options.composite and (operation.* == .sample or bound_slot != null)) {
                 const overlaps = overlap.include(rect);
                 if (bound_slot == null or overlaps) {
                     const barrier: vk.VkMemoryBarrier = .{
@@ -731,7 +730,7 @@ const Sampling = struct {
                     vk.vkCmdPipelineBarrier(command, composite_stages, composite_stages, vk.VK_DEPENDENCY_BY_REGION_BIT, 1, &barrier, 0, null, 0, null);
                 }
             }
-            if (operation == .fill) {
+            if (operation.* == .fill) {
                 const attachment: vk.VkClearAttachment = .{
                     .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT,
                     .colorAttachment = 0,
@@ -744,36 +743,24 @@ const Sampling = struct {
                 vk.vkCmdClearAttachments(command, 1, &attachment, 1, &area);
                 continue;
             }
-            const sample = operation.sample;
+            const sample = &operation.sample;
             if (bound_slot == null) {
                 vk.vkCmdBindPipeline(command, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, self.pipeline);
                 const viewport: vk.VkViewport = .{ .width = @floatFromInt(extent.width), .height = @floatFromInt(extent.height), .maxDepth = 1 };
                 vk.vkCmdSetViewport(command, 0, 1, &viewport);
             }
             // Admission resolved the same live slot before recording.
-            const resource = &resources[sample.texture.slot].?;
-            if (bound_slot != sample.texture.slot) {
+            const resource = &resources[sample.slot].?;
+            if (bound_slot != sample.slot) {
                 vk.vkCmdBindDescriptorSets(command, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, self.layout, 0, 1, &resource.set, 0, null);
-                bound_slot = sample.texture.slot;
+                bound_slot = sample.slot;
             }
             const scissor: vk.VkRect2D = .{
                 .offset = .{ .x = rect.x, .y = rect.y },
                 .extent = .{ .width = rect.width, .height = rect.height },
             };
-            const mapping: Mapping = .{
-                .source = .{ sample.source.x, sample.source.y, @intCast(sample.source.width), @intCast(sample.source.height) },
-                .destination = destination,
-                .linear_filter = @as(u32, @intFromBool(sample.filter == .linear)) | (@as(u32, @intFromBool(mapped)) << 1),
-                .source_format = switch (resource.format) {
-                    .xrgb8888 => 0,
-                    .rgba8 => 1,
-                    .alpha8 => 2,
-                },
-                .opacity = sample.opacity,
-                .tint = @as(u32, sample.tint.red) << 16 | @as(u32, sample.tint.green) << 8 | sample.tint.blue,
-            };
             vk.vkCmdSetScissor(command, 0, 1, &scissor);
-            vk.vkCmdPushConstants(command, self.layout, vk.VK_SHADER_STAGE_FRAGMENT_BIT, 0, if (options.composite) @sizeOf(Mapping) else opaque_mapping_bytes, &mapping);
+            vk.vkCmdPushConstants(command, self.layout, vk.VK_SHADER_STAGE_FRAGMENT_BIT, 0, if (options.composite) @sizeOf(Mapping) else opaque_mapping_bytes, &sample.mapping);
             vk.vkCmdDraw(command, 3, 1, 0, 0);
         }
     }
@@ -803,7 +790,9 @@ const State = struct {
     pass: vk.VkRenderPass = null,
     transfer: Transfer = .{},
     resources: Registry,
-    prepared: []?Prepared = &.{},
+    prepared: []Prepared = &.{},
+    list: ?ActiveList = null,
+    next_list_serial: u64 = 1,
     texture_bytes: u64 = 0,
     usage: render.Usage = .{ .textures = 0, .texture_bytes = 0 },
     sampling: Sampling = .{},
@@ -830,6 +819,80 @@ const State = struct {
         if (self.pass != null) vk.vkDestroyRenderPass(device, self.pass, null);
         self.device.deinit();
         self.allocator.destroy(self);
+    }
+
+    fn append(self: *State, operation: Prepared, coordinates: u32) Error!void {
+        const active = &self.list.?;
+        if (active.background == null) return error.ImageUnavailable;
+        if (active.used == self.prepared.len) return error.CommandBudget;
+        self.prepared[active.used] = operation;
+        active.used += 1;
+        // At most max_commands * 2 * max_sample_side entries.
+        comptime std.debug.assert(max_commands * 2 * max_sample_side <= std.math.maxInt(i32));
+        active.coordinates += coordinates;
+    }
+
+    fn admitFill(self: *State, fill: Fill) Error!void {
+        try fill.rect.validate();
+        const visible = fill.rect.intersect(self.options.extent.bounds()) orelse return;
+        try self.append(.{ .fill = .{ .rect = visible, .color = fill.color } }, 0);
+    }
+
+    fn admitSample(self: *State, sample: Sample, mask: ?bool) Error!void {
+        const resource = try self.resources.lookup(sample.texture);
+        if (!resource.ready) return error.TextureUnavailable;
+        if (mask) |expected| {
+            if ((resource.format == .alpha8) != expected) return error.FormatMismatch;
+        }
+        if (!self.options.composite and sample.opacity != 255) return error.CompositeUnavailable;
+        if (sample.clip) |clip| try clip.validate();
+        const crop = try resource.extent.crop(sample.source);
+        var entry: PreparedSample = .{
+            .rect = undefined,
+            .slot = sample.texture.slot,
+            .mapping = .{
+                .source = .{ crop.x, crop.y, @intCast(crop.width), @intCast(crop.height) },
+                .destination = undefined,
+                .linear_filter = @intFromBool(sample.filter == .linear),
+                .source_format = switch (resource.format) {
+                    .xrgb8888 => 0,
+                    .rgba8 => 1,
+                    .alpha8 => 2,
+                },
+                .opacity = sample.opacity,
+                .tint = @as(u32, sample.tint.red) << 16 | @as(u32, sample.tint.green) << 8 | sample.tint.blue,
+            },
+        };
+        var coordinates: u32 = 0;
+        switch (sample.destination) {
+            .physical => |physical| {
+                try physical.validate();
+                if (physical.width > max_sample_side or physical.height > max_sample_side) return error.InvalidGeometry;
+                entry.rect = physical.intersect(self.options.extent.bounds()) orelse return;
+                if (sample.clip) |clip| entry.rect = entry.rect.intersect(clip) orelse return;
+                entry.mapping.destination = .{ physical.x, physical.y, @intCast(physical.width), @intCast(physical.height) };
+            },
+            .logical => |logical| {
+                if (self.options.mapping_coordinates == 0) return error.MappingUnavailable;
+                var projection = (try logical.geometry.samplingProjection(self.options.extent, logical.rect)) orelse return;
+                if (sample.clip) |clip| projection.visible = projection.visible.intersect(clip) orelse return;
+                const visible = projection.visible;
+                entry.rect = visible;
+                entry.mapping.destination = .{
+                    visible.x,                                        visible.y,
+                    @bitCast(visible.width | (visible.height << 16)), @intCast(self.list.?.coordinates),
+                };
+                entry.mapping.linear_filter |= 2;
+                entry.axes = .{
+                    .mapping = render.sampling_mapping.Mapping.init(projection.viewport, projection.absolute, crop),
+                    .x = @intCast(visible.x - projection.viewport.physical.x),
+                    .y = @intCast(visible.y - projection.viewport.physical.y),
+                };
+                coordinates = visible.width + visible.height;
+            },
+        }
+        if (sample.opacity == 0) return;
+        try self.append(.{ .sample = entry }, coordinates);
     }
 
     fn begin(self: *State) Error!void {
@@ -938,7 +1001,7 @@ pub const Offscreen = opaque {
         errdefer impl.deinit();
         if (@as(u64, options.max_textures) + 2 > impl.device.properties.limits.maxMemoryAllocationCount) return error.TextureLimit;
         if (mapping_bytes > impl.device.properties.limits.maxStorageBufferRange) return error.MappingBudget;
-        if (mapping_bytes != 0) impl.prepared = try allocator.alloc(?Prepared, options.max_commands);
+        impl.prepared = try allocator.alloc(Prepared, options.max_commands);
         impl.image = try Image.init(&impl.device, extent, options.max_allocation_bytes, .{ .target = options.composite });
         impl.pass = try Image.createPass(impl.device.logical, options.composite);
         try impl.image.createFramebuffer(impl.device.logical, extent, impl.pass);
@@ -1011,6 +1074,7 @@ pub const Offscreen = opaque {
     pub fn resize(self: *Offscreen, size: render.Extent) Error!void {
         const impl = self.state();
         try self.requireIdle();
+        if (impl.list != null) return error.FrameActive;
         try size.validate();
         if (std.meta.eql(size, impl.options.extent)) return;
         if (impl.options.max_textures != 0 and (size.width > max_sample_side or size.height > max_sample_side)) return error.InvalidExtent;
@@ -1083,7 +1147,8 @@ pub const Offscreen = opaque {
         return .{ .extent = resource.extent, .format = resource.format, .ready = resource.ready };
     }
 
-    /// Refuse a new recording lease while work is pending or failed.
+    /// Refuse pending or failed GPU work. A live host-only list may
+    /// admit an initial upload into a newly allocated image.
     pub fn requireIdle(self: *Offscreen) Error!void {
         const impl = self.state();
         if (impl.failed) return error.BackendFailed;
@@ -1135,12 +1200,13 @@ pub const Offscreen = opaque {
         return handle;
     }
 
-    /// Retire an exact texture only with no pending submission. No slot
+    /// Retire an exact texture only with no live list or pending submission. No slot
     /// or descriptor is reused before the GPU has completed its last use.
     pub fn destroyTexture(self: *Offscreen, texture: render.Texture) Error!void {
         const impl = self.state();
         if (impl.failed) return error.BackendFailed;
         if (impl.pending != .none) return error.GpuBusy;
+        if (impl.list != null) return error.FrameActive;
         const resource = try impl.resources.lookup(texture);
         checked(vk.vkFreeDescriptorSets(impl.device.logical, impl.sampling.pool, 1, &resource.set)) catch |err| {
             if (err == error.DeviceLost) impl.failed = true;
@@ -1154,12 +1220,16 @@ pub const Offscreen = opaque {
     }
 
     /// Replace a contained region of one retained texture. The first
-    /// upload initializes the whole image. Source padding is not copied.
+    /// upload initializes the whole image. Only first uploads are allowed
+    /// during list admission. Source padding is not copied.
     pub fn updateTexture(self: *Offscreen, texture: render.Texture, origin: render.Offset, source: render.PixelView) Error!void {
         const impl = self.state();
         if (impl.failed) return error.BackendFailed;
         if (impl.pending != .none) return error.GpuBusy;
         const resource = try impl.resources.lookup(texture);
+        // Only first upload of an unreferenced image can occur during
+        // admission. Existing prepared sources remain immutable.
+        if (impl.list != null and resource.ready) return error.FrameActive;
         const extent = resource.extent;
         try source.validate();
         if (source.format != resource.format) return error.FormatMismatch;
@@ -1222,91 +1292,35 @@ pub const Offscreen = opaque {
         try self.wait();
     }
 
-    /// Admit, record and submit a single draw without waiting. Host command
-    /// and geometry borrows end on return; GPU storage remains exclusively
-    /// owned until the caller polls or waits successfully.
+    /// Admit, record and submit a single draw without waiting. The direct
+    /// and retained-frame paths use the same owner-private command list.
     pub fn submitDraw(self: *Offscreen, background: render.Rgb, commands: []const Command) Error!void {
         const impl = self.state();
-        if (impl.failed) return error.BackendFailed;
-        if (impl.pending != .none) return error.GpuBusy;
+        const list = try self.beginList();
+        errdefer list.abort() catch |err| std.debug.panic("direct list retirement: {t}", .{err});
         if (commands.len > impl.options.max_commands) return error.CommandBudget;
-        var coordinate_count: u32 = 0;
-        for (commands, 0..) |operation, index| {
-            if (impl.prepared.len != 0) impl.prepared[index] = null;
-            if (operation == .fill) {
-                try operation.fill.rect.validate();
-                continue;
+        try list.clear(background);
+        for (commands) |operation| {
+            switch (operation) {
+                .fill => |fill| try impl.admitFill(fill),
+                .sample => |sample| try impl.admitSample(sample, null),
             }
-            const sample = operation.sample;
-            const resource = try impl.resources.lookup(sample.texture);
-            if (!resource.ready) return error.TextureUnavailable;
-            const texture_extent = resource.extent;
-            if (!impl.options.composite and sample.opacity != 255) return error.CompositeUnavailable;
-            if (sample.clip) |clip| try clip.validate();
-            // zig-audit: acknowledge discard
-            // reason: The validated explicit crop is already held in the command.
-            _ = try texture_extent.crop(sample.source);
-            switch (sample.destination) {
-                .physical => |physical| {
-                    try physical.validate();
-                    if (physical.width > max_sample_side or physical.height > max_sample_side) return error.InvalidGeometry;
-                },
-                .logical => |logical| {
-                    if (impl.options.mapping_coordinates == 0) return error.MappingUnavailable;
-                    var projection = (try logical.geometry.samplingProjection(impl.options.extent, logical.rect)) orelse continue;
-                    if (sample.clip) |clip| projection.visible = projection.visible.intersect(clip) orelse continue;
-                    if (sample.opacity == 0) continue;
-                    const count = projection.visible.width + projection.visible.height;
-                    if (count > impl.options.mapping_coordinates - coordinate_count) return error.MappingBudget;
-                    impl.prepared[index] = .{ .projection = projection, .offset = coordinate_count };
-                    coordinate_count += count;
-                },
-            }
+            if (impl.list.?.coordinates > impl.options.mapping_coordinates) return error.MappingBudget;
         }
-        if (coordinate_count != 0) {
-            // zig-audit: acknowledge anyopaque
-            // reason: Vulkan maps the coherent transfer allocation through void**.
-            var mapped: ?*anyopaque = null;
-            checked(vk.vkMapMemory(impl.device.logical, impl.transfer.memory, 0, @as(u64, coordinate_count) * 4, 0, &mapped)) catch |err| {
-                if (err == error.DeviceLost) impl.failed = true;
-                return err;
-            };
-            // Coherent host writes are complete before queue submission;
-            // the exact fence protects reuse by upload/readback/next draw.
-            defer vk.vkUnmapMemory(impl.device.logical, impl.transfer.memory);
-            // zig-audit: acknowledge ptr_cast
-            // reason: The admitted coherent mapping contains coordinate_count u32s.
-            // zig-audit: acknowledge align_cast
-            // reason: Vulkan offset-zero mapping alignment is sufficient for u32.
-            const coordinates: [*]u32 = @ptrCast(@alignCast(mapped orelse return error.VulkanFailure));
-            for (commands, impl.prepared[0..commands.len]) |operation, prepared| {
-                const entry = prepared orelse continue;
-                const projection = entry.projection;
-                const visible = projection.visible;
-                const mapping = render.sampling_mapping.Mapping.init(projection.viewport, projection.absolute, operation.sample.source);
-                const x: u32 = @intCast(visible.x - projection.viewport.physical.x);
-                const y: u32 = @intCast(visible.y - projection.viewport.physical.y);
-                const start: usize = entry.offset;
-                mapping.horizontal.writeCoordinates(x, coordinates[start..][0..visible.width]);
-                mapping.vertical.writeCoordinates(y, coordinates[start + visible.width ..][0..visible.height]);
-            }
-        }
-        try impl.begin();
-        impl.ready = false;
-        const extent = impl.options.extent;
-        const clear = clearColor(background);
-        const begin: vk.VkRenderPassBeginInfo = .{
-            .sType = vk.VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-            .renderPass = impl.pass,
-            .framebuffer = impl.image.framebuffer,
-            .renderArea = .{ .extent = .{ .width = extent.width, .height = extent.height } },
-            .clearValueCount = 1,
-            .pClearValues = &clear,
-        };
-        vk.vkCmdBeginRenderPass(impl.command, &begin, vk.VK_SUBPASS_CONTENTS_INLINE);
-        impl.sampling.record(impl.command, impl.options, impl.resources.slots, commands, impl.prepared);
-        vk.vkCmdEndRenderPass(impl.command);
-        try impl.queue(.draw);
+        try list.submit();
+    }
+
+    /// Start an empty owner-private command list. The exact lease is the
+    /// only authority to append, clear, submit or abort it.
+    pub fn beginList(self: *Offscreen) Error!Recording {
+        const impl = self.state();
+        try self.requireIdle();
+        if (impl.list != null) return error.FrameActive;
+        if (impl.next_list_serial == std.math.maxInt(u64)) return error.IdentityExhausted;
+        const serial = impl.next_list_serial;
+        impl.next_list_serial += 1;
+        impl.list = .{ .serial = serial };
+        return .{ .owner = self, .owner_identity = impl.resources.identity, .serial = serial };
     }
 
     /// Explicit diagnostic GPU-to-host transfer, preserving target padding.
@@ -1316,6 +1330,7 @@ pub const Offscreen = opaque {
         try target.validate();
         const extent = impl.options.extent;
         if (target.width_px != extent.width or target.height_px != extent.height) return error.InvalidExtent;
+        if (impl.list != null) return error.FrameActive;
         if (impl.failed) return error.BackendFailed;
         if (impl.pending != .none) return error.GpuBusy;
         if (!impl.ready) return error.ImageUnavailable;
@@ -1351,5 +1366,119 @@ pub const Offscreen = opaque {
         for (0..extent.height) |row| {
             @memcpy(target.pixels[row * target.stride_bytes ..][0..row_bytes], source[row * row_bytes ..][0..row_bytes]);
         }
+    }
+};
+
+/// Exact lease on the owner's admitted draw list. It never exposes
+/// prepared records or caller-forgeable admission metadata.
+pub const Recording = struct {
+    owner: *Offscreen,
+    owner_identity: u64,
+    serial: u64,
+
+    fn live(self: Recording) render.Error!*State {
+        const impl = self.owner.state();
+        if (self.owner_identity != impl.resources.identity) return error.WrongOwner;
+        const active = impl.list orelse return error.StaleFrame;
+        if (active.serial != self.serial) return error.StaleFrame;
+        return impl;
+    }
+
+    fn writable(self: Recording) Error!*State {
+        const impl = try self.live();
+        try self.owner.requireIdle();
+        return impl;
+    }
+
+    /// Discard earlier admitted commands and start from a complete clear.
+    pub fn clear(self: Recording, color: render.Rgb) Error!void {
+        const impl = try self.writable();
+        impl.list.?.used = 0;
+        impl.list.?.coordinates = 0;
+        impl.list.?.background = color;
+    }
+
+    /// Project and admit a logical fill without a second validation pass.
+    pub fn fillLogical(self: Recording, geometry: render.Geometry, local: render.FractionalRect, color: render.Rgb) Error!void {
+        const impl = try self.writable();
+        const rect = (try geometry.project(impl.options.extent, local)) orelse return;
+        try impl.append(.{ .fill = .{ .rect = rect, .color = color } }, 0);
+    }
+
+    /// Admit a logical retained draw once. Geometry is validated here;
+    /// no geometry borrow or raw command survives the append.
+    pub fn sample(self: Recording, texture: render.Texture, geometry: render.Geometry, options: render.Sample, tint: render.Rgb, mask: bool) Error!void {
+        const impl = try self.writable();
+        const logical: LogicalDestination = .{ .geometry = geometry, .rect = options.destination };
+        try impl.admitSample(.{
+            .texture = texture,
+            .source = options.source,
+            .destination = .{ .logical = &logical },
+            .filter = options.filter,
+            .opacity = options.opacity,
+            .tint = tint,
+        }, mask);
+    }
+
+    /// Abandon the list even after a failed or pending cold upload.
+    /// This does not retire outstanding GPU work or change the last image.
+    pub fn abort(self: Recording) render.Error!void {
+        const impl = try self.live();
+        impl.list = null;
+    }
+
+    /// Submit the owned prepared list, consuming the lease on success.
+    /// All capacity checks precede target mutation; refusal retains the
+    /// lease so the caller can explicitly abort or clear it.
+    pub fn submit(self: Recording) Error!void {
+        const impl = try self.writable();
+        const active = impl.list.?;
+        const background = active.background orelse return error.ImageUnavailable;
+        const coordinate_count = active.coordinates;
+        if (coordinate_count > impl.options.mapping_coordinates) return error.MappingBudget;
+        const commands = impl.prepared[0..active.used];
+        if (coordinate_count != 0) {
+            // zig-audit: acknowledge anyopaque
+            // reason: Vulkan maps the coherent transfer allocation through void**.
+            var mapped: ?*anyopaque = null;
+            checked(vk.vkMapMemory(impl.device.logical, impl.transfer.memory, 0, @as(u64, coordinate_count) * 4, 0, &mapped)) catch |err| {
+                if (err == error.DeviceLost) impl.failed = true;
+                return err;
+            };
+            // Coherent host writes are complete before queue submission;
+            // the exact fence protects reuse by upload/readback/next draw.
+            defer vk.vkUnmapMemory(impl.device.logical, impl.transfer.memory);
+            // zig-audit: acknowledge ptr_cast
+            // reason: The admitted coherent mapping contains coordinate_count u32s.
+            // zig-audit: acknowledge align_cast
+            // reason: Vulkan offset-zero mapping alignment is sufficient for u32.
+            const coordinates: [*]u32 = @ptrCast(@alignCast(mapped orelse return error.VulkanFailure));
+            for (commands) |*operation| {
+                if (operation.* != .sample) continue;
+                const entry = &operation.sample;
+                const axes = entry.axes orelse continue;
+                const visible = entry.rect;
+                const start: usize = @intCast(entry.mapping.destination[3]);
+                axes.mapping.horizontal.writeCoordinates(axes.x, coordinates[start..][0..visible.width]);
+                axes.mapping.vertical.writeCoordinates(axes.y, coordinates[start + visible.width ..][0..visible.height]);
+            }
+        }
+        try impl.begin();
+        impl.ready = false;
+        const extent = impl.options.extent;
+        const clear_value = clearColor(background);
+        const begin: vk.VkRenderPassBeginInfo = .{
+            .sType = vk.VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+            .renderPass = impl.pass,
+            .framebuffer = impl.image.framebuffer,
+            .renderArea = .{ .extent = .{ .width = extent.width, .height = extent.height } },
+            .clearValueCount = 1,
+            .pClearValues = &clear_value,
+        };
+        vk.vkCmdBeginRenderPass(impl.command, &begin, vk.VK_SUBPASS_CONTENTS_INLINE);
+        impl.sampling.record(impl.command, impl.options, impl.resources.slots, commands);
+        vk.vkCmdEndRenderPass(impl.command);
+        try impl.queue(.draw);
+        impl.list = null;
     }
 };

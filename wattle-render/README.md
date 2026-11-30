@@ -136,11 +136,25 @@ reservation. Each texture has one dedicated image allocation and
 descriptor set; the device, pipeline, sampler, descriptor pool and
 transfer buffer are shared. Actual aggregate Vulkan allocations are
 bounded separately from logical retained pixel bytes. Fill-only owners do not create a sampling
-pipeline or descriptor pool. A single command list interleaves opaque
-physical fills and sampled textures in painter order. The entire list is
-admitted before recording, including invisible commands; rejected lists
-preserve the previous completed image. Logical fills use the shared
-Geometry projection. Capture is a separate diagnostic transfer.
+pipeline or descriptor pool. The owner reserves one bounded prepared
+command list for both direct borrowed command lists and retained-frame
+recording. Admission resolves the exact texture identity, crop, clipped
+coverage and shader inputs once; no caller geometry borrow survives
+admission. A list interleaves opaque fills and sampled textures in
+painter order. Invisible operations still validate before becoming
+no-ops. Direct lists admit their entire input count; incremental lists
+count visible operations. Logical fills use the shared Geometry
+projection. Capture is a separate diagnostic transfer.
+
+An exact owner/serial recording lease controls the prepared list. Clear
+discards earlier commands and coordinate counts; abort abandons the list
+without changing the completed image. Submission checks the aggregate
+coordinate capacity before touching the target. Existing resident images
+cannot be updated or destroyed while a list is live. Newly allocated
+images may receive their first complete upload during admission; they
+cannot be referenced before initialization. Resize, another list and
+readback require retirement of the current list. No caller-provided
+prevalidated metadata or resource pointer can bypass admission.
 
 Retained source images use unsigned integer byte formats:
 R8G8B8A8_UINT for RGBA8 and little-endian XRGB8888, with an exact
@@ -197,8 +211,10 @@ this slice. No window connection or implicit CPU fallback.
 
 The opt-in qualification graph also exports a private retained-only
 frame recorder, `wattle_render_vulkan_frame`. Its initial physical
-target, command list, logical destination storage and retirement capacity
-are admitted at construction. Frame admission uses the owned GPU extent,
+target, owner-private prepared command capacity and deferred retirement
+capacity are admitted at construction. The frame recorder uses the
+underlying list's exact serial; it does not retain a second raw command
+list or logical destination storage. Frame admission uses the owned GPU extent,
 not a host Target; Viewport.fitExtent supplies the shared aspect-fit
 mapping. A live frame requires an explicit clear. Clear discards queued
 operations, abort discards unsubmitted operations, and end submits once

@@ -334,7 +334,7 @@ test "retained opaque texture upload and clipped mixed-filter sampling match CPU
         try std.testing.expectEqualSlices(u8, &cpu, &gpu);
     }
     var invalid = samples;
-    invalid[4].source.width = 20;
+    invalid[4].source.?.width = 20;
     try std.testing.expectError(error.InvalidSourceRegion, support.drawSamples(owner, background, &fills, &invalid));
     invalid = samples;
     invalid[4].destination.physical.width = 8193;
@@ -679,7 +679,7 @@ test "GPU exact alpha-aware bilinear preserves overlapping draws and partial upd
         // must not modify the last complete image or texture.
         var invalid = samples;
         invalid[15].opacity = 0;
-        invalid[15].source.width = 18;
+        invalid[15].source.?.width = 18;
         try std.testing.expectError(error.InvalidSourceRegion, support.drawSamples(owner, background, &fills, &invalid));
         try std.testing.expectError(error.InvalidSourceRegion, owner.updateTexture(gpu_texture, .{ .x = 1, .y = 0 }, view));
         try owner.readback(actual);

@@ -7,19 +7,15 @@ const vulkan = @import("vulkan");
 const Active = struct {
     serial: u64,
     viewport: render.Viewport,
-    background: ?render.Rgb = null,
+    list: ?vulkan.Recording,
     failed: bool = false,
 };
 
 const State = struct {
     allocator: std.mem.Allocator,
     gpu: *vulkan.Offscreen,
-    commands: []vulkan.Command,
-    destinations: []vulkan.LogicalDestination,
     retired: []?render.Texture,
     retirement_count: usize = 0,
-    used: usize = 0,
-    next_serial: u64 = 1,
     active: ?Active = null,
     pending_serial: ?u64 = null,
 
@@ -51,13 +47,6 @@ const State = struct {
         }
         std.debug.assert(self.retirement_count == 0);
     }
-
-    fn append(self: *State, command: vulkan.Command) vulkan.Error!void {
-        if (self.active.?.background == null) return error.ImageUnavailable;
-        if (self.used == self.commands.len) return error.CommandBudget;
-        self.commands[self.used] = command;
-        self.used += 1;
-    }
 };
 
 /// Private renderer specialization with an independently replaceable target.
@@ -80,13 +69,9 @@ pub const Renderer = opaque {
         errdefer gpu.deinit() catch |err| std.debug.panic("constructor retirement: {t}", .{err});
         const impl = try allocator.create(State);
         errdefer allocator.destroy(impl);
-        const commands = try allocator.alloc(vulkan.Command, options.max_commands);
-        errdefer allocator.free(commands);
-        const destinations = try allocator.alloc(vulkan.LogicalDestination, options.max_commands);
-        errdefer allocator.free(destinations);
         const retired = try allocator.alloc(?render.Texture, options.max_textures);
         @memset(retired, null);
-        impl.* = .{ .allocator = allocator, .gpu = gpu, .commands = commands, .destinations = destinations, .retired = retired };
+        impl.* = .{ .allocator = allocator, .gpu = gpu, .retired = retired };
         // zig-audit: acknowledge ptr_cast
         // reason: Hide the uniquely owned State.
         return @ptrCast(impl);
@@ -98,8 +83,6 @@ pub const Renderer = opaque {
         try impl.gpu.deinit();
         const allocator = impl.allocator;
         allocator.free(impl.retired);
-        allocator.free(impl.destinations);
-        allocator.free(impl.commands);
         allocator.destroy(impl);
     }
 
@@ -174,14 +157,11 @@ pub const Renderer = opaque {
         const impl = self.state();
         if (impl.active != null) return error.FrameActive;
         const geometry = try render.Geometry.root(impl.gpu.targetExtent(), viewport);
-        if (impl.next_serial == std.math.maxInt(u64)) return error.IdentityExhausted;
         try impl.requireIdle();
         try impl.drain();
-        const serial = impl.next_serial;
-        impl.next_serial += 1;
-        impl.used = 0;
-        impl.active = .{ .serial = serial, .viewport = geometry.viewport };
-        return .{ .owner = self, .owner_identity = impl.gpu.identity(), .serial = serial };
+        const list = try impl.gpu.beginList();
+        impl.active = .{ .serial = list.serial, .viewport = geometry.viewport, .list = list };
+        return .{ .owner = self, .owner_identity = list.owner_identity, .serial = list.serial };
     }
 
     /// Explicit diagnostic readback, never part of frame completion.
@@ -205,7 +185,7 @@ pub const Renderer = opaque {
     }
 };
 
-/// Exact live frame lease; queued command borrows do not outlive its owner.
+/// Exact live frame lease on the GPU owner's prepared command list.
 pub const Frame = struct {
     owner: *Renderer,
     owner_identity: u64,
@@ -234,15 +214,14 @@ pub const Frame = struct {
     /// Start from a complete clear, discarding previously queued draws.
     pub fn clear(self: Frame, color: render.Rgb) vulkan.Error!void {
         const impl = try self.recording();
-        impl.used = 0;
-        impl.active.?.background = color;
+        try impl.active.?.list.?.clear(color);
     }
 
     fn queueRecorded(self: Frame) vulkan.Error!*State {
         const impl = try self.recording();
         errdefer impl.active.?.failed = true;
-        const background = impl.active.?.background orelse return error.ImageUnavailable;
-        try impl.gpu.submitDraw(background, impl.commands[0..impl.used]);
+        try impl.active.?.list.?.submit();
+        impl.active.?.list = null;
         return impl;
     }
 
@@ -253,7 +232,6 @@ pub const Frame = struct {
         errdefer impl.active.?.failed = true;
         try impl.gpu.wait();
         try impl.drain();
-        impl.used = 0;
         impl.active = null;
     }
 
@@ -264,7 +242,6 @@ pub const Frame = struct {
         const impl = try self.queueRecorded();
         std.debug.assert(impl.pending_serial == null);
         impl.pending_serial = self.serial;
-        impl.used = 0;
         impl.active = null;
         return .{ .owner = self.owner, .owner_identity = self.owner_identity, .serial = self.serial };
     }
@@ -273,7 +250,7 @@ pub const Frame = struct {
     /// conceal a submission failure or retry work.
     pub fn abort(self: Frame) render.Error!void {
         const impl = try self.live();
-        impl.used = 0;
+        if (impl.active.?.list) |list| try list.abort();
         impl.active = null;
     }
 };
@@ -332,24 +309,24 @@ pub const Canvas = struct {
         return .{ .viewport = self.viewport, .bounds = self.bounds, .clip = self.clip };
     }
 
-    fn validated(self: Canvas) vulkan.Error!*State {
+    // Geometry operations admit their complete input themselves. Check
+    // the live lease and its exact viewport here, not the geometry twice.
+    fn live(self: Canvas) vulkan.Error!*State {
         const impl = try self.frame.recording();
         if (!std.meta.eql(self.viewport, impl.active.?.viewport)) return error.InvalidGeometry;
-        try self.geometry().validate(impl.gpu.targetExtent());
         return impl;
     }
 
     /// Validate lease, geometry and exact retained owner.
     pub fn validateOwner(self: Canvas, owner: *Renderer) vulkan.Error!void {
-        // zig-audit: acknowledge discard
-        // reason: Validate without retaining a mutable State borrow.
-        _ = try self.validated();
+        const impl = try self.live();
+        try self.geometry().validate(impl.gpu.targetExtent());
         if (self.frame.owner != owner) return error.WrongOwner;
     }
 
     /// Derive a child without mutating the parent or its clip.
     pub fn child(self: Canvas, local: render.Rect) vulkan.Error!Canvas {
-        const impl = try self.validated();
+        const impl = try self.live();
         return fromGeometry(self.frame, try self.geometry().child(impl.gpu.targetExtent(), local));
     }
 
@@ -366,9 +343,8 @@ pub const Canvas = struct {
 
     /// Project exact fractional coverage and retain painter order.
     pub fn fillFractionalRect(self: Canvas, local: render.FractionalRect, color: render.Rgb) vulkan.Error!void {
-        const impl = try self.validated();
-        const rect = (try self.geometry().project(impl.gpu.targetExtent(), local)) orelse return;
-        try impl.append(.{ .fill = .{ .rect = rect, .color = color } });
+        const impl = try self.live();
+        try impl.active.?.list.?.fillLogical(self.geometry(), local, color);
     }
 
     /// Record one retained colour texture.
@@ -382,17 +358,12 @@ pub const Canvas = struct {
     }
 
     fn sample(self: Canvas, texture: render.Texture, options: render.Sample, tint: render.Rgb, mask: bool) vulkan.Error!void {
-        const impl = try self.validated();
-        const metadata = try impl.metadata(texture);
-        if (!metadata.ready) return error.TextureUnavailable;
-        if ((metadata.format == .alpha8) != mask) return error.FormatMismatch;
-        const crop = try metadata.extent.crop(options.source);
-        const geometry_ = self.geometry();
-        if (try geometry_.samplingProjection(impl.gpu.targetExtent(), options.destination) == null or options.opacity == 0) return;
-        if (impl.used == impl.commands.len) return error.CommandBudget;
-        const destination = &impl.destinations[impl.used];
-        destination.* = .{ .geometry = geometry_, .rect = options.destination };
-        try impl.append(.{ .sample = .{ .texture = texture, .source = crop, .destination = .{ .logical = destination }, .filter = options.filter, .opacity = options.opacity, .tint = tint } });
+        const impl = try self.live();
+        // Logical revocation belongs to the frame owner; the underlying
+        // list resolves the actual image identity and admits geometry.
+        if (texture.owner_identity == impl.gpu.identity() and texture.slot < impl.retired.len and
+            impl.retired[texture.slot] != null) return error.StaleTexture;
+        try impl.active.?.list.?.sample(texture, self.geometry(), options, tint, mask);
     }
 };
 
@@ -505,9 +476,8 @@ test "recorder constructor rolls back every bounded host allocation" {
         .max_allocation_bytes = 1024 * 1024,
         .composite = true,
     };
-    // Raw state, registry, preparation; recorder state, commands,
-    // destinations and deferred retirement storage.
-    for (0..7) |index| {
+    // Raw state, registry, prepared list; recorder state and retirement.
+    for (0..5) |index| {
         var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = index });
         try std.testing.expectError(error.OutOfMemory, Renderer.init(failing.allocator(), options));
     }

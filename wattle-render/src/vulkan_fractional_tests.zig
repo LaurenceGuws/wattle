@@ -663,3 +663,128 @@ test "integer source formats preserve every byte and native XRGB channel order" 
     for (0..3) |row| try std.testing.expectEqualSlices(u8, &.{ 0x53, 0x53, 0x53 }, actual[row * pitch + 1024 ..][0..3]);
     try std.testing.expectEqualSlices(u8, &.{ 0x53, 0x53, 0x53, 0x53, 0x53 }, actual[pitch * 3 ..]);
 }
+
+test "owned list admits once, protects sources, and consumes its exact lease" {
+    const allocator = std.testing.allocator;
+    const extent: render.Extent = .{ .width = 4, .height = 2 };
+    const options: vulkan.Options = .{
+        .extent = extent,
+        .max_textures = 2,
+        .max_texture_bytes = 4,
+        .max_commands = 2,
+        .mapping_coordinates = 8,
+        .composite = true,
+        .max_allocation_bytes = 1024 * 1024,
+    };
+    const owner = try vulkan.Offscreen.init(allocator, options);
+    defer retire(owner);
+    const other = try vulkan.Offscreen.init(allocator, options);
+    defer retire(other);
+    const source = try render.PixelView.init(&.{ 255, 0, 0, 255 }, .{
+        .extent = .{ .width = 1, .height = 1 },
+        .stride_bytes = 4,
+        .max_bytes = 4,
+        .format = .rgba8,
+    });
+    const a = try owner.allocateTexture(source.extent, source.format);
+    try owner.updateTexture(a, .{ .x = 0, .y = 0 }, source);
+    const ink: render.Rgb = .{ .red = 11, .green = 23, .blue = 47 };
+    const white: render.Rgb = .{ .red = 255, .green = 255, .blue = 255 };
+    const prior: render.Rgb = .{ .red = 2, .green = 3, .blue = 5 };
+    try owner.draw(prior, &.{});
+    var bytes: [4 * 2 * 4]u8 = undefined;
+    const target = try render.Target.init(&bytes, .{
+        .width_px = 4,
+        .height_px = 2,
+        .stride_bytes = 16,
+        .max_bytes = bytes.len,
+    });
+    try owner.readback(target);
+    const before = bytes;
+    const list = try owner.beginList();
+    try std.testing.expectError(error.FrameActive, owner.beginList());
+    try std.testing.expectError(error.FrameActive, owner.draw(ink, &.{}));
+    try std.testing.expectError(error.FrameActive, owner.readback(target));
+    try std.testing.expectError(error.FrameActive, owner.resize(extent));
+    try std.testing.expectError(error.FrameActive, owner.destroyTexture(a));
+    try std.testing.expectError(error.FrameActive, owner.updateTexture(a, .{ .x = 0, .y = 0 }, source));
+
+    var forged = list;
+    forged.serial += 1;
+    try std.testing.expectError(error.StaleFrame, forged.clear(ink));
+    forged = list;
+    forged.owner = other;
+    try std.testing.expectError(error.WrongOwner, forged.abort());
+    const geometry = try render.Geometry.root(extent, null);
+    const left: render.Sample = .{ .destination = .{ .x = 0, .y = 0, .width = 2, .height = 2 }, .filter = .linear };
+    try std.testing.expectError(error.ImageUnavailable, list.sample(a, geometry, left, white, false));
+    try list.clear(ink);
+    try list.sample(a, geometry, left, white, false);
+
+    // A cold glyph may be allocated and initialized while commands exist.
+    // It cannot be used before initialization or modified afterward.
+    const b = try owner.allocateTexture(source.extent, source.format);
+    try std.testing.expectError(error.TextureUnavailable, list.sample(b, geometry, left, white, false));
+    const green = try render.PixelView.init(&.{ 0, 255, 0, 255 }, .{
+        .extent = source.extent,
+        .stride_bytes = 4,
+        .max_bytes = 4,
+        .format = .rgba8,
+    });
+    try owner.updateTexture(b, .{ .x = 0, .y = 0 }, green);
+    try std.testing.expectError(error.FrameActive, owner.updateTexture(b, .{ .x = 0, .y = 0 }, source));
+
+    var invisible = left;
+    invisible.opacity = 0;
+    invisible.destination.x = 99;
+    try list.sample(a, geometry, invisible, white, false);
+    invisible.source = .{ .x = 0, .y = 0, .width = 2, .height = 1 };
+    try std.testing.expectError(error.InvalidSourceRegion, list.sample(a, geometry, invisible, white, false));
+    invisible.source = null;
+    var invalid_geometry = geometry;
+    invalid_geometry.clip.?.width = 5;
+    try std.testing.expectError(error.InvalidGeometry, list.sample(a, invalid_geometry, invisible, white, false));
+    try std.testing.expectError(error.FormatMismatch, list.sample(a, geometry, invisible, white, true));
+    var right = left;
+    right.destination.x = 2;
+    try list.sample(b, geometry, right, white, false);
+    try std.testing.expectError(error.CommandBudget, list.sample(a, geometry, left, white, false));
+    // Both valid samples exactly fill the coordinate capacity.
+    try list.submit();
+    try std.testing.expectError(error.StaleFrame, list.abort());
+    try std.testing.expectError(error.StaleFrame, list.sample(a, geometry, left, white, false));
+    try std.testing.expectError(error.GpuBusy, owner.beginList());
+    try owner.wait();
+    try owner.readback(target);
+    for (0..2) |y| {
+        for (0..4) |x| {
+            const expected: [4]u8 = if (x < 2) .{ 0, 0, 255, 0 } else .{ 0, 255, 0, 0 };
+            try std.testing.expectEqualSlices(u8, &expected, bytes[(y * 4 + x) * 4 ..][0..4]);
+        }
+    }
+    const completed = bytes;
+    const next = try owner.beginList();
+    try std.testing.expectError(error.StaleFrame, list.submit());
+    try next.clear(ink);
+    // 6 + 4 coordinates, beyond the fixed budget. Refusal must
+    // preserve the old image and retain the lease until clear/abort.
+    var full = left;
+    full.destination.width = 4;
+    try next.sample(a, geometry, full, white, false);
+    try next.sample(b, geometry, left, white, false);
+    try std.testing.expectError(error.MappingBudget, next.submit());
+    try next.abort();
+    try owner.readback(target);
+    try std.testing.expectEqualSlices(u8, &completed, &bytes);
+    const clear = try owner.beginList();
+    try clear.clear(ink);
+    try clear.sample(a, geometry, full, white, false);
+    try clear.sample(b, geometry, left, white, false);
+    try clear.clear(prior); // reset both command and coordinate budgets
+    try clear.submit();
+    try owner.wait();
+    try owner.readback(target);
+    try std.testing.expectEqualSlices(u8, &before, &bytes);
+    try owner.destroyTexture(a);
+    try owner.destroyTexture(b);
+}
