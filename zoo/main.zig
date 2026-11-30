@@ -6,6 +6,8 @@ const api = @import("window");
 const Window = api.Window;
 const Scene = @import("scene.zig").Scene;
 const use_gpu = @import("selection").gpu;
+const use_sdl = @import("selection").sdl != .none;
+const offscreen = use_gpu or use_sdl;
 const reactor = @import("reactor");
 const harness = @import("harness");
 
@@ -57,8 +59,8 @@ const Options = struct {
         }
         if (result.frames == 0 or result.frames > 3600 or result.dose > @import("scene.zig").max_dose or
             result.width < 96 or result.width > 4096 or result.height < 96 or result.height > 4096 or
-            (result.hold and !result.live) or (result.measure and result.live) or (use_gpu and result.live) or (!use_gpu and result.asynchronous) or
-            (result.resize != .none and (result.live or result.width < 192 or result.height < 192 or result.frames % 2 != 0))) return error.InvalidOptions;
+            (result.hold and !result.live) or (result.measure and result.live) or (offscreen and result.live) or (!use_gpu and result.asynchronous) or
+            (result.resize != .none and (use_sdl or result.live or result.width < 192 or result.height < 192 or result.frames % 2 != 0))) return error.InvalidOptions;
         if (result.resize == .letterbox) {
             // zig-audit: acknowledge discard
             // reason: Admit the alternate extent before constructing the scene.
@@ -97,7 +99,7 @@ fn letterboxExtent(full: render.Extent) !render.Extent {
 // Each resize workload ends at the full extent after an even loop.
 // The letterbox variant retains a constant fitted viewport and density.
 fn drawAtExtent(scene: *Scene, options: Options, target: @import("scene.zig").DrawTarget, iteration: u32) !void {
-    if (options.resize == .none) return scene.draw(target, options.seed, iteration, options.dose);
+    if (use_sdl or options.resize == .none) return scene.draw(target, options.seed, iteration, options.dose);
     const full: render.Extent = .{ .width = options.width, .height = options.height };
     const size: render.Extent = if (iteration % 2 != 0) full else switch (options.resize) {
         .none => full,
@@ -133,7 +135,7 @@ const MeasuredScene = struct {
 
     /// Execute the ordinary deterministic scene without a second drawing path.
     pub fn draw(self: MeasuredScene, iteration: usize) !void {
-        try drawAtExtent(self.scene, self.options, if (use_gpu) {} else self.target, @intCast(iteration));
+        try drawAtExtent(self.scene, self.options, if (offscreen) {} else self.target, @intCast(iteration));
     }
 
     /// Include the last completion in warmup and timed work.
@@ -148,7 +150,7 @@ const MeasuredScene = struct {
 };
 
 fn headless(allocator: std.mem.Allocator, options: Options, scene: *Scene, tracker: ?*harness.Tracker) !void {
-    if (use_gpu and tracker == null) {
+    if (offscreen and tracker == null) {
         // The ordinary GPU lane needs host pixels only for its final receipt.
         for (0..options.frames) |index| try drawAtExtent(scene, options, {}, @intCast(index));
         try scene.finish();
@@ -164,7 +166,7 @@ fn headless(allocator: std.mem.Allocator, options: Options, scene: *Scene, track
         });
         return;
     }
-    if (!use_gpu) for (0..options.frames) |index| try drawAtExtent(scene, options, target, @intCast(index));
+    if (!offscreen) for (0..options.frames) |index| try drawAtExtent(scene, options, target, @intCast(index));
     try scene.capture(target);
     receipt(options, .{ .width = options.width, .height = options.height }, digest(bytes), options.frames, 0, 0);
 }
@@ -273,18 +275,23 @@ pub fn main(init: std.process.Init) !void {
     var scene = try Scene.init(init.gpa, .{ .width = options.width, .height = options.height }, options.dose);
     defer scene.deinit();
     scene.asynchronous = options.asynchronous;
-    if (!use_gpu and options.live) try live(init, options, &scene) else try headless(init.gpa, options, &scene, null);
+    if (!offscreen and options.live) try live(init, options, &scene) else try headless(init.gpa, options, &scene, null);
 }
 
 test "finite bounded CLI admission" {
     const t = std.testing;
     try t.expectEqual(@as(u32, 1024), (try Options.parse(&.{ "--dose", "1024", "--frames", "10" })).dose);
     try t.expectError(error.InvalidOptions, Options.parse(&.{ "--frames", "0" }));
-    try t.expectEqual(Resize.density, (try Options.parse(&.{ "--resize", "--frames", "12" })).resize);
-    try t.expectEqual(Resize.letterbox, (try Options.parse(&.{ "--resize-letterbox", "--width", "900" })).resize);
-    try t.expectEqual(Resize.letterbox, (try Options.parse(&.{ "--resize-letterbox", "--width", "3840", "--height", "2160" })).resize);
-    try t.expectError(error.InvalidOptions, Options.parse(&.{"--resize-letterbox"}));
-    try t.expectError(error.InvalidOptions, Options.parse(&.{ "--resize", "--resize-letterbox" }));
+    if (use_sdl) {
+        try t.expectError(error.InvalidOptions, Options.parse(&.{"--resize"}));
+        try t.expectError(error.InvalidOptions, Options.parse(&.{"--live"}));
+    } else {
+        try t.expectEqual(Resize.density, (try Options.parse(&.{ "--resize", "--frames", "12" })).resize);
+        try t.expectEqual(Resize.letterbox, (try Options.parse(&.{ "--resize-letterbox", "--width", "900" })).resize);
+        try t.expectEqual(Resize.letterbox, (try Options.parse(&.{ "--resize-letterbox", "--width", "3840", "--height", "2160" })).resize);
+        try t.expectError(error.InvalidOptions, Options.parse(&.{"--resize-letterbox"}));
+        try t.expectError(error.InvalidOptions, Options.parse(&.{ "--resize", "--resize-letterbox" }));
+    }
     try t.expectError(error.InvalidOptions, Options.parse(&.{ "--resize", "--frames", "3" }));
     try t.expectError(error.InvalidOptions, Options.parse(&.{ "--resize", "--width", "191" }));
     try t.expectError(error.InvalidOptions, Options.parse(&.{ "--resize", "--live" }));
@@ -304,6 +311,11 @@ test {
     // zig-audit: acknowledge discard
     // reason: Include the deterministic consumer scene proof.
     _ = @import("scene.zig");
+    if (use_sdl) {
+        // zig-audit: acknowledge discard
+        // reason: Include independent native SDL raster expectations.
+        _ = @import("sdl_tests.zig");
+    }
     if (use_gpu) {
         // zig-audit: acknowledge discard
         // reason: Include the actual GPU painter retirement proof only in the GPU graph.

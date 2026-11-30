@@ -1,7 +1,9 @@
 const std = @import("std");
+const Sdl = enum { none, software, vulkan };
 
 /// Build the real cross-package canary, without acquiring unselected packages.
 pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, test_step: *std.Build.Step) void {
+    const sdl_enabled = b.option(bool, "sdl-bench", "Build opt-in SDL3 reference Zoo executables") orelse false;
     const build_step = b.step("zoo-build", "Build Wattle Zoo");
     const bench = b.step("zoo-bench", "Measure the finite CPU sprite dose curve");
     const render = b.modules.get("wattle_render");
@@ -12,6 +14,10 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
         const refusal = b.addFail("Zoo requires Linux and render, image, UI and native Window");
         build_step.dependOn(&refusal.step);
         bench.dependOn(&refusal.step);
+        if (sdl_enabled) {
+            b.step("zoo-sdl-build", "Build SDL reference Zoo executables").dependOn(&refusal.step);
+            test_step.dependOn(&refusal.step);
+        }
         return;
     }
     const root = b.createModule(.{
@@ -28,6 +34,7 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     root.addImport("private_fixture", b.createModule(.{ .root_source_file = b.path("wattle-window/simulation/private.zig"), .target = target, .optimize = optimize }));
     const selection = b.addOptions();
     selection.addOption(bool, "gpu", false);
+    selection.addOption(Sdl, "sdl", .none);
     root.addOptions("selection", selection);
     const exe = b.addExecutable(.{ .name = "wattle-zoo", .root_module = root, .use_llvm = true, .use_lld = false });
     build_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
@@ -44,6 +51,7 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     if (frames) |count| runner.addArgs(&.{ "--frames", b.fmt("{d}", .{count}) });
     if (repeats) |count| runner.addArgs(&.{ "--repeats", b.fmt("{d}", .{count}) });
     bench.dependOn(&runner.step);
+    var vulkan_exe: ?*std.Build.Step.Compile = null;
     if (b.modules.get("wattle_render_vulkan_frame")) |gpu| {
         const gpu_root = b.createModule(.{ .root_source_file = b.path("zoo/main.zig"), .target = target, .optimize = optimize });
         var imports = root.import_table.iterator();
@@ -52,10 +60,12 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
         }
         const gpu_selection = b.addOptions();
         gpu_selection.addOption(bool, "gpu", true);
+        gpu_selection.addOption(Sdl, "sdl", .none);
         gpu_root.addOptions("selection", gpu_selection);
         gpu_root.addImport("wattle_render_vulkan_frame", gpu);
         const gpu_exe = b.addExecutable(.{ .name = "wattle-zoo-vulkan", .root_module = gpu_root, .use_llvm = true, .use_lld = false });
         build_step.dependOn(&b.addInstallArtifact(gpu_exe, .{}).step);
+        vulkan_exe = gpu_exe;
         const gpu_bench = b.step("zoo-vulkan-bench", "Measure matched actual CPU/Vulkan Zoo scenes");
         const gpu_runner = b.addSystemCommand(&.{ "python3", "-B" });
         gpu_runner.addFileArg(b.path("zoo/benchmark.py"));
@@ -73,6 +83,60 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
         const gpu_run = b.addRunArtifact(gpu_tests);
         gpu_run.has_side_effects = true;
         test_step.dependOn(&gpu_run.step);
+    }
+    if (sdl_enabled) {
+        const sdl_build = b.step("zoo-sdl-build", "Build SDL software and Vulkan reference Zoo executables");
+        const competition = b.step("zoo-competition", "Measure Wattle Vulkan/CPU and SDL references in one Zoo");
+        const competition_runner = b.addSystemCommand(&.{ "python3", "-B" });
+        competition_runner.addFileArg(b.path("zoo/benchmark.py"));
+        competition_runner.setCwd(b.path("."));
+        competition_runner.has_side_effects = true;
+        if (vulkan_exe) |gpu_exe| {
+            competition_runner.addArg("--binary");
+            competition_runner.addArtifactArg2(gpu_exe, .{});
+            competition_runner.addArg("--reference");
+            competition_runner.addArtifactArg2(exe, .{});
+            competition.dependOn(&competition_runner.step);
+        } else competition.dependOn(&b.addFail("Zoo competition requires -Dvulkan-tests=true").step);
+        if (out) |path| competition_runner.addArgs(&.{ "--out", path });
+        if (frames) |count| competition_runner.addArgs(&.{ "--frames", b.fmt("{d}", .{count}) });
+        if (repeats) |count| competition_runner.addArgs(&.{ "--repeats", b.fmt("{d}", .{count}) });
+        if (b.option([]const u8, "zoo-bench-baseline", "Frozen previous Wattle Vulkan Zoo executable")) |baseline| {
+            competition_runner.addArgs(&.{ "--baseline", baseline });
+        }
+        const headers = b.addWriteFiles();
+        const header = headers.add("sdl-reference.h", "#include <SDL3/SDL.h>\n");
+        const abi = b.addTranslateC(.{ .root_source_file = header, .target = target, .optimize = optimize });
+        abi.linkSystemLibrary("SDL3", .{});
+        const reference = b.createModule(.{
+            .root_source_file = b.path("zoo/sdl_reference.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        reference.addImport("wattle_render", render.?);
+        reference.addImport("sdl_abi", abi.createModule());
+        reference.linkSystemLibrary("SDL3", .{});
+        for ([_]Sdl{ .software, .vulkan }) |backend| {
+            const sdl_root = b.createModule(.{ .root_source_file = b.path("zoo/main.zig"), .target = target, .optimize = optimize });
+            var imports = root.import_table.iterator();
+            while (imports.next()) |entry| {
+                if (!std.mem.eql(u8, entry.key_ptr.*, "selection")) sdl_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
+            }
+            const sdl_selection = b.addOptions();
+            sdl_selection.addOption(bool, "gpu", false);
+            sdl_selection.addOption(Sdl, "sdl", backend);
+            sdl_root.addOptions("selection", sdl_selection);
+            sdl_root.addImport("sdl_reference", reference);
+            const name = b.fmt("wattle-zoo-sdl-{s}", .{@tagName(backend)});
+            const sdl_exe = b.addExecutable(.{ .name = name, .root_module = sdl_root, .use_llvm = true, .use_lld = false });
+            sdl_build.dependOn(&b.addInstallArtifact(sdl_exe, .{}).step);
+            competition_runner.addArg(if (backend == .vulkan) "--sdl-vulkan" else "--sdl-software");
+            competition_runner.addArtifactArg2(sdl_exe, .{});
+            const sdl_tests = b.addTest(.{ .name = b.fmt("{s}-tests", .{name}), .root_module = sdl_root, .use_llvm = true, .use_lld = false });
+            const sdl_run = b.addRunArtifact(sdl_tests);
+            sdl_run.has_side_effects = true;
+            test_step.dependOn(&sdl_run.step);
+        }
     }
     const tests = b.addTest(.{ .root_module = root, .use_llvm = true, .use_lld = false });
     test_step.dependOn(&b.addRunArtifact(tests).step);

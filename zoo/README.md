@@ -104,6 +104,58 @@ available from the distribution:
 
     zig build drawing-bench -Dpackages=ui -Ddrawing-bench-workloads=ui -Doptimize=ReleaseFast
 
+
+## SDL reference competition
+
+SDL is development-only. The opt-in Zoo graph uses the installed SDL3
+headers and shared library (3.4.0 or newer, matching compile/runtime
+version); it does not restore vendored SDL, SDL_ttf, public renderer
+selection, window integration or a fallback. Build all four lanes:
+
+    zig build zoo-build zoo-sdl-build -Dvulkan-tests=true -Dsdl-bench=true -Doptimize=ReleaseFast
+
+Run the fixed-target five-lane competition, including a previously frozen
+Wattle Vulkan executable:
+
+    zig build zoo-competition -Dvulkan-tests=true -Dsdl-bench=true -Doptimize=ReleaseFast -Dzoo-bench-baseline=/path/to/previous-vulkan-executable
+
+For explicit extents and doses:
+
+    python -B zoo/benchmark.py --binary zig-out/bin/wattle-zoo-vulkan --baseline /path/to/previous-vulkan-executable --reference zig-out/bin/wattle-zoo --sdl-vulkan zig-out/bin/wattle-zoo-sdl-vulkan --sdl-software zig-out/bin/wattle-zoo-sdl-software --width 3840 --height 2160 --doses 0 64 1024 4096 --frames 20 --repeats 3
+
+The baseline and CPU reference are exact-raster gates. SDL references
+must be repeatable within each lane, but their native filtering, geometry
+rasterization and blending do not implement Wattle's exact Q16,
+alpha-aware, single-rounding contract. Report differing RGB pixels,
+maximum/mean channel error and unused-byte differences separately; do not
+declare SDL output equivalent or relax Wattle's correctness gate to win
+a timing comparison. Only the unused XRGB byte is normalized at SDL
+diagnostic capture, outside timing. Same image decode, raster generator,
+sprite sequence, shared geometry/clip and actual UI painter; alpha8
+coverage expands once to white RGBA at SDL upload and the video texture
+uses SDL's streaming lock/copy/unlock. Native SDL filter/alpha/tint states
+and scissor clipping are retained, not a second Wattle rasterizer.
+
+SDL software owns an offscreen surface. SDL Vulkan explicitly requests a
+hardware Vulkan GPU device and offscreen video driver, creates an offscreen
+SDL GPU renderer and render-target texture, and completes each frame using
+SDL_RenderPresent followed by SDL_WaitForGPUIdle. No window, compositor,
+vsync, implicit driver fallback or diagnostic readback in timed work.
+The device-wide idle call is the public SDL completion boundary, not a
+swapchain or asynchronous throughput benchmark. SDL native waits have no
+caller deadline; the existing external child-process deadline bounds the
+diagnostic. SDL lanes currently refuse resize, live and async flags.
+No SDL dependency is linked into CPU/Vulkan Wattle executables or public
+packages. Ordinary checks do not acquire SDL; explicit -Dsdl-bench=true
+adds reference tests. Both reference executables report exact SDL
+version/revision, renderer identity and hardware device where applicable.
+The controller freezes executable identities, records the resolved SDL
+library path/hash before and after measurement, rotates multi-lane trial
+order, and retains raw captures and process/allocator receipts.
+Host PSS is not total device memory; tracked Zig counters exclude SDL and
+driver heaps. Keep the prior accepted Wattle Vulkan binary for each
+subsequent competition and retain failures and losses as evidence.
+
 ## Private capture
 
 The existing Window simulator controller supplies the isolated,

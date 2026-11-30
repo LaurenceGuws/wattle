@@ -54,3 +54,7 @@ Recorded in AGENTS.md by commit `5a9f114` on 28 November 2026.
 > the first should probably move to the rendering mod?
 
 > ok aligned comrade lets make a cozy simulator environment for ourselves, we can read some of tigerbeetle(dev_references)'s style and actual sim ideology for a calibraion bar
+
+## Recorded 2026-11-30T07:32:00Z
+
+> ok perfect comrade, can we pragmatically bring sdl back just for benching against our backends? so vk can compete against its prev iteration and sdl until we beat sdl on our terms

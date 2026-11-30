@@ -1,7 +1,6 @@
 """Summarize fresh-process timing and Linux memory samples without hiding variance."""
 
 import statistics as stats
-import struct
 
 
 def medians(samples):
@@ -20,12 +19,19 @@ def pixel_difference(output, scenario, first, second, pixels):
                 "unused_byte_only_difference": 0}
     count = maximum = total = unused_only = 0
     # XRGB8888 words are native-endian.
-    for (av,), (bv,) in zip(struct.iter_unpack("=I", a), struct.iter_unpack("=I", b)):
-        delta = [abs(((av >> shift) & 255) - ((bv >> shift) & 255)) for shift in (0, 8, 16)]
-        count += any(delta)
-        maximum = max(maximum, *delta)
-        total += sum(delta)
-        unused_only += av != bv and not any(delta)
+    for av, bv in zip(memoryview(a).cast("I"), memoryview(b).cast("I")):
+        if av == bv:
+            continue
+        red = abs(((av >> 16) & 255) - ((bv >> 16) & 255))
+        green = abs(((av >> 8) & 255) - ((bv >> 8) & 255))
+        blue = abs((av & 255) - (bv & 255))
+        delta = red + green + blue
+        if delta:
+            count += 1
+            maximum = max(maximum, red, green, blue)
+            total += delta
+        else:
+            unused_only += 1
     return {
         "identical": a == b, "rgb_different": count, "pixels": pixels,
         "max_channel_difference": maximum, "mean_channel_difference": total / (pixels * 3),
@@ -94,4 +100,7 @@ def summarize(output, runs, names, repeats, target_extents):
             data["pixels"] = pixel_difference(output, scenario, "native", "reference", width * height)
         if "baseline" in names:
             data["pixels_vs_baseline"] = pixel_difference(output, scenario, "native", "baseline", width * height)
+        for lane in ("sdl-vulkan", "sdl-software"):
+            if lane in names:
+                data["pixels_vs_" + lane] = pixel_difference(output, scenario, "native", lane, width * height)
     return result

@@ -6,18 +6,35 @@ import os
 from pathlib import Path
 import platform
 import signal
+import subprocess
 import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "utils"))
-from controller import choose_affinity, dump, freeze_binaries, require, run
+from controller import choose_affinity, digest, dump, freeze_binaries, require, run
 from summarize import summarize
+
+
+def sdl_library(binary):
+    """Freeze the identity of the actual dynamically linked SDL reference."""
+    result = subprocess.run(["ldd", str(binary)], check=True, capture_output=True, text=True, timeout=10)
+    matches = []
+    for line in result.stdout.splitlines():
+        fields = line.strip().split()
+        if len(fields) >= 3 and fields[0].startswith("libSDL3.so") and fields[1] == "=>":
+            matches.append(Path(fields[2]).resolve(strict=True))
+    require(len(matches) == 1, "SDL reference must resolve exactly one SDL3 shared library")
+    path = matches[0]
+    return {"path": str(path), "sha256": digest(path)}
+
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
-    parser.add_argument("--baseline", type=Path)
+    parser.add_argument("--baseline", type=Path, help="Frozen Wattle executable; require exact final pixels")
+    parser.add_argument("--sdl-vulkan", type=Path, help="SDL3 native Vulkan GPU reference; report pixel differences")
+    parser.add_argument("--sdl-software", type=Path, help="SDL3 native software reference; report pixel differences")
     parser.add_argument("--reference", type=Path, help="Matched second renderer; require exact final capture equality")
     resize = parser.add_mutually_exclusive_group()
     resize.add_argument("--resize", action="store_true", help="Alternate half/full target extent each frame")
@@ -38,6 +55,7 @@ def main():
     require(1 <= args.frames <= 3600 and 1 <= args.repeats <= 20, "frame/repeat limit")
     require(96 <= args.width <= 4096 and 96 <= args.height <= 4096, "extent limit")
     require(not (args.resize or args.resize_letterbox) or (args.frames % 2 == 0 and args.width >= 192 and args.height >= 192), "resize requires even frames and both sides >=192")
+    require(not (args.sdl_vulkan or args.sdl_software) or not (args.resize or args.resize_letterbox), "SDL references currently admit fixed extents only")
     require(0 <= args.seed <= 0xffffffff, "seed limit")
     require(len(args.doses) == len(set(args.doses)) and all(0 <= n <= 4096 for n in args.doses), "dose selection")
     allowed, cpu, controller = choose_affinity(args)
@@ -55,11 +73,23 @@ def main():
         binaries["baseline"] = args.baseline
     if args.reference:
         binaries["reference"] = args.reference
+    if args.sdl_vulkan:
+        binaries["sdl-vulkan"] = args.sdl_vulkan
+    if args.sdl_software:
+        binaries["sdl-software"] = args.sdl_software
     binaries, identities = freeze_binaries(output, binaries)
+    libraries = {name: sdl_library(binary) for name, binary in binaries.items() if name.startswith("sdl-")}
+    # Every competitor is headless. SDL explicitly selects its offscreen
+    # driver internally; do not let any lane borrow a desktop connection.
+    env = os.environ.copy()
+    for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"):
+        env.pop(key, None)
     extent = (args.width, args.height)
     workloads = {f"dose-{dose}": extent for dose in args.doses}
     identity = {
         "schema": "wattle.zoo-bench/v1", "complete": False, "binaries": identities,
+        "sdl_libraries": libraries,
+        "sdl_pixel_policy": "native SDL filter/blend; report RGB differences, do not relax Wattle exact gates",
         "seed": args.seed, "frames": args.frames, "extent": extent, "doses": args.doses,
         "repeats": args.repeats, "affinity_allowed": allowed, "benchmark_cpu": cpu,
         "controller_cpu": controller, "platform": platform.platform(),
@@ -79,8 +109,19 @@ def main():
             cli.append("--resize-letterbox")
         if name == "reference" and args.reference_async:
             cli.append("--async")
+        stderr = output / "stderr.log"
+        start = stderr.stat().st_size if stderr.exists() else 0
         row = run(binaries[name], name, workload, cpu, memory, output,
-                  rounds=args.frames, extent=extent, args=cli)
+                  rounds=args.frames, extent=extent, args=cli, env=env)
+        row["stderr_range"] = [start, stderr.stat().st_size]
+        if name.startswith("sdl-"):
+            with stderr.open("rb") as log:
+                log.seek(start)
+                receipt = log.read(row["stderr_range"][1] - start).decode()
+            require("SDL reference version=" in receipt, "missing SDL version receipt")
+            require("renderer=" + ("gpu" if name == "sdl-vulkan" else "software") in receipt, "SDL renderer identity mismatch")
+            if name == "sdl-vulkan":
+                require("SDL reference driver=vulkan device=" in receipt, "SDL Vulkan device identity missing")
         row["rep"] = rep
         row["dose"] = dose
         rows.append(row)
@@ -89,7 +130,11 @@ def main():
     try:
         names = list(binaries)
         for rep in range(args.repeats):
-            lanes = names if rep % 2 == 0 else list(reversed(names))
+            if len(names) > 3:
+                shift = rep % len(names)
+                lanes = names[shift:] + names[:shift]
+            else:
+                lanes = names if rep % 2 == 0 else list(reversed(names))
             doses = args.doses if rep % 2 == 0 else list(reversed(args.doses))
             for dose in doses:
                 for name in lanes:
@@ -102,6 +147,8 @@ def main():
             require(all(result[name]["pixels"]["identical"] for name in workloads), "reference raster changed")
         if "baseline" in binaries:
             require(all(result[name]["pixels_vs_baseline"]["identical"] for name in workloads), "baseline raster changed")
+        for name, expected in libraries.items():
+            require(sdl_library(binaries[name]) == expected, "SDL library identity changed")
         dump(output / "summary.json", result)
         identity["complete"] = True
     except BaseException as error:

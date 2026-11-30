@@ -38,7 +38,10 @@ Any workload finish hook drains pending work before warm and post receipts;
 the final timed completion is included in the measured interval. Final
 raster capture is outside timed work. Reports retain binary identities,
 workload parameters, raw samples, min/median/max and pixel hashes; comparison
-is valid only for equivalent work. PSS/USS/RSS are host memory, not GPU
+is valid only for equivalent work. Exact native gates remain distinct from
+explicit foreign-reference pixel differences. Multi-lane Zoo runs rotate
+competitor order and preserve the shared-library identity of SDL lanes.
+PSS/USS/RSS are host memory, not GPU
 allocation totals. Short runs can have no periodic active sample; boundary
 samples and RSS high-water marks still apply. The Linux scheduler main-task runtime, where available, is sampled at
 lifecycle boundaries as an independent cross-check, not whole-process CPU

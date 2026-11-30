@@ -41,8 +41,11 @@ Use the shared qualification utilities in the distribution or bundled
 `utils/` directory in a standalone renderer archive. Ordinary builds do
 not execute measurements. Timing alone is not an acceptance threshold.
 
-Historical SDL comparisons use the frozen executable or source commit
-`066be72db300a734c5b0a9a45d787634b81f9143`, not an active SDL backend.
+Historical isolated SDL comparisons use the frozen executable or source
+commit `066be72db300a734c5b0a9a45d787634b81f9143`. The actual
+[Zoo competition](../../zoo/README.md#sdl-reference-competition) additionally
+provides opt-in current system SDL software and Vulkan reference lanes.
+Neither is a production renderer backend.
 
 
 ## Vulkan sampling comparison
