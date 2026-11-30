@@ -58,3 +58,7 @@ Recorded in AGENTS.md by commit `5a9f114` on 28 November 2026.
 ## Recorded 2026-11-30T07:32:00Z
 
 > ok perfect comrade, can we pragmatically bring sdl back just for benching against our backends? so vk can compete against its prev iteration and sdl until we beat sdl on our terms
+
+## Recorded 2026-11-30T09:17:24Z
+
+> ok well done comrade, and yes you can be rather quick with your actions wattle is still brand new, we can cahllenge early decisions and designs agressively while keeping the tigerstyle bars high

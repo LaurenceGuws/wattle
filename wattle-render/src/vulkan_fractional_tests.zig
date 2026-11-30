@@ -788,3 +788,83 @@ test "owned list admits once, protects sources, and consumes its exact lease" {
     try owner.destroyTexture(a);
     try owner.destroyTexture(b);
 }
+
+test "bilinear signed corrections preserve exact extreme alpha and opacity" {
+    const extent: render.Extent = .{ .width = 29, .height = 23 };
+    const source_extent: render.Extent = .{ .width = 2, .height = 2 };
+    const allocator = std.testing.allocator;
+    const owner = try vulkan.Offscreen.init(allocator, .{
+        .extent = extent,
+        .max_textures = 3,
+        .max_texture_bytes = 16,
+        .max_commands = 2,
+        .mapping_coordinates = 128,
+        .max_allocation_bytes = 4 * 1024 * 1024,
+        .composite = true,
+    });
+    defer retire(owner);
+    // Opposite rows maximize the signed vertical difference. Transparent
+    // saturated colours must not leak through premultiplication.
+    const rgba = [_]u8{ 255, 255, 255, 255, 255, 0, 255, 255, 0, 0, 0, 255, 0, 255, 255, 0 };
+    const xrgb = [_]u8{ 255, 255, 255, 0, 255, 0, 255, 17, 0, 0, 0, 9, 0, 255, 255, 254 };
+    const mask = [_]u8{ 255, 254, 0, 1 };
+    const views = [_]render.PixelView{
+        try render.PixelView.init(&rgba, .{ .extent = source_extent, .stride_bytes = 8, .max_bytes = rgba.len, .format = .rgba8 }),
+        try render.PixelView.init(&xrgb, .{ .extent = source_extent, .stride_bytes = 8, .max_bytes = xrgb.len, .format = .xrgb8888 }),
+        try render.PixelView.init(&mask, .{ .extent = source_extent, .stride_bytes = 2, .max_bytes = mask.len, .format = .alpha8 }),
+    };
+    var handles: [3]render.Texture = undefined;
+    for (views, &handles) |view, *handle| {
+        handle.* = try owner.allocateTexture(view.extent, view.format);
+        try owner.updateTexture(handle.*, .{ .x = 0, .y = 0 }, view);
+    }
+    var cpu: [29 * 23 * 4]u8 = undefined;
+    var gpu: [cpu.len]u8 = undefined;
+    const opts: render.Target.Options = .{ .width_px = extent.width, .height_px = extent.height, .stride_bytes = extent.width * 4, .max_bytes = cpu.len };
+    const expected = try render.Target.init(&cpu, opts);
+    const actual = try render.Target.init(&gpu, opts);
+    const viewport = try render.Viewport.fitExtent(extent, .{ .width = 17, .height = 13 });
+    const geometry = try render.Geometry.root(extent, viewport);
+    const physical: render.Rect = .{ .x = -1, .y = -2, .width = 29, .height = 23 };
+    const logical: vulkan.LogicalDestination = .{
+        .geometry = geometry,
+        .rect = .{ .x = -0.125, .y = -0.375, .width = 16.75, .height = 13.25 },
+    };
+    const backgrounds = [_]render.Rgb{
+        .{ .red = 0, .green = 0, .blue = 0 },
+        .{ .red = 255, .green = 255, .blue = 255 },
+        .{ .red = 255, .green = 0, .blue = 129 },
+    };
+    const tint: render.Rgb = .{ .red = 1, .green = 254, .blue = 128 };
+    for (views, handles) |view, handle| {
+        for (backgrounds) |background| {
+            for ([_]u8{ 1, 127, 128, 254, 255 }) |opacity| {
+                for ([_]bool{ false, true }) |mapped| {
+                    try expected.clear(background);
+                    const canvas = if (mapped) try render.Canvas.rootMapped(expected, viewport) else try render.Canvas.root(expected);
+                    const sample: render.Sample = .{
+                        .destination = if (mapped) logical.rect else render.FractionalRect.fromRect(physical),
+                        .filter = .linear,
+                        .opacity = opacity,
+                    };
+                    const command: vulkan.Command = .{ .sample = .{
+                        .texture = handle,
+                        .source = source_extent.bounds(),
+                        .destination = if (mapped) .{ .logical = &logical } else .{ .physical = physical },
+                        .filter = .linear,
+                        .opacity = opacity,
+                        .tint = tint,
+                    } };
+                    // Two draws force both positive and negative prior
+                    // corrections to see the previously rounded result.
+                    for (0..2) |_| {
+                        if (view.format == .alpha8) try canvas.drawMask(view, sample, tint) else try canvas.drawImage(view, sample);
+                    }
+                    try owner.draw(background, &.{ command, command });
+                    try owner.readback(actual);
+                    try std.testing.expectEqualSlices(u8, &cpu, &gpu);
+                }
+            }
+        }
+    }
+}
