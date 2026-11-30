@@ -53,6 +53,7 @@ pub const Scene = struct {
             .extent = extent,
             .max_textures = ui.glyph_cache_capacity * 2 + 2,
             .max_texture_bytes = 1024 * 1024,
+            .reserve_transfer_bytes = @as(usize, extent.width) * extent.height * 4,
             .max_allocation_bytes = 192 * 1024 * 1024,
             .max_commands = dose + 1024,
             .mapping_coordinates = 65536 + dose * 72 * scale_bound,
@@ -229,4 +230,47 @@ test "async Zoo completes the same frame sequence as synchronous Zoo" {
     try scene.finish();
     try scene.capture(second);
     try std.testing.expectEqualSlices(u8, a, b);
+}
+
+test "persistent Zoo resize preserves decoded resources across density changes" {
+    if (!use_gpu) return;
+    const allocator = std.testing.allocator;
+    const large: render.Extent = .{ .width = 900, .height = 650 };
+    const small: render.Extent = .{ .width = 360, .height = 260 };
+    const pixels = try allocator.alloc(u8, large.width * large.height * 4);
+    defer allocator.free(pixels);
+    var scene = try Scene.init(allocator, large, 64);
+    defer scene.deinit();
+    scene.asynchronous = true;
+    const sprite = scene.sprite;
+    const video_texture = scene.video_texture;
+    var hashes: [2][32]u8 = undefined;
+    var first_usage: [2]render.Usage = undefined;
+    // More target replacements than the observed instance-recreation
+    // failure threshold, while preserving the same retained owner.
+    for (0..40) |iteration| {
+        const lane = iteration % 2;
+        const size = if (lane == 0) small else large;
+        try scene.renderer.resize(size);
+        try scene.draw({}, 7, 9, 64);
+        try scene.finish();
+        try std.testing.expectEqual(sprite, scene.sprite);
+        try std.testing.expectEqual(video_texture, scene.video_texture);
+        const target = try render.Target.init(pixels, .{
+            .width_px = size.width,
+            .height_px = size.height,
+            .stride_bytes = size.width * 4,
+            .max_bytes = pixels.len,
+        });
+        try scene.capture(target);
+        var hash: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(pixels[0 .. size.width * size.height * 4], &hash, .{});
+        if (iteration < 2) {
+            hashes[lane] = hash;
+            first_usage[lane] = scene.renderer.usage();
+        } else {
+            try std.testing.expectEqual(hashes[lane], hash);
+            try std.testing.expectEqual(first_usage[lane], scene.renderer.usage());
+        }
+    }
 }

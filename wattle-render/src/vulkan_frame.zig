@@ -14,7 +14,6 @@ const Active = struct {
 const State = struct {
     allocator: std.mem.Allocator,
     gpu: *vulkan.Offscreen,
-    extent: render.Extent,
     commands: []vulkan.Command,
     destinations: []vulkan.LogicalDestination,
     retired: []?render.Texture,
@@ -61,7 +60,7 @@ const State = struct {
     }
 };
 
-/// Private renderer specialization; its target has a fixed physical extent.
+/// Private renderer specialization with an independently replaceable target.
 /// Retired textures remain physically resident until queued work retires.
 // zig-audit: acknowledge opaque_type
 // reason: The frame recorder owns unique fixed-capacity storage and one GPU owner.
@@ -87,7 +86,7 @@ pub const Renderer = opaque {
         errdefer allocator.free(destinations);
         const retired = try allocator.alloc(?render.Texture, options.max_textures);
         @memset(retired, null);
-        impl.* = .{ .allocator = allocator, .gpu = gpu, .extent = options.extent, .commands = commands, .destinations = destinations, .retired = retired };
+        impl.* = .{ .allocator = allocator, .gpu = gpu, .commands = commands, .destinations = destinations, .retired = retired };
         // zig-audit: acknowledge ptr_cast
         // reason: Hide the uniquely owned State.
         return @ptrCast(impl);
@@ -104,9 +103,18 @@ pub const Renderer = opaque {
         allocator.destroy(impl);
     }
 
-    /// Fixed physical extent; no host storage is implied.
+    /// Current physical extent; no host storage is implied.
     pub fn extent(self: *Renderer) render.Extent {
-        return self.state().extent;
+        return self.state().gpu.targetExtent();
+    }
+
+    /// Replace an idle target without revoking retained textures. An
+    /// active lease or unobserved submission must be retired first.
+    pub fn resize(self: *Renderer, size: render.Extent) vulkan.Error!void {
+        const impl = self.state();
+        if (impl.active != null) return error.FrameActive;
+        try impl.requireIdle();
+        try impl.gpu.resize(size);
     }
 
     /// Actual retained payload, including deferred physical retirements.
@@ -160,12 +168,12 @@ pub const Renderer = opaque {
         impl.revoke(texture);
     }
 
-    /// Admit a cleared-frame lease on the owner's fixed GPU extent.
+    /// Admit a cleared-frame lease on the owner's current GPU extent.
     /// No host pixel target or implicit readback is required.
     pub fn begin(self: *Renderer, viewport: ?render.Viewport) vulkan.Error!Frame {
         const impl = self.state();
         if (impl.active != null) return error.FrameActive;
-        const geometry = try render.Geometry.root(impl.extent, viewport);
+        const geometry = try render.Geometry.root(impl.gpu.targetExtent(), viewport);
         if (impl.next_serial == std.math.maxInt(u64)) return error.IdentityExhausted;
         try impl.requireIdle();
         try impl.drain();
@@ -220,7 +228,7 @@ pub const Frame = struct {
     /// Borrow the exact live viewport.
     pub fn canvas(self: Frame) vulkan.Error!Canvas {
         const impl = try self.recording();
-        return Canvas.fromGeometry(self, try render.Geometry.root(impl.extent, impl.active.?.viewport));
+        return Canvas.fromGeometry(self, try render.Geometry.root(impl.gpu.targetExtent(), impl.active.?.viewport));
     }
 
     /// Start from a complete clear, discarding previously queued draws.
@@ -327,7 +335,7 @@ pub const Canvas = struct {
     fn validated(self: Canvas) vulkan.Error!*State {
         const impl = try self.frame.recording();
         if (!std.meta.eql(self.viewport, impl.active.?.viewport)) return error.InvalidGeometry;
-        try self.geometry().validate(impl.extent);
+        try self.geometry().validate(impl.gpu.targetExtent());
         return impl;
     }
 
@@ -342,7 +350,7 @@ pub const Canvas = struct {
     /// Derive a child without mutating the parent or its clip.
     pub fn child(self: Canvas, local: render.Rect) vulkan.Error!Canvas {
         const impl = try self.validated();
-        return fromGeometry(self.frame, try self.geometry().child(impl.extent, local));
+        return fromGeometry(self.frame, try self.geometry().child(impl.gpu.targetExtent(), local));
     }
 
     /// Fill the visible local bounds.
@@ -359,7 +367,7 @@ pub const Canvas = struct {
     /// Project exact fractional coverage and retain painter order.
     pub fn fillFractionalRect(self: Canvas, local: render.FractionalRect, color: render.Rgb) vulkan.Error!void {
         const impl = try self.validated();
-        const rect = (try self.geometry().project(impl.extent, local)) orelse return;
+        const rect = (try self.geometry().project(impl.gpu.targetExtent(), local)) orelse return;
         try impl.append(.{ .fill = .{ .rect = rect, .color = color } });
     }
 
@@ -380,7 +388,7 @@ pub const Canvas = struct {
         if ((metadata.format == .alpha8) != mask) return error.FormatMismatch;
         const crop = try metadata.extent.crop(options.source);
         const geometry_ = self.geometry();
-        if (try geometry_.samplingProjection(impl.extent, options.destination) == null or options.opacity == 0) return;
+        if (try geometry_.samplingProjection(impl.gpu.targetExtent(), options.destination) == null or options.opacity == 0) return;
         if (impl.used == impl.commands.len) return error.CommandBudget;
         const destination = &impl.destinations[impl.used];
         destination.* = .{ .geometry = geometry_, .rect = options.destination };
@@ -652,4 +660,46 @@ test "renderer destruction drains an outstanding submitted frame" {
     // reason: Owner destruction is explicitly the terminal retirement path.
     _ = try frame.submit();
     try owner.deinit();
+}
+
+test "resize requires exact submission retirement and keeps recorded owner identities" {
+    const owner = try Renderer.init(std.testing.allocator, .{
+        .extent = .{ .width = 2, .height = 1 },
+        .max_commands = 2,
+        .max_textures = 1,
+        .max_texture_bytes = 4,
+        .mapping_coordinates = 64,
+        .composite = true,
+        .max_allocation_bytes = 1024 * 1024,
+    });
+    defer owner.deinit() catch |err| std.debug.panic("proof retirement: {t}", .{err});
+    const source = try render.PixelView.init(&.{ 255, 0, 0, 255 }, .{
+        .extent = .{ .width = 1, .height = 1 },
+        .stride_bytes = 4,
+        .max_bytes = 4,
+        .format = .rgba8,
+    });
+    const texture = try owner.createTexture(source);
+    const first = try owner.begin(null);
+    const ink: render.Rgb = .{ .red = 0, .green = 0, .blue = 0 };
+    try first.clear(ink);
+    const canvas = try first.canvas();
+    const extent: render.Extent = .{ .width = 5, .height = 3 };
+    try std.testing.expectError(error.FrameActive, owner.resize(extent));
+    const submission = try first.submit();
+    try std.testing.expectError(error.GpuBusy, owner.resize(extent));
+    try std.testing.expectError(error.GpuBusy, owner.resize(owner.extent()));
+    try submission.wait();
+    try owner.resize(extent);
+    try std.testing.expectError(error.StaleFrame, canvas.fill(ink));
+    try std.testing.expectError(error.StaleFrame, submission.poll());
+    var pixels: [5 * 3 * 4]u8 = undefined;
+    const target = try render.Target.init(&pixels, .{ .width_px = 5, .height_px = 3, .stride_bytes = 20, .max_bytes = pixels.len });
+    try std.testing.expectError(error.ImageUnavailable, owner.capture(target));
+    const frame = try owner.begin(null);
+    try frame.clear(ink);
+    try (try frame.canvas()).drawTexture(texture, .{ .destination = render.FractionalRect.fromRect(extent.bounds()), .filter = .nearest });
+    try frame.end();
+    try owner.capture(target);
+    for (0..15) |index| try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255, 0 }, pixels[index * 4 ..][0..4]);
 }

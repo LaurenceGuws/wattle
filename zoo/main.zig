@@ -9,11 +9,14 @@ const use_gpu = @import("selection").gpu;
 const reactor = @import("reactor");
 const harness = @import("harness");
 
+const Resize = enum { none, density, letterbox };
+
 const Options = struct {
     live: bool = false,
     hold: bool = false,
     measure: bool = false,
     asynchronous: bool = false,
+    resize: Resize = .none,
     width: u32 = 720,
     height: u32 = 520,
     frames: u32 = 60,
@@ -28,6 +31,11 @@ const Options = struct {
             i += 1;
             if (std.mem.eql(u8, name, "--live")) {
                 result.live = true;
+                continue;
+            }
+            if (std.mem.eql(u8, name, "--resize") or std.mem.eql(u8, name, "--resize-letterbox")) {
+                if (result.resize != .none) return error.InvalidOptions;
+                result.resize = if (std.mem.eql(u8, name, "--resize")) .density else .letterbox;
                 continue;
             }
             if (std.mem.eql(u8, name, "--async")) {
@@ -49,7 +57,13 @@ const Options = struct {
         }
         if (result.frames == 0 or result.frames > 3600 or result.dose > @import("scene.zig").max_dose or
             result.width < 96 or result.width > 4096 or result.height < 96 or result.height > 4096 or
-            (result.hold and !result.live) or (result.measure and result.live) or (use_gpu and result.live) or (!use_gpu and result.asynchronous)) return error.InvalidOptions;
+            (result.hold and !result.live) or (result.measure and result.live) or (use_gpu and result.live) or (!use_gpu and result.asynchronous) or
+            (result.resize != .none and (result.live or result.width < 192 or result.height < 192 or result.frames % 2 != 0))) return error.InvalidOptions;
+        if (result.resize == .letterbox) {
+            // zig-audit: acknowledge discard
+            // reason: Admit the alternate extent before constructing the scene.
+            _ = try letterboxExtent(.{ .width = result.width, .height = result.height });
+        }
         return result;
     }
 };
@@ -66,6 +80,47 @@ fn digest(pixels: []const u8) [32]u8 {
     return hash;
 }
 
+fn letterboxExtent(full: render.Extent) !render.Extent {
+    const fitted = (try render.Viewport.fitExtent(full, @import("scene.zig").logical)).physical;
+    // Remove half the letterbox space rather than round a fitted dimension
+    // twice. The limiting axis and exact viewport density stay unchanged.
+    const reduced: render.Extent = .{
+        .width = full.width - (full.width - fitted.width) / 2,
+        .height = full.height - (full.height - fitted.height) / 2,
+    };
+    if (std.meta.eql(full, reduced)) return error.InvalidOptions;
+    const second = (try render.Viewport.fitExtent(reduced, @import("scene.zig").logical)).physical;
+    if (second.width != fitted.width or second.height != fitted.height) return error.InvalidOptions;
+    return reduced;
+}
+
+// Each resize workload ends at the full extent after an even loop.
+// The letterbox variant retains a constant fitted viewport and density.
+fn drawAtExtent(scene: *Scene, options: Options, target: @import("scene.zig").DrawTarget, iteration: u32) !void {
+    if (options.resize == .none) return scene.draw(target, options.seed, iteration, options.dose);
+    const full: render.Extent = .{ .width = options.width, .height = options.height };
+    const size: render.Extent = if (iteration % 2 != 0) full else switch (options.resize) {
+        .none => full,
+        .density => .{ .width = options.width / 2, .height = options.height / 2 },
+        .letterbox => try letterboxExtent(full),
+    };
+    if (use_gpu) {
+        // The caller explicitly chooses to retire its preceding frame
+        // before replacing the target; the renderer never waits implicitly.
+        try scene.finish();
+        try scene.renderer.resize(size);
+        try scene.draw({}, options.seed, iteration, options.dose);
+    } else {
+        const resized = try render.Target.init(target.pixels, .{
+            .width_px = size.width,
+            .height_px = size.height,
+            .stride_bytes = size.width * 4,
+            .max_bytes = target.max_bytes,
+        });
+        try scene.draw(resized, options.seed, iteration, options.dose);
+    }
+}
+
 const MeasuredScene = struct {
     scene: *Scene,
     options: Options,
@@ -78,7 +133,7 @@ const MeasuredScene = struct {
 
     /// Execute the ordinary deterministic scene without a second drawing path.
     pub fn draw(self: MeasuredScene, iteration: usize) !void {
-        try self.scene.draw(if (use_gpu) {} else self.target, self.options.seed, @intCast(iteration), self.options.dose);
+        try drawAtExtent(self.scene, self.options, if (use_gpu) {} else self.target, @intCast(iteration));
     }
 
     /// Include the last completion in warmup and timed work.
@@ -95,7 +150,7 @@ const MeasuredScene = struct {
 fn headless(allocator: std.mem.Allocator, options: Options, scene: *Scene, tracker: ?*harness.Tracker) !void {
     if (use_gpu and tracker == null) {
         // The ordinary GPU lane needs host pixels only for its final receipt.
-        for (0..options.frames) |index| try scene.draw({}, options.seed, @intCast(index), options.dose);
+        for (0..options.frames) |index| try drawAtExtent(scene, options, {}, @intCast(index));
         try scene.finish();
     }
     const bytes = try allocator.alloc(u8, @as(usize, options.width) * options.height * 4);
@@ -109,7 +164,7 @@ fn headless(allocator: std.mem.Allocator, options: Options, scene: *Scene, track
         });
         return;
     }
-    if (!use_gpu) for (0..options.frames) |index| try scene.draw(target, options.seed, @intCast(index), options.dose);
+    if (!use_gpu) for (0..options.frames) |index| try drawAtExtent(scene, options, target, @intCast(index));
     try scene.capture(target);
     receipt(options, .{ .width = options.width, .height = options.height }, digest(bytes), options.frames, 0, 0);
 }
@@ -225,6 +280,14 @@ test "finite bounded CLI admission" {
     const t = std.testing;
     try t.expectEqual(@as(u32, 1024), (try Options.parse(&.{ "--dose", "1024", "--frames", "10" })).dose);
     try t.expectError(error.InvalidOptions, Options.parse(&.{ "--frames", "0" }));
+    try t.expectEqual(Resize.density, (try Options.parse(&.{ "--resize", "--frames", "12" })).resize);
+    try t.expectEqual(Resize.letterbox, (try Options.parse(&.{ "--resize-letterbox", "--width", "900" })).resize);
+    try t.expectEqual(Resize.letterbox, (try Options.parse(&.{ "--resize-letterbox", "--width", "3840", "--height", "2160" })).resize);
+    try t.expectError(error.InvalidOptions, Options.parse(&.{"--resize-letterbox"}));
+    try t.expectError(error.InvalidOptions, Options.parse(&.{ "--resize", "--resize-letterbox" }));
+    try t.expectError(error.InvalidOptions, Options.parse(&.{ "--resize", "--frames", "3" }));
+    try t.expectError(error.InvalidOptions, Options.parse(&.{ "--resize", "--width", "191" }));
+    try t.expectError(error.InvalidOptions, Options.parse(&.{ "--resize", "--live" }));
     try t.expectError(error.InvalidOptions, Options.parse(&.{"--hold"}));
     try t.expectError(error.InvalidOptions, Options.parse(&.{ "--live", "--measure" }));
     if (use_gpu) {

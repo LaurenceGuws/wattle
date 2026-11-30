@@ -28,8 +28,8 @@ receipt on stderr identifies the final completed raster. Actual pixels
 and presentation are measured independently by the qualification host.
 
 The live host is native Wayland CPU presentation. The opt-in private
-Vulkan lane uses the same scene and UI painter offscreen, with a fixed
-target extent, explicit completion and final diagnostic readback. The
+Vulkan lane uses the same scene and UI painter offscreen, with explicit
+target extent, completion and final diagnostic readback. The
 ordinary headless GPU lane allocates host pixels only for its final capture. It
 rejects --live and --hold; it is not GPU presentation. Other GPU and OS
 backends will consume the same workload as they become qualified; there
@@ -79,6 +79,25 @@ diagnostic capture. Compare the same executable under both policies:
 
 No extra frame in flight, frame skipping, presentation or automatic
 selection is implied. The CPU executable refuses --async.
+
+
+The explicit headless resize workloads replace the target every frame,
+without recreating the GPU device or static textures:
+
+    python -B zoo/benchmark.py --binary zig-out/bin/wattle-zoo --reference zig-out/bin/wattle-zoo-vulkan --resize --width 3840 --height 2160 --frames 20 --doses 0 64 1024 4096 --repeats 3
+    python -B zoo/benchmark.py --binary zig-out/bin/wattle-zoo --reference zig-out/bin/wattle-zoo-vulkan --resize-letterbox --width 3840 --height 2160 --frames 20 --doses 0 64 1024 4096 --repeats 3
+
+`--resize` alternates half and full extents, deliberately rebuilding the
+density-specific glyph cache. `--resize-letterbox` reduces half the
+letterbox space on alternate frames, preserving exact viewport density
+and warm glyphs. It refuses extents without a valid smaller letterbox.
+Both require even frame counts and full sides >=192, and finish at the
+full extent for the independent capture. The GPU Zoo reserves transfer
+capacity for its initially admitted full extent. The time includes
+target replacement and any cold glyph uploads; this is not a claim
+about compositor resize behavior. Async resize retires the previous
+submission explicitly before changing the target. No live GPU surface
+or multi-target execution is implied.
 
 The earlier isolated UI scene (without Window or image decoding) remains
 available from the distribution:

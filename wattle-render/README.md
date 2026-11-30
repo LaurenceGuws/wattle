@@ -131,10 +131,11 @@ its first complete upload; partial updates and draws require initialization.
 A timeout leaves the exact upload identity known and prevents mutation or
 retirement until the fence completes. The owner reserves a reusable transfer
 allocation sized to the largest of the target, admitted per-texture
-payload limit and admitted coordinate table. Each texture has one dedicated
-image allocation and descriptor set; the device, pipeline, sampler, descriptor pool and transfer buffer
-are shared. Actual aggregate Vulkan allocations are bounded separately
-from logical retained pixel bytes. Fill-only owners do not create a sampling
+payload limit, admitted coordinate table and explicit minimum transfer
+reservation. Each texture has one dedicated image allocation and
+descriptor set; the device, pipeline, sampler, descriptor pool and
+transfer buffer are shared. Actual aggregate Vulkan allocations are
+bounded separately from logical retained pixel bytes. Fill-only owners do not create a sampling
 pipeline or descriptor pool. A single command list interleaves opaque
 physical fills and sampled textures in painter order. The entire list is
 admitted before recording, including invisible commands; rejected lists
@@ -174,14 +175,15 @@ fractional renderer or implicit CPU rasterization.
 The hardware proof suites have independent process lifetimes. On the
 qualified NVIDIA driver a minimal instance-only create/destroy probe
 fails at the 27th consecutive instance creation in one process; unlimited
-owner recreation is not qualified. Persistent device ownership across
-render targets, integration with the public Renderer and presentation
-remain outside this slice. No window connection or implicit CPU fallback.
+owner recreation is not qualified. Successive target extents can use
+one persistent device, as described below; simultaneous independent
+targets, public Renderer integration and presentation remain outside
+this slice. No window connection or implicit CPU fallback.
 
 The opt-in qualification graph also exports a private retained-only
-frame recorder, `wattle_render_vulkan_frame`. Its fixed physical target,
-command list, logical destination storage and retirement capacity are
-admitted at construction. Frame admission uses the owned GPU extent,
+frame recorder, `wattle_render_vulkan_frame`. Its initial physical
+target, command list, logical destination storage and retirement capacity
+are admitted at construction. Frame admission uses the owned GPU extent,
 not a host Target; Viewport.fitExtent supplies the shared aspect-fit
 mapping. A live frame requires an explicit clear. Clear discards queued
 operations, abort discards unsubmitted operations, and end submits once
@@ -203,6 +205,28 @@ Renderer.recover can retire its pending work without resubmission, but
 cannot consume an asynchronous token. Cold uploads during recording
 remain synchronous. This single-flight Zoo/UI specialization is not a
 complete public Renderer replacement or presentation backend.
+
+
+Target replacement is explicit and transactional. `resize` requires an
+idle owner with no recording lease or unobserved submission, including
+same-size requests. A different extent replaces only the image/view and
+framebuffer, and the coherent transfer allocation if its required
+capacity changes. The device, render pass, pipeline, descriptor pool and
+texture allocations/identities stay live. All fallible allocation and
+framebuffer admission precedes rebinding existing descriptor sets and
+retiring old storage. Actual simultaneous old and replacement
+allocations count against the same byte budget and device allocation-count
+limit. Ordinary rejection preserves the previous extent and completed
+raster; device loss is still terminal. Success invalidates the old
+raster until another draw completes. Same extent preserves it.
+
+`reserve_transfer_bytes` is an explicit minimum capacity (default zero)
+for upload, coordinates and diagnostic readback. Reserving the known
+larger target size avoids repeated coherent allocation on shrink/grow.
+This retains the reservation's memory while smaller targets are live.
+No automatic budget expansion, retained extra target or unbounded
+high-water policy. Command and mapping limits remain fixed; callers
+must admit sufficient capacity for the extents and scenes they choose.
 
 Build with `zig build check` or consume `wattle_render` from the distribution.
 See [drawing benchmarks](bench/README.md) for isolated measurements.

@@ -332,3 +332,217 @@ test "seeded ordered solid and sampled draws preserve clipped fractional painter
         }
     }
 }
+
+test "target replacement preserves texture identities and exact pixels across sampling modes" {
+    const allocator = std.testing.allocator;
+    const small: render.Extent = .{ .width = 17, .height = 13 };
+    const large: render.Extent = .{ .width = 59, .height = 41 };
+    const source = try render.PixelView.init(&.{ 13, 31, 249, 255, 217, 71, 5, 91 }, .{
+        .extent = .{ .width = 2, .height = 1 },
+        .stride_bytes = 8,
+        .max_bytes = 8,
+        .format = .xrgb8888,
+    });
+    const background: render.Rgb = .{ .red = 17, .green = 47, .blue = 79 };
+    const pitch = large.width * 4 + 3;
+    var cpu: [pitch * large.height + 5]u8 = undefined;
+    var gpu: [cpu.len]u8 = undefined;
+    for ([_]bool{ false, true }) |composite| {
+        for ([_]bool{ false, true }) |mapped| {
+            const owner = try vulkan.Offscreen.init(allocator, .{
+                .extent = small,
+                .max_textures = 1,
+                .max_texture_bytes = 8,
+                .max_commands = 2,
+                .mapping_coordinates = if (mapped) 128 else 0,
+                .composite = composite,
+                .max_allocation_bytes = 4 * 1024 * 1024,
+            });
+            defer retire(owner);
+            const texture = try owner.allocateTexture(source.extent, source.format);
+            try owner.updateTexture(texture, .{ .x = 0, .y = 0 }, source);
+            const original = owner.info();
+            const identity = owner.identity();
+            for (0..6) |index| {
+                const extent = if (index % 2 == 0) small else large;
+                const changed = !std.meta.eql(extent, owner.targetExtent());
+                try owner.resize(extent);
+                try std.testing.expectEqual(extent, owner.targetExtent());
+                try std.testing.expectEqual(identity, owner.identity());
+                const info = owner.info();
+                try std.testing.expectEqual(original.texture_bytes, info.texture_bytes);
+                try std.testing.expectEqual(original.texture_payload_bytes, info.texture_payload_bytes);
+                try std.testing.expectEqual(@as(u32, 1), info.texture_count);
+                try std.testing.expect((try owner.textureInfo(texture)).ready);
+                if (index % 2 == 0) {
+                    try std.testing.expectEqual(original.image_bytes, info.image_bytes);
+                    try std.testing.expectEqual(original.transfer_bytes, info.transfer_bytes);
+                } else try std.testing.expect(info.transfer_bytes > original.transfer_bytes);
+                const opts: render.Target.Options = .{
+                    .width_px = extent.width,
+                    .height_px = extent.height,
+                    .stride_bytes = pitch,
+                    .max_bytes = cpu.len,
+                };
+                @memset(&cpu, 0x53);
+                @memset(&gpu, 0x53);
+                const expected = try render.Target.init(&cpu, opts);
+                const actual = try render.Target.init(&gpu, opts);
+                if (changed) try std.testing.expectError(error.ImageUnavailable, owner.readback(actual));
+                const viewport = try render.Viewport.fitExtent(extent, .{ .width = 37, .height = 29 });
+                const logical: vulkan.LogicalDestination = .{
+                    .geometry = try render.Geometry.root(extent, viewport),
+                    .rect = .{ .x = -0.25, .y = 1.5, .width = 34.75, .height = 24.5 },
+                };
+                const physical: render.Rect = .{ .x = -2, .y = 1, .width = extent.width, .height = extent.height - 1 };
+                const opacity: u8 = if (composite) 137 else 255;
+                const sampling: render.Sample = .{
+                    .destination = if (mapped) logical.rect else render.FractionalRect.fromRect(physical),
+                    .filter = .linear,
+                    .opacity = opacity,
+                };
+                const canvas = if (mapped) try render.Canvas.rootMapped(expected, viewport) else try render.Canvas.root(expected);
+                try expected.clear(background);
+                try canvas.drawImage(source, sampling);
+                try owner.draw(background, &.{.{ .sample = .{
+                    .texture = texture,
+                    .source = source.extent.bounds(),
+                    .destination = if (mapped) .{ .logical = &logical } else .{ .physical = physical },
+                    .filter = sampling.filter,
+                    .opacity = opacity,
+                } }});
+                try owner.readback(actual);
+                try std.testing.expectEqualSlices(u8, &cpu, &gpu);
+                // A same-size request retains the completed raster.
+                try owner.resize(extent);
+                try owner.readback(actual);
+                try std.testing.expectEqualSlices(u8, &cpu, &gpu);
+            }
+        }
+    }
+}
+
+test "replacement budget includes old storage and rolls back a late transfer refusal" {
+    const allocator = std.testing.allocator;
+    const small: render.Extent = .{ .width = 16, .height = 16 };
+    const large: render.Extent = .{ .width = 193, .height = 129 };
+    var options: vulkan.Options = .{
+        .extent = small,
+        .max_commands = 1,
+        .max_allocation_bytes = 4 * 1024 * 1024,
+    };
+    const sizing = try vulkan.Offscreen.init(allocator, options);
+    const before = sizing.info();
+    try sizing.resize(large);
+    const after = sizing.info();
+    try sizing.deinit();
+    // Both targets fit individually, but not simultaneously with both
+    // transfer buffers. The replacement image itself can be admitted.
+    options.max_allocation_bytes = before.image_bytes + before.transfer_bytes + after.image_bytes + after.transfer_bytes - 1;
+    const owner = try vulkan.Offscreen.init(allocator, options);
+    defer retire(owner);
+    const color: render.Rgb = .{ .red = 11, .green = 59, .blue = 127 };
+    try owner.draw(color, &.{});
+    var pixels: [16 * 16 * 4]u8 = undefined;
+    const target = try render.Target.init(&pixels, .{ .width_px = 16, .height_px = 16, .stride_bytes = 64, .max_bytes = pixels.len });
+    try owner.readback(target);
+    const completed = pixels;
+    try std.testing.expectError(error.MemoryBudget, owner.resize(large));
+    try std.testing.expectEqual(small, owner.targetExtent());
+    try std.testing.expectEqual(before.image_bytes, owner.info().image_bytes);
+    try std.testing.expectEqual(before.transfer_bytes, owner.info().transfer_bytes);
+    try std.testing.expectError(error.InvalidExtent, owner.resize(.{ .width = 0, .height = 16 }));
+    try owner.readback(target);
+    try std.testing.expectEqualSlices(u8, &completed, &pixels);
+    // A rejected replacement does not poison the owner.
+    try owner.resize(.{ .width = 9, .height = 7 });
+    try owner.draw(color, &.{});
+}
+
+test "replacement reuses sufficient coordinate storage and rebinds uninitialized images" {
+    const allocator = std.testing.allocator;
+    const small: render.Extent = .{ .width = 7, .height = 5 };
+    const large: render.Extent = .{ .width = 19, .height = 11 };
+    const owner = try vulkan.Offscreen.init(allocator, .{
+        .extent = small,
+        .max_textures = 1,
+        .max_texture_bytes = 64,
+        .max_commands = 1,
+        .mapping_coordinates = 1024,
+        .composite = true,
+        .max_allocation_bytes = 1024 * 1024,
+    });
+    defer retire(owner);
+    const source = try render.PixelView.init(&.{128}, .{
+        .extent = .{ .width = 1, .height = 1 },
+        .stride_bytes = 1,
+        .max_bytes = 1,
+        .format = .alpha8,
+    });
+    const handle = try owner.allocateTexture(source.extent, source.format);
+    const before = owner.info();
+    try owner.resize(large);
+    try std.testing.expectEqual(before.transfer_bytes, owner.info().transfer_bytes);
+    try std.testing.expectEqual(before.texture_bytes, owner.info().texture_bytes);
+    try std.testing.expect(!(try owner.textureInfo(handle)).ready);
+    const geometry = try render.Geometry.root(large, null);
+    const logical: vulkan.LogicalDestination = .{
+        .geometry = geometry,
+        .rect = render.FractionalRect.fromRect(large.bounds()),
+    };
+    const command: vulkan.Command = .{ .sample = .{
+        .texture = handle,
+        .source = source.extent.bounds(),
+        .destination = .{ .logical = &logical },
+        .filter = .linear,
+    } };
+    const black: render.Rgb = .{ .red = 0, .green = 0, .blue = 0 };
+    try std.testing.expectError(error.TextureUnavailable, owner.draw(black, &.{command}));
+    try owner.updateTexture(handle, .{ .x = 0, .y = 0 }, source);
+    try owner.draw(black, &.{command});
+    var bytes: [19 * 11 * 4]u8 = undefined;
+    const target = try render.Target.init(&bytes, .{
+        .width_px = 19,
+        .height_px = 11,
+        .stride_bytes = 76,
+        .max_bytes = bytes.len,
+    });
+    try owner.readback(target);
+    for (0..19 * 11) |index| try std.testing.expectEqualSlices(u8, &.{ 128, 128, 128, 0 }, bytes[index * 4 ..][0..4]);
+}
+
+test "explicit transfer reservation survives shrink and is admitted against budget" {
+    const allocator = std.testing.allocator;
+    const small: render.Extent = .{ .width = 16, .height = 16 };
+    const large: render.Extent = .{ .width = 73, .height = 49 };
+    var options: vulkan.Options = .{
+        .extent = small,
+        .max_commands = 1,
+        .max_allocation_bytes = 1024 * 1024,
+        .reserve_transfer_bytes = 8192,
+    };
+    const owner = try vulkan.Offscreen.init(allocator, options);
+    defer retire(owner);
+    const original = owner.info();
+    try std.testing.expect(original.transfer_bytes >= options.reserve_transfer_bytes);
+    try owner.resize(.{ .width = 9, .height = 7 });
+    try std.testing.expectEqual(original.transfer_bytes, owner.info().transfer_bytes);
+    try owner.resize(large);
+    try std.testing.expect(owner.info().transfer_bytes >= @as(u64, large.width) * large.height * 4);
+    try std.testing.expect(owner.info().transfer_bytes > original.transfer_bytes);
+    try owner.resize(small);
+    try std.testing.expectEqual(original.transfer_bytes, owner.info().transfer_bytes);
+    const ink: render.Rgb = .{ .red = 9, .green = 33, .blue = 91 };
+    try owner.draw(ink, &.{});
+    var bytes: [16 * 16 * 4]u8 = undefined;
+    const target = try render.Target.init(&bytes, .{
+        .width_px = 16,
+        .height_px = 16,
+        .stride_bytes = 64,
+        .max_bytes = bytes.len,
+    });
+    try owner.readback(target);
+    for (0..16 * 16) |index| try std.testing.expectEqualSlices(u8, &.{ 91, 33, 9, 0 }, bytes[index * 4 ..][0..4]);
+    options.reserve_transfer_bytes = @intCast(options.max_allocation_bytes);
+    try std.testing.expectError(error.MemoryBudget, vulkan.Offscreen.init(allocator, options));
+}

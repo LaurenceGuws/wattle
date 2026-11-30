@@ -1,4 +1,4 @@
-//! Bounded, synchronous offscreen GPU image ownership and exact sampling.
+//! Bounded offscreen GPU image ownership and exact sampling.
 //! Readback is explicit; no display or CPU drawing fallback.
 const std = @import("std");
 const render = @import("wattle_render");
@@ -36,9 +36,10 @@ pub const Error = render.Error || std.mem.Allocator.Error || error{
     BackendFailed,
 };
 
-/// Fixed image extent, actual allocation budget and bounded command list.
+/// Initial image extent, actual allocation budget and bounded command list.
 /// Allocation budget covers the target, resident textures and reusable
-/// coherent transfer buffer, not driver overhead.
+/// coherent transfer buffer, including simultaneous replacement allocations
+/// during resize, not driver overhead.
 pub const Options = struct {
     extent: render.Extent,
     max_allocation_bytes: u64,
@@ -49,6 +50,9 @@ pub const Options = struct {
     max_textures: u32 = 0,
     /// Maximum tight pixel payload of one texture; reserves upload capacity.
     max_texture_bytes: usize = 0,
+    /// Explicit minimum reusable transfer capacity across target replacements.
+    /// Counted against the actual allocation budget at admission.
+    reserve_transfer_bytes: usize = 0,
     /// Admit exact source-over and input-attachment access. The opaque-only
     /// owner does not acquire the extra descriptor or composite pipeline.
     composite: bool = false,
@@ -217,7 +221,6 @@ const Image = struct {
     handle: vk.VkImage = null,
     memory: vk.VkDeviceMemory = null,
     view: vk.VkImageView = null,
-    pass: vk.VkRenderPass = null,
     framebuffer: vk.VkFramebuffer = null,
     bytes: u64 = 0,
 
@@ -299,11 +302,10 @@ const Image = struct {
         var view: vk.VkImageView = null;
         try checked(vk.vkCreateImageView(device.logical, &view_info, null, &view));
         self.view = view;
-        if (kind == .target) try self.createPass(device.logical, extent, kind.target);
         return self;
     }
 
-    fn createPass(self: *Image, device: vk.VkDevice, extent: render.Extent, composite: bool) Error!void {
+    fn createPass(device: vk.VkDevice, composite: bool) Error!vk.VkRenderPass {
         const attachment: vk.VkAttachmentDescription = .{
             .format = format,
             .samples = vk.VK_SAMPLE_COUNT_1_BIT,
@@ -359,10 +361,13 @@ const Image = struct {
         };
         var pass: vk.VkRenderPass = null;
         try checked(vk.vkCreateRenderPass(device, &info, null, &pass));
-        self.pass = pass;
+        return pass;
+    }
+
+    fn createFramebuffer(self: *Image, device: vk.VkDevice, extent: render.Extent, pass: vk.VkRenderPass) Error!void {
         const framebuffer_info: vk.VkFramebufferCreateInfo = .{
             .sType = vk.VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
-            .renderPass = self.pass,
+            .renderPass = pass,
             .attachmentCount = 1,
             .pAttachments = &self.view,
             .width = extent.width,
@@ -376,7 +381,6 @@ const Image = struct {
 
     fn deinit(self: *Image, device: vk.VkDevice) void {
         if (self.framebuffer != null) vk.vkDestroyFramebuffer(device, self.framebuffer, null);
-        if (self.pass != null) vk.vkDestroyRenderPass(device, self.pass, null);
         if (self.view != null) vk.vkDestroyImageView(device, self.view, null);
         if (self.handle != null) vk.vkDestroyImage(device, self.handle, null);
         if (self.memory != null) vk.vkFreeMemory(device, self.memory, null);
@@ -384,12 +388,13 @@ const Image = struct {
 };
 
 const Transfer = struct {
+    capacity: u64 = 0,
     buffer: vk.VkBuffer = null,
     memory: vk.VkDeviceMemory = null,
     bytes: u64 = 0,
 
     fn init(device: *const Device, payload_bytes: u64, budget: u64, mapped: bool) Error!Transfer {
-        var self: Transfer = .{};
+        var self: Transfer = .{ .capacity = payload_bytes };
         errdefer self.deinit(device.logical);
         const info: vk.VkBufferCreateInfo = .{
             .sType = vk.VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -515,6 +520,11 @@ const Sampling = struct {
         };
         var set: vk.VkDescriptorSet = null;
         try checked(vk.vkAllocateDescriptorSets(device, &allocation, &set));
+        self.writeSet(device, set, view, prior, coordinates);
+        return set;
+    }
+
+    fn writeSet(self: *const Sampling, device: vk.VkDevice, set: vk.VkDescriptorSet, view: vk.VkImageView, prior: ?vk.VkImageView, coordinates: ?vk.VkDescriptorBufferInfo) void {
         const image_info: vk.VkDescriptorImageInfo = .{
             .sampler = self.sampler,
             .imageView = view,
@@ -531,7 +541,6 @@ const Sampling = struct {
         };
         if (coordinates != null and prior == null) writes[1] = writes[2];
         vk.vkUpdateDescriptorSets(device, 1 + @as(u32, @intFromBool(prior != null)) + @as(u32, @intFromBool(coordinates != null)), &writes, 0, null);
-        return set;
     }
 
     const Mapping = extern struct {
@@ -775,6 +784,7 @@ const State = struct {
     payload_bytes: usize,
     device: Device,
     image: Image = .{},
+    pass: vk.VkRenderPass = null,
     transfer: Transfer = .{},
     resources: Registry,
     prepared: []?Prepared = &.{},
@@ -801,6 +811,7 @@ const State = struct {
         self.allocator.free(self.prepared);
         self.transfer.deinit(device);
         self.image.deinit(device);
+        if (self.pass != null) vk.vkDestroyRenderPass(device, self.pass, null);
         self.device.deinit();
         self.allocator.destroy(self);
     }
@@ -896,7 +907,7 @@ pub const Offscreen = opaque {
         }
         if (options.mapping_coordinates > max_mapping_coordinates) return error.MappingBudget;
         const mapping_bytes = @as(usize, options.mapping_coordinates) * 4;
-        const transfer_bytes = @max(bytes, options.max_texture_bytes, mapping_bytes);
+        const transfer_bytes = @max(bytes, options.max_texture_bytes, mapping_bytes, options.reserve_transfer_bytes);
         if (bytes > options.max_allocation_bytes or transfer_bytes > options.max_allocation_bytes - bytes) return error.MemoryBudget;
         if (options.max_commands > max_commands) return error.CommandBudget;
 
@@ -913,9 +924,11 @@ pub const Offscreen = opaque {
         if (mapping_bytes > impl.device.properties.limits.maxStorageBufferRange) return error.MappingBudget;
         if (mapping_bytes != 0) impl.prepared = try allocator.alloc(?Prepared, options.max_commands);
         impl.image = try Image.init(&impl.device, extent, options.max_allocation_bytes, .{ .target = options.composite });
+        impl.pass = try Image.createPass(impl.device.logical, options.composite);
+        try impl.image.createFramebuffer(impl.device.logical, extent, impl.pass);
         impl.transfer = try Transfer.init(&impl.device, transfer_bytes, options.max_allocation_bytes - impl.image.bytes, mapping_bytes != 0);
         if (options.max_textures != 0) {
-            impl.sampling = try Sampling.init(impl.device.logical, impl.image.pass, options.max_textures, options.composite, mapping_bytes != 0);
+            impl.sampling = try Sampling.init(impl.device.logical, impl.pass, options.max_textures, options.composite, mapping_bytes != 0);
         }
         const pool_info: vk.VkCommandPoolCreateInfo = .{
             .sType = vk.VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -967,6 +980,73 @@ pub const Offscreen = opaque {
             .texture_count = impl.usage.textures,
             .texture_payload_bytes = impl.usage.texture_bytes,
         };
+    }
+
+    /// Current physical target extent, independent of texture residency.
+    pub fn targetExtent(self: *Offscreen) render.Extent {
+        return self.state().options.extent;
+    }
+
+    /// Replace the idle target transactionally, retaining the exact device,
+    /// render pass, pipeline, descriptors and texture identities. The old
+    /// target and transfer allocations count against the same budget until
+    /// the replacements are admitted. On success a new draw is required;
+    /// ordinary refusal leaves the last completed image intact.
+    pub fn resize(self: *Offscreen, size: render.Extent) Error!void {
+        const impl = self.state();
+        try self.requireIdle();
+        try size.validate();
+        if (std.meta.eql(size, impl.options.extent)) return;
+        if (impl.options.max_textures != 0 and (size.width > max_sample_side or size.height > max_sample_side)) return error.InvalidExtent;
+        const pixels = std.math.mul(usize, size.width, size.height) catch return error.ArithmeticOverflow;
+        const bytes = std.math.mul(usize, pixels, 4) catch return error.ArithmeticOverflow;
+        const mapping_bytes = @as(u64, impl.options.mapping_coordinates) * 4;
+        const capacity = @max(bytes, impl.options.max_texture_bytes, mapping_bytes, impl.options.reserve_transfer_bytes);
+        const replace_transfer = capacity != impl.transfer.capacity;
+        const allocation_count = @as(u64, impl.usage.textures) + 3 + @intFromBool(replace_transfer);
+        if (allocation_count > impl.device.properties.limits.maxMemoryAllocationCount) return error.MemoryBudget;
+        const budget = impl.options.max_allocation_bytes - impl.image.bytes - impl.transfer.bytes - impl.texture_bytes;
+        if (bytes > budget or (replace_transfer and capacity > budget - bytes)) return error.MemoryBudget;
+
+        var replacement = Image.init(&impl.device, size, budget, .{ .target = impl.options.composite }) catch |err| {
+            if (err == error.DeviceLost) impl.failed = true;
+            return err;
+        };
+        errdefer replacement.deinit(impl.device.logical);
+        replacement.createFramebuffer(impl.device.logical, size, impl.pass) catch |err| {
+            if (err == error.DeviceLost) impl.failed = true;
+            return err;
+        };
+        var transfer: Transfer = .{};
+        errdefer transfer.deinit(impl.device.logical);
+        if (replace_transfer) {
+            transfer = Transfer.init(&impl.device, capacity, budget - replacement.bytes, mapping_bytes != 0) catch |err| {
+                if (err == error.DeviceLost) impl.failed = true;
+                return err;
+            };
+        }
+        // All fallible admissions are complete. No pending command can
+        // reference the old bindings. Update existing sets before retiring
+        // the old attachment and buffer; no texture is copied or reuploaded.
+        const coordinates: ?vk.VkDescriptorBufferInfo = if (mapping_bytes != 0) .{
+            .buffer = if (replace_transfer) transfer.buffer else impl.transfer.buffer,
+            .range = mapping_bytes,
+        } else null;
+        if (impl.options.composite or (replace_transfer and mapping_bytes != 0)) {
+            for (impl.resources.slots) |slot| {
+                const resource = slot orelse continue;
+                impl.sampling.writeSet(impl.device.logical, resource.set, resource.image.view, if (impl.options.composite) replacement.view else null, coordinates);
+            }
+        }
+        impl.image.deinit(impl.device.logical);
+        impl.image = replacement;
+        if (replace_transfer) {
+            impl.transfer.deinit(impl.device.logical);
+            impl.transfer = transfer;
+        }
+        impl.options.extent = size;
+        impl.payload_bytes = bytes;
+        impl.ready = false;
     }
 
     /// Exact occurrence namespace shared with the CPU registry.
@@ -1206,7 +1286,7 @@ pub const Offscreen = opaque {
         const clear = clearColor(background);
         const begin: vk.VkRenderPassBeginInfo = .{
             .sType = vk.VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-            .renderPass = impl.image.pass,
+            .renderPass = impl.pass,
             .framebuffer = impl.image.framebuffer,
             .renderArea = .{ .extent = .{ .width = extent.width, .height = extent.height } },
             .clearValueCount = 1,

@@ -19,6 +19,9 @@ def main():
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--reference", type=Path, help="Matched second renderer; require exact final capture equality")
+    resize = parser.add_mutually_exclusive_group()
+    resize.add_argument("--resize", action="store_true", help="Alternate half/full target extent each frame")
+    resize.add_argument("--resize-letterbox", action="store_true", help="Alternate reduced/full letterbox at constant density")
     parser.add_argument("--reference-async", action="store_true", help="Use explicit async submission in the reference GPU executable")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--doses", nargs="+", type=int, default=[0, 16, 64, 256, 1024, 4096])
@@ -34,6 +37,7 @@ def main():
     require(platform.system() == "Linux", "benchmark requires Linux /proc")
     require(1 <= args.frames <= 3600 and 1 <= args.repeats <= 20, "frame/repeat limit")
     require(96 <= args.width <= 4096 and 96 <= args.height <= 4096, "extent limit")
+    require(not (args.resize or args.resize_letterbox) or (args.frames % 2 == 0 and args.width >= 192 and args.height >= 192), "resize requires even frames and both sides >=192")
     require(0 <= args.seed <= 0xffffffff, "seed limit")
     require(len(args.doses) == len(set(args.doses)) and all(0 <= n <= 4096 for n in args.doses), "dose selection")
     allowed, cpu, controller = choose_affinity(args)
@@ -59,7 +63,7 @@ def main():
         "seed": args.seed, "frames": args.frames, "extent": extent, "doses": args.doses,
         "repeats": args.repeats, "affinity_allowed": allowed, "benchmark_cpu": cpu,
         "controller_cpu": controller, "platform": platform.platform(),
-        "mode": "headless", "reference_async": args.reference_async, "warmup_frames": 10, "idle_seconds": 1,
+        "mode": "headless", "resize": "density" if args.resize else "letterbox" if args.resize_letterbox else "none", "reference_async": args.reference_async, "warmup_frames": 10, "idle_seconds": 1,
         "clock_ticks_per_second": os.sysconf("SC_CLK_TCK"), "active_sample_interval_seconds": 0.05,
     }
     rows = []
@@ -69,6 +73,10 @@ def main():
         workload = f"dose-{dose}"
         cli = ["--measure", "--frames", str(args.frames), "--dose", str(dose),
                "--width", str(args.width), "--height", str(args.height), "--seed", str(args.seed)]
+        if args.resize:
+            cli.append("--resize")
+        if args.resize_letterbox:
+            cli.append("--resize-letterbox")
         if name == "reference" and args.reference_async:
             cli.append("--async")
         row = run(binaries[name], name, workload, cpu, memory, output,
