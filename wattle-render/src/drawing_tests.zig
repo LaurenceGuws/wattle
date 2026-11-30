@@ -745,3 +745,59 @@ test "storage-independent geometry projects exact coverage and rejects forged re
     try std.testing.expectError(error.InvalidGeometry, child.project(.{ .width = 31, .height = 26 }, local));
     try std.testing.expectError(error.InvalidExtent, render.Geometry.root(.{ .width = 0, .height = 1 }, null));
 }
+
+test "packed Q16 coordinate tables preserve the frozen scalar expression" {
+    const seed: u64 = 0x7131362d7061636b;
+    var prng = std.Random.DefaultPrng.init(seed);
+    const random = prng.random();
+    var storage: [261]u32 = undefined;
+    for (0..2048) |case| {
+        const axis: render.sampling_mapping.Axis = .{
+            .logical_extent = @floatFromInt(random.intRangeAtMost(u32, 1, 65535)),
+            .physical_extent = @floatFromInt(random.intRangeAtMost(u32, 1, 8192)),
+            .destination_origin = @as(f64, @floatFromInt(random.intRangeAtMost(i32, -1000, 65535))) / 7,
+            .destination_span = @as(f64, @floatFromInt(random.intRangeAtMost(u32, 1, 65535))) / 13,
+            .source_extent = random.intRangeAtMost(u32, 1, 65535),
+        };
+        const count = random.intRangeAtMost(usize, 0, 257);
+        const start = random.intRangeAtMost(u32, 0, 8192);
+        @memset(&storage, 0x5a5a5a5a);
+        const output = storage[1..][0..count];
+        axis.writeCoordinates(start, output);
+        for (output, 0..) |actual, i| {
+            const pixel: u32 = start + @as(u32, @intCast(i));
+            // Frozen pre-packed binary64 scalar contract, deliberately
+            // independent of both production coordinate entrypoints.
+            const centre = (@as(f64, @floatFromInt(pixel)) + 0.5) *
+                axis.logical_extent / axis.physical_extent;
+            const unit = @min(1.0, @max(0.0, (centre - axis.destination_origin) / axis.destination_span));
+            const expected: u64 = @intFromFloat(@floor(unit * @as(f64, @floatFromInt(@as(u64, axis.source_extent) * 65536)) + 0.5));
+            errdefer std.debug.print("packed coordinate replay seed={x} case={d} pixel={d}\n", .{ seed, case, pixel });
+            try std.testing.expectEqual(expected, @as(u64, actual));
+            try std.testing.expectEqual(expected, axis.coordinate(pixel));
+        }
+        try std.testing.expectEqual(@as(u32, 0x5a5a5a5a), storage[0]);
+        for (storage[count + 1 ..]) |untouched| try std.testing.expectEqual(@as(u32, 0x5a5a5a5a), untouched);
+    }
+    // Exact half-Q16 ties and adjacent binary64 positions around the tie.
+    const midpoint: f64 = 0.5 + 1.0 / 65536.0;
+    const bits: u64 = @bitCast(midpoint);
+    for ([_]u64{ bits - 1, bits, bits + 1 }) |origin_bits| {
+        const axis: render.sampling_mapping.Axis = .{
+            .logical_extent = 1,
+            .physical_extent = 1,
+            .destination_origin = -@as(f64, @bitCast(origin_bits)),
+            .destination_span = 4,
+            .source_extent = 2,
+        };
+        var output: [9]u32 = undefined;
+        axis.writeCoordinates(0, &output);
+        for (output, 0..) |actual, i| {
+            const pixel: u32 = @intCast(i);
+            const centre = @as(f64, @floatFromInt(pixel)) + 0.5;
+            const unit = @min(1.0, @max(0.0, (centre - axis.destination_origin) / axis.destination_span));
+            const expected: u32 = @intFromFloat(@floor(unit * 131072.0 + 0.5));
+            try std.testing.expectEqual(expected, actual);
+        }
+    }
+}

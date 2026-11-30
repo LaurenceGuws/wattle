@@ -546,3 +546,51 @@ test "explicit transfer reservation survives shrink and is admitted against budg
     options.reserve_transfer_bytes = @intCast(options.max_allocation_bytes);
     try std.testing.expectError(error.MemoryBudget, vulkan.Offscreen.init(allocator, options));
 }
+
+test "dependency groups close at bounded capacity and preserve nonadjacent overlap" {
+    const extent: render.Extent = .{ .width = 129, .height = 1 };
+    const owner = try vulkan.Offscreen.init(std.testing.allocator, .{
+        .extent = extent,
+        .max_textures = 1,
+        .max_texture_bytes = 1,
+        .max_commands = 132,
+        .max_allocation_bytes = 1024 * 1024,
+        .composite = true,
+    });
+    defer retire(owner);
+    const source = try render.PixelView.init(&.{128}, .{
+        .extent = .{ .width = 1, .height = 1 },
+        .stride_bytes = 1,
+        .max_bytes = 1,
+        .format = .alpha8,
+    });
+    const texture = try owner.allocateTexture(source.extent, source.format);
+    try owner.updateTexture(texture, .{ .x = 0, .y = 0 }, source);
+    const ink: render.Rgb = .{ .red = 0, .green = 0, .blue = 0 };
+    var commands: [132]vulkan.Command = undefined;
+    for (commands[0..129], 0..) |*command, x| {
+        command.* = .{ .sample = .{
+            .texture = texture,
+            .source = source.extent.bounds(),
+            .destination = .{ .physical = .{ .x = @intCast(x), .y = 0, .width = 1, .height = 1 } },
+        } };
+    }
+    commands[129] = commands[0];
+    commands[130] = .{ .fill = .{
+        .rect = .{ .x = 128, .y = 0, .width = 1, .height = 1 },
+        .color = .{ .red = 255, .green = 0, .blue = 0 },
+    } };
+    commands[131] = commands[128];
+    try owner.draw(ink, &commands);
+    var bytes: [129 * 4]u8 = undefined;
+    const target = try render.Target.init(&bytes, .{
+        .width_px = 129,
+        .height_px = 1,
+        .stride_bytes = 129 * 4,
+        .max_bytes = bytes.len,
+    });
+    try owner.readback(target);
+    try std.testing.expectEqualSlices(u8, &.{ 192, 192, 192, 0 }, bytes[0..4]);
+    for (1..128) |index| try std.testing.expectEqualSlices(u8, &.{ 128, 128, 128, 0 }, bytes[index * 4 ..][0..4]);
+    try std.testing.expectEqualSlices(u8, &.{ 128, 128, 255, 0 }, bytes[128 * 4 ..][0..4]);
+}

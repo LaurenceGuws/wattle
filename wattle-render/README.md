@@ -151,8 +151,11 @@ byte are not sampled; clipping does not change the sampling mapping.
 Exact source-over compositing is an explicit owner mode. The target is
 also an input attachment, in GENERAL layout; framebuffer-local
 dependencies order overlapping draws without another target image.
-Consecutive clipped operations with disjoint conservative bounds may
-share one dependency group. Leading fills are raster-ordered writes; the
+Consecutive clipped operations with disjoint exact physical rectangles
+may share one dependency group. The bounded tracker retains up to 64
+rectangles, not their enclosing bounding box. Any overlap with an earlier
+member or capacity exhaustion closes the group with a dependency; no
+command reordering occurs. Leading fills are raster-ordered writes; the
 first sampled draw orders those writes before its input read. Subsequent
 fills participate in the same dependency tracking, including ordering
 prior input reads before overlapping writes. Source premultiplication, opacity, filtering and
@@ -165,6 +168,9 @@ original translated fractional destination and exact visible coverage.
 CPU and GPU share binary64 inverse mapping; the GPU consumes Q16 axis
 tables (one entry per visible row or column, not per pixel). Tables are
 built into the existing coherent transfer allocation before recording.
+The shared inverse mapping evaluates the same binary64 operation order
+for scalar coordinates and four-coordinate packed batches, with scalar
+tails. No reciprocal approximation or reassociation changes Q16 rounding.
 A bounded total coordinate count and prepared-command capacity are
 admitted before changing the target. The shader bounds its table accesses;
 no float64/int64 GPU feature or additional image is required. Physical

@@ -439,6 +439,24 @@ const Prepared = struct {
     offset: u32,
 };
 
+// Bounded exact coverage of the current dependency group. An intersecting
+// rectangle needs a dependency; capacity also closes a group, never reorders
+// a command. Small groups avoid the false overlaps of a bounding box.
+const Overlap = struct {
+    rectangles: [64]render.Rect = undefined,
+    count: usize = 0,
+
+    fn include(self: *Overlap, rect: render.Rect) bool {
+        const overlap = self.count == self.rectangles.len or for (self.rectangles[0..self.count]) |prior| {
+            if (prior.intersect(rect) != null) break true;
+        } else false;
+        if (overlap) self.count = 0;
+        self.rectangles[self.count] = rect;
+        self.count += 1;
+        return overlap;
+    }
+};
+
 const Sampling = struct {
     sampler: vk.VkSampler = null,
     set_layout: vk.VkDescriptorSetLayout = null,
@@ -666,7 +684,7 @@ const Sampling = struct {
 
     fn record(self: *const Sampling, command: vk.VkCommandBuffer, options: Options, resources: []const ?Resource, commands: []const Command, prepared: []const ?Prepared) void {
         const extent = options.extent;
-        var unsynchronized: ?render.Rect = null;
+        var overlap: Overlap = .{};
         var bound_slot: ?u32 = null;
         for (commands, 0..) |operation, index| {
             var mapped = false;
@@ -697,22 +715,14 @@ const Sampling = struct {
             // sample must see all those writes. After that, track every
             // attachment access, including fills, across dependency groups.
             if (options.composite and (operation == .sample or bound_slot != null)) {
-                const needs_barrier = if (unsynchronized) |region| region.intersect(rect) != null else true;
-                if (needs_barrier) {
+                const overlaps = overlap.include(rect);
+                if (bound_slot == null or overlaps) {
                     const barrier: vk.VkMemoryBarrier = .{
                         .sType = vk.VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                         .srcAccessMask = composite_access,
                         .dstAccessMask = composite_access,
                     };
                     vk.vkCmdPipelineBarrier(command, composite_stages, composite_stages, vk.VK_DEPENDENCY_BY_REGION_BIT, 1, &barrier, 0, null, 0, null);
-                    unsynchronized = rect;
-                } else {
-                    const region = unsynchronized.?;
-                    const left = @min(rect.x, region.x);
-                    const top = @min(rect.y, region.y);
-                    const right = @max(rect.x + @as(i32, @intCast(rect.width)), region.x + @as(i32, @intCast(region.width)));
-                    const bottom = @max(rect.y + @as(i32, @intCast(rect.height)), region.y + @as(i32, @intCast(region.height)));
-                    unsynchronized = .{ .x = left, .y = top, .width = @intCast(right - left), .height = @intCast(bottom - top) };
                 }
             }
             if (operation == .fill) {
@@ -1259,25 +1269,20 @@ pub const Offscreen = opaque {
             // the exact fence protects reuse by upload/readback/next draw.
             defer vk.vkUnmapMemory(impl.device.logical, impl.transfer.memory);
             // zig-audit: acknowledge ptr_cast
-            // reason: The admitted mapping contains coordinate_count little-endian u32s.
-            const bytes: [*]u8 = @ptrCast(mapped orelse return error.VulkanFailure);
+            // reason: The admitted coherent mapping contains coordinate_count u32s.
+            // zig-audit: acknowledge align_cast
+            // reason: Vulkan offset-zero mapping alignment is sufficient for u32.
+            const coordinates: [*]u32 = @ptrCast(@alignCast(mapped orelse return error.VulkanFailure));
             for (commands, impl.prepared[0..commands.len]) |operation, prepared| {
                 const entry = prepared orelse continue;
-                const sample = operation.sample;
                 const projection = entry.projection;
                 const visible = projection.visible;
-                const mapping = render.sampling_mapping.Mapping.init(projection.viewport, projection.absolute, sample.source);
+                const mapping = render.sampling_mapping.Mapping.init(projection.viewport, projection.absolute, operation.sample.source);
                 const x: u32 = @intCast(visible.x - projection.viewport.physical.x);
                 const y: u32 = @intCast(visible.y - projection.viewport.physical.y);
-                var offset: usize = @as(usize, entry.offset) * 4;
-                for (0..visible.width) |column| {
-                    std.mem.writeInt(u32, bytes[offset..][0..4], @intCast(mapping.horizontal.coordinate(x + @as(u32, @intCast(column)))), .little);
-                    offset += 4;
-                }
-                for (0..visible.height) |row| {
-                    std.mem.writeInt(u32, bytes[offset..][0..4], @intCast(mapping.vertical.coordinate(y + @as(u32, @intCast(row)))), .little);
-                    offset += 4;
-                }
+                const start: usize = entry.offset;
+                mapping.horizontal.writeCoordinates(x, coordinates[start..][0..visible.width]);
+                mapping.vertical.writeCoordinates(y, coordinates[start + visible.width ..][0..visible.height]);
             }
         }
         try impl.begin();
