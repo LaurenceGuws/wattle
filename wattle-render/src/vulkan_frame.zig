@@ -9,6 +9,7 @@ const Active = struct {
     viewport: render.Viewport,
     list: ?vulkan.Recording,
     failed: bool = false,
+    overlap: bool = false,
 };
 
 const State = struct {
@@ -18,6 +19,9 @@ const State = struct {
     retirement_count: usize = 0,
     active: ?Active = null,
     pending_serial: ?u64 = null,
+    // A cold upload may reuse the physical fence after the prior draw
+    // completed. Its token must never wait on that later upload.
+    pending_complete: bool = false,
 
     fn requireIdle(self: *State) vulkan.Error!void {
         if (self.pending_serial != null) return error.GpuBusy;
@@ -116,10 +120,20 @@ pub const Renderer = opaque {
     pub fn createTexture(self: *Renderer, source: render.PixelView) vulkan.Error!render.Texture {
         const impl = self.state();
         try source.validate();
-        try impl.requireIdle();
         if (impl.active) |active| {
             if (active.failed) return error.BackendFailed;
-        } else try impl.drain();
+        }
+        // Explicit overlap mode permits a cold cache miss to wait for
+        // the prior GPU fence. The caller's completion token stays live.
+        if (impl.active != null and impl.active.?.overlap and impl.pending_serial != null) {
+            if (!impl.pending_complete) {
+                try impl.gpu.wait();
+                try impl.gpu.requireIdle();
+                impl.pending_complete = true;
+            }
+            try impl.gpu.requireIdle();
+        } else try impl.requireIdle();
+        if (impl.active == null) try impl.drain();
         const texture = try impl.gpu.allocateTexture(source.extent, source.format);
         errdefer impl.revoke(texture);
         impl.gpu.updateTexture(texture, .{ .x = 0, .y = 0 }, source) catch |err| {
@@ -161,6 +175,22 @@ pub const Renderer = opaque {
         try impl.drain();
         const list = try impl.gpu.beginList();
         impl.active = .{ .serial = list.serial, .viewport = geometry.viewport, .list = list };
+        return .{ .owner = self, .owner_identity = list.owner_identity, .serial = list.serial };
+    }
+
+    /// Admit the next host-only compute frame while the previous
+    /// submission remains owned. Cold glyph creation can wait for its
+    /// fence, but only the prior token may consume logical completion.
+    pub fn beginOverlap(self: *Renderer, viewport: ?render.Viewport) vulkan.Error!Frame {
+        const impl = self.state();
+        if (impl.active != null) return error.FrameActive;
+        const geometry = try render.Geometry.root(impl.gpu.targetExtent(), viewport);
+        if (impl.pending_serial == null) {
+            try impl.requireIdle();
+            try impl.drain();
+        }
+        const list = try impl.gpu.beginOverlapList();
+        impl.active = .{ .serial = list.serial, .viewport = geometry.viewport, .list = list, .overlap = true };
         return .{ .owner = self, .owner_identity = list.owner_identity, .serial = list.serial };
     }
 
@@ -217,8 +247,24 @@ pub const Frame = struct {
         try impl.active.?.list.?.clear(color);
     }
 
+    /// Stage one whole-image update for this frame, copied immediately.
+    pub fn stageTexture(self: Frame, texture: render.Texture, source: render.PixelView) vulkan.Error!void {
+        const impl = try self.recording();
+        // zig-audit: acknowledge discard
+        // reason: Check logical revocation before raw staging.
+        _ = try impl.metadata(texture);
+        try impl.active.?.list.?.stageTexture(texture, source);
+    }
+
+    /// Seal and prepare the next frame without consuming the pending token.
+    pub fn prepare(self: Frame) vulkan.Error!void {
+        const impl = try self.recording();
+        try impl.active.?.list.?.prepare();
+    }
+
     fn queueRecorded(self: Frame) vulkan.Error!*State {
         const impl = try self.recording();
+        if (impl.pending_serial != null) return error.GpuBusy;
         errdefer impl.active.?.failed = true;
         try impl.active.?.list.?.submit();
         impl.active.?.list = null;
@@ -242,6 +288,7 @@ pub const Frame = struct {
         const impl = try self.queueRecorded();
         std.debug.assert(impl.pending_serial == null);
         impl.pending_serial = self.serial;
+        impl.pending_complete = false;
         impl.active = null;
         return .{ .owner = self.owner, .owner_identity = self.owner_identity, .serial = self.serial };
     }
@@ -272,12 +319,28 @@ pub const Submission = struct {
 
     fn retire(self: Submission, blocking: bool) vulkan.Error!bool {
         const impl = try self.live();
-        if (blocking) {
-            try impl.gpu.wait();
-        } else if (!try impl.gpu.poll()) return false;
-        try impl.gpu.requireIdle();
-        try impl.drain();
+        if (!impl.pending_complete) {
+            if (blocking) {
+                try impl.gpu.wait();
+            } else if (!try impl.gpu.poll()) return false;
+            // In particular a retry after device loss must not turn a
+            // failed draw into a successfully completed submission.
+            try impl.gpu.requireIdle();
+            impl.pending_complete = true;
+        }
+        // A later cold upload could have failed after the exact prior
+        // draw completed. Its error and retirement belong to recover(),
+        // not this token. Likewise a live list can retain revoked images.
+        if (impl.active == null) {
+            if (impl.gpu.requireIdle()) |_| {
+                try impl.drain();
+            } else |err| switch (err) {
+                error.GpuBusy, error.BackendFailed => {},
+                else => return err,
+            }
+        }
         impl.pending_serial = null;
+        impl.pending_complete = false;
         return true;
     }
 
@@ -633,43 +696,205 @@ test "renderer destruction drains an outstanding submitted frame" {
 }
 
 test "resize requires exact submission retirement and keeps recorded owner identities" {
-    const owner = try Renderer.init(std.testing.allocator, .{
-        .extent = .{ .width = 2, .height = 1 },
-        .max_commands = 2,
-        .max_textures = 1,
-        .max_texture_bytes = 4,
+    const variants: []const bool = if (@import("executor_selection").compute_enabled) &.{ false, true } else &.{false};
+    for (variants) |compute| {
+        const owner = try Renderer.init(std.testing.allocator, .{
+            .extent = .{ .width = 2, .height = 1 },
+            .max_commands = 2,
+            .max_textures = 1,
+            .max_texture_bytes = 4,
+            .mapping_coordinates = 64,
+            .composite = true,
+            .compute_tiles = compute,
+            .max_allocation_bytes = 1024 * 1024,
+        });
+        defer owner.deinit() catch |err| std.debug.panic("proof retirement: {t}", .{err});
+        const source = try render.PixelView.init(&.{ 255, 0, 0, 255 }, .{
+            .extent = .{ .width = 1, .height = 1 },
+            .stride_bytes = 4,
+            .max_bytes = 4,
+            .format = .rgba8,
+        });
+        const texture = try owner.createTexture(source);
+        const first = try owner.begin(null);
+        const ink: render.Rgb = .{ .red = 0, .green = 0, .blue = 0 };
+        try first.clear(ink);
+        const canvas = try first.canvas();
+        const extent: render.Extent = .{ .width = 5, .height = 3 };
+        try std.testing.expectError(error.FrameActive, owner.resize(extent));
+        const submission = try first.submit();
+        try std.testing.expectError(error.GpuBusy, owner.resize(extent));
+        try std.testing.expectError(error.GpuBusy, owner.resize(owner.extent()));
+        try submission.wait();
+        try owner.resize(extent);
+        try std.testing.expectError(error.StaleFrame, canvas.fill(ink));
+        try std.testing.expectError(error.StaleFrame, submission.poll());
+        var pixels: [5 * 3 * 4]u8 = undefined;
+        const target = try render.Target.init(&pixels, .{ .width_px = 5, .height_px = 3, .stride_bytes = 20, .max_bytes = pixels.len });
+        try std.testing.expectError(error.ImageUnavailable, owner.capture(target));
+        const frame = try owner.begin(null);
+        try frame.clear(ink);
+        try (try frame.canvas()).drawTexture(texture, .{ .destination = render.FractionalRect.fromRect(extent.bounds()), .filter = .nearest });
+        try frame.end();
+        try owner.capture(target);
+        for (0..15) |index| try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255, 0 }, pixels[index * 4 ..][0..4]);
+    }
+}
+
+test "overlap owns a staged snapshot and seals next host work before prior completion" {
+    if (!@import("executor_selection").compute_enabled) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const extent: render.Extent = .{ .width = 5, .height = 3 };
+    const owner = try Renderer.init(allocator, .{
+        .extent = extent,
+        .max_commands = 3,
+        .max_textures = 3,
+        .max_texture_bytes = 16,
+        .overlap_upload_bytes = 4,
         .mapping_coordinates = 64,
+        .max_allocation_bytes = 4 * 1024 * 1024,
         .composite = true,
-        .max_allocation_bytes = 1024 * 1024,
+        .compute_tiles = true,
     });
-    defer owner.deinit() catch |err| std.debug.panic("proof retirement: {t}", .{err});
-    const source = try render.PixelView.init(&.{ 255, 0, 0, 255 }, .{
+    defer owner.deinit() catch |err| std.debug.panic("overlap retirement: {t}", .{err});
+    const opts: render.PixelView.Options = .{
+        .extent = .{ .width = 1, .height = 1 },
+        .stride_bytes = 7,
+        .max_bytes = 7,
+        .format = .rgba8,
+    };
+    const red = try render.PixelView.init(&.{ 255, 0, 0, 255, 0x55, 0x55, 0x55 }, opts);
+    var green_bytes: [7]u8 = .{ 0, 255, 0, 255, 0x66, 0x66, 0x66 };
+    const green = try render.PixelView.init(&green_bytes, opts);
+    const texture = try owner.createTexture(red);
+    const black: render.Rgb = .{ .red = 0, .green = 0, .blue = 0 };
+    const full: render.Sample = .{ .destination = render.FractionalRect.fromRect(extent.bounds()), .filter = .linear };
+    var bytes: [5 * 3 * 4]u8 = undefined;
+    const target = try render.Target.init(&bytes, .{ .width_px = 5, .height_px = 3, .stride_bytes = 20, .max_bytes = bytes.len });
+    const first = try owner.begin(null);
+    try first.clear(black);
+    try (try first.canvas()).drawTexture(texture, full);
+    const previous = try first.submit();
+    try std.testing.expectError(error.GpuBusy, owner.resize(extent));
+    const next = try owner.beginOverlap(null);
+    try std.testing.expectError(error.FrameActive, owner.resize(.{ .width = 17, .height = 9 }));
+    try std.testing.expectError(error.FrameActive, owner.beginOverlap(null));
+    try std.testing.expectError(error.ImageUnavailable, next.stageTexture(texture, green));
+    try next.clear(black);
+    try next.stageTexture(texture, green);
+    try std.testing.expectError(error.CommandBudget, next.stageTexture(texture, red));
+    const canvas = try next.canvas();
+    try canvas.drawTexture(texture, full);
+    // A synchronous cold cache miss may complete the prior physical
+    // fence, but its exact logical token must remain unconsumed.
+    const cold = try owner.createTexture(red);
+    try owner.destroyTexture(cold);
+    try next.prepare();
+    @memset(&green_bytes, 0);
+    try std.testing.expectError(error.FrameActive, next.clear(black));
+    try std.testing.expectError(error.FrameActive, canvas.drawTexture(texture, full));
+    try std.testing.expectError(error.FrameActive, next.stageTexture(texture, red));
+    try std.testing.expectError(error.GpuBusy, next.submit());
+    try std.testing.expectError(error.FrameActive, owner.capture(target));
+    try std.testing.expectEqual(@as(u32, 2), owner.usage().textures);
+    try previous.wait();
+    try std.testing.expectError(error.FrameActive, owner.resize(extent));
+    // Do not destroy even logically revoked images until the next
+    // recording lease is retired.
+    try std.testing.expectEqual(@as(u32, 2), owner.usage().textures);
+    const pending = try next.submit();
+    try std.testing.expectError(error.StaleFrame, previous.wait());
+    try pending.wait();
+    try std.testing.expectEqual(@as(u32, 1), owner.usage().textures);
+    try owner.capture(target);
+    for (0..15) |i| try std.testing.expectEqualSlices(u8, &.{ 0, 255, 0, 0 }, bytes[i * 4 ..][0..4]);
+    const abandoned = try owner.beginOverlap(null);
+    try abandoned.clear(black);
+    try abandoned.stageTexture(texture, red);
+    try (try abandoned.canvas()).drawTexture(texture, full);
+    try abandoned.prepare();
+    try abandoned.abort();
+    const last = try owner.begin(null);
+    try last.clear(black);
+    try (try last.canvas()).drawTexture(texture, full);
+    try last.end();
+    try owner.capture(target);
+    for (0..15) |i| try std.testing.expectEqualSlices(u8, &.{ 0, 255, 0, 0 }, bytes[i * 4 ..][0..4]);
+}
+
+test "overlap allocation rollback and refusal preserve staged and submitted ownership" {
+    if (!@import("executor_selection").compute_enabled) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const extent: render.Extent = .{ .width = 5, .height = 3 };
+    const options: vulkan.Options = .{
+        .extent = extent,
+        .max_commands = 3,
+        .max_textures = 2,
+        .max_texture_bytes = 16,
+        .overlap_upload_bytes = 4,
+        .mapping_coordinates = 8,
+        .max_allocation_bytes = 4 * 1024 * 1024,
+        .composite = true,
+        .compute_tiles = true,
+    };
+    // Raw owner, registry, prepared commands, tile work, centre cache,
+    // staged upload, retained-frame owner and deferred retirement slots.
+    for (0..8) |index| {
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = index });
+        try std.testing.expectError(error.OutOfMemory, Renderer.init(failing.allocator(), options));
+    }
+    const owner = try Renderer.init(allocator, options);
+    defer owner.deinit() catch |err| std.debug.panic("overlap retirement: {t}", .{err});
+    const red = try render.PixelView.init(&.{ 255, 0, 0, 255 }, .{
         .extent = .{ .width = 1, .height = 1 },
         .stride_bytes = 4,
         .max_bytes = 4,
         .format = .rgba8,
     });
-    const texture = try owner.createTexture(source);
+    const green = try render.PixelView.init(&.{ 0, 255, 0, 255 }, .{
+        .extent = red.extent,
+        .stride_bytes = 4,
+        .max_bytes = 4,
+        .format = .rgba8,
+    });
+    const large = try render.PixelView.init(&.{ 1, 2, 3, 255, 4, 5, 6, 255 }, .{
+        .extent = .{ .width = 2, .height = 1 },
+        .stride_bytes = 8,
+        .max_bytes = 8,
+        .format = .rgba8,
+    });
+    const texture = try owner.createTexture(red);
+    const other = try owner.createTexture(large);
+    const black: render.Rgb = .{ .red = 0, .green = 0, .blue = 0 };
+    const full: render.Sample = .{ .destination = render.FractionalRect.fromRect(extent.bounds()), .filter = .linear };
+    var bytes: [5 * 3 * 4]u8 = undefined;
+    const target = try render.Target.init(&bytes, .{ .width_px = 5, .height_px = 3, .stride_bytes = 20, .max_bytes = bytes.len });
     const first = try owner.begin(null);
-    const ink: render.Rgb = .{ .red = 0, .green = 0, .blue = 0 };
-    try first.clear(ink);
-    const canvas = try first.canvas();
-    const extent: render.Extent = .{ .width = 5, .height = 3 };
-    try std.testing.expectError(error.FrameActive, owner.resize(extent));
-    const submission = try first.submit();
-    try std.testing.expectError(error.GpuBusy, owner.resize(extent));
-    try std.testing.expectError(error.GpuBusy, owner.resize(owner.extent()));
-    try submission.wait();
-    try owner.resize(extent);
-    try std.testing.expectError(error.StaleFrame, canvas.fill(ink));
-    try std.testing.expectError(error.StaleFrame, submission.poll());
-    var pixels: [5 * 3 * 4]u8 = undefined;
-    const target = try render.Target.init(&pixels, .{ .width_px = 5, .height_px = 3, .stride_bytes = 20, .max_bytes = pixels.len });
-    try std.testing.expectError(error.ImageUnavailable, owner.capture(target));
-    const frame = try owner.begin(null);
-    try frame.clear(ink);
-    try (try frame.canvas()).drawTexture(texture, .{ .destination = render.FractionalRect.fromRect(extent.bounds()), .filter = .nearest });
-    try frame.end();
+    try first.clear(black);
+    try (try first.canvas()).drawTexture(texture, full);
+    const pending = try first.submit();
+    const next = try owner.beginOverlap(null);
+    try next.clear(black);
+    try std.testing.expectError(error.InvalidSourceRegion, next.stageTexture(texture, large));
+    try std.testing.expectError(error.TextureBudget, next.stageTexture(other, large));
+    try next.stageTexture(texture, green);
+    const canvas = try next.canvas();
+    try canvas.drawTexture(texture, full);
+    try canvas.drawTexture(texture, full);
+    try std.testing.expectError(error.MappingBudget, next.prepare());
+    // Failed preparation has not sealed or modified the previous image.
+    try next.clear(black);
+    try next.stageTexture(texture, green);
+    try (try next.canvas()).drawTexture(texture, full);
+    try next.prepare();
+    try next.abort();
+    try pending.wait();
     try owner.capture(target);
-    for (0..15) |index| try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255, 0 }, pixels[index * 4 ..][0..4]);
+    for (0..15) |i| try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255, 0 }, bytes[i * 4 ..][0..4]);
+    const last = try owner.begin(null);
+    try last.clear(black);
+    try (try last.canvas()).drawTexture(texture, full);
+    try last.end();
+    try owner.capture(target);
+    for (0..15) |i| try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255, 0 }, bytes[i * 4 ..][0..4]);
 }

@@ -17,6 +17,7 @@ pub fn build(b: *std.Build) void {
         .full;
     const renderer_backends = b.option(render_build.BackendSet, "renderer-backends", "Included renderer backends") orelse .all;
     const vulkan_tests = b.option(bool, "vulkan-tests", "Run actual offscreen Vulkan renderer tests") orelse false;
+    const compute_tests = b.option(bool, "vulkan-compute-tests", "Also qualify the private compute executor") orelse false;
     const window_backends = b.option(window_build.BackendSet, "window-backends", "Included Wayland transports") orelse .all;
     const window_input = b.option(bool, "window-input", "Include window input/XKB modules and tests") orelse true;
 
@@ -31,16 +32,19 @@ pub fn build(b: *std.Build) void {
     check.dependOn(audit);
     check.dependOn(test_step);
     b.default_step = check;
+    if (compute_tests and !vulkan_tests) {
+        test_step.dependOn(&b.addFail("Compute tests require -Dvulkan-tests=true").step);
+    }
     if (vulkan_tests and !selected.contains(.render) and !selected.contains(.ui)) {
         const failure = b.addFail("Vulkan tests require the render or ui package selection");
         test_step.dependOn(&failure.step);
     }
 
     if (selected.contains(.ui)) {
-        const ui = b.dependency("wattle_ui", .{ .target = target, .optimize = optimize, .backends = renderer_backends, .@"vulkan-tests" = vulkan_tests });
+        const ui = b.dependency("wattle_ui", .{ .target = target, .optimize = optimize, .backends = renderer_backends, .@"vulkan-tests" = vulkan_tests, .@"vulkan-compute-tests" = compute_tests });
         compose(b, ui, test_step, audit, check);
     } else if (selected.contains(.render)) {
-        const render = b.dependency("wattle_render", .{ .target = target, .optimize = optimize, .backends = renderer_backends, .@"vulkan-tests" = vulkan_tests });
+        const render = b.dependency("wattle_render", .{ .target = target, .optimize = optimize, .backends = renderer_backends, .@"vulkan-tests" = vulkan_tests, .@"vulkan-compute-tests" = compute_tests });
         compose(b, render, test_step, audit, check);
     }
     if (selected.contains(.image)) {
@@ -54,7 +58,7 @@ pub fn build(b: *std.Build) void {
         b.step("window-bench-build", "Build selected window benchmark").dependOn(&window.builder.top_level_steps.get("bench-build").?.step);
     }
     drawing_bench.addSteps(b, target, optimize, b.path("wattle-render/bench"), b.path("utils"), b.path("zoo/ui_benchmark.zig"));
-    zoo.addSteps(b, target, optimize, test_step);
+    zoo.addSteps(b, target, optimize, test_step, compute_tests);
     if (target.result.os.tag == .linux) {
         const utility_tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path("utils/harness.zig"),

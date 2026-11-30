@@ -27,8 +27,8 @@ does not claim a configured FPS or presentation timestamps. A JSON
 receipt on stderr identifies the final completed raster. Actual pixels
 and presentation are measured independently by the qualification host.
 
-The live host is native Wayland CPU presentation. The opt-in private
-Vulkan lane uses the same scene and UI painter offscreen, with explicit
+The live host uses Wayland CPU presentation. The opt-in private
+Vulkan raster and compute lanes use the same scene and UI painter offscreen, with explicit
 target extent, completion and final diagnostic readback. The
 ordinary headless GPU lane allocates host pixels only for its final capture. It
 rejects --live and --hold; it is not GPU presentation. Other GPU and OS
@@ -69,11 +69,20 @@ the diagnostic readback. GPU host-target pages need not be resident during
 timing; host PSS is not total GPU memory. The sprite and text workloads
 and their input generation are shared, not two renderer-specific scenes.
 
-The GPU executable also accepts `--async`. This overlaps CPU generation
-of the next raster with the previous frame's GPU submission. Texture
-upload and new recording still wait for the exact previous completion.
-The last fence is included in warmup and measured work, before idle or
-diagnostic capture. Compare the same executable under both policies:
+The raster executable accepts `--async` to overlap CPU generation of the
+next raster with the previous GPU submission. Texture upload and new
+recording still wait for the exact previous completion. The explicit
+compute Zoo is built with:
+
+    zig build zoo-build -Dvulkan-tests=true -Dvulkan-compute-tests=true -Doptimize=ReleaseFast
+    zig build zoo-vulkan-compute-bench -Dvulkan-tests=true -Dvulkan-compute-tests=true -Doptimize=ReleaseFast
+
+`wattle-zoo-vulkan-compute --async` additionally overlaps host command
+admission and tile preparation, then stages the stream upload and dispatch
+together. Both keep the final fence in warmup and measured work, before
+idle or diagnostic capture. Compare explicit policies with
+`--native-async`, `--baseline-async` and `--reference-async` on their
+corresponding benchmark lanes. For example:
 
     python -B zoo/benchmark.py --binary zig-out/bin/wattle-zoo-vulkan --reference zig-out/bin/wattle-zoo-vulkan --reference-async --doses 0 64 1024 4096 --frames 100 --repeats 5
 
@@ -93,7 +102,8 @@ letterbox space on alternate frames, preserving exact viewport density
 and warm glyphs. It refuses extents without a valid smaller letterbox.
 Both require even frame counts and full sides >=192, and finish at the
 full extent for the independent capture. The GPU Zoo reserves transfer
-capacity for its initially admitted full extent. The time includes
+capacity for its initially admitted full extent; the compute Zoo also
+reserves the corresponding tile work. The time includes
 target replacement and any cold glyph uploads; this is not a claim
 about compositor resize behavior. Async resize retires the previous
 submission explicitly before changing the target. No live GPU surface
@@ -110,7 +120,8 @@ available from the distribution:
 SDL is development-only. The opt-in Zoo graph uses the installed SDL3
 headers and shared library (3.4.0 or newer, matching compile/runtime
 version); it does not restore vendored SDL, SDL_ttf, public renderer
-selection, window integration or a fallback. Build all four lanes:
+selection, window integration or a fallback. Build CPU, raster and SDL
+lanes (add `-Dvulkan-compute-tests=true` for the compute lane):
 
     zig build zoo-build zoo-sdl-build -Dvulkan-tests=true -Dsdl-bench=true -Doptimize=ReleaseFast
 

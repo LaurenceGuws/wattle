@@ -2,6 +2,13 @@ const std = @import("std");
 const render = @import("wattle_render");
 const vulkan = @import("vulkan");
 
+/// Shared exact fixtures run on either explicitly selected executor.
+pub fn init(allocator: std.mem.Allocator, options: vulkan.Options) vulkan.Error!*vulkan.Offscreen {
+    var selected = options;
+    selected.compute_tiles = @import("proof_selection").compute;
+    return vulkan.Offscreen.init(allocator, selected);
+}
+
 /// Fail a proof rather than conceal a live GPU owner.
 pub fn retire(owner: *vulkan.Offscreen) void {
     owner.deinit() catch |err| {

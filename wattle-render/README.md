@@ -119,10 +119,14 @@ not yet part of the public Renderer contract.
 ## Vulkan qualification
 
 `zig build check -Dvulkan-tests=true` opts into the actual offscreen GPU
-tests (also from the distribution root with render or UI selected).
-Requires the Vulkan loader, a Vulkan 1.1+ graphics device with the admitted
-image and memory types, glslangValidator and spirv-val. Pinned headers
-and compiled/validated SPIR-V are acquired only for this opt-in graph.
+raster tests (also from the distribution root with render or UI selected).
+Add `-Dvulkan-compute-tests=true` to include the private compute executor
+and its hardware proofs. Raster requires a Vulkan 1.1+ graphics device;
+compute requires Vulkan 1.2, a graphics/compute queue, shaderInt64,
+nonuniform sampled-image indexing, partially bound descriptors and the
+admitted descriptor, dispatch, image and buffer limits. Both require the
+Vulkan loader, glslangValidator and spirv-val. Pinned headers and validated
+SPIR-V are acquired only for this opt-in graph. No implicit executor fallback.
 
 The private offscreen owner supports opaque physical fills and bounded
 retained XRGB, RGBA8 and alpha8 images in one ordered draw list. CPU and GPU
@@ -131,12 +135,13 @@ its first complete upload; partial updates and draws require initialization.
 A timeout leaves the exact upload identity known and prevents mutation or
 retirement until the fence completes. The owner reserves a reusable transfer
 allocation sized to the largest of the target, admitted per-texture
-payload limit, admitted coordinate table and explicit minimum transfer
-reservation. Each texture has one dedicated image allocation and
-descriptor set; the device, pipeline, sampler, descriptor pool and
-transfer buffer are shared. Actual aggregate Vulkan allocations are
-bounded separately from logical retained pixel bytes. Fill-only owners do not create a sampling
-pipeline or descriptor pool. The owner reserves one bounded prepared
+payload limit, admitted coordinate table, compute work/upload reservation
+when selected, and explicit minimum transfer reservation. Each texture
+has one dedicated image allocation; raster uses a descriptor set per
+texture, compute a shared bounded sampled-image array. The device,
+pipeline, sampler, descriptor pool and transfer buffer are shared. Actual aggregate Vulkan allocations are
+bounded separately from logical retained pixel bytes. Fill-only raster
+owners do not create a sampling pipeline or descriptor pool. The owner reserves one bounded prepared
 command list for both direct borrowed command lists and retained-frame
 recording. Admission resolves the exact texture identity, crop, clipped
 coverage and shader inputs once; no caller geometry borrow survives
@@ -152,20 +157,23 @@ without changing the completed image. Submission checks the aggregate
 coordinate capacity before touching the target. Existing resident images
 cannot be updated or destroyed while a list is live. Newly allocated
 images may receive their first complete upload during admission; they
-cannot be referenced before initialization. Resize, another list and
-readback require retirement of the current list. No caller-provided
+cannot be referenced before initialization. An explicit compute overlap
+lease (below) may record host-only commands and stage a future update while
+a previous draw is pending. Resize, another list and readback require
+retirement of the current list. No caller-provided
 prevalidated metadata or resource pointer can bypass admission.
 
 Retained source images use unsigned integer byte formats:
 R8G8B8A8_UINT for RGBA8 and little-endian XRGB8888, with an exact
 B/G/R component swizzle for XRGB; R8_UINT for alpha8 coverage. Image
 format support is admitted explicitly. The shader fetches the original
-integer bytes directly, without UNORM-to-byte conversion. The target
-remains B8G8R8A8_UNORM, including its existing input attachment and
-diagnostic capture contract. Filtering and compositing arithmetic,
+integer bytes directly, without UNORM-to-byte conversion. Raster uses
+B8G8R8A8_UNORM for its target, compute R8G8B8A8_UINT with explicit
+BGR0 stores. Both capture exact XRGB bytes; these are offscreen formats,
+not presentation-format guarantees. Filtering and compositing arithmetic,
 source storage, upload and retirement semantics are unchanged.
 
-The shader samples nearest and bilinear crops with integer physical
+The raster shader samples nearest and bilinear crops with integer physical
 geometry, bounded to 8192 pixels per side. Rational inverse mapping matches
 the CPU Q16 rule within those bounds; bilinear uses exact two-axis integer
 weights and one final round-half-up, without requiring shaderInt64. Both
@@ -195,11 +203,19 @@ The shared inverse mapping evaluates the same binary64 operation order
 for scalar coordinates and four-coordinate packed batches, with scalar
 tails. No reciprocal approximation or reassociation changes Q16 rounding.
 A bounded total coordinate count and prepared-command capacity are
-admitted before changing the target. The shader bounds its table accesses;
-no float64/int64 GPU feature or additional image is required. Physical
-integer commands keep their rational shader mapping. One owner selects
-one pipeline variant from the common shader source. No separate maintained
-fractional renderer or implicit CPU rasterization.
+admitted before changing the target. The shader bounds its table accesses; raster requires no float64/int64 GPU
+feature. Physical integer commands keep their rational shader mapping.
+No separate fractional renderer or implicit CPU rasterization.
+
+The private compute executor is explicitly selected with
+`Options.compute_tiles` when its graph is enabled. It owns a UINT
+storage image, a 16x16 tile grid, bounded painter-ordered CSR command
+links (at most 1,048,576), cached host work and reusable exact
+viewport-centre tables. Targets are bounded to 4096 per side, resident
+textures to 512; sampled source extents retain the 8192-side bound.
+Pairs of adjacent output pixels share list traversal and exact sampling
+neighbourhoods, preserving independent prior colour and one-round
+source-over. No raster pass/framebuffer or additional target is used.
 
 The hardware proof suites have independent process lifetimes. On the
 qualified NVIDIA driver a minimal instance-only create/destroy probe
@@ -225,27 +241,37 @@ one Submission identified by its owner occurrence and frame serial.
 Submission.poll observes the fence with zero wait budget;
 Submission.wait waits up to five seconds. False/timeout retains the
 same pending ownership. Successful observed completion consumes every
-copy of the token and drains revoked textures. Until then, new frame
-admission, texture creation/update and capture refuse pending work even
-if the physical fence has already signaled. Logical destruction remains
+copy of the token and drains revoked textures when no live recording
+retains them. Ordinary new frame admission, texture creation/update and
+capture refuse pending work even if the physical fence has signaled. Logical destruction remains
 possible; physical images stay resident until retirement. No extra
 framebuffer, command buffer, transfer allocation, implicit retry or
 background thread is introduced. Owner destruction explicitly drains
 outstanding work. A failed synchronous frame lease must be aborted;
 Renderer.recover can retire its pending work without resubmission, but
 cannot consume an asynchronous token. Cold uploads during recording
-remain synchronous. This single-flight Zoo/UI specialization is not a
-complete public Renderer replacement or presentation backend.
-
+remain synchronous. The compute owner may explicitly reserve
+`overlap_upload_bytes` (zero disables overlap) for one full-image staged
+update and use `beginOverlap`, `Frame.stageTexture` and `Frame.prepare`.
+Staging copies admitted source rows; clear or abort discards the staged
+update. Prepare seals the host list while the previous submission is
+outstanding. Only after the prior exact token retires may the sealed
+list submit its upload and dispatch together. A cold texture creation
+may wait for the earlier physical fence without consuming its token;
+later upload failure cannot be mistaken for that draw's completion.
+Revoked images stay resident until no host list or submission can
+reference them. No second GPU flight, implicit queue or worker thread.
+This private Zoo/UI specialization is not a public Renderer replacement
+or presentation backend.
 
 Target replacement is explicit and transactional. `resize` requires an
 idle owner with no recording lease or unobserved submission, including
 same-size requests. A different extent replaces only the image/view and
-framebuffer, and the coherent transfer allocation if its required
-capacity changes. The device, render pass, pipeline, descriptor pool and
-texture allocations/identities stay live. All fallible allocation and
-framebuffer admission precedes rebinding existing descriptor sets and
-retiring old storage. Actual simultaneous old and replacement
+raster framebuffer if present, the coherent transfer allocation and
+compute host work if their required capacities change. The device,
+pipeline, raster render pass, descriptor pool and texture identities
+stay live. All fallible allocation and framebuffer admission precedes
+rebinding existing descriptor sets and retiring old storage. Actual simultaneous old and replacement
 allocations count against the same byte budget and device allocation-count
 limit. Ordinary rejection preserves the previous extent and completed
 raster; device loss is still terminal. Success invalidates the old
@@ -254,9 +280,11 @@ raster until another draw completes. Same extent preserves it.
 `reserve_transfer_bytes` is an explicit minimum capacity (default zero)
 for upload, coordinates and diagnostic readback. Reserving the known
 larger target size avoids repeated coherent allocation on shrink/grow.
-This retains the reservation's memory while smaller targets are live.
-No automatic budget expansion, retained extra target or unbounded
-high-water policy. Command and mapping limits remain fixed; callers
+Compute also accepts `reserve_tile_extent` for the minimum host tile
+work and corresponding transfer capacity of a known extent. Both
+reservations retain their memory while smaller targets are live; a
+larger requirement is admitted transactionally. No automatic budget
+expansion, retained extra target or unbounded high-water policy. Command and mapping limits remain fixed; callers
 must admit sufficient capacity for the extents and scenes they choose.
 
 Build with `zig build check` or consume `wattle_render` from the distribution.

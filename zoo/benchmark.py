@@ -39,6 +39,8 @@ def main():
     resize = parser.add_mutually_exclusive_group()
     resize.add_argument("--resize", action="store_true", help="Alternate half/full target extent each frame")
     resize.add_argument("--resize-letterbox", action="store_true", help="Alternate reduced/full letterbox at constant density")
+    parser.add_argument("--native-async", action="store_true", help="Use explicit async submission in the candidate GPU executable")
+    parser.add_argument("--baseline-async", action="store_true", help="Use explicit async submission in the frozen baseline GPU executable")
     parser.add_argument("--reference-async", action="store_true", help="Use explicit async submission in the reference GPU executable")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--doses", nargs="+", type=int, default=[0, 16, 64, 256, 1024, 4096])
@@ -50,6 +52,7 @@ def main():
     parser.add_argument("--cpu", type=int)
     parser.add_argument("--controller-cpu", type=int)
     args = parser.parse_args()
+    require(not args.baseline_async or args.baseline is not None, "--baseline-async requires --baseline")
     require(not args.reference_async or args.reference is not None, "--reference-async requires --reference")
     require(platform.system() == "Linux", "benchmark requires Linux /proc")
     require(1 <= args.frames <= 3600 and 1 <= args.repeats <= 20, "frame/repeat limit")
@@ -93,7 +96,7 @@ def main():
         "seed": args.seed, "frames": args.frames, "extent": extent, "doses": args.doses,
         "repeats": args.repeats, "affinity_allowed": allowed, "benchmark_cpu": cpu,
         "controller_cpu": controller, "platform": platform.platform(),
-        "mode": "headless", "resize": "density" if args.resize else "letterbox" if args.resize_letterbox else "none", "reference_async": args.reference_async, "warmup_frames": 10, "idle_seconds": 1,
+        "mode": "headless", "resize": "density" if args.resize else "letterbox" if args.resize_letterbox else "none", "native_async": args.native_async, "baseline_async": args.baseline_async, "reference_async": args.reference_async, "warmup_frames": 10, "idle_seconds": 1,
         "clock_ticks_per_second": os.sysconf("SC_CLK_TCK"), "active_sample_interval_seconds": 0.05,
     }
     rows = []
@@ -107,7 +110,7 @@ def main():
             cli.append("--resize")
         if args.resize_letterbox:
             cli.append("--resize-letterbox")
-        if name == "reference" and args.reference_async:
+        if (name == "native" and args.native_async) or (name == "baseline" and args.baseline_async) or (name == "reference" and args.reference_async):
             cli.append("--async")
         stderr = output / "stderr.log"
         start = stderr.stat().st_size if stderr.exists() else 0

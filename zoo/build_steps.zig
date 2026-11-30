@@ -2,7 +2,7 @@ const std = @import("std");
 const Sdl = enum { none, software, vulkan };
 
 /// Build the real cross-package canary, without acquiring unselected packages.
-pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, test_step: *std.Build.Step) void {
+pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, test_step: *std.Build.Step, compute_tests: bool) void {
     const sdl_enabled = b.option(bool, "sdl-bench", "Build opt-in SDL3 reference Zoo executables") orelse false;
     const build_step = b.step("zoo-build", "Build Wattle Zoo");
     const bench = b.step("zoo-bench", "Measure the finite CPU sprite dose curve");
@@ -34,6 +34,7 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     root.addImport("private_fixture", b.createModule(.{ .root_source_file = b.path("wattle-window/simulation/private.zig"), .target = target, .optimize = optimize }));
     const selection = b.addOptions();
     selection.addOption(bool, "gpu", false);
+    selection.addOption(bool, "compute", false);
     selection.addOption(Sdl, "sdl", .none);
     root.addOptions("selection", selection);
     const exe = b.addExecutable(.{ .name = "wattle-zoo", .root_module = root, .use_llvm = true, .use_lld = false });
@@ -53,36 +54,41 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     bench.dependOn(&runner.step);
     var vulkan_exe: ?*std.Build.Step.Compile = null;
     if (b.modules.get("wattle_render_vulkan_frame")) |gpu| {
-        const gpu_root = b.createModule(.{ .root_source_file = b.path("zoo/main.zig"), .target = target, .optimize = optimize });
-        var imports = root.import_table.iterator();
-        while (imports.next()) |entry| {
-            if (!std.mem.eql(u8, entry.key_ptr.*, "selection")) gpu_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
+        for ([_]bool{ false, true }) |compute| {
+            if (compute and !compute_tests) continue;
+            const gpu_root = b.createModule(.{ .root_source_file = b.path("zoo/main.zig"), .target = target, .optimize = optimize });
+            var imports = root.import_table.iterator();
+            while (imports.next()) |entry| {
+                if (!std.mem.eql(u8, entry.key_ptr.*, "selection")) gpu_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
+            }
+            const gpu_selection = b.addOptions();
+            gpu_selection.addOption(bool, "gpu", true);
+            gpu_selection.addOption(bool, "compute", compute);
+            gpu_selection.addOption(Sdl, "sdl", .none);
+            gpu_root.addOptions("selection", gpu_selection);
+            gpu_root.addImport("wattle_render_vulkan_frame", gpu);
+            const gpu_exe = b.addExecutable(.{ .name = if (compute) "wattle-zoo-vulkan-compute" else "wattle-zoo-vulkan", .root_module = gpu_root, .use_llvm = true, .use_lld = false });
+            build_step.dependOn(&b.addInstallArtifact(gpu_exe, .{}).step);
+            if (!compute) vulkan_exe = gpu_exe;
+            const gpu_bench = b.step(if (compute) "zoo-vulkan-compute-bench" else "zoo-vulkan-bench", "Measure matched actual CPU/Vulkan Zoo scenes");
+            const gpu_runner = b.addSystemCommand(&.{ "python3", "-B" });
+            gpu_runner.addFileArg(b.path("zoo/benchmark.py"));
+            gpu_runner.addArg("--binary");
+            gpu_runner.addArtifactArg2(exe, .{});
+            gpu_runner.addArg("--reference");
+            gpu_runner.addArtifactArg2(gpu_exe, .{});
+            if (compute) gpu_runner.addArg("--reference-async");
+            gpu_runner.setCwd(b.path("."));
+            gpu_runner.has_side_effects = true;
+            if (out) |path| gpu_runner.addArgs(&.{ "--out", path });
+            if (frames) |count| gpu_runner.addArgs(&.{ "--frames", b.fmt("{d}", .{count}) });
+            if (repeats) |count| gpu_runner.addArgs(&.{ "--repeats", b.fmt("{d}", .{count}) });
+            gpu_bench.dependOn(&gpu_runner.step);
+            const gpu_tests = b.addTest(.{ .name = if (compute) "zoo-vulkan-compute-tests" else "zoo-vulkan-tests", .root_module = gpu_root, .use_llvm = true, .use_lld = false });
+            const gpu_run = b.addRunArtifact(gpu_tests);
+            gpu_run.has_side_effects = true;
+            test_step.dependOn(&gpu_run.step);
         }
-        const gpu_selection = b.addOptions();
-        gpu_selection.addOption(bool, "gpu", true);
-        gpu_selection.addOption(Sdl, "sdl", .none);
-        gpu_root.addOptions("selection", gpu_selection);
-        gpu_root.addImport("wattle_render_vulkan_frame", gpu);
-        const gpu_exe = b.addExecutable(.{ .name = "wattle-zoo-vulkan", .root_module = gpu_root, .use_llvm = true, .use_lld = false });
-        build_step.dependOn(&b.addInstallArtifact(gpu_exe, .{}).step);
-        vulkan_exe = gpu_exe;
-        const gpu_bench = b.step("zoo-vulkan-bench", "Measure matched actual CPU/Vulkan Zoo scenes");
-        const gpu_runner = b.addSystemCommand(&.{ "python3", "-B" });
-        gpu_runner.addFileArg(b.path("zoo/benchmark.py"));
-        gpu_runner.addArg("--binary");
-        gpu_runner.addArtifactArg2(exe, .{});
-        gpu_runner.addArg("--reference");
-        gpu_runner.addArtifactArg2(gpu_exe, .{});
-        gpu_runner.setCwd(b.path("."));
-        gpu_runner.has_side_effects = true;
-        if (out) |path| gpu_runner.addArgs(&.{ "--out", path });
-        if (frames) |count| gpu_runner.addArgs(&.{ "--frames", b.fmt("{d}", .{count}) });
-        if (repeats) |count| gpu_runner.addArgs(&.{ "--repeats", b.fmt("{d}", .{count}) });
-        gpu_bench.dependOn(&gpu_runner.step);
-        const gpu_tests = b.addTest(.{ .name = "zoo-vulkan-tests", .root_module = gpu_root, .use_llvm = true, .use_lld = false });
-        const gpu_run = b.addRunArtifact(gpu_tests);
-        gpu_run.has_side_effects = true;
-        test_step.dependOn(&gpu_run.step);
     }
     if (sdl_enabled) {
         const sdl_build = b.step("zoo-sdl-build", "Build SDL software and Vulkan reference Zoo executables");
@@ -124,6 +130,7 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
             }
             const sdl_selection = b.addOptions();
             sdl_selection.addOption(bool, "gpu", false);
+            sdl_selection.addOption(bool, "compute", false);
             sdl_selection.addOption(Sdl, "sdl", backend);
             sdl_root.addOptions("selection", sdl_selection);
             sdl_root.addImport("sdl_reference", reference);

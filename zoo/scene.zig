@@ -5,6 +5,7 @@ const render = @import("wattle_render");
 const image = @import("wattle_image");
 const ui = @import("wattle_ui");
 const use_gpu = @import("selection").gpu;
+const compute = @import("selection").compute;
 const gpu = if (use_gpu) @import("wattle_render_vulkan_frame") else struct {};
 const sdl_backend = @import("selection").sdl;
 const use_sdl = sdl_backend != .none;
@@ -62,6 +63,9 @@ pub const Scene = struct {
             .max_commands = dose + 1024,
             .mapping_coordinates = 65536 + dose * 72 * scale_bound,
             .composite = true,
+            .compute_tiles = compute,
+            .reserve_tile_extent = if (compute) extent else null,
+            .overlap_upload_bytes = if (compute) @as(usize, video.width) * video.height * 4 else 0,
         }) else if (use_sdl) try Renderer.init(allocator, extent, .{
             .max_textures = ui.glyph_cache_capacity + 2,
             .max_texture_bytes = 4 * 1024 * 1024,
@@ -125,14 +129,17 @@ pub const Scene = struct {
                 };
             }
         }
-        // In the async lane the CPU producer above can run while the
-        // preceding GPU frame is pending. Reuse begins only after its fence.
-        try self.finish();
-        try self.renderer.updateTexture(self.video_texture, .{ .x = 0, .y = 0 }, try view(self.raster, video));
-
-        const frame = if (offscreen) try self.renderer.begin(viewport) else try self.renderer.begin(target, viewport);
+        const overlap = compute and self.asynchronous;
+        if (!overlap) {
+            try self.finish();
+            try self.renderer.updateTexture(self.video_texture, .{ .x = 0, .y = 0 }, try view(self.raster, video));
+        }
+        const frame = if (use_gpu)
+            (if (overlap) try self.renderer.beginOverlap(viewport) else try self.renderer.begin(viewport))
+        else if (offscreen) try self.renderer.begin(viewport) else try self.renderer.begin(target, viewport);
         errdefer frame.abort() catch |err| std.debug.panic("zoo frame retirement: {t}", .{err});
         try frame.clear(color(16, 21, 28));
+        if (overlap) try frame.stageTexture(self.video_texture, try view(self.raster, video));
         const root = try frame.canvas();
         const header = try root.child(.{ .x = 8, .y = 8, .width = 704, .height = 30 });
         try header.fill(color(40, 51, 65));
@@ -163,7 +170,11 @@ pub const Scene = struct {
         try painter.draw(root, status, color(210, 230, 215), 8, 452);
         const field: ui.TextField = .{ .bounds = .{ .x = 8, .y = 476, .width = 704, .height = 36 } };
         try field.drawWith(Painter, root, painter, .{ .committed = "lambda λ", .display = "ignored", .preedit = "é", .cursor = .{ 8, 1 } });
-        if (use_gpu and self.asynchronous) {
+        if (overlap) {
+            try frame.prepare();
+            try self.finish();
+            self.pending = try frame.submit();
+        } else if (use_gpu and self.asynchronous) {
             self.pending = try frame.submit();
         } else try frame.end();
     }

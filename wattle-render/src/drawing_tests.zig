@@ -751,6 +751,8 @@ test "packed Q16 coordinate tables preserve the frozen scalar expression" {
     var prng = std.Random.DefaultPrng.init(seed);
     const random = prng.random();
     var storage: [261]u32 = undefined;
+    var centres: [257]f64 = undefined;
+    var reused: [257]u32 = undefined;
     for (0..2048) |case| {
         const axis: render.sampling_mapping.Axis = .{
             .logical_extent = @floatFromInt(random.intRangeAtMost(u32, 1, 65535)),
@@ -764,6 +766,9 @@ test "packed Q16 coordinate tables preserve the frozen scalar expression" {
         @memset(&storage, 0x5a5a5a5a);
         const output = storage[1..][0..count];
         axis.writeCoordinates(start, output);
+        axis.writeCentres(start, centres[0..count]);
+        axis.writeCoordinatesFromCentres(centres[0..count], reused[0..count]);
+        try std.testing.expectEqualSlices(u32, output, reused[0..count]);
         for (output, 0..) |actual, i| {
             const pixel: u32 = start + @as(u32, @intCast(i));
             // Frozen pre-packed binary64 scalar contract, deliberately

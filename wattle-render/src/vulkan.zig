@@ -60,6 +60,14 @@ pub const Options = struct {
     /// Zero selects only the physical integer path.
     mapping_coordinates: u32 = 0,
     device_index: u32 = 0,
+    /// Explicit private compute execution, with no fallback.
+    compute_tiles: bool = false,
+    /// Reserve one full-image staged update for explicit compute overlap.
+    /// Zero disables the experimental recording overlap contract.
+    overlap_upload_bytes: usize = 0,
+    /// Minimum tile-table capacity for a known extent. Retain that
+    /// explicit reservation on shrink; no implicit high-water policy.
+    reserve_tile_extent: ?render.Extent = null,
 };
 
 /// Opaque physical fill. Logical callers project through render.Geometry
@@ -140,13 +148,13 @@ const Device = struct {
     properties: vk.VkPhysicalDeviceProperties = undefined,
     memory: vk.VkPhysicalDeviceMemoryProperties = undefined,
 
-    fn init(index: u32) Error!Device {
+    fn init(index: u32, compute: bool) Error!Device {
         var self: Device = .{};
         errdefer self.deinit();
         const app: vk.VkApplicationInfo = .{
             .sType = vk.VK_STRUCTURE_TYPE_APPLICATION_INFO,
             .pApplicationName = "wattle",
-            .apiVersion = vk.VK_API_VERSION_1_1,
+            .apiVersion = if (compute) vk.VK_API_VERSION_1_2 else vk.VK_API_VERSION_1_1,
         };
         const instance_info: vk.VkInstanceCreateInfo = .{
             .sType = vk.VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -163,7 +171,7 @@ const Device = struct {
         if (index >= count) return error.DeviceUnavailable;
         self.physical = devices[index];
         vk.vkGetPhysicalDeviceProperties(self.physical, &self.properties);
-        if (self.properties.apiVersion < vk.VK_API_VERSION_1_1) return error.DeviceUnavailable;
+        if (self.properties.apiVersion < (if (compute) vk.VK_API_VERSION_1_2 else vk.VK_API_VERSION_1_1)) return error.DeviceUnavailable;
         vk.vkGetPhysicalDeviceMemoryProperties(self.physical, &self.memory);
 
         var queue_count: u32 = 0;
@@ -172,7 +180,7 @@ const Device = struct {
         var queues: [max_queues]vk.VkQueueFamilyProperties = undefined;
         vk.vkGetPhysicalDeviceQueueFamilyProperties(self.physical, &queue_count, &queues);
         self.family = for (queues[0..queue_count], 0..) |queue, family| {
-            if (queue.queueCount > 0 and queue.queueFlags & vk.VK_QUEUE_GRAPHICS_BIT != 0)
+            if (queue.queueCount > 0 and queue.queueFlags & vk.VK_QUEUE_GRAPHICS_BIT != 0 and (!compute or queue.queueFlags & vk.VK_QUEUE_COMPUTE_BIT != 0))
                 break @intCast(family);
         } else return error.QueueUnavailable;
         const priority: f32 = 1;
@@ -182,10 +190,30 @@ const Device = struct {
             .queueCount = 1,
             .pQueuePriorities = &priority,
         };
+        var enabled12: vk.VkPhysicalDeviceVulkan12Features = .{
+            .sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+            .shaderSampledImageArrayNonUniformIndexing = vk.VK_TRUE,
+            .descriptorBindingPartiallyBound = vk.VK_TRUE,
+        };
+        const enabled: vk.VkPhysicalDeviceFeatures = .{ .shaderInt64 = vk.VK_TRUE };
+        if (compute) {
+            var supported12: vk.VkPhysicalDeviceVulkan12Features = .{ .sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+            // zig-audit: acknowledge ptr_cast
+            // reason: Exact Vulkan feature query chain.
+            var supported: vk.VkPhysicalDeviceFeatures2 = .{ .sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = @ptrCast(&supported12) };
+            vk.vkGetPhysicalDeviceFeatures2(self.physical, &supported);
+            if (supported.features.shaderInt64 != vk.VK_TRUE or
+                supported12.shaderSampledImageArrayNonUniformIndexing != vk.VK_TRUE or
+                supported12.descriptorBindingPartiallyBound != vk.VK_TRUE) return error.DeviceUnavailable;
+        }
         const info: vk.VkDeviceCreateInfo = .{
             .sType = vk.VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
             .queueCreateInfoCount = 1,
             .pQueueCreateInfos = &queue_info,
+            .pEnabledFeatures = if (compute) &enabled else null,
+            // zig-audit: acknowledge ptr_cast
+            // reason: Exact Vulkan feature enable chain.
+            .pNext = if (compute) @ptrCast(&enabled12) else null,
         };
         var logical: vk.VkDevice = null;
         try checked(vk.vkCreateDevice(self.physical, &info, null, &logical));
@@ -225,14 +253,14 @@ const Image = struct {
     framebuffer: vk.VkFramebuffer = null,
     bytes: u64 = 0,
 
-    fn init(device: *const Device, extent: render.Extent, budget: u64, kind: ImageKind) Error!Image {
+    fn init(device: *const Device, extent: render.Extent, budget: u64, kind: ImageKind, compute: bool) Error!Image {
         const target = kind == .target;
         const usage: vk.VkImageUsageFlags = switch (kind) {
-            .target => |composite| image_usage | (if (composite) @as(vk.VkImageUsageFlags, vk.VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) else 0),
+            .target => |composite| if (compute) @as(vk.VkImageUsageFlags, vk.VK_IMAGE_USAGE_STORAGE_BIT | vk.VK_IMAGE_USAGE_TRANSFER_SRC_BIT) else image_usage | (if (composite) @as(vk.VkImageUsageFlags, vk.VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) else 0),
             .texture => vk.VK_IMAGE_USAGE_SAMPLED_BIT | vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT,
         };
         const image_format: vk.VkFormat = switch (kind) {
-            .target => format,
+            .target => if (compute) vk.VK_FORMAT_R8G8B8A8_UINT else format,
             .texture => |pixel_format| switch (pixel_format) {
                 .xrgb8888, .rgba8 => vk.VK_FORMAT_R8G8B8A8_UINT,
                 .alpha8 => vk.VK_FORMAT_R8_UINT,
@@ -461,6 +489,9 @@ const ActiveList = struct {
     background: ?render.Rgb = null,
     used: usize = 0,
     coordinates: u32 = 0,
+    overlap: bool = false,
+    work: ?Tiles.Work = null,
+    upload: ?struct { slot: u32, bytes: usize } = null,
 };
 
 // Bounded exact coverage of the current dependency group. An intersecting
@@ -766,6 +797,339 @@ const Sampling = struct {
     }
 };
 
+// Private compute executor. One device-local storage image; all
+// work, coordinates and CSR tile links share the coherent transfer buffer.
+const Tiles = struct {
+    const side = 16;
+    const local_width = side / 2;
+    const image_slots = 512;
+    const max_links = 1024 * 1024;
+    const record_words = 16;
+    const CentreKey = struct { logical: f64, physical: f64 };
+    work: []u32 = &.{},
+    upload: []u8 = &.{},
+    centres: []f64 = &.{},
+    centre_keys: [2]?CentreKey = @splat(null),
+    sampler: vk.VkSampler = null,
+    set_layout: vk.VkDescriptorSetLayout = null,
+    pool: vk.VkDescriptorPool = null,
+    set: vk.VkDescriptorSet = null,
+    layout: vk.VkPipelineLayout = null,
+    pipeline: vk.VkPipeline = null,
+
+    const Push = extern struct {
+        width: u32,
+        height: u32,
+        columns: u32,
+        commands: u32,
+        headers: u32,
+        links: u32,
+        background: u32,
+    };
+
+    const Work = struct { push: Push, used_words: usize };
+
+    fn grid(size: render.Extent) render.Extent {
+        return .{ .width = (size.width + side - 1) / side, .height = (size.height + side - 1) / side };
+    }
+
+    fn validateExtent(device: *const Device, size: render.Extent) Error!void {
+        const cells = grid(size);
+        const limits = device.properties.limits;
+        if (cells.width > limits.maxComputeWorkGroupCount[0] or cells.height > limits.maxComputeWorkGroupCount[1]) return error.InvalidExtent;
+    }
+
+    fn workBytes(options: Options, size: render.Extent) usize {
+        const cells = grid(size);
+        const reserved = grid(options.reserve_tile_extent orelse size);
+        const count = @max(@as(usize, cells.width) * cells.height, @as(usize, reserved.width) * reserved.height);
+        return 4 * (@as(usize, options.mapping_coordinates) + options.max_commands * record_words +
+            count * 2 + @min(max_links, count * options.max_commands));
+    }
+
+    fn init(allocator: std.mem.Allocator, device: *const Device, image: vk.VkImageView, transfer: Transfer, words: usize, upload_bytes: usize) Error!Tiles {
+        const limits = device.properties.limits;
+        if (limits.maxPerStageDescriptorSamplers < image_slots or limits.maxPerStageDescriptorSampledImages < image_slots or
+            limits.maxDescriptorSetSamplers < image_slots or limits.maxDescriptorSetSampledImages < image_slots or
+            limits.maxPerStageResources < image_slots + 2 or limits.maxComputeWorkGroupInvocations < local_width * side or
+            limits.maxComputeWorkGroupSize[0] < local_width or limits.maxComputeWorkGroupSize[1] < side or
+            transfer.capacity > limits.maxStorageBufferRange) return error.DeviceUnavailable;
+        const logical = device.logical;
+        var self: Tiles = .{};
+        errdefer self.deinit(allocator, logical);
+        self.work = try allocator.alloc(u32, words);
+        self.centres = try allocator.alloc(f64, 2 * 4096);
+        if (upload_bytes != 0) self.upload = try allocator.alloc(u8, upload_bytes);
+        const sampler_info: vk.VkSamplerCreateInfo = .{
+            .sType = vk.VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            .magFilter = vk.VK_FILTER_NEAREST,
+            .minFilter = vk.VK_FILTER_NEAREST,
+            .mipmapMode = vk.VK_SAMPLER_MIPMAP_MODE_NEAREST,
+            .addressModeU = vk.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .addressModeV = vk.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .addressModeW = vk.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .borderColor = vk.VK_BORDER_COLOR_INT_TRANSPARENT_BLACK,
+        };
+        try checked(vk.vkCreateSampler(logical, &sampler_info, null, &self.sampler));
+        const bindings = [_]vk.VkDescriptorSetLayoutBinding{
+            .{ .binding = 0, .descriptorType = vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = image_slots, .stageFlags = vk.VK_SHADER_STAGE_COMPUTE_BIT },
+            .{ .binding = 1, .descriptorType = vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 1, .stageFlags = vk.VK_SHADER_STAGE_COMPUTE_BIT },
+            .{ .binding = 2, .descriptorType = vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = vk.VK_SHADER_STAGE_COMPUTE_BIT },
+        };
+        const flags = [_]vk.VkDescriptorBindingFlags{ vk.VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, 0, 0 };
+        const binding_info: vk.VkDescriptorSetLayoutBindingFlagsCreateInfo = .{
+            .sType = vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+            .bindingCount = flags.len,
+            .pBindingFlags = &flags,
+        };
+        const set_info: vk.VkDescriptorSetLayoutCreateInfo = .{
+            .sType = vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            // zig-audit: acknowledge ptr_cast
+            // reason: Vulkan consumes the exact binding flags chain.
+            .pNext = @ptrCast(&binding_info),
+            .bindingCount = bindings.len,
+            .pBindings = &bindings,
+        };
+        try checked(vk.vkCreateDescriptorSetLayout(logical, &set_info, null, &self.set_layout));
+        const sizes = [_]vk.VkDescriptorPoolSize{
+            .{ .type = vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = image_slots },
+            .{ .type = vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 1 },
+            .{ .type = vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1 },
+        };
+        const pool_info: vk.VkDescriptorPoolCreateInfo = .{
+            .sType = vk.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            .maxSets = 1,
+            .poolSizeCount = sizes.len,
+            .pPoolSizes = &sizes,
+        };
+        try checked(vk.vkCreateDescriptorPool(logical, &pool_info, null, &self.pool));
+        const allocation: vk.VkDescriptorSetAllocateInfo = .{
+            .sType = vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            .descriptorPool = self.pool,
+            .descriptorSetCount = 1,
+            .pSetLayouts = &self.set_layout,
+        };
+        try checked(vk.vkAllocateDescriptorSets(logical, &allocation, &self.set));
+        const range: vk.VkPushConstantRange = .{ .stageFlags = vk.VK_SHADER_STAGE_COMPUTE_BIT, .size = @sizeOf(Push) };
+        const layout_info: vk.VkPipelineLayoutCreateInfo = .{
+            .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .setLayoutCount = 1,
+            .pSetLayouts = &self.set_layout,
+            .pushConstantRangeCount = 1,
+            .pPushConstantRanges = &range,
+        };
+        try checked(vk.vkCreatePipelineLayout(logical, &layout_info, null, &self.layout));
+        const shader = try Sampling.createShader(logical, @embedFile("tile.comp.spv"));
+        defer vk.vkDestroyShaderModule(logical, shader, null);
+        const pipeline_info: vk.VkComputePipelineCreateInfo = .{
+            .sType = vk.VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            .stage = .{ .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = vk.VK_SHADER_STAGE_COMPUTE_BIT, .module = shader, .pName = "main" },
+            .layout = self.layout,
+            .basePipelineIndex = -1,
+        };
+        try checked(vk.vkCreateComputePipelines(logical, null, 1, &pipeline_info, null, &self.pipeline));
+        self.bindTarget(logical, image, transfer);
+        return self;
+    }
+
+    fn bindTarget(self: *const Tiles, device: vk.VkDevice, image: vk.VkImageView, transfer: Transfer) void {
+        const target: vk.VkDescriptorImageInfo = .{ .imageView = image, .imageLayout = vk.VK_IMAGE_LAYOUT_GENERAL };
+        const buffer: vk.VkDescriptorBufferInfo = .{ .buffer = transfer.buffer, .range = transfer.capacity };
+        const writes = [_]vk.VkWriteDescriptorSet{
+            .{ .sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = self.set, .dstBinding = 1, .descriptorCount = 1, .descriptorType = vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &target },
+            .{ .sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = self.set, .dstBinding = 2, .descriptorCount = 1, .descriptorType = vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &buffer },
+        };
+        vk.vkUpdateDescriptorSets(device, writes.len, &writes, 0, null);
+    }
+
+    fn bindTexture(self: *const Tiles, device: vk.VkDevice, slot: u32, view: vk.VkImageView) void {
+        const source: vk.VkDescriptorImageInfo = .{ .sampler = self.sampler, .imageView = view, .imageLayout = vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+        const write: vk.VkWriteDescriptorSet = .{
+            .sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = self.set,
+            .dstBinding = 0,
+            .dstArrayElement = slot,
+            .descriptorCount = 1,
+            .descriptorType = vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .pImageInfo = &source,
+        };
+        vk.vkUpdateDescriptorSets(device, 1, &write, 0, null);
+    }
+
+    fn deinit(self: *Tiles, allocator: std.mem.Allocator, device: vk.VkDevice) void {
+        allocator.free(self.upload);
+        allocator.free(self.centres);
+        allocator.free(self.work);
+        if (self.pipeline != null) vk.vkDestroyPipeline(device, self.pipeline, null);
+        if (self.layout != null) vk.vkDestroyPipelineLayout(device, self.layout, null);
+        if (self.pool != null) vk.vkDestroyDescriptorPool(device, self.pool, null);
+        if (self.set_layout != null) vk.vkDestroyDescriptorSetLayout(device, self.set_layout, null);
+        if (self.sampler != null) vk.vkDestroySampler(device, self.sampler, null);
+    }
+
+    fn packColor(color: render.Rgb) u32 {
+        return @as(u32, color.red) << 16 | @as(u32, color.green) << 8 | color.blue;
+    }
+
+    fn writeAxis(self: *Tiles, lane: usize, axis: render.sampling_mapping.Axis, start: u32, output: []u32) void {
+        const count: usize = @intFromFloat(axis.physical_extent);
+        std.debug.assert(lane < 2 and count <= 4096 and start + output.len <= count);
+        const key: CentreKey = .{ .logical = axis.logical_extent, .physical = axis.physical_extent };
+        const centres = self.centres[lane * 4096 ..][0..count];
+        if (self.centre_keys[lane] == null or !std.meta.eql(self.centre_keys[lane].?, key)) {
+            axis.writeCentres(0, centres);
+            self.centre_keys[lane] = key;
+        }
+        axis.writeCoordinatesFromCentres(centres[start..][0..output.len], output);
+    }
+
+    fn prepare(impl: *State, commands: []const Prepared, coordinate_count: u32, background: render.Rgb) Error!Work {
+        const size = impl.options.extent;
+        const cells = grid(size);
+        const count: usize = @as(usize, cells.width) * cells.height;
+        const command_start: usize = coordinate_count;
+        const header_start = command_start + commands.len * record_words;
+        const link_start = header_start + count * 2;
+        const capacity: usize = @intCast(workBytes(impl.options, size) / 4);
+        std.debug.assert(capacity * 4 <= impl.transfer.capacity and link_start <= capacity);
+        const words = impl.tiles.work;
+        std.debug.assert(words.len == capacity);
+        {
+            const headers = words[header_start..link_start];
+            @memset(headers, 0);
+            var total: usize = 0;
+            for (commands, 0..) |*op, index| {
+                const rect = switch (op.*) {
+                    .fill => |fill| fill.rect,
+                    .sample => |sample| sample.rect,
+                };
+                const x: u32 = @intCast(rect.x);
+                const y: u32 = @intCast(rect.y);
+                const left = x / side;
+                const right = (x + rect.width - 1) / side;
+                const top = y / side;
+                const bottom = (y + rect.height - 1) / side;
+                const entries = @as(usize, right - left + 1) * (bottom - top + 1);
+                if (entries > max_links - total or entries > capacity - link_start - total) return error.CommandBudget;
+                total += entries;
+                for (top..bottom + 1) |row| {
+                    for (left..right + 1) |col| headers[(row * cells.width + col) * 2 + 1] += 1;
+                }
+                const record = words[command_start + index * record_words ..][0..record_words];
+                record[0..4].* = .{ x, y, rect.width, rect.height };
+                switch (op.*) {
+                    .fill => |fill| {
+                        @memset(record[4..], 0);
+                        record[4] = std.math.maxInt(u32);
+                        record[6] = packColor(fill.color);
+                    },
+                    .sample => |sample| {
+                        const m = sample.mapping;
+                        record[4..8].* = .{ sample.slot, m.linear_filter | (m.source_format << 2) | (m.opacity << 8), m.tint, 0 };
+                        record[8..12].* = @bitCast(m.source);
+                        record[12..16].* = @bitCast(m.destination);
+                        if (sample.axes) |axes| {
+                            const start: usize = @intCast(m.destination[3]);
+                            impl.tiles.writeAxis(0, axes.mapping.horizontal, axes.x, words[start..][0..rect.width]);
+                            impl.tiles.writeAxis(1, axes.mapping.vertical, axes.y, words[start + rect.width ..][0..rect.height]);
+                        }
+                    },
+                }
+            }
+            var offset: u32 = 0;
+            for (0..count) |tile| {
+                headers[tile * 2] = offset;
+                offset += headers[tile * 2 + 1];
+                headers[tile * 2 + 1] = 0;
+            }
+            std.debug.assert(offset == total);
+            const links = words[link_start..][0..total];
+            for (commands, 0..) |*op, index| {
+                const rect = switch (op.*) {
+                    .fill => |fill| fill.rect,
+                    .sample => |sample| sample.rect,
+                };
+                const x: u32 = @intCast(rect.x);
+                const y: u32 = @intCast(rect.y);
+                for (y / side..(y + rect.height - 1) / side + 1) |row| {
+                    for (x / side..(x + rect.width - 1) / side + 1) |col| {
+                        const tile = (row * cells.width + col) * 2;
+                        links[headers[tile] + headers[tile + 1]] = @intCast(index);
+                        headers[tile + 1] += 1;
+                    }
+                }
+            }
+            return .{
+                .push = .{
+                    .width = size.width,
+                    .height = size.height,
+                    .columns = cells.width,
+                    .commands = @intCast(command_start),
+                    .headers = @intCast(header_start),
+                    .links = @intCast(link_start),
+                    .background = packColor(background),
+                },
+                .used_words = link_start + total,
+            };
+        }
+    }
+
+    fn submit(impl: *State, prepared: Work) Error!void {
+        // Only cached RAM is prepared while the previous dispatch is live.
+        // The exact fence protects the shared GPU-visible allocation.
+        const used_bytes = prepared.used_words * 4;
+        const upload = impl.list.?.upload;
+        const upload_bytes = if (upload) |u| u.bytes else 0;
+        std.debug.assert(used_bytes + upload_bytes <= impl.transfer.capacity);
+        {
+            // zig-audit: acknowledge anyopaque
+            // reason: Vulkan maps the coherent transfer allocation through void**.
+            var mapped: ?*anyopaque = null;
+            checked(vk.vkMapMemory(impl.device.logical, impl.transfer.memory, 0, used_bytes + upload_bytes, 0, &mapped)) catch |err| {
+                if (err == error.DeviceLost) impl.failed = true;
+                return err;
+            };
+            defer vk.vkUnmapMemory(impl.device.logical, impl.transfer.memory);
+            // zig-audit: acknowledge ptr_cast
+            // reason: The mapped span is exactly the admitted combined payload.
+            const ptr: [*]u8 = @ptrCast(mapped orelse return error.VulkanFailure);
+            @memcpy(ptr[0..used_bytes], std.mem.sliceAsBytes(impl.tiles.work[0..prepared.used_words]));
+            @memcpy(ptr[used_bytes..][0..upload_bytes], impl.tiles.upload[0..upload_bytes]);
+        }
+        try impl.begin();
+        impl.ready = false;
+        if (upload) |u| {
+            const resource = &impl.resources.slots[u.slot].?;
+            impl.recordUpload(resource, .{ .x = 0, .y = 0 }, resource.extent, used_bytes);
+        }
+        const before: vk.VkImageMemoryBarrier = .{
+            .sType = vk.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .dstAccessMask = vk.VK_ACCESS_SHADER_WRITE_BIT,
+            .oldLayout = vk.VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout = vk.VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = vk.VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = vk.VK_QUEUE_FAMILY_IGNORED,
+            .image = impl.image.handle,
+            .subresourceRange = .{ .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1 },
+        };
+        vk.vkCmdPipelineBarrier(impl.command, vk.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, null, 0, null, 1, &before);
+        const push = prepared.push;
+        const cells = grid(.{ .width = push.width, .height = push.height });
+        vk.vkCmdBindPipeline(impl.command, vk.VK_PIPELINE_BIND_POINT_COMPUTE, impl.tiles.pipeline);
+        vk.vkCmdBindDescriptorSets(impl.command, vk.VK_PIPELINE_BIND_POINT_COMPUTE, impl.tiles.layout, 0, 1, &impl.tiles.set, 0, null);
+        vk.vkCmdPushConstants(impl.command, impl.tiles.layout, vk.VK_SHADER_STAGE_COMPUTE_BIT, 0, @sizeOf(Push), &push);
+        vk.vkCmdDispatch(impl.command, cells.width, cells.height, 1);
+        var after = before;
+        after.srcAccessMask = vk.VK_ACCESS_SHADER_WRITE_BIT;
+        after.dstAccessMask = vk.VK_ACCESS_TRANSFER_READ_BIT;
+        after.oldLayout = vk.VK_IMAGE_LAYOUT_GENERAL;
+        after.newLayout = vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        vk.vkCmdPipelineBarrier(impl.command, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, null, 0, null, 1, &after);
+        try impl.queue(.draw);
+        impl.list = null;
+    }
+};
+
 const Resource = struct {
     generation: u64,
     extent: render.Extent,
@@ -796,6 +1160,7 @@ const State = struct {
     texture_bytes: u64 = 0,
     usage: render.Usage = .{ .textures = 0, .texture_bytes = 0 },
     sampling: Sampling = .{},
+    tiles: Tiles = .{},
     pool: vk.VkCommandPool = null,
     command: vk.VkCommandBuffer = null,
     fence: vk.VkFence = null,
@@ -809,6 +1174,7 @@ const State = struct {
         if (self.fence != null) vk.vkDestroyFence(device, self.fence, null);
         if (self.pool != null) vk.vkDestroyCommandPool(device, self.pool, null);
         self.sampling.deinit(device);
+        self.tiles.deinit(self.allocator, device);
         for (self.resources.slots) |*slot| {
             if (slot.*) |*resource| resource.image.deinit(device);
         }
@@ -819,6 +1185,15 @@ const State = struct {
         if (self.pass != null) vk.vkDestroyRenderPass(device, self.pass, null);
         self.device.deinit();
         self.allocator.destroy(self);
+    }
+
+    fn openList(self: *State, owner: *Offscreen, overlap: bool) Error!Recording {
+        if (self.list != null) return error.FrameActive;
+        if (self.next_list_serial == std.math.maxInt(u64)) return error.IdentityExhausted;
+        const serial = self.next_list_serial;
+        self.next_list_serial += 1;
+        self.list = .{ .serial = serial, .overlap = overlap };
+        return .{ .owner = owner, .owner_identity = self.resources.identity, .serial = serial };
     }
 
     fn append(self: *State, operation: Prepared, coordinates: u32) Error!void {
@@ -907,6 +1282,36 @@ const State = struct {
         try checked(vk.vkBeginCommandBuffer(self.command, &info));
     }
 
+    fn recordUpload(self: *State, resource: *const Resource, origin: render.Offset, size: render.Extent, buffer_offset: u64) void {
+        const before: vk.VkImageMemoryBarrier = .{
+            .sType = vk.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = if (resource.ready) vk.VK_ACCESS_SHADER_READ_BIT else 0,
+            .dstAccessMask = vk.VK_ACCESS_TRANSFER_WRITE_BIT,
+            .oldLayout = if (resource.ready) vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL else vk.VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout = vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .srcQueueFamilyIndex = vk.VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = vk.VK_QUEUE_FAMILY_IGNORED,
+            .image = resource.image.handle,
+            .subresourceRange = .{ .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1 },
+        };
+        const sample_stage: vk.VkPipelineStageFlags = if (self.options.compute_tiles) vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT else vk.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        const previous_stage: vk.VkPipelineStageFlags = if (resource.ready) sample_stage else vk.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+        vk.vkCmdPipelineBarrier(self.command, previous_stage, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, null, 0, null, 1, &before);
+        const copy: vk.VkBufferImageCopy = .{
+            .bufferOffset = buffer_offset,
+            .imageSubresource = .{ .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1 },
+            .imageOffset = .{ .x = @intCast(origin.x), .y = @intCast(origin.y) },
+            .imageExtent = .{ .width = size.width, .height = size.height, .depth = 1 },
+        };
+        vk.vkCmdCopyBufferToImage(self.command, self.transfer.buffer, resource.image.handle, vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        var after = before;
+        after.srcAccessMask = vk.VK_ACCESS_TRANSFER_WRITE_BIT;
+        after.dstAccessMask = vk.VK_ACCESS_SHADER_READ_BIT;
+        after.oldLayout = vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        after.newLayout = vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        vk.vkCmdPipelineBarrier(self.command, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, sample_stage, 0, 0, null, 0, null, 1, &after);
+    }
+
     fn queue(self: *State, kind: Pending) Error!void {
         std.debug.assert(self.pending == .none and kind != .none);
         errdefer self.failed = true;
@@ -971,6 +1376,7 @@ pub const Offscreen = opaque {
 
     /// Admit one device, bounded extent, actual allocation bytes and commands.
     pub fn init(allocator: std.mem.Allocator, options: Options) Error!*Offscreen {
+        if (options.compute_tiles and !@import("executor_selection").compute_enabled) return error.BackendUnavailable;
         if (@import("builtin").cpu.arch.endian() != .little) return error.BackendUnavailable;
         const extent = options.extent;
         try extent.validate();
@@ -985,28 +1391,46 @@ pub const Offscreen = opaque {
             if (extent.width > max_sample_side or extent.height > max_sample_side) return error.InvalidExtent;
         }
         if (options.mapping_coordinates > max_mapping_coordinates) return error.MappingBudget;
-        const mapping_bytes = @as(usize, options.mapping_coordinates) * 4;
-        const transfer_bytes = @max(bytes, options.max_texture_bytes, mapping_bytes, options.reserve_transfer_bytes);
-        if (bytes > options.max_allocation_bytes or transfer_bytes > options.max_allocation_bytes - bytes) return error.MemoryBudget;
         if (options.max_commands > max_commands) return error.CommandBudget;
+        const mapping_bytes = @as(usize, options.mapping_coordinates) * 4;
+        if (options.compute_tiles and (extent.width > 4096 or extent.height > 4096 or options.max_textures > Tiles.image_slots))
+            return error.DeviceUnavailable;
+        if (options.reserve_tile_extent) |reserved| {
+            if (!options.compute_tiles) return error.BackendUnavailable;
+            try reserved.validate();
+            if (reserved.width > 4096 or reserved.height > 4096) return error.InvalidExtent;
+        }
+        const tile_bytes = if (options.compute_tiles) Tiles.workBytes(options, extent) else 0;
+        if (options.overlap_upload_bytes > options.max_texture_bytes or
+            (options.overlap_upload_bytes != 0 and !options.compute_tiles)) return error.TextureBudget;
+        const transfer_bytes = @max(bytes, options.max_texture_bytes, mapping_bytes, options.reserve_transfer_bytes, tile_bytes + options.overlap_upload_bytes);
+        if (bytes > options.max_allocation_bytes or transfer_bytes > options.max_allocation_bytes - bytes) return error.MemoryBudget;
 
         const impl = blk: {
             const allocation = try allocator.create(State);
             errdefer allocator.destroy(allocation);
             const resources = try Registry.init(allocator, options.max_textures);
             errdefer resources.deinit(allocator);
-            allocation.* = .{ .allocator = allocator, .options = options, .payload_bytes = bytes, .resources = resources, .device = try Device.init(options.device_index) };
+            allocation.* = .{ .allocator = allocator, .options = options, .payload_bytes = bytes, .resources = resources, .device = try Device.init(options.device_index, options.compute_tiles) };
             break :blk allocation;
         };
         errdefer impl.deinit();
         if (@as(u64, options.max_textures) + 2 > impl.device.properties.limits.maxMemoryAllocationCount) return error.TextureLimit;
         if (mapping_bytes > impl.device.properties.limits.maxStorageBufferRange) return error.MappingBudget;
+        if (options.compute_tiles) {
+            try Tiles.validateExtent(&impl.device, extent);
+            if (transfer_bytes > impl.device.properties.limits.maxStorageBufferRange) return error.MappingBudget;
+        }
         impl.prepared = try allocator.alloc(Prepared, options.max_commands);
-        impl.image = try Image.init(&impl.device, extent, options.max_allocation_bytes, .{ .target = options.composite });
-        impl.pass = try Image.createPass(impl.device.logical, options.composite);
-        try impl.image.createFramebuffer(impl.device.logical, extent, impl.pass);
-        impl.transfer = try Transfer.init(&impl.device, transfer_bytes, options.max_allocation_bytes - impl.image.bytes, mapping_bytes != 0);
-        if (options.max_textures != 0) {
+        impl.image = try Image.init(&impl.device, extent, options.max_allocation_bytes, .{ .target = options.composite }, options.compute_tiles);
+        if (!options.compute_tiles) {
+            impl.pass = try Image.createPass(impl.device.logical, options.composite);
+            try impl.image.createFramebuffer(impl.device.logical, extent, impl.pass);
+        }
+        impl.transfer = try Transfer.init(&impl.device, transfer_bytes, options.max_allocation_bytes - impl.image.bytes, mapping_bytes != 0 or options.compute_tiles);
+        if (options.compute_tiles) {
+            impl.tiles = try Tiles.init(allocator, &impl.device, impl.image.view, impl.transfer, tile_bytes / 4, options.overlap_upload_bytes);
+        } else if (options.max_textures != 0) {
             impl.sampling = try Sampling.init(impl.device.logical, impl.pass, options.max_textures, options.composite, mapping_bytes != 0);
         }
         const pool_info: vk.VkCommandPoolCreateInfo = .{
@@ -1077,34 +1501,49 @@ pub const Offscreen = opaque {
         if (impl.list != null) return error.FrameActive;
         try size.validate();
         if (std.meta.eql(size, impl.options.extent)) return;
+        const compute = impl.options.compute_tiles;
+        if (compute) {
+            if (size.width > 4096 or size.height > 4096) return error.InvalidExtent;
+            try Tiles.validateExtent(&impl.device, size);
+        }
         if (impl.options.max_textures != 0 and (size.width > max_sample_side or size.height > max_sample_side)) return error.InvalidExtent;
         const pixels = std.math.mul(usize, size.width, size.height) catch return error.ArithmeticOverflow;
         const bytes = std.math.mul(usize, pixels, 4) catch return error.ArithmeticOverflow;
         const mapping_bytes = @as(u64, impl.options.mapping_coordinates) * 4;
-        const capacity = @max(bytes, impl.options.max_texture_bytes, mapping_bytes, impl.options.reserve_transfer_bytes);
+        const tile_bytes = if (compute) Tiles.workBytes(impl.options, size) else 0;
+        const capacity = @max(bytes, impl.options.max_texture_bytes, mapping_bytes, impl.options.reserve_transfer_bytes, tile_bytes + impl.options.overlap_upload_bytes);
+        if (compute and capacity > impl.device.properties.limits.maxStorageBufferRange) return error.MappingBudget;
         const replace_transfer = capacity != impl.transfer.capacity;
         const allocation_count = @as(u64, impl.usage.textures) + 3 + @intFromBool(replace_transfer);
         if (allocation_count > impl.device.properties.limits.maxMemoryAllocationCount) return error.MemoryBudget;
         const budget = impl.options.max_allocation_bytes - impl.image.bytes - impl.transfer.bytes - impl.texture_bytes;
         if (bytes > budget or (replace_transfer and capacity > budget - bytes)) return error.MemoryBudget;
 
-        var replacement = Image.init(&impl.device, size, budget, .{ .target = impl.options.composite }) catch |err| {
+        var replacement = Image.init(&impl.device, size, budget, .{ .target = impl.options.composite }, impl.options.compute_tiles) catch |err| {
             if (err == error.DeviceLost) impl.failed = true;
             return err;
         };
         errdefer replacement.deinit(impl.device.logical);
-        replacement.createFramebuffer(impl.device.logical, size, impl.pass) catch |err| {
-            if (err == error.DeviceLost) impl.failed = true;
-            return err;
-        };
-        var transfer: Transfer = .{};
-        errdefer transfer.deinit(impl.device.logical);
-        if (replace_transfer) {
-            transfer = Transfer.init(&impl.device, capacity, budget - replacement.bytes, mapping_bytes != 0) catch |err| {
+        if (!compute) {
+            replacement.createFramebuffer(impl.device.logical, size, impl.pass) catch |err| {
                 if (err == error.DeviceLost) impl.failed = true;
                 return err;
             };
         }
+        var transfer: Transfer = .{};
+        errdefer transfer.deinit(impl.device.logical);
+        if (replace_transfer) {
+            transfer = Transfer.init(&impl.device, capacity, budget - replacement.bytes, mapping_bytes != 0 or compute) catch |err| {
+                if (err == error.DeviceLost) impl.failed = true;
+                return err;
+            };
+        }
+        // Cached work is independent of the coherent transfer buffer.
+        // Allocate the exact new bounded capacity before committing any
+        // target/descriptor change, even when the buffer itself is reused.
+        const replace_work = compute and tile_bytes / 4 != impl.tiles.work.len;
+        const work: []u32 = if (replace_work) try impl.allocator.alloc(u32, tile_bytes / 4) else &.{};
+        errdefer impl.allocator.free(work);
         // All fallible admissions are complete. No pending command can
         // reference the old bindings. Update existing sets before retiring
         // the old attachment and buffer; no texture is copied or reuploaded.
@@ -1112,7 +1551,9 @@ pub const Offscreen = opaque {
             .buffer = if (replace_transfer) transfer.buffer else impl.transfer.buffer,
             .range = mapping_bytes,
         } else null;
-        if (impl.options.composite or (replace_transfer and mapping_bytes != 0)) {
+        if (compute) {
+            impl.tiles.bindTarget(impl.device.logical, replacement.view, if (replace_transfer) transfer else impl.transfer);
+        } else if (impl.options.composite or (replace_transfer and mapping_bytes != 0)) {
             for (impl.resources.slots) |slot| {
                 const resource = slot orelse continue;
                 impl.sampling.writeSet(impl.device.logical, resource.set, resource.image.view, if (impl.options.composite) replacement.view else null, coordinates);
@@ -1123,6 +1564,10 @@ pub const Offscreen = opaque {
         if (replace_transfer) {
             impl.transfer.deinit(impl.device.logical);
             impl.transfer = transfer;
+        }
+        if (replace_work) {
+            impl.allocator.free(impl.tiles.work);
+            impl.tiles.work = work;
         }
         impl.options.extent = size;
         impl.payload_bytes = bytes;
@@ -1175,6 +1620,9 @@ pub const Offscreen = opaque {
         const impl = self.state();
         if (impl.failed) return error.BackendFailed;
         if (impl.pending != .none) return error.GpuBusy;
+        if (impl.list) |active| {
+            if (active.work != null) return error.FrameActive;
+        }
         try extent.validate();
         if (extent.width > max_sample_side or extent.height > max_sample_side) return error.InvalidExtent;
         if (!impl.options.composite and pixel_format != .xrgb8888) return error.CompositeUnavailable;
@@ -1184,12 +1632,15 @@ pub const Offscreen = opaque {
             return error.TextureBudget;
         const budget = impl.options.max_allocation_bytes - impl.image.bytes - impl.transfer.bytes - impl.texture_bytes;
         if (payload > budget) return error.MemoryBudget;
-        var image = Image.init(&impl.device, extent, budget, .{ .texture = pixel_format }) catch |err| {
+        var image = Image.init(&impl.device, extent, budget, .{ .texture = pixel_format }, false) catch |err| {
             if (err == error.DeviceLost) impl.failed = true;
             return err;
         };
         errdefer image.deinit(impl.device.logical);
-        const set = impl.sampling.allocateSet(impl.device.logical, image.view, if (impl.options.composite) impl.image.view else null, if (impl.options.mapping_coordinates != 0) .{ .buffer = impl.transfer.buffer, .range = @as(u64, impl.options.mapping_coordinates) * 4 } else null) catch |err| {
+        const set = if (impl.options.compute_tiles) blk: {
+            impl.tiles.bindTexture(impl.device.logical, handle.slot, image.view);
+            break :blk null;
+        } else impl.sampling.allocateSet(impl.device.logical, image.view, if (impl.options.composite) impl.image.view else null, if (impl.options.mapping_coordinates != 0) .{ .buffer = impl.transfer.buffer, .range = @as(u64, impl.options.mapping_coordinates) * 4 } else null) catch |err| {
             if (err == error.DeviceLost) impl.failed = true;
             return err;
         };
@@ -1208,7 +1659,7 @@ pub const Offscreen = opaque {
         if (impl.pending != .none) return error.GpuBusy;
         if (impl.list != null) return error.FrameActive;
         const resource = try impl.resources.lookup(texture);
-        checked(vk.vkFreeDescriptorSets(impl.device.logical, impl.sampling.pool, 1, &resource.set)) catch |err| {
+        if (!impl.options.compute_tiles) checked(vk.vkFreeDescriptorSets(impl.device.logical, impl.sampling.pool, 1, &resource.set)) catch |err| {
             if (err == error.DeviceLost) impl.failed = true;
             return err;
         };
@@ -1229,7 +1680,9 @@ pub const Offscreen = opaque {
         const resource = try impl.resources.lookup(texture);
         // Only first upload of an unreferenced image can occur during
         // admission. Existing prepared sources remain immutable.
-        if (impl.list != null and resource.ready) return error.FrameActive;
+        if (impl.list) |active| {
+            if (resource.ready or active.work != null) return error.FrameActive;
+        }
         const extent = resource.extent;
         try source.validate();
         if (source.format != resource.format) return error.FormatMismatch;
@@ -1257,31 +1710,7 @@ pub const Offscreen = opaque {
             }
         }
         try impl.begin();
-        const before: vk.VkImageMemoryBarrier = .{
-            .sType = vk.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-            .srcAccessMask = if (resource.ready) vk.VK_ACCESS_SHADER_READ_BIT else 0,
-            .dstAccessMask = vk.VK_ACCESS_TRANSFER_WRITE_BIT,
-            .oldLayout = if (resource.ready) vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL else vk.VK_IMAGE_LAYOUT_UNDEFINED,
-            .newLayout = vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            .srcQueueFamilyIndex = vk.VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = vk.VK_QUEUE_FAMILY_IGNORED,
-            .image = resource.image.handle,
-            .subresourceRange = .{ .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1 },
-        };
-        const previous_stage: vk.VkPipelineStageFlags = if (resource.ready) vk.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT else vk.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
-        vk.vkCmdPipelineBarrier(impl.command, previous_stage, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, null, 0, null, 1, &before);
-        const copy: vk.VkBufferImageCopy = .{
-            .imageSubresource = .{ .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1 },
-            .imageOffset = .{ .x = @intCast(origin.x), .y = @intCast(origin.y) },
-            .imageExtent = .{ .width = source.extent.width, .height = source.extent.height, .depth = 1 },
-        };
-        vk.vkCmdCopyBufferToImage(impl.command, impl.transfer.buffer, resource.image.handle, vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-        var after = before;
-        after.srcAccessMask = vk.VK_ACCESS_TRANSFER_WRITE_BIT;
-        after.dstAccessMask = vk.VK_ACCESS_SHADER_READ_BIT;
-        after.oldLayout = vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        after.newLayout = vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        vk.vkCmdPipelineBarrier(impl.command, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, null, 0, null, 1, &after);
+        impl.recordUpload(resource, origin, source.extent, 0);
         try impl.submit(.{ .upload = texture.slot });
     }
 
@@ -1315,12 +1744,17 @@ pub const Offscreen = opaque {
     pub fn beginList(self: *Offscreen) Error!Recording {
         const impl = self.state();
         try self.requireIdle();
-        if (impl.list != null) return error.FrameActive;
-        if (impl.next_list_serial == std.math.maxInt(u64)) return error.IdentityExhausted;
-        const serial = impl.next_list_serial;
-        impl.next_list_serial += 1;
-        impl.list = .{ .serial = serial };
-        return .{ .owner = self, .owner_identity = impl.resources.identity, .serial = serial };
+        return impl.openList(self, false);
+    }
+
+    /// Allow one cached host list while a prior compute dispatch is pending.
+    /// No GPU buffer, descriptor or image changes until that fence retires.
+    pub fn beginOverlapList(self: *Offscreen) Error!Recording {
+        const impl = self.state();
+        if (impl.failed) return error.BackendFailed;
+        if (impl.options.overlap_upload_bytes == 0) return error.BackendUnavailable;
+        if (impl.pending != .none and impl.pending != .draw) return error.GpuBusy;
+        return impl.openList(self, true);
     }
 
     /// Explicit diagnostic GPU-to-host transfer, preserving target padding.
@@ -1386,7 +1820,9 @@ pub const Recording = struct {
 
     fn writable(self: Recording) Error!*State {
         const impl = try self.live();
-        try self.owner.requireIdle();
+        if (impl.failed) return error.BackendFailed;
+        if (!impl.list.?.overlap or (impl.pending != .none and impl.pending != .draw)) try self.owner.requireIdle();
+        if (impl.list.?.work != null) return error.FrameActive;
         return impl;
     }
 
@@ -1396,6 +1832,7 @@ pub const Recording = struct {
         impl.list.?.used = 0;
         impl.list.?.coordinates = 0;
         impl.list.?.background = color;
+        impl.list.?.upload = null;
     }
 
     /// Project and admit a logical fill without a second validation pass.
@@ -1420,6 +1857,37 @@ pub const Recording = struct {
         }, mask);
     }
 
+    /// Copy one full update into bounded cached staging. It defines the
+    /// texture contents for every draw in this list; no caller borrow.
+    pub fn stageTexture(self: Recording, texture: render.Texture, source: render.PixelView) Error!void {
+        const impl = try self.writable();
+        if (!impl.list.?.overlap) return error.BackendUnavailable;
+        if (impl.list.?.background == null) return error.ImageUnavailable;
+        if (impl.list.?.upload != null) return error.CommandBudget;
+        const resource = try impl.resources.lookup(texture);
+        if (!resource.ready) return error.TextureUnavailable;
+        try source.validate();
+        if (source.format != resource.format) return error.FormatMismatch;
+        if (!std.meta.eql(source.extent, resource.extent)) return error.InvalidSourceRegion;
+        const row_bytes = @as(usize, source.extent.width) * source.format.bytesPerPixel();
+        const size = row_bytes * source.extent.height;
+        if (size > impl.tiles.upload.len) return error.TextureBudget;
+        for (0..source.extent.height) |row|
+            @memcpy(impl.tiles.upload[row * row_bytes ..][0..row_bytes], source.pixels[row * source.stride_bytes ..][0..row_bytes]);
+        impl.list.?.upload = .{ .slot = texture.slot, .bytes = size };
+    }
+
+    /// Seal the host-only list and build its tile tables in cached RAM.
+    /// No GPU wait or change to the previously submitted image.
+    pub fn prepare(self: Recording) Error!void {
+        const impl = try self.writable();
+        if (!impl.list.?.overlap) return error.BackendUnavailable;
+        const active = impl.list.?;
+        const background = active.background orelse return error.ImageUnavailable;
+        if (active.coordinates > impl.options.mapping_coordinates) return error.MappingBudget;
+        impl.list.?.work = try Tiles.prepare(impl, impl.prepared[0..active.used], active.coordinates, background);
+    }
+
     /// Abandon the list even after a failed or pending cold upload.
     /// This does not retire outstanding GPU work or change the last image.
     pub fn abort(self: Recording) render.Error!void {
@@ -1431,12 +1899,17 @@ pub const Recording = struct {
     /// All capacity checks precede target mutation; refusal retains the
     /// lease so the caller can explicitly abort or clear it.
     pub fn submit(self: Recording) Error!void {
-        const impl = try self.writable();
+        const impl = try self.live();
+        try self.owner.requireIdle();
         const active = impl.list.?;
         const background = active.background orelse return error.ImageUnavailable;
         const coordinate_count = active.coordinates;
         if (coordinate_count > impl.options.mapping_coordinates) return error.MappingBudget;
         const commands = impl.prepared[0..active.used];
+        if (impl.options.compute_tiles) {
+            const work = active.work orelse try Tiles.prepare(impl, commands, coordinate_count, background);
+            return Tiles.submit(impl, work);
+        }
         if (coordinate_count != 0) {
             // zig-audit: acknowledge anyopaque
             // reason: Vulkan maps the coherent transfer allocation through void**.

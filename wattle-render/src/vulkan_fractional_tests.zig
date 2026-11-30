@@ -3,6 +3,7 @@ const render = @import("wattle_render");
 const vulkan = @import("vulkan");
 const support = @import("vulkan_test_support.zig");
 const retire = support.retire;
+const compute = @import("proof_selection").compute;
 
 test "exact logical sampling with fractional viewport nested clips and mixed physical draws" {
     const allocator = std.testing.allocator;
@@ -31,7 +32,7 @@ test "exact logical sampling with fractional viewport nested clips and mixed phy
             .format = pixel_format,
         });
         const composite = pixel_format != .xrgb8888;
-        const owner = try vulkan.Offscreen.init(allocator, .{
+        const owner = try support.init(allocator, .{
             .extent = extent,
             .max_textures = 1,
             .max_texture_bytes = source.len,
@@ -123,7 +124,7 @@ test "logical coordinate budget and exact boundary rejection preserve completed 
         .max_allocation_bytes = 1024 * 1024,
         .mapping_coordinates = 4,
     };
-    const owner = try vulkan.Offscreen.init(std.testing.allocator, options);
+    const owner = try support.init(std.testing.allocator, options);
     defer retire(owner);
     const source = try render.PixelView.init(&.{ 0, 0, 255, 0, 255, 0, 0, 0 }, .{
         .extent = .{ .width = 2, .height = 1 },
@@ -166,7 +167,7 @@ test "logical coordinate budget and exact boundary rejection preserve completed 
     try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255, 0, 255, 0, 0, 0, 255, 0, 0, 0 }, &bytes);
     var unavailable_options = options;
     unavailable_options.mapping_coordinates = 0;
-    const unavailable = try vulkan.Offscreen.init(std.testing.allocator, unavailable_options);
+    const unavailable = try support.init(std.testing.allocator, unavailable_options);
     defer retire(unavailable);
     const other = try unavailable.allocateTexture(source.extent, source.format);
     try unavailable.updateTexture(other, .{ .x = 0, .y = 0 }, source);
@@ -185,12 +186,12 @@ test "mapping capacity admission and preparation allocation rollback" {
         .max_commands = 2,
         .max_allocation_bytes = 8 * 1024 * 1024,
     };
-    try std.testing.expectError(error.MappingBudget, vulkan.Offscreen.init(std.testing.allocator, options));
+    try std.testing.expectError(error.MappingBudget, support.init(std.testing.allocator, options));
     options.mapping_coordinates = 64;
     // State, registry and prepared-list allocations have independent rollback.
-    for (0..3) |index| {
+    for (0..if (compute) 5 else 3) |index| {
         var allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = index });
-        try std.testing.expectError(error.OutOfMemory, vulkan.Offscreen.init(allocator.allocator(), options));
+        try std.testing.expectError(error.OutOfMemory, support.init(allocator.allocator(), options));
     }
 }
 
@@ -200,7 +201,7 @@ test "ordered fills overwrite earlier samples and later blends see the fill" {
     const red: render.Rgb = .{ .red = 255, .green = 0, .blue = 0 };
     const green: render.Rgb = .{ .red = 0, .green = 255, .blue = 0 };
     const blue: render.Rgb = .{ .red = 0, .green = 0, .blue = 255 };
-    const owner = try vulkan.Offscreen.init(std.testing.allocator, .{
+    const owner = try support.init(std.testing.allocator, .{
         .extent = extent,
         .max_textures = 1,
         .max_texture_bytes = 1,
@@ -262,7 +263,7 @@ test "seeded ordered solid and sampled draws preserve clipped fractional painter
     const random = prng.random();
     const ink: render.Rgb = .{ .red = 15, .green = 31, .blue = 63 };
     for ([_]bool{ false, true }) |composite| {
-        const owner = try vulkan.Offscreen.init(std.testing.allocator, .{
+        const owner = try support.init(std.testing.allocator, .{
             .extent = extent,
             .max_textures = if (composite) 3 else 1,
             .max_texture_bytes = texture_extent.width * texture_extent.height * 4,
@@ -349,7 +350,7 @@ test "target replacement preserves texture identities and exact pixels across sa
     var gpu: [cpu.len]u8 = undefined;
     for ([_]bool{ false, true }) |composite| {
         for ([_]bool{ false, true }) |mapped| {
-            const owner = try vulkan.Offscreen.init(allocator, .{
+            const owner = try support.init(allocator, .{
                 .extent = small,
                 .max_textures = 1,
                 .max_texture_bytes = 8,
@@ -431,7 +432,7 @@ test "replacement budget includes old storage and rolls back a late transfer ref
         .max_commands = 1,
         .max_allocation_bytes = 4 * 1024 * 1024,
     };
-    const sizing = try vulkan.Offscreen.init(allocator, options);
+    const sizing = try support.init(allocator, options);
     const before = sizing.info();
     try sizing.resize(large);
     const after = sizing.info();
@@ -439,7 +440,7 @@ test "replacement budget includes old storage and rolls back a late transfer ref
     // Both targets fit individually, but not simultaneously with both
     // transfer buffers. The replacement image itself can be admitted.
     options.max_allocation_bytes = before.image_bytes + before.transfer_bytes + after.image_bytes + after.transfer_bytes - 1;
-    const owner = try vulkan.Offscreen.init(allocator, options);
+    const owner = try support.init(allocator, options);
     defer retire(owner);
     const color: render.Rgb = .{ .red = 11, .green = 59, .blue = 127 };
     try owner.draw(color, &.{});
@@ -463,12 +464,13 @@ test "replacement reuses sufficient coordinate storage and rebinds uninitialized
     const allocator = std.testing.allocator;
     const small: render.Extent = .{ .width = 7, .height = 5 };
     const large: render.Extent = .{ .width = 19, .height = 11 };
-    const owner = try vulkan.Offscreen.init(allocator, .{
+    const owner = try support.init(allocator, .{
         .extent = small,
         .max_textures = 1,
         .max_texture_bytes = 64,
         .max_commands = 1,
         .mapping_coordinates = 1024,
+        .reserve_transfer_bytes = 8192,
         .composite = true,
         .max_allocation_bytes = 1024 * 1024,
     });
@@ -521,7 +523,7 @@ test "explicit transfer reservation survives shrink and is admitted against budg
         .max_allocation_bytes = 1024 * 1024,
         .reserve_transfer_bytes = 8192,
     };
-    const owner = try vulkan.Offscreen.init(allocator, options);
+    const owner = try support.init(allocator, options);
     defer retire(owner);
     const original = owner.info();
     try std.testing.expect(original.transfer_bytes >= options.reserve_transfer_bytes);
@@ -544,12 +546,12 @@ test "explicit transfer reservation survives shrink and is admitted against budg
     try owner.readback(target);
     for (0..16 * 16) |index| try std.testing.expectEqualSlices(u8, &.{ 91, 33, 9, 0 }, bytes[index * 4 ..][0..4]);
     options.reserve_transfer_bytes = @intCast(options.max_allocation_bytes);
-    try std.testing.expectError(error.MemoryBudget, vulkan.Offscreen.init(allocator, options));
+    try std.testing.expectError(error.MemoryBudget, support.init(allocator, options));
 }
 
 test "dependency groups close at bounded capacity and preserve nonadjacent overlap" {
     const extent: render.Extent = .{ .width = 129, .height = 1 };
-    const owner = try vulkan.Offscreen.init(std.testing.allocator, .{
+    const owner = try support.init(std.testing.allocator, .{
         .extent = extent,
         .max_textures = 1,
         .max_texture_bytes = 1,
@@ -599,7 +601,7 @@ test "integer source formats preserve every byte and native XRGB channel order" 
     const allocator = std.testing.allocator;
     const extent: render.Extent = .{ .width = 256, .height = 3 };
     const source_extent: render.Extent = .{ .width = 256, .height = 1 };
-    const owner = try vulkan.Offscreen.init(allocator, .{
+    const owner = try support.init(allocator, .{
         .extent = extent,
         .max_textures = 3,
         .max_texture_bytes = 1024,
@@ -676,9 +678,9 @@ test "owned list admits once, protects sources, and consumes its exact lease" {
         .composite = true,
         .max_allocation_bytes = 1024 * 1024,
     };
-    const owner = try vulkan.Offscreen.init(allocator, options);
+    const owner = try support.init(allocator, options);
     defer retire(owner);
-    const other = try vulkan.Offscreen.init(allocator, options);
+    const other = try support.init(allocator, options);
     defer retire(other);
     const source = try render.PixelView.init(&.{ 255, 0, 0, 255 }, .{
         .extent = .{ .width = 1, .height = 1 },
@@ -793,7 +795,7 @@ test "bilinear signed corrections preserve exact extreme alpha and opacity" {
     const extent: render.Extent = .{ .width = 29, .height = 23 };
     const source_extent: render.Extent = .{ .width = 2, .height = 2 };
     const allocator = std.testing.allocator;
-    const owner = try vulkan.Offscreen.init(allocator, .{
+    const owner = try support.init(allocator, .{
         .extent = extent,
         .max_textures = 3,
         .max_texture_bytes = 16,

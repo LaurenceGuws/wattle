@@ -10,7 +10,8 @@ pub fn build(b: *std.Build) void {
     const optimize = optimizeOption(b);
     const backends = b.option(BackendSet, "backends", "Included renderer backends") orelse .all;
     const vulkan_tests = b.option(bool, "vulkan-tests", "Run actual offscreen Vulkan renderer tests") orelse false;
-    const render = b.dependency("wattle_render", .{ .target = target, .optimize = optimize, .backends = backends, .@"vulkan-tests" = vulkan_tests });
+    const compute_tests = b.option(bool, "vulkan-compute-tests", "Also qualify the private compute executor") orelse false;
+    const render = b.dependency("wattle_render", .{ .target = target, .optimize = optimize, .backends = backends, .@"vulkan-tests" = vulkan_tests, .@"vulkan-compute-tests" = compute_tests });
     if (vulkan_tests) {
         b.step("vulkan-bench-build", "Build renderer sampling benchmarks").dependOn(&render.builder.top_level_steps.get("vulkan-bench-build").?.step);
         b.step("vulkan-bench", "Measure matched CPU and Vulkan sampling").dependOn(&render.builder.top_level_steps.get("vulkan-bench").?.step);

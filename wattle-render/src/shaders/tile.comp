@@ -1,0 +1,130 @@
+#version 450
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x=8, local_size_y=16) in;
+layout(set=0,binding=0) uniform usampler2D images[512];
+layout(set=0,binding=1,rgba8ui) uniform writeonly uimage2D target_image;
+layout(std430,set=0,binding=2) readonly buffer Work {
+    uint words[];
+} work;
+layout(push_constant) uniform Frame {
+    uvec2 extent;
+    uint columns;
+    uint commands;
+    uint headers;
+    uint links;
+    uint background;
+} frame;
+
+// Record: 0..3 clipped rectangle, 4 texture slot (UINT_MAX fill),
+// 5 packed format/filter/opacity, 6 tint, 7 reserved,
+// 8..11 source crop, 12..15 destination or Q16 table address.
+uvec3 unpackColor(uint rgb) {
+    return uvec3(rgb >> 16u, (rgb >> 8u)&255u, rgb&255u);
+}
+uvec4 bytesAt(uint slot, uint format, uvec3 tint, ivec2 position) {
+    uvec4 rgba = texelFetch(images[nonuniformEXT(slot)], position, 0);
+    if (format==0u) rgba.a=255u;
+    else if (format==2u) rgba=uvec4(tint,rgba.r);
+    return uvec4(rgba.rgb*rgba.a,rgba.a);
+}
+
+// Integer separable filtering: vertical sums fit u32, final
+// horizontal products and blend use the same exact Q32 numerator.
+uvec4 column(uint slot,uint format,uvec3 tint,ivec2 src,uint x,uvec2 y,uint f) {
+    return bytesAt(slot,format,tint,src+ivec2(x,y.x))*(65536u-f)
+        +bytesAt(slot,format,tint,src+ivec2(x,y.y))*f;
+}
+uvec3 blendNearest(uvec3 rgb,uvec4 weighted) {
+    return (weighted.rgb+rgb*(65025u-weighted.a)+32512u)/65025u;
+}
+uvec3 blendLinear(uvec3 rgb,uvec4 a,uvec4 b,uint f,uint opacity) {
+    u64vec4 weighted=(u64vec4(a)*uint64_t(65536u-f)+u64vec4(b)*uint64_t(f))*uint64_t(opacity);
+    const uint64_t D=65025ul<<32u;
+    return uvec3((weighted.rgb+u64vec3(rgb)*(D-weighted.a)+D/2ul)>>32u)/65025u;
+}
+void applyPair(inout uvec3 rgb,inout uvec3 next_rgb,uvec2 p,bool left,bool right,
+               uint slot,uint flags,uvec3 tint,ivec4 crop,uvec4 dest) {
+    // If only one pixel is covered, use its position for both indices.
+    // No coordinate read or texture fetch can address the uncovered pixel.
+    uvec3 position=uvec3(p.x+uint(!left)-dest.x,p.x+uint(right)-dest.x,p.y-dest.y);
+    uint format=(flags>>2u)&3u;
+    uint opacity=(flags>>8u)&255u;
+    bool linear=(flags&1u)!=0u;
+    bool mapped=(flags&2u)!=0u;
+    ivec2 src=crop.xy;
+    uvec3 extent=uvec3(crop.z,crop.z,crop.w);
+    uvec3 edge,nearest;
+    if (mapped) {
+        uint offset=dest.w;
+        edge=uvec3(work.words[offset+position.x],work.words[offset+position.y],work.words[offset+(dest.z&65535u)+position.z]);
+        nearest=min(edge>>16u,extent-1u);
+    } else {
+        uvec3 numerator=(2u*position+1u)*extent;
+        uvec3 denominator=2u*uvec3(dest.z,dest.z,dest.w);
+        if (linear) {
+            uvec3 whole=numerator/denominator;
+            uvec3 remainder=numerator-whole*denominator;
+            edge=whole*65536u+(remainder*65536u+denominator/2u)/denominator;
+        } else nearest=numerator/denominator;
+    }
+    if (!linear) {
+        uvec4 a=bytesAt(slot,format,tint,src+ivec2(nearest.x,nearest.z))*opacity;
+        if (left) rgb=blendNearest(rgb,a);
+        if (right) {
+            uvec4 b=a;
+            if (nearest.y!=nearest.x) b=bytesAt(slot,format,tint,src+ivec2(nearest.y,nearest.z))*opacity;
+            next_rgb=blendNearest(next_rgb,b);
+        }
+    } else {
+        uvec3 q=min(max(edge,uvec3(32768u))-32768u,(extent-1u)*65536u);
+        uvec3 first=q>>16u;
+        uvec3 second=min(first+1u,extent-1u);
+        uvec3 f=q&65535u;
+        uvec2 y=uvec2(first.z,second.z);
+        uvec4 a=column(slot,format,tint,src,first.x,y,f.z);
+        uvec4 b=column(slot,format,tint,src,second.x,y,f.z);
+        if (left) rgb=blendLinear(rgb,a,b,f.x,opacity);
+        if (right) {
+            if (first.y!=first.x) {
+                a=first.y==second.x?b:column(slot,format,tint,src,first.y,y,f.z);
+                b=column(slot,format,tint,src,second.y,y,f.z);
+            }
+            next_rgb=blendLinear(next_rgb,a,b,f.y,opacity);
+        }
+    }
+}
+
+void main() {
+    uvec2 p=gl_WorkGroupID.xy*16u+gl_LocalInvocationID.xy*uvec2(2u,1u);
+    if (any(greaterThanEqual(p,frame.extent))) return;
+    uvec2 next=p+uvec2(1u,0u);
+    bool valid_next=next.x<frame.extent.x;
+    uint tile=gl_WorkGroupID.y*frame.columns+gl_WorkGroupID.x;
+    uint begin=work.words[frame.headers+tile*2u];
+    uint count=work.words[frame.headers+tile*2u+1u];
+    uvec3 rgb=unpackColor(frame.background);
+    uvec3 next_rgb=rgb;
+    for (uint i=0u;i<count;++i) {
+        uint c=frame.commands+work.words[frame.links+begin+i]*16u;
+        uvec2 origin=uvec2(work.words[c],work.words[c+1u]);
+        uvec2 size=uvec2(work.words[c+2u],work.words[c+3u]);
+        bool left=all(lessThan(p-origin,size));
+        bool right=valid_next&&all(lessThan(next-origin,size));
+        if (!left&&!right) continue;
+        uint slot=work.words[c+4u];
+        uint tint_word=work.words[c+6u];
+        uvec3 tint=unpackColor(tint_word);
+        if (slot==0xffffffffu) {
+            if (left) rgb=tint;
+            if (right) next_rgb=tint;
+            continue;
+        }
+        uint flags=work.words[c+5u];
+        ivec4 crop=ivec4(work.words[c+8u],work.words[c+9u],work.words[c+10u],work.words[c+11u]);
+        uvec4 dest=uvec4(work.words[c+12u],work.words[c+13u],work.words[c+14u],work.words[c+15u]);
+        applyPair(rgb,next_rgb,p,left,right,slot,flags,tint,crop,dest);
+    }
+    imageStore(target_image,ivec2(p),uvec4(rgb.bgr,0u));
+    if (valid_next) imageStore(target_image,ivec2(next),uvec4(next_rgb.bgr,0u));
+}

@@ -27,7 +27,12 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Execute native physical-pixel proofs");
     test_step.dependOn(&b.addRunArtifact(tests).step);
 
-    if (b.option(bool, "vulkan-tests", "Qualify the offscreen Vulkan foundation on an actual GPU") orelse false) {
+    const vulkan_tests = b.option(bool, "vulkan-tests", "Qualify the offscreen Vulkan foundation on an actual GPU") orelse false;
+    const compute_tests = b.option(bool, "vulkan-compute-tests", "Also qualify the private compute executor") orelse false;
+    if (compute_tests and !vulkan_tests) {
+        test_step.dependOn(&b.addFail("Compute tests require -Dvulkan-tests=true").step);
+    }
+    if (vulkan_tests) {
         const headers = b.dependency("vulkan_headers", .{});
         const abi = b.addTranslateC(.{ .root_source_file = headers.path("include/vulkan/vulkan.h"), .target = target, .optimize = optimize });
         abi.addSystemIncludePath(headers.path("include"));
@@ -36,6 +41,10 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
         });
+        const executor_selection = b.addOptions();
+        executor_selection.addOption(bool, "compute_enabled", compute_tests);
+        const executor_module = executor_selection.createModule();
+        gpu.addImport("executor_selection", executor_module);
         gpu.addImport("wattle_render", module);
         gpu.addImport("vulkan_abi", abi.createModule());
         gpu.linkSystemLibrary("vulkan", .{});
@@ -54,11 +63,21 @@ pub fn build(b: *std.Build) void {
             test_step.dependOn(&validate.step);
             bench.dependOn(&validate.step);
         }
+        const tile_compile = b.addSystemCommand(&.{ "glslangValidator", "-V", "--target-env", "vulkan1.2" });
+        tile_compile.addFileArg(b.path("src/shaders/tile.comp"));
+        tile_compile.addArg("-o");
+        const tile_spv = tile_compile.addOutputFileArg("tile.comp.spv");
+        const tile_validate = b.addSystemCommand(&.{ "spirv-val", "--target-env", "vulkan1.2" });
+        tile_validate.addFileArg(tile_spv);
+        gpu.addAnonymousImport("tile.comp.spv", .{ .root_source_file = tile_spv });
+        test_step.dependOn(&tile_validate.step);
+        bench.dependOn(&tile_validate.step);
         const frame = b.addModule("wattle_render_vulkan_frame", .{
             .root_source_file = b.path("src/vulkan_frame.zig"),
             .target = target,
             .optimize = optimize,
         });
+        frame.addImport("executor_selection", executor_module);
         frame.addImport("wattle_render", module);
         frame.addImport("vulkan", gpu);
         const frame_tests = b.addTest(.{ .name = "vulkan-frame-tests", .root_module = frame, .use_llvm = true, .use_lld = false });
@@ -95,18 +114,33 @@ pub fn build(b: *std.Build) void {
         // Independent hardware suites have distinct process lifetimes.
         // Repeated instance creation in one NVIDIA process has a finite
         // observed limit; keep that evidence separate from shader proofs.
-        for ([_][]const u8{ "vulkan_tests", "vulkan_fractional_tests" }) |name| {
-            const proof = b.createModule(.{
-                .root_source_file = b.path(b.fmt("src/{s}.zig", .{name})),
-                .target = target,
-                .optimize = optimize,
-            });
-            proof.addImport("wattle_render", module);
-            proof.addImport("vulkan", gpu);
-            const gpu_tests = b.addTest(.{ .name = name, .root_module = proof, .use_llvm = true, .use_lld = false });
-            const gpu_run = b.addRunArtifact(gpu_tests);
-            gpu_run.has_side_effects = true;
-            test_step.dependOn(&gpu_run.step);
+        for ([_]bool{ false, true }) |compute| {
+            if (compute and !compute_tests) continue;
+            const proof_selection = b.addOptions();
+            proof_selection.addOption(bool, "compute", compute);
+            const names: []const []const u8 = if (compute)
+                &.{ "vulkan_tests", "vulkan_fractional_tests", "vulkan_compute_tests" }
+            else
+                &.{ "vulkan_tests", "vulkan_fractional_tests" };
+            for (names) |name| {
+                const proof = b.createModule(.{
+                    .root_source_file = b.path(b.fmt("src/{s}.zig", .{name})),
+                    .target = target,
+                    .optimize = optimize,
+                });
+                proof.addImport("wattle_render", module);
+                proof.addImport("vulkan", gpu);
+                proof.addOptions("proof_selection", proof_selection);
+                const gpu_tests = b.addTest(.{
+                    .name = b.fmt("{s}-{s}", .{ name, if (compute) "compute" else "raster" }),
+                    .root_module = proof,
+                    .use_llvm = true,
+                    .use_lld = false,
+                });
+                const gpu_run = b.addRunArtifact(gpu_tests);
+                gpu_run.has_side_effects = true;
+                test_step.dependOn(&gpu_run.step);
+            }
         }
     }
 
