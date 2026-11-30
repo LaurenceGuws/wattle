@@ -63,6 +63,9 @@ pub const Scene = struct {
             .max_commands = dose + 1024,
             .mapping_coordinates = 65536 + dose * 72 * scale_bound,
             .composite = true,
+            // Bounded glyph burst for this fixed-label canary, not an
+            // application-wide text or font limit.
+            .cold_upload_bytes = 128 * 1024,
             .compute_tiles = compute,
             .reserve_tile_extent = if (compute) extent else null,
             .overlap_upload_bytes = if (compute) @as(usize, video.width) * video.height * 4 else 0,
@@ -292,4 +295,51 @@ test "persistent Zoo resize preserves decoded resources across density changes" 
             try std.testing.expectEqual(first_usage[lane], scene.renderer.usage());
         }
     }
+}
+
+test "real painter retains cold glyphs after an abandoned GPU frame" {
+    if (!use_gpu) return;
+    const allocator = std.testing.allocator;
+    const extent: render.Extent = .{ .width = 320, .height = 120 };
+    var scene = try Scene.init(allocator, extent, 0);
+    defer scene.deinit();
+    const painter = try Painter.init(allocator, scene.renderer, .{ .font_size = 18, .scale = 1.5 });
+    defer painter.deinit();
+    const ink = color(231, 219, 197);
+    const background = color(11, 23, 47);
+    const label = "Aborted glyphs: lambda λ é";
+    const abandoned = try scene.renderer.begin(null);
+    try abandoned.clear(background);
+    try painter.draw(try abandoned.canvas(), label, ink, 4.25, 7.5);
+    const cold_usage = scene.renderer.usage();
+    try std.testing.expect(cold_usage.textures > 2);
+    try abandoned.abort();
+    const next = try scene.renderer.begin(null);
+    try next.clear(background);
+    try painter.draw(try next.canvas(), label, ink, 4.25, 7.5);
+    try std.testing.expectEqual(cold_usage, scene.renderer.usage());
+    try next.end();
+
+    const cpu_owner = try render.Renderer.init(allocator, .{
+        .limits = .{ .max_textures = ui.glyph_cache_capacity, .max_texture_bytes = 1024 * 1024, .max_total_texture_bytes = 16 * 1024 * 1024 },
+    });
+    defer cpu_owner.deinit();
+    const cpu_painter = try ui.Painter.init(allocator, cpu_owner, .{ .font_size = 18, .scale = 1.5 });
+    defer cpu_painter.deinit();
+    const pitch = extent.width * 4 + 7;
+    const cpu = try allocator.alloc(u8, pitch * extent.height + 3);
+    defer allocator.free(cpu);
+    const actual = try allocator.alloc(u8, cpu.len);
+    defer allocator.free(actual);
+    @memset(cpu, 0x53);
+    @memset(actual, 0x53);
+    const opts: render.Target.Options = .{ .width_px = extent.width, .height_px = extent.height, .stride_bytes = pitch, .max_bytes = cpu.len };
+    const expected = try render.Target.init(cpu, opts);
+    const target = try render.Target.init(actual, opts);
+    const frame = try cpu_owner.begin(expected, null);
+    try frame.clear(background);
+    try cpu_painter.draw(try frame.canvas(), label, ink, 4.25, 7.5);
+    try frame.end();
+    try scene.capture(target);
+    try std.testing.expectEqualSlices(u8, cpu, actual);
 }

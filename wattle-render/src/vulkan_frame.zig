@@ -22,6 +22,7 @@ const State = struct {
     // A cold upload may reuse the physical fence after the prior draw
     // completed. Its token must never wait on that later upload.
     pending_complete: bool = false,
+    batch_uploads: bool,
 
     fn requireIdle(self: *State) vulkan.Error!void {
         if (self.pending_serial != null) return error.GpuBusy;
@@ -75,7 +76,7 @@ pub const Renderer = opaque {
         errdefer allocator.destroy(impl);
         const retired = try allocator.alloc(?render.Texture, options.max_textures);
         @memset(retired, null);
-        impl.* = .{ .allocator = allocator, .gpu = gpu, .retired = retired };
+        impl.* = .{ .allocator = allocator, .gpu = gpu, .retired = retired, .batch_uploads = options.cold_upload_bytes != 0 };
         // zig-audit: acknowledge ptr_cast
         // reason: Hide the uniquely owned State.
         return @ptrCast(impl);
@@ -115,8 +116,10 @@ pub const Renderer = opaque {
         return self.state().gpu.info();
     }
 
-    /// Copy an immutable source into a newly admitted image. Cold glyph
-    /// uploads are permitted while recording, before the draw submission.
+    /// Copy an immutable source into a newly admitted image. With the
+    /// explicit cold-upload reservation, creation during recording queues
+    /// owned initial bytes rather than waiting for an individual upload.
+    /// They remain usable for later draws even if this frame is abandoned.
     pub fn createTexture(self: *Renderer, source: render.PixelView) vulkan.Error!render.Texture {
         const impl = self.state();
         try source.validate();
@@ -133,7 +136,11 @@ pub const Renderer = opaque {
             }
             try impl.gpu.requireIdle();
         } else try impl.requireIdle();
-        if (impl.active == null) try impl.drain();
+        if (impl.active == null) {
+            try impl.drain();
+        } else if (impl.batch_uploads) {
+            return impl.gpu.createStagedTexture(source);
+        }
         const texture = try impl.gpu.allocateTexture(source.extent, source.format);
         errdefer impl.revoke(texture);
         impl.gpu.updateTexture(texture, .{ .x = 0, .y = 0 }, source) catch |err| {
@@ -143,8 +150,18 @@ pub const Renderer = opaque {
         return texture;
     }
 
-    /// Replace texture pixels between frames, never underneath a recorded
-    /// command that has yet to consume its source.
+    /// Complete copied initializations left by aborted frames without
+    /// changing the last target. No outstanding lease may be consumed.
+    pub fn flushUploads(self: *Renderer) vulkan.Error!void {
+        const impl = self.state();
+        if (impl.active != null) return error.FrameActive;
+        try impl.requireIdle();
+        try impl.drain();
+        try impl.gpu.flushUploads();
+    }
+
+    /// Replace initialized texture pixels between frames. A staged first
+    /// upload must first complete through a draw or flushUploads().
     pub fn updateTexture(self: *Renderer, texture: render.Texture, origin: render.Offset, source: render.PixelView) vulkan.Error!void {
         const impl = self.state();
         // zig-audit: acknowledge discard
@@ -897,4 +914,83 @@ test "overlap allocation rollback and refusal preserve staged and submitted owne
     try last.end();
     try owner.capture(target);
     for (0..15) |i| try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255, 0 }, bytes[i * 4 ..][0..4]);
+}
+
+test "batched glyph identities remain usable after frame abort and exact async completion" {
+    const variants: []const bool = if (@import("executor_selection").compute_enabled) &.{ false, true } else &.{false};
+    for (variants) |compute| {
+        const extent: render.Extent = .{ .width = 5, .height = 3 };
+        const owner = try Renderer.init(std.testing.allocator, .{
+            .extent = extent,
+            .max_commands = 4,
+            .max_textures = 4,
+            .max_texture_bytes = 4,
+            .cold_upload_bytes = 12,
+            .mapping_coordinates = 64,
+            .composite = true,
+            .max_allocation_bytes = 4 * 1024 * 1024,
+            .compute_tiles = compute,
+            .overlap_upload_bytes = if (compute) 4 else 0,
+        });
+        defer owner.deinit() catch |err| std.debug.panic("batch retirement: {t}", .{err});
+        const red = try render.PixelView.init(&.{ 255, 0, 0, 255 }, .{
+            .extent = .{ .width = 1, .height = 1 },
+            .stride_bytes = 4,
+            .max_bytes = 4,
+            .format = .rgba8,
+        });
+        const green = try render.PixelView.init(&.{ 0, 255, 0, 255 }, .{
+            .extent = red.extent,
+            .stride_bytes = 4,
+            .max_bytes = 4,
+            .format = .rgba8,
+        });
+        const black: render.Rgb = .{ .red = 0, .green = 0, .blue = 0 };
+        const full: render.Sample = .{ .destination = render.FractionalRect.fromRect(extent.bounds()), .filter = .linear };
+        const abandoned = try owner.begin(null);
+        try abandoned.clear(black);
+        const texture = try owner.createTexture(red);
+        try (try abandoned.canvas()).drawTexture(texture, full);
+        try abandoned.abort();
+        try std.testing.expectError(error.TextureUnavailable, owner.updateTexture(texture, .{ .x = 0, .y = 0 }, green));
+        const first = try owner.begin(null);
+        try first.clear(black);
+        try (try first.canvas()).drawTexture(texture, full);
+        const prior = try first.submit();
+        try std.testing.expectError(error.GpuBusy, owner.flushUploads());
+        const next = if (compute) try owner.beginOverlap(null) else blk: {
+            try prior.wait();
+            break :blk try owner.begin(null);
+        };
+        try next.clear(black);
+        // Compute can admit earlier staged resources before their fence is
+        // observed, then a cold allocation observes it without consuming
+        // the prior token. New cold data and a staged stream share a draw.
+        try (try next.canvas()).drawTexture(texture, full);
+        const second = try owner.createTexture(if (compute) red else green);
+        var right = full;
+        right.destination.x = 3;
+        right.destination.width = 2;
+        try (try next.canvas()).drawTexture(second, right);
+        try owner.destroyTexture(second);
+        try std.testing.expectError(error.StaleTexture, (try next.canvas()).drawTexture(second, full));
+        if (compute) {
+            try next.stageTexture(texture, green);
+            try next.prepare();
+            try std.testing.expectError(error.GpuBusy, next.submit());
+            try prior.wait();
+        }
+        const final = try next.submit();
+        try std.testing.expectError(error.StaleFrame, prior.poll());
+        try final.wait();
+        try std.testing.expectEqual(@as(u32, 1), owner.usage().textures);
+        var bytes: [5 * 3 * 4]u8 = undefined;
+        const target = try render.Target.init(&bytes, .{ .width_px = 5, .height_px = 3, .stride_bytes = 20, .max_bytes = bytes.len });
+        try owner.capture(target);
+        for (0..15) |i| {
+            const green_pixel = if (compute) i % 5 < 3 else i % 5 >= 3;
+            const expected: [4]u8 = if (green_pixel) .{ 0, 255, 0, 0 } else .{ 0, 0, 255, 0 };
+            try std.testing.expectEqualSlices(u8, &expected, bytes[i * 4 ..][0..4]);
+        }
+    }
 }

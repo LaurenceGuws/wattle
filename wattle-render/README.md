@@ -131,12 +131,13 @@ SPIR-V are acquired only for this opt-in graph. No implicit executor fallback.
 The private offscreen owner supports opaque physical fills and bounded
 retained XRGB, RGBA8 and alpha8 images in one ordered draw list. CPU and GPU
 share the owner/slot/generation registry. Allocate a texture identity before
-its first complete upload; partial updates and draws require initialization.
+its first complete upload; partial updates require initialization. Draws
+may also admit a texture with explicitly staged first-upload bytes.
 A timeout leaves the exact upload identity known and prevents mutation or
 retirement until the fence completes. The owner reserves a reusable transfer
 allocation sized to the largest of the target, admitted per-texture
-payload limit, admitted coordinate table, compute work/upload reservation
-when selected, and explicit minimum transfer reservation. Each texture
+payload limit, explicit minimum transfer reservation, and coordinate or
+compute work plus the selected upload reservations. Each texture
 has one dedicated image allocation; raster uses a descriptor set per
 texture, compute a shared bounded sampled-image array. The device,
 pipeline, sampler, descriptor pool and transfer buffer are shared. Actual aggregate Vulkan allocations are
@@ -156,8 +157,9 @@ discards earlier commands and coordinate counts; abort abandons the list
 without changing the completed image. Submission checks the aggregate
 coordinate capacity before touching the target. Existing resident images
 cannot be updated or destroyed while a list is live. Newly allocated
-images may receive their first complete upload during admission; they
-cannot be referenced before initialization. An explicit compute overlap
+images may receive their first complete upload during admission, or an
+explicitly reserved staged initialization. Uninitialized images without
+staged bytes cannot be sampled. An explicit compute overlap
 lease (below) may record host-only commands and stage a future update while
 a previous draw is pending. Resize, another list and readback require
 retirement of the current list. No caller-provided
@@ -249,12 +251,30 @@ framebuffer, command buffer, transfer allocation, implicit retry or
 background thread is introduced. Owner destruction explicitly drains
 outstanding work. A failed synchronous frame lease must be aborted;
 Renderer.recover can retire its pending work without resubmission, but
-cannot consume an asynchronous token. Cold uploads during recording
-remain synchronous. The compute owner may explicitly reserve
+cannot consume an asynchronous token.
+
+Either executor may reserve `cold_upload_bytes` for batched first
+uploads during recording (zero retains immediate initialization).
+The owner reserves one cached byte arena and at most one entry per
+admitted texture. Creation copies tight source rows and aligns each
+payload to four bytes. New handles are usable in ordered lists, with
+all queued initializations recorded before drawing. They are not
+reported physically ready until the exact submission completes.
+Clear and abort discard drawing, not the retained texture's owned
+initial bytes; idle destruction cancels the exact unsubmitted entry
+and recovers its capacity. An explicit idle `flushUploads` initializes
+remaining textures without modifying the last target. Updating a
+staged texture requires first completing initialization. Reservation
+exhaustion refuses creation before allocating the new image; no
+automatic synchronous fallback or growth. Initialization outside a
+recording lease remains synchronous. Resize retains queued bytes and
+identities.
+
+The compute owner may explicitly reserve
 `overlap_upload_bytes` (zero disables overlap) for one full-image staged
 update and use `beginOverlap`, `Frame.stageTexture` and `Frame.prepare`.
-Staging copies admitted source rows; clear or abort discards the staged
-update. Prepare seals the host list while the previous submission is
+This distinct frame-owned update copies admitted source rows; clear
+or abort discards it. Prepare seals the host list while the previous submission is
 outstanding. Only after the prior exact token retires may the sealed
 list submit its upload and dispatch together. A cold texture creation
 may wait for the earlier physical fence without consuming its token;

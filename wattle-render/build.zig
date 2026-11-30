@@ -119,9 +119,9 @@ pub fn build(b: *std.Build) void {
             const proof_selection = b.addOptions();
             proof_selection.addOption(bool, "compute", compute);
             const names: []const []const u8 = if (compute)
-                &.{ "vulkan_tests", "vulkan_fractional_tests", "vulkan_compute_tests" }
+                &.{ "vulkan_tests", "vulkan_fractional_tests", "vulkan_upload_tests", "vulkan_compute_tests" }
             else
-                &.{ "vulkan_tests", "vulkan_fractional_tests" };
+                &.{ "vulkan_tests", "vulkan_fractional_tests", "vulkan_upload_tests" };
             for (names) |name| {
                 const proof = b.createModule(.{
                     .root_source_file = b.path(b.fmt("src/{s}.zig", .{name})),

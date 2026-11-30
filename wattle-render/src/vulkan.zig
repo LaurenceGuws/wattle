@@ -65,6 +65,10 @@ pub const Options = struct {
     /// Reserve one full-image staged update for explicit compute overlap.
     /// Zero disables the experimental recording overlap contract.
     overlap_upload_bytes: usize = 0,
+    /// Cached first-upload payload reservation, including four-byte
+    /// alignment of each image. Zero keeps immediate initialization.
+    /// Admitted images retain their staged bytes across clear/abort.
+    cold_upload_bytes: usize = 0,
     /// Minimum tile-table capacity for a known extent. Retain that
     /// explicit reservation on shrink; no implicit high-water policy.
     reserve_tile_extent: ?render.Extent = null,
@@ -426,6 +430,15 @@ const Transfer = struct {
     buffer: vk.VkBuffer = null,
     memory: vk.VkDeviceMemory = null,
     bytes: u64 = 0,
+
+    fn requiredCapacity(options: Options, extent: render.Extent, pixel_bytes: usize) usize {
+        const mapping_bytes = @as(usize, options.mapping_coordinates) * 4;
+        const work = if (options.compute_tiles)
+            Tiles.workBytes(options, extent) + options.overlap_upload_bytes
+        else
+            mapping_bytes;
+        return @max(pixel_bytes, options.max_texture_bytes, options.reserve_transfer_bytes, work + options.cold_upload_bytes);
+    }
 
     fn init(device: *const Device, payload_bytes: u64, budget: u64, mapped: bool) Error!Transfer {
         var self: Transfer = .{ .capacity = payload_bytes };
@@ -1080,12 +1093,13 @@ const Tiles = struct {
         const used_bytes = prepared.used_words * 4;
         const upload = impl.list.?.upload;
         const upload_bytes = if (upload) |u| u.bytes else 0;
-        std.debug.assert(used_bytes + upload_bytes <= impl.transfer.capacity);
+        const cold_end = used_bytes + impl.cold.used;
+        std.debug.assert(cold_end + upload_bytes <= impl.transfer.capacity);
         {
             // zig-audit: acknowledge anyopaque
             // reason: Vulkan maps the coherent transfer allocation through void**.
             var mapped: ?*anyopaque = null;
-            checked(vk.vkMapMemory(impl.device.logical, impl.transfer.memory, 0, used_bytes + upload_bytes, 0, &mapped)) catch |err| {
+            checked(vk.vkMapMemory(impl.device.logical, impl.transfer.memory, 0, cold_end + upload_bytes, 0, &mapped)) catch |err| {
                 if (err == error.DeviceLost) impl.failed = true;
                 return err;
             };
@@ -1094,13 +1108,15 @@ const Tiles = struct {
             // reason: The mapped span is exactly the admitted combined payload.
             const ptr: [*]u8 = @ptrCast(mapped orelse return error.VulkanFailure);
             @memcpy(ptr[0..used_bytes], std.mem.sliceAsBytes(impl.tiles.work[0..prepared.used_words]));
-            @memcpy(ptr[used_bytes..][0..upload_bytes], impl.tiles.upload[0..upload_bytes]);
+            @memcpy(ptr[used_bytes..cold_end], impl.cold.bytes[0..impl.cold.used]);
+            @memcpy(ptr[cold_end..][0..upload_bytes], impl.tiles.upload[0..upload_bytes]);
         }
         try impl.begin();
         impl.ready = false;
+        impl.recordCold(used_bytes);
         if (upload) |u| {
             const resource = &impl.resources.slots[u.slot].?;
-            impl.recordUpload(resource, .{ .x = 0, .y = 0 }, resource.extent, used_bytes);
+            impl.recordUpload(resource, .{ .x = 0, .y = 0 }, resource.extent, cold_end);
         }
         const before: vk.VkImageMemoryBarrier = .{
             .sType = vk.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -1137,13 +1153,81 @@ const Resource = struct {
     image: Image,
     set: vk.VkDescriptorSet,
     ready: bool = false,
+    staged: bool = false,
 
     fn payload(self: Resource) usize {
         return @as(usize, self.extent.width) * self.extent.height * self.format.bytesPerPixel();
     }
 };
 const Registry = render.texture_registry.Table(Resource);
-const Pending = union(enum) { none, draw, readback, upload: u32 };
+const ColdUploads = struct {
+    const Entry = struct { slot: u32, offset: usize, bytes: usize };
+    bytes: []u8 = &.{},
+    entries: []Entry = &.{},
+    count: usize = 0,
+    used: usize = 0,
+
+    fn init(allocator: std.mem.Allocator, capacity: usize, textures: u32) std.mem.Allocator.Error!ColdUploads {
+        var self: ColdUploads = .{};
+        if (capacity == 0) return self;
+        self.bytes = try allocator.alloc(u8, capacity);
+        errdefer allocator.free(self.bytes);
+        self.entries = try allocator.alloc(Entry, textures);
+        return self;
+    }
+
+    fn deinit(self: *ColdUploads, allocator: std.mem.Allocator) void {
+        allocator.free(self.entries);
+        allocator.free(self.bytes);
+    }
+
+    fn admit(self: *const ColdUploads, source: render.PixelView) Error!usize {
+        try source.validate();
+        if (source.extent.width > max_sample_side or source.extent.height > max_sample_side) return error.InvalidExtent;
+        const bytes = @as(usize, source.extent.width) * source.extent.height * source.format.bytesPerPixel();
+        if (self.count == self.entries.len or bytes > self.bytes.len - self.used) return error.TextureBudget;
+        const aligned = std.mem.alignForward(usize, bytes, 4);
+        if (aligned > self.bytes.len - self.used) return error.TextureBudget;
+        return aligned;
+    }
+
+    fn append(self: *ColdUploads, slot: u32, source: render.PixelView, aligned: usize) void {
+        const row_bytes = @as(usize, source.extent.width) * source.format.bytesPerPixel();
+        const size = row_bytes * source.extent.height;
+        std.debug.assert(self.count < self.entries.len and aligned >= size and aligned <= self.bytes.len - self.used);
+        const dst = self.bytes[self.used..][0..aligned];
+        for (0..source.extent.height) |row| {
+            @memcpy(dst[row * row_bytes ..][0..row_bytes], source.pixels[row * source.stride_bytes ..][0..row_bytes]);
+        }
+        @memset(dst[size..], 0);
+        self.entries[self.count] = .{ .slot = slot, .offset = self.used, .bytes = aligned };
+        self.count += 1;
+        self.used += aligned;
+    }
+
+    fn cancel(self: *ColdUploads, slot: u32) void {
+        for (self.entries[0..self.count], 0..) |entry, index| {
+            if (entry.slot != slot) continue;
+            // Only idle, unsubmitted initializations may be canceled.
+            // Compact both records and copied bytes, immediately recovering
+            // the budget. No pending GPU operation refers to this arena.
+            const tail = entry.offset + entry.bytes;
+            std.mem.copyForwards(u8, self.bytes[entry.offset..][0 .. self.used - tail], self.bytes[tail..self.used]);
+            for (index..self.count - 1) |i| {
+                self.entries[i] = self.entries[i + 1];
+                self.entries[i].offset -= entry.bytes;
+            }
+            self.count -= 1;
+            self.used -= entry.bytes;
+            return;
+        }
+        // zig-audit: acknowledge unreachable
+        // reason: A staged live resource must own one exact batch entry.
+        unreachable;
+    }
+};
+
+const Pending = union(enum) { none, draw, readback, upload: u32, cold };
 
 const State = struct {
     allocator: std.mem.Allocator,
@@ -1161,6 +1245,7 @@ const State = struct {
     usage: render.Usage = .{ .textures = 0, .texture_bytes = 0 },
     sampling: Sampling = .{},
     tiles: Tiles = .{},
+    cold: ColdUploads = .{},
     pool: vk.VkCommandPool = null,
     command: vk.VkCommandBuffer = null,
     fence: vk.VkFence = null,
@@ -1175,6 +1260,7 @@ const State = struct {
         if (self.pool != null) vk.vkDestroyCommandPool(device, self.pool, null);
         self.sampling.deinit(device);
         self.tiles.deinit(self.allocator, device);
+        self.cold.deinit(self.allocator);
         for (self.resources.slots) |*slot| {
             if (slot.*) |*resource| resource.image.deinit(device);
         }
@@ -1215,7 +1301,7 @@ const State = struct {
 
     fn admitSample(self: *State, sample: Sample, mask: ?bool) Error!void {
         const resource = try self.resources.lookup(sample.texture);
-        if (!resource.ready) return error.TextureUnavailable;
+        if (!resource.ready and !resource.staged) return error.TextureUnavailable;
         if (mask) |expected| {
             if ((resource.format == .alpha8) != expected) return error.FormatMismatch;
         }
@@ -1312,6 +1398,15 @@ const State = struct {
         vk.vkCmdPipelineBarrier(self.command, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, sample_stage, 0, 0, null, 0, null, 1, &after);
     }
 
+    fn recordCold(self: *State, offset: usize) void {
+        std.debug.assert(offset % 4 == 0);
+        for (self.cold.entries[0..self.cold.count]) |entry| {
+            const resource = &self.resources.slots[entry.slot].?;
+            std.debug.assert(resource.staged and !resource.ready);
+            self.recordUpload(resource, .{ .x = 0, .y = 0 }, resource.extent, offset + entry.offset);
+        }
+    }
+
     fn queue(self: *State, kind: Pending) Error!void {
         std.debug.assert(self.pending == .none and kind != .none);
         errdefer self.failed = true;
@@ -1343,6 +1438,16 @@ const State = struct {
         try checked(result);
         if (self.pending == .draw) self.ready = true;
         if (self.pending == .upload) self.resources.slots[self.pending.upload].?.ready = true;
+        if (self.pending == .draw or self.pending == .cold) {
+            for (self.cold.entries[0..self.cold.count]) |entry| {
+                const resource = &self.resources.slots[entry.slot].?;
+                std.debug.assert(resource.staged and !resource.ready);
+                resource.ready = true;
+                resource.staged = false;
+            }
+            self.cold.count = 0;
+            self.cold.used = 0;
+        }
         self.pending = .none;
         return true;
     }
@@ -1401,9 +1506,12 @@ pub const Offscreen = opaque {
             if (reserved.width > 4096 or reserved.height > 4096) return error.InvalidExtent;
         }
         const tile_bytes = if (options.compute_tiles) Tiles.workBytes(options, extent) else 0;
+        if (options.cold_upload_bytes > max_sample_side * max_sample_side * 4 or
+            options.cold_upload_bytes % 4 != 0 or
+            (options.cold_upload_bytes != 0 and options.max_textures == 0)) return error.TextureBudget;
         if (options.overlap_upload_bytes > options.max_texture_bytes or
             (options.overlap_upload_bytes != 0 and !options.compute_tiles)) return error.TextureBudget;
-        const transfer_bytes = @max(bytes, options.max_texture_bytes, mapping_bytes, options.reserve_transfer_bytes, tile_bytes + options.overlap_upload_bytes);
+        const transfer_bytes = Transfer.requiredCapacity(options, extent, bytes);
         if (bytes > options.max_allocation_bytes or transfer_bytes > options.max_allocation_bytes - bytes) return error.MemoryBudget;
 
         const impl = blk: {
@@ -1422,6 +1530,7 @@ pub const Offscreen = opaque {
             if (transfer_bytes > impl.device.properties.limits.maxStorageBufferRange) return error.MappingBudget;
         }
         impl.prepared = try allocator.alloc(Prepared, options.max_commands);
+        impl.cold = try ColdUploads.init(allocator, options.cold_upload_bytes, options.max_textures);
         impl.image = try Image.init(&impl.device, extent, options.max_allocation_bytes, .{ .target = options.composite }, options.compute_tiles);
         if (!options.compute_tiles) {
             impl.pass = try Image.createPass(impl.device.logical, options.composite);
@@ -1511,7 +1620,7 @@ pub const Offscreen = opaque {
         const bytes = std.math.mul(usize, pixels, 4) catch return error.ArithmeticOverflow;
         const mapping_bytes = @as(u64, impl.options.mapping_coordinates) * 4;
         const tile_bytes = if (compute) Tiles.workBytes(impl.options, size) else 0;
-        const capacity = @max(bytes, impl.options.max_texture_bytes, mapping_bytes, impl.options.reserve_transfer_bytes, tile_bytes + impl.options.overlap_upload_bytes);
+        const capacity = Transfer.requiredCapacity(impl.options, size, bytes);
         if (compute and capacity > impl.device.properties.limits.maxStorageBufferRange) return error.MappingBudget;
         const replace_transfer = capacity != impl.transfer.capacity;
         const allocation_count = @as(u64, impl.usage.textures) + 3 + @intFromBool(replace_transfer);
@@ -1651,6 +1760,48 @@ pub const Offscreen = opaque {
         return handle;
     }
 
+    /// Allocate an exact image with a copied, queued first upload.
+    /// Its bytes belong to the resource, not the recording lease. The
+    /// next draw or explicit flush initializes it before any GPU use.
+    pub fn createStagedTexture(self: *Offscreen, source: render.PixelView) Error!render.Texture {
+        const impl = self.state();
+        try self.requireIdle();
+        if (impl.options.cold_upload_bytes == 0) return error.BackendUnavailable;
+        const active = impl.list orelse return error.StaleFrame;
+        if (active.work != null) return error.FrameActive;
+        const aligned = try impl.cold.admit(source);
+        const texture = try self.allocateTexture(source.extent, source.format);
+        impl.cold.append(texture.slot, source, aligned);
+        impl.resources.slots[texture.slot].?.staged = true;
+        return texture;
+    }
+
+    /// Complete independently staged initializations without drawing.
+    /// A timeout retains the exact batch and fence for wait/recover.
+    pub fn flushUploads(self: *Offscreen) Error!void {
+        const impl = self.state();
+        try self.requireIdle();
+        if (impl.list != null) return error.FrameActive;
+        if (impl.cold.count == 0) return;
+        {
+            // zig-audit: acknowledge anyopaque
+            // reason: Map the exact bounded first-upload byte payload.
+            var mapped: ?*anyopaque = null;
+            checked(vk.vkMapMemory(impl.device.logical, impl.transfer.memory, 0, impl.cold.used, 0, &mapped)) catch |err| {
+                if (err == error.DeviceLost) impl.failed = true;
+                return err;
+            };
+            defer vk.vkUnmapMemory(impl.device.logical, impl.transfer.memory);
+            // zig-audit: acknowledge ptr_cast
+            // reason: The admitted mapped span is exactly cold.used bytes.
+            const bytes: [*]u8 = @ptrCast(mapped orelse return error.VulkanFailure);
+            @memcpy(bytes[0..impl.cold.used], impl.cold.bytes[0..impl.cold.used]);
+        }
+        try impl.begin();
+        impl.recordCold(0);
+        try impl.submit(.cold);
+    }
+
     /// Retire an exact texture only with no live list or pending submission. No slot
     /// or descriptor is reused before the GPU has completed its last use.
     pub fn destroyTexture(self: *Offscreen, texture: render.Texture) Error!void {
@@ -1663,6 +1814,7 @@ pub const Offscreen = opaque {
             if (err == error.DeviceLost) impl.failed = true;
             return err;
         };
+        if (resource.staged) impl.cold.cancel(texture.slot);
         impl.texture_bytes -= resource.image.bytes;
         impl.usage.texture_bytes -= resource.payload();
         impl.usage.textures -= 1;
@@ -1678,6 +1830,7 @@ pub const Offscreen = opaque {
         if (impl.failed) return error.BackendFailed;
         if (impl.pending != .none) return error.GpuBusy;
         const resource = try impl.resources.lookup(texture);
+        if (resource.staged) return error.TextureUnavailable;
         // Only first upload of an unreferenced image can occur during
         // admission. Existing prepared sources remain immutable.
         if (impl.list) |active| {
@@ -1910,11 +2063,12 @@ pub const Recording = struct {
             const work = active.work orelse try Tiles.prepare(impl, commands, coordinate_count, background);
             return Tiles.submit(impl, work);
         }
-        if (coordinate_count != 0) {
+        const coordinate_bytes = @as(usize, coordinate_count) * 4;
+        if (coordinate_count != 0 or impl.cold.used != 0) {
             // zig-audit: acknowledge anyopaque
             // reason: Vulkan maps the coherent transfer allocation through void**.
             var mapped: ?*anyopaque = null;
-            checked(vk.vkMapMemory(impl.device.logical, impl.transfer.memory, 0, @as(u64, coordinate_count) * 4, 0, &mapped)) catch |err| {
+            checked(vk.vkMapMemory(impl.device.logical, impl.transfer.memory, 0, coordinate_bytes + impl.cold.used, 0, &mapped)) catch |err| {
                 if (err == error.DeviceLost) impl.failed = true;
                 return err;
             };
@@ -1926,6 +2080,10 @@ pub const Recording = struct {
             // zig-audit: acknowledge align_cast
             // reason: Vulkan offset-zero mapping alignment is sufficient for u32.
             const coordinates: [*]u32 = @ptrCast(@alignCast(mapped orelse return error.VulkanFailure));
+            // zig-audit: acknowledge ptr_cast
+            // reason: The admitted mapping contains the aligned coordinate prefix and copied cold bytes.
+            const payload: [*]u8 = @ptrCast(coordinates);
+            @memcpy(payload[coordinate_bytes..][0..impl.cold.used], impl.cold.bytes[0..impl.cold.used]);
             for (commands) |*operation| {
                 if (operation.* != .sample) continue;
                 const entry = &operation.sample;
@@ -1938,6 +2096,7 @@ pub const Recording = struct {
         }
         try impl.begin();
         impl.ready = false;
+        impl.recordCold(coordinate_bytes);
         const extent = impl.options.extent;
         const clear_value = clearColor(background);
         const begin: vk.VkRenderPassBeginInfo = .{
