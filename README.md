@@ -1,9 +1,20 @@
 # Wattle
 
-A native Zig application foundation: independently selectable rendering,
-image, UI, windowing and future platform capabilities. One repository,
-independently versioned packages. Applications own their state and policy;
-Wattle provides mechanisms, not a resident or desktop framework.
+Wattle is a modular graphical application foundation written in Zig.
+It owns the reusable mechanisms required by graphical applications,
+favouring Zig implementations, explicit resource ownership, bounded
+execution and narrow foreign interfaces.
+
+Its scope is driven by application requirements, and its implementations
+are qualified against the strongest relevant alternatives in correctness,
+performance and overall efficiency.
+
+Rendering, image, UI, windowing and future platform capabilities are
+independently selectable packages in one repository. Howl and Wayspot are
+consumers, not scope limits. Applications retain their state, consent,
+editing and scheduling policy; Wattle is not a resident or application
+framework. SDL replacement is a consumer milestone, not a feature-parity
+obligation. SDL remains a comparison reference where capabilities overlap.
 
 ## Packages
 

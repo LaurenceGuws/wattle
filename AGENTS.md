@@ -13,8 +13,13 @@ ownership, local control flow and meaningful names. TigerStyle informs safety;
 do not multiply helpers merely to shorten functions. No speculative fast paths,
 duplicated semantic owners, hidden fallbacks or unresolved known defects.
 Application state, consent, editing and scheduling stay with the caller.
-Native mechanisms are preferred; keep qualified optional foreign-library
-boundaries narrow. Preserve vendor versions, local deltas and license notices.
+Prefer Zig-owned mechanisms and Zig implementations. Name the actual
+implementation and ownership boundary rather than relying on the ambiguous
+term native. Keep qualified foreign interfaces narrow, explicit and
+replaceable. Preserve vendor versions, local deltas and license notices.
+Consumer requirements determine scope; an alternative implementation is a
+qualification reference, not a feature checklist. Measure correctness,
+CPU, GPU, memory, idle cost and lifecycle behaviour where applicable.
 
 ## Repository
 

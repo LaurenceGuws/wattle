@@ -75,3 +75,18 @@ Recorded in AGENTS.md by commit `5a9f114` on 28 November 2026.
 ## Recorded 2026-11-30T10:29:23Z
 
 > ok happy comrade now lets go count the bits and the instructions, dogma up to the brim, I at least think we have the most explicit control we can have with boundries over to c, anyway, les abuse our environemnt and runtime as far as we can, patching std is not outlawed aswell
+
+## Recorded 2026-11-30T12:50:26Z
+
+> no I mean we are planning to replace sdl in howl app, it's clipboard friction with sdl api was the tipping point for creating wattle, our sdl replacement.
+>
+> IDK what the full scope of sdl is, so I'd not say 'if sdl does it we do it', I'd say 'what we need will be owned by wattle, and beating sdl on performance and overall efficiency is the qualifying gate'
+
+> howl is not wattle's sole scope, we use wattle outside howl already in wayspot's shell layer gui work.
+>
+> wattle will be our zig based gui module, idk call it a tool kit or every time we discussed this domain before we could not really get a solid definition of scope vs project type idk how to word this even, long story short I want to own as much as we can in zig, allocate as much of the gui stack in our zig owned code, what's your thoughs for me?
+
+> ok I like it comrade, but I dislike the word native, depending on context it can mean 10000 different things, when we interop in any language with an abi its native, if we call c from zig its native, when we have pure no dependency zig its native, everything qualifies as native
+
+> ok I am aligned comrade.
+> whats next for us?
