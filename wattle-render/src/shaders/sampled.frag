@@ -1,5 +1,5 @@
 #version 450
-layout(set = 0, binding = 0) uniform sampler2D source_image;
+layout(set = 0, binding = 0) uniform usampler2D source_image;
 layout(push_constant) uniform Mapping {
     ivec4 source;
     ivec4 destination;
@@ -34,10 +34,9 @@ uvec2 rationalEdge(uvec2 numerator, uvec2 denominator) {
 }
 
 Channels bytesAt(ivec2 position) {
-    // UNORM conversion error is far below half a byte.
-    vec4 texel = texelFetch(source_image, mapping.source.xy + position, 0);
+    uvec4 texel = texelFetch(source_image, mapping.source.xy + position, 0);
 #ifdef WATTLE_COMPOSITE
-    uvec4 rgba = uvec4(round(texel * 255.0));
+    uvec4 rgba = texel;
     if (mapping.source_format == 0u) {
         rgba.a = 255u;
     } else if (mapping.source_format == 2u) {
@@ -46,7 +45,7 @@ Channels bytesAt(ivec2 position) {
     }
     return uvec4(rgba.rgb * rgba.a, rgba.a);
 #else
-    return uvec3(round(texel.rgb * 255.0));
+    return texel.rgb;
 #endif
 }
 
@@ -114,7 +113,7 @@ void main() {
         uvec3 rgb = (weighted.rgb + priorBytes() * (65025u - weighted.a) + 32512u) / 65025u;
         pixel = vec4(vec3(rgb) / 255.0, 0.0);
 #else
-        vec3 rgb = texelFetch(source_image, mapping.source.xy + ivec2(nearest), 0).rgb;
+        vec3 rgb = vec3(texelFetch(source_image, mapping.source.xy + ivec2(nearest), 0).rgb) / 255.0;
         pixel = vec4(rgb, 0.0);
 #endif
         return;

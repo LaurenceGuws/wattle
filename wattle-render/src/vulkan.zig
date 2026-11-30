@@ -233,9 +233,8 @@ const Image = struct {
         const image_format: vk.VkFormat = switch (kind) {
             .target => format,
             .texture => |pixel_format| switch (pixel_format) {
-                .xrgb8888 => format,
-                .rgba8 => vk.VK_FORMAT_R8G8B8A8_UNORM,
-                .alpha8 => vk.VK_FORMAT_R8_UNORM,
+                .xrgb8888, .rgba8 => vk.VK_FORMAT_R8G8B8A8_UINT,
+                .alpha8 => vk.VK_FORMAT_R8_UINT,
             },
         };
         var self: Image = .{};
@@ -297,6 +296,12 @@ const Image = struct {
             .image = self.handle,
             .viewType = vk.VK_IMAGE_VIEW_TYPE_2D,
             .format = image_format,
+            // Native little-endian XRGB is stored as B,G,R,X. Use the
+            // standard RGBA integer format with an exact component swizzle.
+            .components = if (kind == .texture and kind.texture == .xrgb8888)
+                .{ .r = vk.VK_COMPONENT_SWIZZLE_B, .g = vk.VK_COMPONENT_SWIZZLE_G, .b = vk.VK_COMPONENT_SWIZZLE_R, .a = vk.VK_COMPONENT_SWIZZLE_ONE }
+            else
+                .{},
             .subresourceRange = .{ .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1 },
         };
         var view: vk.VkImageView = null;
@@ -475,6 +480,7 @@ const Sampling = struct {
             .addressModeU = vk.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
             .addressModeV = vk.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
             .addressModeW = vk.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .borderColor = vk.VK_BORDER_COLOR_INT_TRANSPARENT_BLACK,
         };
         var sampler: vk.VkSampler = null;
         try checked(vk.vkCreateSampler(device, &sampler_info, null, &sampler));

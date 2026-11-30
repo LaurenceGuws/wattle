@@ -594,3 +594,72 @@ test "dependency groups close at bounded capacity and preserve nonadjacent overl
     for (1..128) |index| try std.testing.expectEqualSlices(u8, &.{ 128, 128, 128, 0 }, bytes[index * 4 ..][0..4]);
     try std.testing.expectEqualSlices(u8, &.{ 128, 128, 255, 0 }, bytes[128 * 4 ..][0..4]);
 }
+
+test "integer source formats preserve every byte and native XRGB channel order" {
+    const allocator = std.testing.allocator;
+    const extent: render.Extent = .{ .width = 256, .height = 3 };
+    const source_extent: render.Extent = .{ .width = 256, .height = 1 };
+    const owner = try vulkan.Offscreen.init(allocator, .{
+        .extent = extent,
+        .max_textures = 3,
+        .max_texture_bytes = 1024,
+        .max_commands = 3,
+        .composite = true,
+        .max_allocation_bytes = 4 * 1024 * 1024,
+    });
+    defer retire(owner);
+    var xrgb: [256 * 4 + 3]u8 = @splat(0x5e);
+    var rgba: [256 * 4 + 5]u8 = @splat(0x7b);
+    var alpha: [256 + 7]u8 = @splat(0x36);
+    for (0..256) |index| {
+        const v: u8 = @intCast(index);
+        xrgb[index * 4 ..][0..4].* = .{ v, v ^ 91, 255 - v, v ^ 157 };
+        rgba[index * 4 ..][0..4].* = .{ v, 255 - v, v ^ 179, v };
+        alpha[index] = v;
+    }
+    const views = [_]render.PixelView{
+        try render.PixelView.init(&xrgb, .{ .extent = source_extent, .stride_bytes = xrgb.len, .max_bytes = xrgb.len, .format = .xrgb8888 }),
+        try render.PixelView.init(&rgba, .{ .extent = source_extent, .stride_bytes = rgba.len, .max_bytes = rgba.len, .format = .rgba8 }),
+        try render.PixelView.init(&alpha, .{ .extent = source_extent, .stride_bytes = alpha.len, .max_bytes = alpha.len, .format = .alpha8 }),
+    };
+    var commands: [3]vulkan.Command = undefined;
+    const tint: render.Rgb = .{ .red = 17, .green = 213, .blue = 127 };
+    const background: render.Rgb = .{ .red = 31, .green = 73, .blue = 149 };
+    for (views, &commands, 0..) |view, *command, row| {
+        const texture = try owner.allocateTexture(view.extent, view.format);
+        try owner.updateTexture(texture, .{ .x = 0, .y = 0 }, view);
+        command.* = .{ .sample = .{
+            .texture = texture,
+            .source = source_extent.bounds(),
+            .destination = .{ .physical = .{ .x = 0, .y = @intCast(row), .width = 256, .height = 1 } },
+            .filter = .nearest,
+            .tint = tint,
+        } };
+    }
+    const pitch = 256 * 4 + 3;
+    var actual: [pitch * 3 + 5]u8 = @splat(0x53);
+    const target = try render.Target.init(&actual, .{
+        .width_px = 256,
+        .height_px = 3,
+        .stride_bytes = pitch,
+        .max_bytes = pitch * 3,
+    });
+    try owner.draw(background, &commands);
+    try owner.readback(target);
+    for (0..256) |index| {
+        const v: u32 = @intCast(index);
+        const x: u8 = @intCast(v);
+        try std.testing.expectEqualSlices(u8, &.{ x, x ^ 91, 255 - x, 0 }, actual[index * 4 ..][0..4]);
+        const prior = [_]u32{ background.blue, background.green, background.red };
+        const foregrounds = [_][3]u32{ .{ v ^ 179, 255 - v, v }, .{ tint.blue, tint.green, tint.red } };
+        for (foregrounds, 1..) |foreground, row| {
+            var expected: [4]u8 = @splat(0);
+            for (foreground, prior, 0..) |channel, before, c| {
+                expected[c] = @intCast((channel * v + before * (255 - v) + 127) / 255);
+            }
+            try std.testing.expectEqualSlices(u8, &expected, actual[row * pitch + index * 4 ..][0..4]);
+        }
+    }
+    for (0..3) |row| try std.testing.expectEqualSlices(u8, &.{ 0x53, 0x53, 0x53 }, actual[row * pitch + 1024 ..][0..3]);
+    try std.testing.expectEqualSlices(u8, &.{ 0x53, 0x53, 0x53, 0x53, 0x53 }, actual[pitch * 3 ..]);
+}

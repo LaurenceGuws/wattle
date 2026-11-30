@@ -142,6 +142,15 @@ admitted before recording, including invisible commands; rejected lists
 preserve the previous completed image. Logical fills use the shared
 Geometry projection. Capture is a separate diagnostic transfer.
 
+Retained source images use unsigned integer byte formats:
+R8G8B8A8_UINT for RGBA8 and little-endian XRGB8888, with an exact
+B/G/R component swizzle for XRGB; R8_UINT for alpha8 coverage. Image
+format support is admitted explicitly. The shader fetches the original
+integer bytes directly, without UNORM-to-byte conversion. The target
+remains B8G8R8A8_UNORM, including its existing input attachment and
+diagnostic capture contract. Filtering and compositing arithmetic,
+source storage, upload and retirement semantics are unchanged.
+
 The shader samples nearest and bilinear crops with integer physical
 geometry, bounded to 8192 pixels per side. Rational inverse mapping matches
 the CPU Q16 rule within those bounds; bilinear uses exact two-axis integer
