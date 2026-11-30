@@ -72,6 +72,8 @@ pub fn build(b: *std.Build) void {
         gpu.addAnonymousImport("tile.comp.spv", .{ .root_source_file = tile_spv });
         test_step.dependOn(&tile_validate.step);
         bench.dependOn(&tile_validate.step);
+        const span_tests = b.addTest(.{ .name = "vulkan-texture-span-tests", .root_module = gpu, .use_llvm = true, .use_lld = false });
+        test_step.dependOn(&b.addRunArtifact(span_tests).step);
         const frame = b.addModule("wattle_render_vulkan_frame", .{
             .root_source_file = b.path("src/vulkan_frame.zig"),
             .target = target,

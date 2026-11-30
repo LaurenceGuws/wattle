@@ -20,6 +20,7 @@ pub const Error = render.Error || std.mem.Allocator.Error || error{
     QueueUnavailable,
     FormatUnavailable,
     MemoryTypeUnavailable,
+    DedicatedAllocationRequired,
     MemoryBudget,
     CommandBudget,
     VulkanFailure,
@@ -69,6 +70,10 @@ pub const Options = struct {
     /// alignment of each image. Zero keeps immediate initialization.
     /// Admitted images retain their staged bytes across clear/abort.
     cold_upload_bytes: usize = 0,
+    /// Reserve one fixed device-local texture arena against the budget.
+    /// The first admitted image selects its memory type and commits it.
+    /// Zero keeps dedicated allocations. No growth or implicit fallback.
+    texture_pool_bytes: u64 = 0,
     /// Minimum tile-table capacity for a known extent. Retain that
     /// explicit reservation on shrink; no implicit high-water policy.
     reserve_tile_extent: ?render.Extent = null,
@@ -125,6 +130,9 @@ pub const Info = struct {
     image_bytes: u64,
     transfer_bytes: u64,
     texture_bytes: u64,
+    /// Budget reserved for the arena, including before physical allocation.
+    texture_pool_bytes: u64,
+    texture_pool_memory_type: ?u32,
     texture_count: u32,
     texture_payload_bytes: usize,
 };
@@ -250,14 +258,104 @@ const ImageKind = union(enum) {
 const composite_stages: vk.VkPipelineStageFlags = vk.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | vk.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
 const composite_access: vk.VkAccessFlags = vk.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | vk.VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
 
+// Shared allocation: sorted, disjoint live spans. Metadata is
+// bounded by the exact texture registry capacity. Only idle image retirement
+// returns a span; the shared Vulkan memory is owned by the stable State.
+const TextureMemory = struct {
+    const Span = struct { offset: u64, bytes: u64 };
+    memory: vk.VkDeviceMemory = null,
+    memory_type: u32 = 0,
+    capacity: u64 = 0,
+    spans: []Span = &.{},
+    count: usize = 0,
+
+    fn init(allocator: std.mem.Allocator, capacity: u64, textures: u32) std.mem.Allocator.Error!TextureMemory {
+        if (capacity == 0) return .{};
+        return .{ .capacity = capacity, .spans = try allocator.alloc(Span, textures) };
+    }
+
+    fn selectType(device: *const Device, allowed: u32) Error!u32 {
+        // Normal sampled images cannot use protected or lazy allocations.
+        var eligible = allowed;
+        for (device.memory.memoryTypes[0..device.memory.memoryTypeCount], 0..) |memory, index| {
+            if (memory.propertyFlags & (vk.VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT | vk.VK_MEMORY_PROPERTY_PROTECTED_BIT) != 0)
+                eligible &= ~(@as(u32, 1) << @as(u5, @intCast(index)));
+        }
+        return device.memoryType(eligible, vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    }
+
+    fn commit(self: *TextureMemory, device: *const Device, allowed: u32) Error!void {
+        if (self.memory != null) return;
+        std.debug.assert(self.count == 0 and self.capacity != 0);
+        const memory_type = try selectType(device, allowed);
+        const allocation: vk.VkMemoryAllocateInfo = .{
+            .sType = vk.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = self.capacity,
+            .memoryTypeIndex = memory_type,
+        };
+        var memory: vk.VkDeviceMemory = null;
+        try checked(vk.vkAllocateMemory(device.logical, &allocation, null, &memory));
+        self.memory = memory;
+        self.memory_type = memory_type;
+    }
+
+    fn uncommit(self: *TextureMemory, device: vk.VkDevice) void {
+        std.debug.assert(self.count == 0);
+        if (self.memory != null) vk.vkFreeMemory(device, self.memory, null);
+        self.memory = null;
+        self.memory_type = 0;
+    }
+
+    fn deinit(self: *TextureMemory, allocator: std.mem.Allocator, device: vk.VkDevice) void {
+        self.uncommit(device);
+        allocator.free(self.spans);
+    }
+
+    fn reserve(self: *TextureMemory, requirements: vk.VkMemoryRequirements) Error!u64 {
+        if (requirements.memoryTypeBits & (@as(u32, 1) << @as(u5, @intCast(self.memory_type))) == 0)
+            return error.MemoryTypeUnavailable;
+        if (self.count == self.spans.len or requirements.size == 0 or requirements.size > self.capacity)
+            return error.MemoryBudget;
+        const alignment = requirements.alignment;
+        if (alignment == 0 or !std.math.isPowerOfTwo(alignment)) return error.VulkanFailure;
+        var cursor: u64 = 0;
+        for (0..self.count + 1) |i| {
+            const end = if (i == self.count) self.capacity else self.spans[i].offset;
+            const offset = (std.math.add(u64, cursor, alignment - 1) catch return error.MemoryBudget) & ~(alignment - 1);
+            if (offset <= end and requirements.size <= end - offset) {
+                std.mem.copyBackwards(Span, self.spans[i + 1 .. self.count + 1], self.spans[i..self.count]);
+                self.spans[i] = .{ .offset = offset, .bytes = requirements.size };
+                self.count += 1;
+                return offset;
+            }
+            if (i < self.count) cursor = self.spans[i].offset + self.spans[i].bytes;
+        }
+        return error.MemoryBudget;
+    }
+
+    fn release(self: *TextureMemory, offset: u64, bytes: u64) void {
+        for (self.spans[0..self.count], 0..) |span, i| {
+            if (span.offset != offset or span.bytes != bytes) continue;
+            std.mem.copyForwards(Span, self.spans[i .. self.count - 1], self.spans[i + 1 .. self.count]);
+            self.count -= 1;
+            return;
+        }
+        // zig-audit: acknowledge unreachable
+        // reason: Every pooled image owns one exact live span.
+        unreachable;
+    }
+};
+
 const Image = struct {
     handle: vk.VkImage = null,
     memory: vk.VkDeviceMemory = null,
     view: vk.VkImageView = null,
     framebuffer: vk.VkFramebuffer = null,
     bytes: u64 = 0,
+    shared: ?*TextureMemory = null,
+    offset: u64 = 0,
 
-    fn init(device: *const Device, extent: render.Extent, budget: u64, kind: ImageKind, compute: bool) Error!Image {
+    fn init(device: *const Device, extent: render.Extent, budget: u64, kind: ImageKind, compute: bool, shared: ?*TextureMemory) Error!Image {
         const target = kind == .target;
         const usage: vk.VkImageUsageFlags = switch (kind) {
             .target => |composite| if (compute) @as(vk.VkImageUsageFlags, vk.VK_IMAGE_USAGE_STORAGE_BIT | vk.VK_IMAGE_USAGE_TRANSFER_SRC_BIT) else image_usage | (if (composite) @as(vk.VkImageUsageFlags, vk.VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) else 0),
@@ -304,25 +402,41 @@ const Image = struct {
         try checked(vk.vkCreateImage(device.logical, &info, null, &image));
         self.handle = image;
         var requirements: vk.VkMemoryRequirements = undefined;
-        vk.vkGetImageMemoryRequirements(device.logical, self.handle, &requirements);
+        var dedicated_requirements: vk.VkMemoryDedicatedRequirements = .{ .sType = vk.VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
+        if (shared != null) {
+            const query: vk.VkImageMemoryRequirementsInfo2 = .{ .sType = vk.VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, .image = self.handle };
+            // zig-audit: acknowledge ptr_cast
+            // reason: Exact Vulkan dedicated-requirements query chain.
+            var result: vk.VkMemoryRequirements2 = .{ .sType = vk.VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, .pNext = @ptrCast(&dedicated_requirements) };
+            vk.vkGetImageMemoryRequirements2(device.logical, &query, &result);
+            requirements = result.memoryRequirements;
+        } else vk.vkGetImageMemoryRequirements(device.logical, self.handle, &requirements);
         if (requirements.size > budget or requirements.size > properties.maxResourceSize) return error.MemoryBudget;
         self.bytes = requirements.size;
-        const dedicated: vk.VkMemoryDedicatedAllocateInfo = .{
-            .sType = vk.VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
-            .image = self.handle,
-        };
-        const allocation: vk.VkMemoryAllocateInfo = .{
-            .sType = vk.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            // zig-audit: acknowledge ptr_cast
-            // reason: Vulkan consumes the exact typed dedicated-allocation chain.
-            .pNext = @ptrCast(&dedicated),
-            .allocationSize = requirements.size,
-            .memoryTypeIndex = try device.memoryType(requirements.memoryTypeBits, vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
-        };
-        var memory: vk.VkDeviceMemory = null;
-        try checked(vk.vkAllocateMemory(device.logical, &allocation, null, &memory));
-        self.memory = memory;
-        try checked(vk.vkBindImageMemory(device.logical, self.handle, self.memory, 0));
+        if (shared) |arena| {
+            if (dedicated_requirements.requiresDedicatedAllocation == vk.VK_TRUE) return error.DedicatedAllocationRequired;
+            try arena.commit(device, requirements.memoryTypeBits);
+            self.offset = try arena.reserve(requirements);
+            self.shared = arena;
+            self.memory = arena.memory;
+        } else {
+            const dedicated: vk.VkMemoryDedicatedAllocateInfo = .{
+                .sType = vk.VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+                .image = self.handle,
+            };
+            const allocation: vk.VkMemoryAllocateInfo = .{
+                .sType = vk.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                // zig-audit: acknowledge ptr_cast
+                // reason: Vulkan consumes the exact typed dedicated-allocation chain.
+                .pNext = @ptrCast(&dedicated),
+                .allocationSize = requirements.size,
+                .memoryTypeIndex = try device.memoryType(requirements.memoryTypeBits, vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+            };
+            var memory: vk.VkDeviceMemory = null;
+            try checked(vk.vkAllocateMemory(device.logical, &allocation, null, &memory));
+            self.memory = memory;
+        }
+        try checked(vk.vkBindImageMemory(device.logical, self.handle, self.memory, self.offset));
 
         const view_info: vk.VkImageViewCreateInfo = .{
             .sType = vk.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
@@ -421,7 +535,9 @@ const Image = struct {
         if (self.framebuffer != null) vk.vkDestroyFramebuffer(device, self.framebuffer, null);
         if (self.view != null) vk.vkDestroyImageView(device, self.view, null);
         if (self.handle != null) vk.vkDestroyImage(device, self.handle, null);
-        if (self.memory != null) vk.vkFreeMemory(device, self.memory, null);
+        if (self.shared) |arena| {
+            arena.release(self.offset, self.bytes);
+        } else if (self.memory != null) vk.vkFreeMemory(device, self.memory, null);
     }
 };
 
@@ -1241,7 +1357,9 @@ const State = struct {
     prepared: []Prepared = &.{},
     list: ?ActiveList = null,
     next_list_serial: u64 = 1,
-    texture_bytes: u64 = 0,
+    // Dedicated bytes or the complete reserved arena, never both.
+    texture_commitment: u64 = 0,
+    texture_memory: TextureMemory = .{},
     usage: render.Usage = .{ .textures = 0, .texture_bytes = 0 },
     sampling: Sampling = .{},
     tiles: Tiles = .{},
@@ -1264,6 +1382,7 @@ const State = struct {
         for (self.resources.slots) |*slot| {
             if (slot.*) |*resource| resource.image.deinit(device);
         }
+        self.texture_memory.deinit(self.allocator, device);
         self.resources.deinit(self.allocator);
         self.allocator.free(self.prepared);
         self.transfer.deinit(device);
@@ -1512,7 +1631,10 @@ pub const Offscreen = opaque {
         if (options.overlap_upload_bytes > options.max_texture_bytes or
             (options.overlap_upload_bytes != 0 and !options.compute_tiles)) return error.TextureBudget;
         const transfer_bytes = Transfer.requiredCapacity(options, extent, bytes);
-        if (bytes > options.max_allocation_bytes or transfer_bytes > options.max_allocation_bytes - bytes) return error.MemoryBudget;
+        if (options.texture_pool_bytes != 0 and options.max_textures == 0) return error.TextureBudget;
+        if (options.texture_pool_bytes > options.max_allocation_bytes) return error.MemoryBudget;
+        const initial_budget = options.max_allocation_bytes - options.texture_pool_bytes;
+        if (bytes > initial_budget or transfer_bytes > initial_budget - bytes) return error.MemoryBudget;
 
         const impl = blk: {
             const allocation = try allocator.create(State);
@@ -1523,7 +1645,8 @@ pub const Offscreen = opaque {
             break :blk allocation;
         };
         errdefer impl.deinit();
-        if (@as(u64, options.max_textures) + 2 > impl.device.properties.limits.maxMemoryAllocationCount) return error.TextureLimit;
+        const texture_allocations: u64 = if (options.texture_pool_bytes != 0) 1 else options.max_textures;
+        if (texture_allocations + 2 > impl.device.properties.limits.maxMemoryAllocationCount) return error.TextureLimit;
         if (mapping_bytes > impl.device.properties.limits.maxStorageBufferRange) return error.MappingBudget;
         if (options.compute_tiles) {
             try Tiles.validateExtent(&impl.device, extent);
@@ -1531,12 +1654,14 @@ pub const Offscreen = opaque {
         }
         impl.prepared = try allocator.alloc(Prepared, options.max_commands);
         impl.cold = try ColdUploads.init(allocator, options.cold_upload_bytes, options.max_textures);
-        impl.image = try Image.init(&impl.device, extent, options.max_allocation_bytes, .{ .target = options.composite }, options.compute_tiles);
+        impl.texture_memory = try TextureMemory.init(allocator, options.texture_pool_bytes, options.max_textures);
+        impl.texture_commitment = options.texture_pool_bytes;
+        impl.image = try Image.init(&impl.device, extent, initial_budget, .{ .target = options.composite }, options.compute_tiles, null);
         if (!options.compute_tiles) {
             impl.pass = try Image.createPass(impl.device.logical, options.composite);
             try impl.image.createFramebuffer(impl.device.logical, extent, impl.pass);
         }
-        impl.transfer = try Transfer.init(&impl.device, transfer_bytes, options.max_allocation_bytes - impl.image.bytes, mapping_bytes != 0 or options.compute_tiles);
+        impl.transfer = try Transfer.init(&impl.device, transfer_bytes, initial_budget - impl.image.bytes, mapping_bytes != 0 or options.compute_tiles);
         if (options.compute_tiles) {
             impl.tiles = try Tiles.init(allocator, &impl.device, impl.image.view, impl.transfer, tile_bytes / 4, options.overlap_upload_bytes);
         } else if (options.max_textures != 0) {
@@ -1588,7 +1713,9 @@ pub const Offscreen = opaque {
             .queue_family = impl.device.family,
             .image_bytes = impl.image.bytes,
             .transfer_bytes = impl.transfer.bytes,
-            .texture_bytes = impl.texture_bytes,
+            .texture_bytes = if (impl.texture_memory.capacity != 0 and impl.texture_memory.memory == null) 0 else impl.texture_commitment,
+            .texture_pool_bytes = impl.texture_memory.capacity,
+            .texture_pool_memory_type = if (impl.texture_memory.memory != null) impl.texture_memory.memory_type else null,
             .texture_count = impl.usage.textures,
             .texture_payload_bytes = impl.usage.texture_bytes,
         };
@@ -1623,12 +1750,13 @@ pub const Offscreen = opaque {
         const capacity = Transfer.requiredCapacity(impl.options, size, bytes);
         if (compute and capacity > impl.device.properties.limits.maxStorageBufferRange) return error.MappingBudget;
         const replace_transfer = capacity != impl.transfer.capacity;
-        const allocation_count = @as(u64, impl.usage.textures) + 3 + @intFromBool(replace_transfer);
+        const texture_allocations: u64 = if (impl.texture_memory.capacity != 0) 1 else impl.usage.textures;
+        const allocation_count = texture_allocations + 3 + @intFromBool(replace_transfer);
         if (allocation_count > impl.device.properties.limits.maxMemoryAllocationCount) return error.MemoryBudget;
-        const budget = impl.options.max_allocation_bytes - impl.image.bytes - impl.transfer.bytes - impl.texture_bytes;
+        const budget = impl.options.max_allocation_bytes - impl.image.bytes - impl.transfer.bytes - impl.texture_commitment;
         if (bytes > budget or (replace_transfer and capacity > budget - bytes)) return error.MemoryBudget;
 
-        var replacement = Image.init(&impl.device, size, budget, .{ .target = impl.options.composite }, impl.options.compute_tiles) catch |err| {
+        var replacement = Image.init(&impl.device, size, budget, .{ .target = impl.options.composite }, impl.options.compute_tiles, null) catch |err| {
             if (err == error.DeviceLost) impl.failed = true;
             return err;
         };
@@ -1739,9 +1867,14 @@ pub const Offscreen = opaque {
         const payload = @as(usize, extent.width) * extent.height * pixel_format.bytesPerPixel();
         if (payload > impl.options.max_texture_bytes or payload > std.math.maxInt(usize) - impl.usage.texture_bytes)
             return error.TextureBudget;
-        const budget = impl.options.max_allocation_bytes - impl.image.bytes - impl.transfer.bytes - impl.texture_bytes;
+        const shared: ?*TextureMemory = if (impl.texture_memory.capacity != 0) &impl.texture_memory else null;
+        const first_commit = shared != null and impl.texture_memory.memory == null;
+        // Roll back a newly committed arena after image/descriptor cleanup
+        // if the first texture cannot be published. Established arenas stay.
+        errdefer if (first_commit) impl.texture_memory.uncommit(impl.device.logical);
+        const budget = if (shared) |arena| arena.capacity else impl.options.max_allocation_bytes - impl.image.bytes - impl.transfer.bytes - impl.texture_commitment;
         if (payload > budget) return error.MemoryBudget;
-        var image = Image.init(&impl.device, extent, budget, .{ .texture = pixel_format }, false) catch |err| {
+        var image = Image.init(&impl.device, extent, budget, .{ .texture = pixel_format }, false, shared) catch |err| {
             if (err == error.DeviceLost) impl.failed = true;
             return err;
         };
@@ -1754,7 +1887,7 @@ pub const Offscreen = opaque {
             return err;
         };
         impl.resources.insert(handle, .{ .generation = handle.generation, .extent = extent, .format = pixel_format, .image = image, .set = set });
-        impl.texture_bytes += image.bytes;
+        if (shared == null) impl.texture_commitment += image.bytes;
         impl.usage.textures += 1;
         impl.usage.texture_bytes += payload;
         return handle;
@@ -1815,7 +1948,7 @@ pub const Offscreen = opaque {
             return err;
         };
         if (resource.staged) impl.cold.cancel(texture.slot);
-        impl.texture_bytes -= resource.image.bytes;
+        if (resource.image.shared == null) impl.texture_commitment -= resource.image.bytes;
         impl.usage.texture_bytes -= resource.payload();
         impl.usage.textures -= 1;
         resource.image.deinit(impl.device.logical);
@@ -2114,3 +2247,77 @@ pub const Recording = struct {
         impl.list = null;
     }
 };
+
+test "shared texture memory exact first fit against byte occupancy" {
+    const capacity = 97;
+    var spans: [8]TextureMemory.Span = undefined;
+    var arena: TextureMemory = .{ .capacity = capacity, .spans = &spans, .memory_type = 1 };
+    var occupied: [capacity]bool = @splat(false);
+    var random = std.Random.DefaultPrng.init(0x73bc0e11);
+    const rng = random.random();
+    for (0..4096) |_| {
+        if (arena.count != 0 and rng.boolean()) {
+            const index = rng.uintLessThan(usize, arena.count);
+            const span = arena.spans[index];
+            arena.release(span.offset, span.bytes);
+            @memset(occupied[@intCast(span.offset)..@intCast(span.offset + span.bytes)], false);
+        } else {
+            const bytes = rng.intRangeAtMost(usize, 1, 23);
+            const alignment = @as(usize, 1) << rng.uintLessThan(u3, 5);
+            var expected: ?usize = null;
+            if (arena.count < spans.len) {
+                for (0..capacity - bytes + 1) |offset| {
+                    if (offset % alignment != 0) continue;
+                    if (std.mem.indexOfScalar(bool, occupied[offset..][0..bytes], true) == null) {
+                        expected = offset;
+                        break;
+                    }
+                }
+            }
+            const requirement: vk.VkMemoryRequirements = .{ .size = bytes, .alignment = alignment, .memoryTypeBits = 2 };
+            if (expected) |offset| {
+                try std.testing.expectEqual(@as(u64, offset), try arena.reserve(requirement));
+                @memset(occupied[offset..][0..bytes], true);
+            } else {
+                const before_count = arena.count;
+                var before: [8]TextureMemory.Span = undefined;
+                @memcpy(before[0..before_count], arena.spans[0..before_count]);
+                try std.testing.expectError(error.MemoryBudget, arena.reserve(requirement));
+                try std.testing.expectEqual(before_count, arena.count);
+                try std.testing.expectEqualSlices(TextureMemory.Span, before[0..before_count], arena.spans[0..arena.count]);
+            }
+        }
+        var reconstructed: [capacity]bool = @splat(false);
+        var end: u64 = 0;
+        for (arena.spans[0..arena.count]) |span| {
+            try std.testing.expect(span.offset >= end);
+            end = span.offset + span.bytes;
+            try std.testing.expect(end <= capacity);
+            @memset(reconstructed[@intCast(span.offset)..@intCast(end)], true);
+        }
+        try std.testing.expectEqualSlices(bool, &occupied, &reconstructed);
+    }
+    try std.testing.expectError(error.MemoryTypeUnavailable, arena.reserve(.{ .size = 1, .alignment = 1, .memoryTypeBits = 1 }));
+    while (arena.count != 0) {
+        const span = arena.spans[0];
+        arena.release(span.offset, span.bytes);
+    }
+    try std.testing.expectEqual(@as(u64, 0), try arena.reserve(.{ .size = capacity, .alignment = 1, .memoryTypeBits = 2 }));
+    arena.release(0, capacity);
+    try std.testing.expectEqual(@as(usize, 0), arena.count);
+}
+
+test "arena memory type is constrained by actual image requirements" {
+    var device: Device = .{};
+    device.memory = std.mem.zeroes(vk.VkPhysicalDeviceMemoryProperties);
+    device.memory.memoryTypeCount = 5;
+    device.memory.memoryTypes[0].propertyFlags = vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    device.memory.memoryTypes[1].propertyFlags = vk.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    device.memory.memoryTypes[2].propertyFlags = vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | vk.VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT;
+    device.memory.memoryTypes[3].propertyFlags = vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | vk.VK_MEMORY_PROPERTY_PROTECTED_BIT;
+    device.memory.memoryTypes[4].propertyFlags = vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    try std.testing.expectEqual(@as(u32, 4), try TextureMemory.selectType(&device, 0b11110));
+    try std.testing.expectEqual(@as(u32, 0), try TextureMemory.selectType(&device, 0b11111));
+    try std.testing.expectError(error.MemoryTypeUnavailable, TextureMemory.selectType(&device, 0b01110));
+    try std.testing.expectError(error.MemoryTypeUnavailable, TextureMemory.selectType(&device, 0));
+}

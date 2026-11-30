@@ -66,6 +66,7 @@ pub const Scene = struct {
             // Bounded glyph burst for this fixed-label canary, not an
             // application-wide text or font limit.
             .cold_upload_bytes = 128 * 1024,
+            .texture_pool_bytes = 1024 * 1024,
             .compute_tiles = compute,
             .reserve_tile_extent = if (compute) extent else null,
             .overlap_upload_bytes = if (compute) @as(usize, video.width) * video.height * 4 else 0,

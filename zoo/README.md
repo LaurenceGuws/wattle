@@ -101,7 +101,8 @@ density-specific glyph cache. `--resize-letterbox` reduces half the
 letterbox space on alternate frames, preserving exact viewport density
 and warm glyphs; it refuses extents without a valid smaller letterbox.
 Both Vulkan lanes explicitly reserve 128 KiB for batched cold glyph
-initialization in the fixed Zoo scene.
+initialization in the fixed Zoo scene. They also reserve a 1 MiB shared
+texture-memory arena, based on the measured fixed-scene requirements.
 Both require even frame counts and full sides >=192, and finish at the
 full extent for the independent capture. The GPU Zoo reserves transfer
 capacity for its initially admitted full extent; the compute Zoo also

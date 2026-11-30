@@ -137,12 +137,25 @@ A timeout leaves the exact upload identity known and prevents mutation or
 retirement until the fence completes. The owner reserves a reusable transfer
 allocation sized to the largest of the target, admitted per-texture
 payload limit, explicit minimum transfer reservation, and coordinate or
-compute work plus the selected upload reservations. Each texture
-has one dedicated image allocation; raster uses a descriptor set per
-texture, compute a shared bounded sampled-image array. The device,
-pipeline, sampler, descriptor pool and transfer buffer are shared. Actual aggregate Vulkan allocations are
-bounded separately from logical retained pixel bytes. Fill-only raster
-owners do not create a sampling pipeline or descriptor pool. The owner reserves one bounded prepared
+compute work plus the selected upload reservations. Each texture owns an
+independent image; raster uses a descriptor set per texture, compute a
+shared bounded sampled-image array. The device, pipeline, sampler,
+descriptor pool and transfer buffer are shared. Actual aggregate Vulkan
+allocations are bounded separately from logical retained pixel bytes.
+By default each texture has dedicated device memory. An explicit
+`texture_pool_bytes` instead reserves one fixed device-local arena against
+the aggregate budget, even before it is allocated. The first successfully
+admitted image chooses a memory type from its actual requirements and
+commits the arena. All later images must admit that type, size and
+alignment and must not require dedicated allocation; refusal does not
+grow the arena or fall back. Each image owns one disjoint aligned span.
+Only idle retirement returns that span after image destruction. The
+allocation stays committed until owner destruction, even with no live
+textures. A failed first admission rolls it back. `Info.texture_bytes`
+reports actual device allocations, `texture_pool_bytes` the reservation
+and `texture_pool_memory_type` the committed type (null if absent).
+Fill-only raster owners do not create a sampling pipeline or descriptor pool.
+The owner reserves one bounded prepared
 command list for both direct borrowed command lists and retained-frame
 recording. Admission resolves the exact texture identity, crop, clipped
 coverage and shader inputs once; no caller geometry borrow survives
