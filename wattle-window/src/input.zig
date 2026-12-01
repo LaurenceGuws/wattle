@@ -77,6 +77,12 @@ fn SelectionBinding(comptime channel: SelectionChannel) type {
 /// One exact delivered real input occurrence; not a raw compositor serial.
 pub const DataTrigger = struct { surface: wl.Surface, ticket: u64 };
 
+/// One exact delivered physical press for optional activation.
+pub const ActivationTrigger = struct { surface: wl.Surface, ticket: u64 };
+
+/// Internally retained authority; only Window consumes it.
+pub const ActivationPress = struct { id: ActivationTrigger, serial: u32, received_ns: u64 };
+
 /// Exact delivered first left-button press, not selection authority.
 pub const DragTrigger = struct { surface: wl.Surface, ticket: u64 };
 
@@ -107,6 +113,17 @@ pub const Event = struct {
     pub fn dragTrigger(event: Event) ?DragTrigger {
         if (event.value != .button or !event.value.button.pressed or event.value.button.grab_ticket == 0) return null;
         return .{ .surface = event.surface, .ticket = event.value.button.grab_ticket };
+    }
+
+    /// Activation candidates are real presses, never releases or repeats.
+    pub fn activationTrigger(event: Event) ?ActivationTrigger {
+        if (event.data_ticket == 0) return null;
+        const pressed = switch (event.value) {
+            .key => |key| key.pressed and !key.repeated,
+            .button => |button| button.pressed,
+            else => false,
+        };
+        return if (pressed) .{ .surface = event.surface, .ticket = event.data_ticket } else null;
     }
 
     /// Candidate selection authority exists only for an admitted physical transition.
@@ -151,6 +168,9 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
             primary: SelectionBinding(.primary) = .{},
         } = .{},
         trigger_sequence: u64 = 0,
+        activation_enabled: bool = false,
+        activation_press: ?ActivationPress = null,
+        activation_delivered: bool = false,
         pointer_focus: ?wl.Surface = null,
         pointer_serial: ?u32 = null,
         pointer_sequence: u64 = 0,
@@ -250,6 +270,11 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
             const event = p.queue[i];
             p.count -= 1;
             std.mem.copyForwards(Event, p.queue[i..p.count], p.queue[i + 1 ..][0 .. p.count - i]);
+            if (event.activationTrigger()) |id| {
+                if (p.activation_press) |press| {
+                    if (std.meta.eql(press.id, id)) p.activation_delivered = true;
+                }
+            }
             if (event.dragTrigger()) |id| {
                 if (p.drag_grab) |*grab| {
                     if (std.meta.eql(grab.id, id)) grab.delivered = true;
@@ -277,15 +302,22 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
             return event;
         }
 
-        /// Invalidate both channels on shared focus/input retirement.
+        /// Revoke only activation authority.
+        pub fn revokeActivation(p: *Self) void {
+            p.activation_press = null;
+            p.activation_delivered = false;
+        }
+
+        /// Invalidate selection and activation on shared input retirement.
         pub fn revokeDataTrigger(p: *Self) void {
+            p.revokeActivation();
             inline for (std.enums.values(SelectionChannel)) |channel|
                 @field(p.selections, @tagName(channel)).revoke(p.trigger_sequence);
         }
 
         fn issueDataTicket(p: *Self, surface: wl.Surface) !u64 {
             if (p.keyboard_focus == null or !same(p.keyboard_focus.?, surface)) return 0;
-            var eligible = false;
+            var eligible = p.activation_enabled;
             inline for (std.enums.values(SelectionChannel)) |channel| {
                 const binding = &@field(p.selections, @tagName(channel));
                 if (binding.lease != 0 and !binding.removed) eligible = true;
@@ -293,6 +325,30 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
             if (!eligible) return 0;
             p.trigger_sequence = std.math.add(u64, p.trigger_sequence, 1) catch return error.IdentityExhausted;
             return p.trigger_sequence;
+        }
+
+        fn recordActivation(p: *Self, event: Event) !void {
+            if (!p.activation_enabled) return;
+            p.activation_press = null;
+            p.activation_delivered = false;
+            const id = event.activationTrigger() orelse return;
+            const serial = switch (event.value) {
+                .key => |key| key.serial orelse return,
+                .button => |button| button.serial,
+                else => return,
+            };
+            p.activation_press = .{ .id = id, .serial = serial, .received_ns = try client.wait.nowNs() };
+        }
+
+        /// Exact latest delivered press, bounded to five seconds from receipt.
+        pub fn checkActivation(p: *const Self, id: ActivationTrigger, now: u64) !ActivationPress {
+            const press = p.activation_press orelse return error.StaleActivationTrigger;
+            if (!p.activation_enabled or !p.activation_delivered or !std.meta.eql(press.id, id) or
+                p.keyboard_focus == null or !same(p.keyboard_focus.?, id.surface) or
+                p.keyboard_focus_sequence == std.math.maxInt(u64) or p.selected == null or
+                now < press.received_ns or now - press.received_ns >= 5 * std.time.ns_per_s)
+                return error.StaleActivationTrigger;
+            return press;
         }
 
         /// Check a delivered trigger before allocating publication storage.
@@ -899,7 +955,9 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
                         p.candidate = .{ .surface = surface, .code = e.key, .ticket = key.press_ticket };
                     }
                     const ticket = try p.issueDataTicket(surface);
-                    try p.push(.{ .surface = surface, .data_ticket = ticket, .value = .{ .key = key } });
+                    const fact: Event = .{ .surface = surface, .data_ticket = ticket, .value = .{ .key = key } };
+                    try p.recordActivation(fact);
+                    try p.push(fact);
                 },
             }
         }
@@ -957,6 +1015,7 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
                 .button => |e| if (p.pointer_focus) |surface| {
                     if (e.button < 272 or e.button >= 272 + max_buttons) {
                         p.revokeDrag();
+                        p.revokeActivation();
                         p.drag_blocked = true;
                         return;
                     }
@@ -984,7 +1043,9 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
                         else => return,
                     }
                     const ticket = try p.issueDataTicket(surface);
-                    try p.stagePointer(.{ .surface = surface, .data_ticket = ticket, .value = .{ .button = .{ .serial = e.serial, .time = e.time, .code = e.button, .pressed = e.state == .pressed, .at = p.point, .grab_ticket = grab_ticket } } });
+                    const fact: Event = .{ .surface = surface, .data_ticket = ticket, .value = .{ .button = .{ .serial = e.serial, .time = e.time, .code = e.button, .pressed = e.state == .pressed, .at = p.point, .grab_ticket = grab_ticket } } };
+                    try p.recordActivation(fact);
+                    try p.stagePointer(fact);
                 },
                 .axis => |e| if (p.pointer_focus) |surface| try p.stagePointer(.{ .surface = surface, .value = .{ .axis = .{ .time = e.time, .axis = e.axis, .value = e.value } } }),
                 .axis_source => |e| if (p.pointer_focus) |surface| try p.stagePointer(.{ .surface = surface, .value = .{ .axis_source = e.axis_source } }),

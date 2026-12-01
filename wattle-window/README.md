@@ -13,7 +13,8 @@ fallback or live transport switch.
   fenced mutable XRGB8888 CPU buffers and independent immutable background
   publication. Caller owns rendering and application policy.
 - Optional selected-seat pointer/keyboard, XKB compose/repeat, cursor and
-  text-input-v3 transactions. No application editor or hidden worker.
+  text-input-v3 transactions, and optional XDG activation v1 requests.
+  No application editor or hidden worker.
 - Explicit CPU-only and input-enabled module selections. The native-only
   link graph excludes libwayland-client; CPU-only excludes XKB runtime.
 
@@ -87,6 +88,62 @@ revokes authority. The underlying serial is retained internally and
 consumed once; keyboard focus is not required. Platform owns selection
 and drag protocol objects and transfer policy above this seam. See the
 [Platform contract](../wattle-platform/README.md).
+
+### Attention and activation
+
+Set `Display.Limits.activation = true` on an input-enabled Display
+before discovery. The optional v1 XDG activation binding is independent
+of clipboard/primary leases. `activationAvailable` reports protocol
+availability, not compositor policy; absent/disabled/removed managers
+explicitly refuse new requests without fallback or implicit rebinding.
+
+`requestAttention(target)` implements a best-effort **serial-free**
+XDG activation hint, equivalent to the mechanism used by SDL's Wayland
+flash operation. It provides neither requesting surface nor input serial.
+A focused target is suppressed, including if it gains focus before the
+token arrives. This protocol has no attention-only guarantee or urgency
+acknowledgement: the compositor can ignore it, indicate urgency or
+activate. Do not claim an actual flash from the local receipt, and do
+not use the authorized activation path as a fallback for a bell.
+The application owns bell coalescing/urgency policy.
+
+`requestActivation(target, event.activationTrigger())` instead requires
+an exact delivered real key/button press on the currently keyboard-
+focused toplevel. The latest candidate is captured at event reception,
+becomes usable only through ordinary delivery, and is valid for at
+most five seconds from local reception. Releases, repeats, stale,
+foreign or undelivered occurrences cannot authorize it. Focus/input
+retirement or newer real transitions revoke the candidate. This
+authority is independent of clipboard and drag authorization; Window
+retains the real serial/seat, consumes once, and supplies the source
+surface. The origin's exact keyboard focus occurrence and selected
+seat must remain live until submission. The compositor independently
+validates serial provenance, recency, focus and target eligibility.
+A compositor may deny keyboard gestures even when locally admitted.
+
+Only exact live toplevel targets on the same Display are accepted.
+One token request is pending per Display; a repeated attention request
+to the same pending target coalesces without extending its deadline.
+Other requests refuse while pending. Token replies are consumed
+directly in the callback, without exporting/logging the opaque value;
+empty or over-512-byte values are refused. Original encoded string
+length limitations of the C transport still apply. No external
+activation-token import/export is implemented. `activationStatus`
+copies the latest exact local receipt; submitted means activate and
+token destruction queued, not focus or urgency success. Observe real
+keyboard focus/configure independently. `activationDeadline` belongs
+in the existing poll wait; `serviceActivation` expires or retires
+invalidated pending requests without a hidden timer. Exact
+`cancelActivation(id)` withdraws only a pending request. Surface or
+manager retirement cancels related requests; late done cannot resurrect
+them. Queue refusal before a constructor preserves authority; partial
+constructor/submission failure is terminal. No second connection,
+raw caller serial, privileged focus call or hidden activation policy.
+
+The frozen Snowman live witness demonstrates that serial-free attention
+is denied without switching focus, while a genuine pointer press grants
+activation to another visible toplevel. That fixture only authorizes
+pointer gestures, not keys. Visible urgency on Snowman is not qualified.
 
 The libwayland adapter admits the pinned core data-device and
 primary-selection v1 interfaces, server-created offer proxies and

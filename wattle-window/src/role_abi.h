@@ -7,4 +7,5 @@
 #include "cursor-shape.h"
 #include "text-input.h"
 #include "primary-selection.h"
+#include "xdg-activation.h"
 #include <errno.h>

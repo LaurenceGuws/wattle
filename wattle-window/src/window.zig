@@ -71,6 +71,38 @@ fn model(comptime client: type, comptime Input: type) type {
         pub const DataTrigger = @import("input.zig").DataTrigger;
         /// Exact delivered physical first left-button press.
         pub const DragTrigger = @import("input.zig").DragTrigger;
+        /// Independently consumable, exact delivered physical press.
+        pub const ActivationTrigger = @import("input.zig").ActivationTrigger;
+        /// Attention deliberately has no input serial or requesting surface.
+        pub const ActivationIntent = enum { attention, activate };
+        /// Terminal queued-to-compositor is not a focus/urgency acknowledgement.
+        pub const ActivationPhase = enum { pending, submitted, suppressed, refused_token, expired, cancelled, stale_origin, connection_failed };
+        /// Exact request occurrence on the selected Display.
+        pub const ActivationId = struct { display: u64, sequence: u64 };
+        /// Latest bounded request receipt, independent of observed focus.
+        pub const ActivationView = struct {
+            id: ActivationId,
+            target: wl.Surface,
+            intent: ActivationIntent,
+            phase: ActivationPhase,
+        };
+
+        const ActivationOrigin = struct {
+            surface: wl.Surface,
+            seat: wl.Seat,
+            serial: u32,
+            focus: u64,
+        };
+        const ActivationState = struct {
+            manager: ?xdg.ActivationV1 = null,
+            global: ?u32 = null,
+            removed: bool = false,
+            sequence: u64 = 0,
+            view: ?ActivationView = null,
+            token: ?xdg.ActivationTokenV1 = null,
+            origin: ?ActivationOrigin = null,
+            deadline: u64 = 0,
+        };
 
         const Layout = geometry.Layout;
         const scale_unit = geometry.scale_unit;
@@ -91,6 +123,8 @@ fn model(comptime client: type, comptime Input: type) type {
             // actual offers, sources and transfers above this seam.
             clipboard: bool = false,
             primary_selection: bool = false,
+            // Optional XDG activation protocol; no implicit requests.
+            activation: bool = false,
             // Explicit bounds forwarded to the owning transport.
             transport: protocol.Session.Limits = .{},
             seat_name: if (Input == void) void else ?[]const u8 = if (Input == void) {} else null,
@@ -100,7 +134,7 @@ fn model(comptime client: type, comptime Input: type) type {
 
             fn validate(l: Limits) !void {
                 if (l.dmabuf != null and !has_dmabuf) return error.BackendUnavailable;
-                if ((l.clipboard or l.primary_selection) and Input == void) return error.BackendUnavailable;
+                if ((l.clipboard or l.primary_selection or l.activation) and Input == void) return error.BackendUnavailable;
                 if (l.surfaces == 0 or l.surfaces > max_surfaces or
                     l.buffers_per_surface == 0 or l.buffers_per_surface > max_buffers or
                     l.max_side == 0 or l.max_side > 16384 or
@@ -149,6 +183,7 @@ fn model(comptime client: type, comptime Input: type) type {
             viewporter: ?wp.Viewporter = null,
             fractional_manager: ?wp.FractionalScaleManagerV1 = null,
             manager_names: [6]?u32 = @splat(null),
+            activation: ?*ActivationState = null,
             outputs: [max_outputs]?Output = @splat(null),
             surfaces: [max_surfaces]?*Surface = @splat(null),
             xrgb: bool = false,
@@ -183,6 +218,7 @@ fn model(comptime client: type, comptime Input: type) type {
                 errdefer if (comptime Input != void) d.input.deinit();
                 d.conn = try d.owner.connect(domain, gpa, env, limits.transport);
                 errdefer d.owner.close() catch |err| std.debug.panic("display constructor rollback: {t}", .{err});
+                errdefer if (d.activation) |state| gpa.destroy(state);
                 try d.start();
                 return d;
             }
@@ -211,11 +247,17 @@ fn model(comptime client: type, comptime Input: type) type {
                 errdefer if (comptime Input != void) d.input.deinit();
                 d.conn = try d.owner.adopt(domain, gpa, fd, limits.transport);
                 errdefer d.owner.close() catch |err| std.debug.panic("display constructor rollback: {t}", .{err});
+                errdefer if (d.activation) |state| gpa.destroy(state);
                 try d.start();
                 return d;
             }
 
             fn start(d: *Display) !void {
+                if (d.limits.activation) {
+                    const state = try d.allocator.create(ActivationState);
+                    state.* = .{};
+                    d.activation = state;
+                }
                 if (has_dmabuf) if (d.dma) |dma| {
                     dma.transport_fd = (try d.conn.pollInterest()).fd;
                 };
@@ -276,6 +318,171 @@ fn model(comptime client: type, comptime Input: type) type {
                     if (d.conn.foreignActive()) return error.Reentrant;
                 }
                 if (d.conn.failure() != null) return error.ConnectionFailed;
+            }
+
+            /// Optional protocol availability, not a compositor policy promise.
+            pub fn activationAvailable(d: *const Display) bool {
+                const state = d.activation orelse return false;
+                return d.ready() and !state.removed and state.manager != null;
+            }
+
+            fn activationTarget(d: *const Display, target: wl.Surface) bool {
+                for (d.surfaces) |slot| {
+                    const surface = slot orelse continue;
+                    if (std.meta.eql(surface.surface, target)) return !surface.closed and surface.toplevel != null;
+                }
+                return false;
+            }
+
+            fn activationFocused(d: *const Display, target: wl.Surface) bool {
+                if (comptime Input == void) return false;
+                return if (d.input.keyboard_focus) |focus| std.meta.eql(focus, target) else false;
+            }
+
+            fn activationOriginLive(d: *const Display, origin: ActivationOrigin) bool {
+                if (comptime Input == void) return false;
+                return d.dataTargetLive(origin.surface) and d.activationFocused(origin.surface) and
+                    d.input.keyboard_focus_sequence == origin.focus and
+                    d.input.selected != null and std.meta.eql(d.input.selected.?, origin.seat);
+            }
+
+            fn beginActivation(d: *Display, target: wl.Surface, intent: ActivationIntent, origin: ?ActivationOrigin, deadline: u64) !ActivationId {
+                try d.available();
+                if (!d.ready()) return error.NotReady;
+                if (!d.activationAvailable()) return error.ActivationUnavailable;
+                if (!d.activationTarget(target)) return error.InvalidActivationTarget;
+                const state = d.activation.?;
+                if (state.token != null) {
+                    const view = state.view.?;
+                    if (intent == .attention and view.intent == .attention and std.meta.eql(view.target, target)) return view.id;
+                    return error.ActivationPending;
+                }
+                const sequence = try std.math.add(u64, state.sequence, 1);
+                const id: ActivationId = .{ .display = d.conn.requests().display().stamp, .sequence = sequence };
+                if (intent == .attention and d.activationFocused(target)) {
+                    state.sequence = sequence;
+                    state.view = .{ .id = id, .target = target, .intent = intent, .phase = .suppressed };
+                    return id;
+                }
+                const req = d.conn.requests();
+                const token = try state.manager.?.getActivationToken(req);
+                // A partially issued token cannot be reused or abandoned
+                // without accounting for its listener lifetime.
+                errdefer d.conn.abandon(error.ActivationInterrupted);
+                try d.conn.setListener(token, d, onActivationDone);
+                if (origin) |value| {
+                    try token.setSerial(req, value.serial, value.seat);
+                    try token.setSurface(req, value.surface);
+                }
+                try token.commit(req);
+                state.sequence = sequence;
+                state.token = token;
+                state.origin = origin;
+                state.deadline = deadline;
+                state.view = .{ .id = id, .target = target, .intent = intent, .phase = .pending };
+                return id;
+            }
+
+            /// Best-effort serial-free attention hint. Compositor policy
+            /// may ignore it or activate the window; no focus guarantee.
+            /// Focused targets suppress it. Same pending target coalesces.
+            pub fn requestAttention(d: *Display, target: wl.Surface) !ActivationId {
+                if (comptime Input == void) return error.BackendUnavailable;
+                const now = try client.wait.nowNs();
+                return d.beginActivation(target, .attention, null, now +| 5 * std.time.ns_per_s);
+            }
+
+            /// Request activation from one recent delivered focused press.
+            /// Only the compositor can authorize the actual focus change.
+            pub fn requestActivation(d: *Display, target: wl.Surface, trigger: ActivationTrigger) !ActivationId {
+                if (comptime Input == void) return error.BackendUnavailable;
+                try d.available();
+                if (!d.activationAvailable()) return error.ActivationUnavailable;
+                if (!d.activationTarget(trigger.surface)) return error.StaleActivationTrigger;
+                const press = try d.input.checkActivation(trigger, try client.wait.nowNs());
+                const id = try d.beginActivation(target, .activate, .{
+                    .surface = trigger.surface,
+                    .seat = d.input.selected.?,
+                    .serial = press.serial,
+                    .focus = d.input.keyboard_focus_sequence,
+                }, press.received_ns +| 5 * std.time.ns_per_s);
+                d.input.revokeActivation();
+                return id;
+            }
+
+            /// Copy the latest local receipt. No token string escapes.
+            pub fn activationStatus(d: *const Display) ?ActivationView {
+                const state = d.activation orelse return null;
+                var view = state.view orelse return null;
+                if (view.phase == .pending and d.conn.failure() != null) view.phase = .connection_failed;
+                return view;
+            }
+
+            /// Caller includes this deadline in its existing poll wait.
+            pub fn activationDeadline(d: *const Display) ?u64 {
+                const state = d.activation orelse return null;
+                if (state.token == null or d.conn.failure() != null) return null;
+                return state.deadline;
+            }
+
+            fn retireActivation(d: *Display, phase: ActivationPhase) !void {
+                const state = d.activation orelse return;
+                const token = state.token orelse return;
+                if (d.conn.failure() == null) try token.destroy(d.conn.requests());
+                state.token = null;
+                state.origin = null;
+                state.view.?.phase = phase;
+            }
+
+            /// Retire an expired or invalidated request without a hidden timer.
+            pub fn serviceActivation(d: *Display) !void {
+                try d.available();
+                const state = d.activation orelse return;
+                if (state.token == null) return;
+                if (try client.wait.nowNs() >= state.deadline) {
+                    try d.retireActivation(.expired);
+                } else if (!d.activationTarget(state.view.?.target)) {
+                    try d.retireActivation(.cancelled);
+                } else if (state.origin) |origin| {
+                    if (!d.activationOriginLive(origin)) try d.retireActivation(.stale_origin);
+                } else if (d.activationFocused(state.view.?.target)) {
+                    try d.retireActivation(.suppressed);
+                }
+            }
+
+            /// Withdraw only this exact still-pending request.
+            pub fn cancelActivation(d: *Display, id: ActivationId) !void {
+                try d.available();
+                const state = d.activation orelse return error.StaleActivation;
+                if (state.token == null or !std.meta.eql(state.view.?.id, id)) return error.StaleActivation;
+                try d.retireActivation(.cancelled);
+            }
+
+            fn onActivationDone(d: *Display, c: *client.Connection, token: xdg.ActivationTokenV1, event: xdg.ActivationTokenV1.Event) !void {
+                const state = d.activation orelse return error.ActivationOccurrence;
+                if (state.token == null or !std.meta.eql(state.token.?, token)) return error.ActivationOccurrence;
+                const view = state.view.?;
+                var phase: ActivationPhase = .submitted;
+                if (try client.wait.nowNs() >= state.deadline) {
+                    phase = .expired;
+                } else if (state.removed or !d.activationTarget(view.target)) {
+                    phase = .cancelled;
+                } else if (state.origin) |origin| {
+                    if (!d.activationOriginLive(origin)) phase = .stale_origin;
+                } else if (d.activationFocused(view.target)) {
+                    phase = .suppressed;
+                }
+                const value = event.done.token;
+                if (phase == .submitted) {
+                    if (value.len == 0 or value.len > 512 or std.mem.indexOfScalar(u8, value, 0) != null) {
+                        phase = .refused_token;
+                    } else {
+                        // Consume the opaque token directly in the callback.
+                        // No logging, retained string or caller token export.
+                        try state.manager.?.activate(c.requests(), value, view.target);
+                    }
+                }
+                try d.retireActivation(phase);
             }
 
             /// Claim the exact selected seat and manager for one channel.
@@ -513,6 +720,7 @@ fn model(comptime client: type, comptime Input: type) type {
                 for (d.surfaces) |slot| if (slot != null) return error.SurfacesLive;
                 std.debug.assert(d.mapped_bytes == 0);
                 try d.owner.close();
+                if (d.activation) |state| d.allocator.destroy(state);
                 if (has_dmabuf) if (d.dma) |dma| dma.close(d.allocator);
                 if (comptime Input != void) d.input.deinit();
                 d.allocator.destroy(d);
@@ -544,6 +752,20 @@ fn model(comptime client: type, comptime Input: type) type {
                 const g = switch (event) {
                     .global => |g| g,
                     .global_remove => |r| {
+                        if (d.activation) |state| {
+                            if (state.global == r.name) {
+                                state.removed = true;
+                                state.global = null;
+                                if (comptime Input != void) {
+                                    d.input.activation_enabled = false;
+                                    d.input.revokeActivation();
+                                }
+                                try d.retireActivation(.cancelled);
+                                try state.manager.?.destroy(c.requests());
+                                state.manager = null;
+                                return;
+                            }
+                        }
                         for (d.manager_names) |name| if (name == r.name) return error.RequiredGlobalRemoved;
                         if (has_dmabuf) if (d.dma) |dma| if (dma.removed(r.name)) return error.RequiredGlobalRemoved;
                         for (&d.outputs, 0..) |*slot, i| {
@@ -563,6 +785,16 @@ fn model(comptime client: type, comptime Input: type) type {
                 };
                 const req = c.requests();
                 if (has_dmabuf) if (d.dma) |dma| try dma.registry(c, registry, g.name, g.interface, g.version);
+                if (d.activation) |state| {
+                    if (std.mem.eql(u8, g.interface, xdg.ActivationV1.interface.name)) {
+                        if (!state.removed and state.manager == null and g.version >= 1) {
+                            state.manager = try registry.bind(req, g.name, xdg.ActivationV1, 1);
+                            state.global = g.name;
+                            if (comptime Input != void) d.input.activation_enabled = true;
+                        }
+                        return;
+                    }
+                }
                 if (std.mem.eql(u8, g.interface, "wl_compositor") and d.compositor == null) {
                     if (g.version < 4) return error.RequiredVersion;
                     d.compositor = try registry.bind(req, g.name, wl.Compositor, @min(g.version, 6));
@@ -1355,6 +1587,16 @@ fn model(comptime client: type, comptime Input: type) type {
                     for (&s.buffers) |*b| b.freeLocal(d);
                     d.surfaces[s.index] = null;
                     d.allocator.destroy(s);
+                }
+                if (d.activation) |state| {
+                    if (state.token != null and (std.meta.eql(state.view.?.target, s.surface) or
+                        (state.origin != null and std.meta.eql(state.origin.?.surface, s.surface))))
+                    {
+                        d.retireActivation(.cancelled) catch |err| {
+                            d.conn.abandon(err);
+                            return err;
+                        };
+                    }
                 }
                 if (comptime Input != void) try d.input.forget(d.conn, s.index);
                 if (d.conn.failure() != null) return;

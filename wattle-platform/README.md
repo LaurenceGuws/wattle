@@ -339,8 +339,10 @@ Select either individual transport to run only its instantiation.
 
 ## Integration boundary
 
-Move/ask actions, touch drags, drag icons and attention remain
-subsequent work. Consent, text validation, paste
+Move/ask actions, touch drags and drag icons remain subsequent
+work. Window owns the separate XDG activation/attention mechanism;
+the application decides whether terminal bells should request attention.
+Consent, text validation, paste
 destination, payload interpretation, terminal consequences and
 scheduling remain with the application. No clipboard-manager
 privilege or hidden scheduler is introduced.

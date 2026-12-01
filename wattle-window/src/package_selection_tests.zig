@@ -70,10 +70,10 @@ test "public input and CPU specializations share one model identity" {
     try exercise(ni, lib);
 }
 
-test "CPU-only modules refuse either selection channel before consuming a socket" {
+test "CPU-only modules refuse selection or activation before consuming a socket" {
     const before = try fixture.fdCount();
     inline for (.{ native, lib }) |api| {
-        for ([_]bool{ false, true }) |primary| {
+        for (0..3) |feature| {
             const sockets = try fixture.sockets();
             defer fixture.close(sockets[1]);
             var fd = sockets[0];
@@ -86,8 +86,9 @@ test "CPU-only modules refuse either selection channel before consuming a socket
                 .max_side = 128,
                 .max_buffer_bytes = 4096,
                 .mapped_bytes = 8192,
-                .clipboard = !primary,
-                .primary_selection = primary,
+                .clipboard = feature == 0,
+                .primary_selection = feature == 1,
+                .activation = feature == 2,
             }));
             try testing.expectEqual(sockets[0], fd);
             try testing.expectEqual(@as(usize, 0), domain.count);

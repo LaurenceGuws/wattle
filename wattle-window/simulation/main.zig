@@ -10,6 +10,7 @@ fn run(comptime cpu: type, comptime input_enabled: bool, comptime input_api: typ
     if (std.mem.eql(u8, scenario, "immutable")) return @import("immutable.zig").Scenario(cpu).run(init, args[1..]);
     if (std.mem.eql(u8, scenario, "topology")) return @import("topology.zig").Scenario(cpu).run(init, args[1..]);
     if (comptime input_enabled) {
+        if (std.mem.eql(u8, scenario, "activation")) return @import("activation.zig").Scenario(input_api).run(init, args[1..]);
         if (std.mem.eql(u8, scenario, "ime")) return @import("ime.zig").Scenario(input_api).run(init, args[1..]);
         if (std.mem.eql(u8, scenario, "input")) return @import("input.zig").Scenario(input_api).run(init, args[1..]);
         if (std.mem.eql(u8, scenario, "cursor")) return @import("cursor.zig").Scenario(input_api).run(init, args[1..]);

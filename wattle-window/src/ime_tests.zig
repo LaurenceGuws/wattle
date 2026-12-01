@@ -6,6 +6,7 @@ const client = @import("client");
 const wire = @import("wire");
 const wl = @import("protocols").wl;
 const zwp = @import("protocols").zwp;
+const xdg = @import("protocols").xdg;
 const ti = zwp.TextInputV3;
 const ime = @import("ime.zig");
 const proof = @import("socket-proof");
@@ -24,6 +25,10 @@ const Peer = struct {
     registry_id: wire.ObjectId = .null,
     compositor_id: wire.ObjectId = .null,
     manager_id: wire.ObjectId = .null,
+    activation_requested: bool = false,
+    activation_advertised: bool = false,
+    activation_id: wire.ObjectId = .null,
+    transport_limits: wire.Session.Limits = .{},
     seat_id: wire.ObjectId = .null,
     keyboard_id: wire.ObjectId = .null,
     conn: *client.Connection = undefined,
@@ -93,6 +98,8 @@ const Peer = struct {
             .seat_name = "seat0",
             .compose_locale = "C.UTF-8",
             .ime = requested,
+            .activation = p.activation_requested,
+            .transport = p.transport_limits,
         });
         p.display = d;
         p.conn = d.conn;
@@ -111,6 +118,7 @@ const Peer = struct {
         try p.global(3, "xdg_wm_base", 1);
         try p.global(4, "zwlr_layer_shell_v1", 1);
         if (advertised) try p.global(5, "zwp_text_input_manager_v3", 2);
+        if (p.activation_advertised) try p.global(8, "xdg_activation_v1", 1);
         try p.fence(first);
         try p.flush();
         var shm_id: wire.ObjectId = .null;
@@ -126,6 +134,10 @@ const Peer = struct {
                         try testing.expectEqual(@as(u32, 1), word(r.payload[r.payload.len - 8 ..]));
                         p.manager_id = id;
                     },
+                    8 => {
+                        try testing.expectEqual(@as(u32, 1), word(r.payload[r.payload.len - 8 ..]));
+                        p.activation_id = id;
+                    },
                     else => {},
                 }
             } else if (r.header.object == .display and r.header.opcode == 0) {
@@ -138,6 +150,7 @@ const Peer = struct {
         try p.fence(second);
         try testing.expect(d.ready());
         try testing.expect(d.input.text_input == null);
+        try testing.expectEqual(p.activation_requested and p.activation_advertised, d.activationAvailable());
     }
 
     fn global(p: *Peer, name: u32, iface: [:0]const u8, version: u32) !void {
@@ -220,6 +233,49 @@ const Peer = struct {
             try testing.expect(r.header.object != .null);
             try testing.expectEqual(@as(usize, r.header.size - 8), r.payload.len);
         }
+        try testing.expectEqual(p.bytes, p.offset);
+    }
+
+    fn activationRequest(p: *Peer, origin: ?wire.ObjectId) !wire.ObjectId {
+        try p.flush();
+        const create = try p.next();
+        try testing.expectEqual(p.activation_id, create.header.object);
+        try testing.expectEqual(@as(u16, 1), create.header.opcode);
+        const token: wire.ObjectId = @fromBackingInt(word(create.payload));
+        if (origin) |surface| {
+            const serial = try p.next();
+            try testing.expectEqual(token, serial.header.object);
+            try testing.expectEqual(@as(u16, 0), serial.header.opcode);
+            try testing.expectEqual(@as(u32, 3), word(serial.payload));
+            try testing.expectEqual(@backingInt(p.seat_id), word(serial.payload[4..]));
+            const source = try p.next();
+            try testing.expectEqual(token, source.header.object);
+            try testing.expectEqual(@as(u16, 2), source.header.opcode);
+            try testing.expectEqual(@backingInt(surface), word(source.payload));
+        }
+        const commit = try p.next();
+        try testing.expectEqual(token, commit.header.object);
+        try testing.expectEqual(@as(u16, 3), commit.header.opcode);
+        try testing.expectEqual(p.bytes, p.offset);
+        return token;
+    }
+
+    fn activationDone(p: *Peer, token: wire.ObjectId, value: [:0]const u8, target: ?wire.ObjectId) !void {
+        try p.event(token, &xdg.ActivationTokenV1.interface, 0, &.{.{ .string = value }});
+        try p.flush();
+        if (target) |surface| {
+            const activate = try p.next();
+            try testing.expectEqual(p.activation_id, activate.header.object);
+            try testing.expectEqual(@as(u16, 2), activate.header.opcode);
+            const len = word(activate.payload);
+            try testing.expectEqual(value.len + 1, len);
+            try testing.expectEqualSlices(u8, value, activate.payload[4..][0..value.len]);
+            try testing.expectEqual(@as(u8, 0), activate.payload[4 + value.len]);
+            try testing.expectEqual(@backingInt(surface), word(activate.payload[4 + std.mem.alignForward(usize, len, 4) ..]));
+        }
+        const destroy = try p.next();
+        try testing.expectEqual(token, destroy.header.object);
+        try testing.expectEqual(@as(u16, 4), destroy.header.opcode);
         try testing.expectEqual(p.bytes, p.offset);
     }
 
@@ -891,6 +947,7 @@ test "integrated display constructor allocation refusals retire exact socket and
             .seat_name = "seat0",
             .compose_locale = "C.UTF-8",
             .ime = true,
+            .activation = true,
         });
         if (result) |display| {
             try testing.expectEqual(@as(wire.Fd, -1), source);
@@ -913,5 +970,220 @@ test "integrated display constructor allocation refusals retire exact socket and
         }
     }
     try testing.expect(completed and failed_after_transfer > 0);
+    try testing.expectEqual(before, try proof.fdCount());
+}
+
+test "attention is optional serial-free coalesced and never reports focus success" {
+    const before = try proof.fdCount();
+    {
+        for ([_]bool{ false, true }) |enabled| {
+            var p: Peer = .{ .activation_requested = enabled, .activation_advertised = !enabled };
+            try p.initDisplay(false, false);
+            defer p.deinit();
+            const d = p.display.?;
+            const target = try p.top();
+            try testing.expect(!d.activationAvailable());
+            try testing.expectError(error.ActivationUnavailable, d.requestAttention(target.surface.surface));
+        }
+        var p: Peer = .{ .activation_requested = true, .activation_advertised = true };
+        try p.initDisplay(false, false);
+        defer p.deinit();
+        const d = p.display.?;
+        try p.addSeat(20, "seat0");
+        const origin = try p.top();
+        const target = try p.top();
+        try p.keyEnter(origin.wire_id);
+        const id = try d.requestAttention(target.surface.surface);
+        const token = try p.activationRequest(null);
+        try testing.expectEqual(id, try d.requestAttention(target.surface.surface));
+        try testing.expectEqual(window.ActivationPhase.pending, d.activationStatus().?.phase);
+        try testing.expect(d.activationDeadline() != null);
+        try testing.expectError(error.ActivationPending, d.requestAttention(origin.surface.surface));
+        try p.activationDone(token, "opaque-fixture-token", target.wire_id);
+        try testing.expectEqual(window.ActivationPhase.submitted, d.activationStatus().?.phase);
+        try testing.expect(d.activationDeadline() == null);
+        try testing.expectEqual(origin.surface.surface, d.input.keyboard_focus.?);
+        try testing.expectError(error.StaleActivation, d.cancelActivation(id));
+
+        const focused = try d.requestAttention(origin.surface.surface);
+        try testing.expectEqual(window.ActivationPhase.suppressed, d.activationStatus().?.phase);
+        try testing.expect(id.sequence != focused.sequence);
+        try p.flush();
+        try testing.expectEqual(@as(usize, 0), p.bytes);
+
+        // Focus can change while a token is outstanding. Consume only
+        // the token destructor, not a request to activate the new focus.
+        const next = try d.requestAttention(target.surface.surface);
+        const next_token = try p.activationRequest(null);
+        try p.event(p.keyboard_id, &wl.Keyboard.interface, 2, &.{ .{ .uint = 10 }, .{ .object = origin.wire_id } });
+        try p.keyEnter(target.wire_id);
+        try p.activationDone(next_token, "unused-token", null);
+        try testing.expectEqual(next, d.activationStatus().?.id);
+        try testing.expectEqual(window.ActivationPhase.suppressed, d.activationStatus().?.phase);
+
+        // Empty and excessive token values are not activated.
+        const oversized: [513:0]u8 = @splat('x');
+        for ([_][:0]const u8{ "", &oversized }) |value| {
+            const refused = try d.requestAttention(origin.surface.surface);
+            const pending = try p.activationRequest(null);
+            try p.activationDone(pending, value, null);
+            try testing.expectEqual(refused, d.activationStatus().?.id);
+            try testing.expectEqual(window.ActivationPhase.refused_token, d.activationStatus().?.phase);
+        }
+    }
+    try testing.expectEqual(before, try proof.fdCount());
+}
+
+test "activation uses exact delivered recent press and rechecks origin at completion" {
+    const before = try proof.fdCount();
+    {
+        var p: Peer = .{ .activation_requested = true, .activation_advertised = true };
+        try p.initDisplay(false, false);
+        defer p.deinit();
+        const d = p.display.?;
+        try p.addSeat(20, "seat0");
+        const origin = try p.top();
+        const target = try p.top();
+        try p.keymap();
+        try p.keyEnter(origin.wire_id);
+        const entered = try takeInput(d, origin.surface.surface, .keyboard_enter);
+        try testing.expect(entered.activationTrigger() == null);
+        try p.keyEvent(30, true);
+        const queued = d.input.queue[d.input.count - 1].activationTrigger().?;
+        try testing.expectError(error.StaleActivationTrigger, d.requestActivation(target.surface.surface, queued));
+        const delivered = try takeInput(d, origin.surface.surface, .key);
+        const trigger = delivered.activationTrigger().?;
+        try testing.expectEqual(queued, trigger);
+        const press = d.input.activation_press.?;
+        try testing.expectError(error.StaleActivationTrigger, d.input.checkActivation(trigger, press.received_ns + 5 * std.time.ns_per_s));
+        var forged = trigger;
+        forged.ticket += 1;
+        try testing.expectError(error.StaleActivationTrigger, d.requestActivation(target.surface.surface, forged));
+        const id = try d.requestActivation(target.surface.surface, trigger);
+        const token = try p.activationRequest(origin.wire_id);
+        try testing.expectError(error.StaleActivationTrigger, d.requestActivation(target.surface.surface, trigger));
+        try p.keyEvent(30, false);
+        const release = try takeInput(d, origin.surface.surface, .key);
+        try testing.expect(release.activationTrigger() == null);
+        try p.activationDone(token, "valid-for-fixture", target.wire_id);
+        try testing.expectEqual(id, d.activationStatus().?.id);
+        try testing.expectEqual(window.ActivationPhase.submitted, d.activationStatus().?.phase);
+
+        try p.keyEvent(30, true);
+        const new_press = try takeInput(d, origin.surface.surface, .key);
+        const stale = try d.requestActivation(target.surface.surface, new_press.activationTrigger().?);
+        const stale_token = try p.activationRequest(origin.wire_id);
+        // Re-entering the same source surface changes its focus occurrence.
+        try p.event(p.keyboard_id, &wl.Keyboard.interface, 2, &.{ .{ .uint = 12 }, .{ .object = origin.wire_id } });
+        try p.keyEnter(origin.wire_id);
+        try p.activationDone(stale_token, "old-focus-token", null);
+        try testing.expectEqual(stale, d.activationStatus().?.id);
+        try testing.expectEqual(window.ActivationPhase.stale_origin, d.activationStatus().?.phase);
+        try testing.expect(d.conn.failure() == null);
+    }
+    try testing.expectEqual(before, try proof.fdCount());
+}
+
+test "pending activation expires cancels and retires with target or manager" {
+    const before = try proof.fdCount();
+    {
+        var p: Peer = .{ .activation_requested = true, .activation_advertised = true };
+        try p.initDisplay(false, false);
+        defer p.deinit();
+        const d = p.display.?;
+        const target = try p.top();
+        const id = try d.requestAttention(target.surface.surface);
+        const token = try p.activationRequest(null);
+        // Exercise the actual five-second monotonic deadline without
+        // spinning, using the caller's own absolute wait.
+        const deadline = d.activationDeadline().?;
+        var fds: [0]linux.pollfd = .{};
+        while (try client.wait.until(&fds, deadline) == .interrupted) {}
+        try d.serviceActivation();
+        try testing.expectEqual(window.ActivationPhase.expired, d.activationStatus().?.phase);
+        try p.flush();
+        const destroy = try p.next();
+        try testing.expectEqual(token, destroy.header.object);
+        try testing.expectEqual(@as(u16, 4), destroy.header.opcode);
+        try testing.expectEqual(p.bytes, p.offset);
+        try p.event(token, &xdg.ActivationTokenV1.interface, 0, &.{.{ .string = "late-token" }});
+        try testing.expectEqual(window.ActivationPhase.expired, d.activationStatus().?.phase);
+        const next = try d.requestAttention(target.surface.surface);
+        const pending = try p.activationRequest(null);
+        try testing.expectError(error.StaleActivation, d.cancelActivation(id));
+        try d.cancelActivation(next);
+        try p.flush();
+        const cancelled = try p.next();
+        try testing.expectEqual(pending, cancelled.header.object);
+        try testing.expectEqual(@as(u16, 4), cancelled.header.opcode);
+        try testing.expectEqual(p.bytes, p.offset);
+        try p.event(pending, &xdg.ActivationTokenV1.interface, 0, &.{.{ .string = "late-cancelled" }});
+        try testing.expectEqual(window.ActivationPhase.cancelled, d.activationStatus().?.phase);
+        const third = try d.requestAttention(target.surface.surface);
+        const retired = try p.activationRequest(null);
+        const old_surface = target.surface.surface;
+        try target.surface.destroy();
+        try p.consumeRequests();
+        try p.event(retired, &xdg.ActivationTokenV1.interface, 0, &.{.{ .string = "retired-target" }});
+        try testing.expectEqual(third, d.activationStatus().?.id);
+        try testing.expectEqual(window.ActivationPhase.cancelled, d.activationStatus().?.phase);
+        try testing.expectError(error.InvalidActivationTarget, d.requestAttention(old_surface));
+        const replacement = try p.top();
+        const fourth = try d.requestAttention(replacement.surface.surface);
+        const removed = try p.activationRequest(null);
+        try p.event(p.registry_id, &wl.Registry.interface, 1, &.{.{ .uint = 8 }});
+        try p.flush();
+        const token_destroy = try p.next();
+        try testing.expectEqual(removed, token_destroy.header.object);
+        try testing.expectEqual(@as(u16, 4), token_destroy.header.opcode);
+        const manager_destroy = try p.next();
+        try testing.expectEqual(p.activation_id, manager_destroy.header.object);
+        try testing.expectEqual(@as(u16, 0), manager_destroy.header.opcode);
+        try testing.expectEqual(p.bytes, p.offset);
+        try testing.expectEqual(fourth, d.activationStatus().?.id);
+        try testing.expectEqual(window.ActivationPhase.cancelled, d.activationStatus().?.phase);
+        try p.global(9, "xdg_activation_v1", 1);
+        try p.flush();
+        try testing.expectEqual(@as(usize, 0), p.bytes);
+        try testing.expect(!d.activationAvailable());
+        try testing.expectError(error.ActivationUnavailable, d.requestAttention(replacement.surface.surface));
+    }
+    try testing.expectEqual(before, try proof.fdCount());
+}
+
+test "attention queue refusal preserves preflight and partial requests poison" {
+    const before = try proof.fdCount();
+    for ([_]bool{ false, true }) |completion| {
+        var p: Peer = .{ .activation_requested = true, .activation_advertised = true, .transport_limits = .{ .incoming_bytes = 4096, .outgoing_bytes = 4096 } };
+        try p.initDisplay(false, false);
+        defer p.deinit();
+        const d = p.display.?;
+        const target = try p.top();
+        if (completion) {
+            const id = try d.requestAttention(target.surface.surface);
+            const token = try p.activationRequest(null);
+            // 4072 bytes leave room for activate("x")(20), but
+            // not the subsequent eight-byte token destructor.
+            for (0..169) |_| try target.surface.surface.damageBuffer(d.conn.requests(), 0, 0, 1, 1);
+            try target.surface.surface.offset(d.conn.requests(), 0, 0);
+            try testing.expectError(if (lib) error.ConnectionFailed else error.CapacityExceeded, p.event(token, &xdg.ActivationTokenV1.interface, 0, &.{.{ .string = "x" }}));
+            try testing.expectEqual(id, d.activationStatus().?.id);
+            try testing.expectEqual(window.ActivationPhase.connection_failed, d.activationStatus().?.phase);
+            try testing.expect(d.activationDeadline() == null);
+        } else {
+            // 4080 permits the token constructor but not commit.
+            // First test a full-queue constructor refusal, then the
+            // partial compound admission after flushing it.
+            for (0..170) |_| try target.surface.surface.damageBuffer(d.conn.requests(), 0, 0, 1, 1);
+            try target.surface.surface.offset(d.conn.requests(), 0, 0);
+            try testing.expectError(error.CapacityExceeded, d.requestAttention(target.surface.surface));
+            try testing.expect(d.activationStatus() == null and d.conn.failure() == null);
+            try p.consumeRequests();
+            for (0..170) |_| try target.surface.surface.damageBuffer(d.conn.requests(), 0, 0, 1, 1);
+            try testing.expectError(error.CapacityExceeded, d.requestAttention(target.surface.surface));
+            try testing.expect(d.activationStatus() == null);
+        }
+        try testing.expect(d.conn.failure() != null);
+    }
     try testing.expectEqual(before, try proof.fdCount());
 }

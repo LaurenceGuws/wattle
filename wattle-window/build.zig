@@ -20,6 +20,7 @@ pub fn build(b: *std.Build) void {
         dep.namedLazyPath("wayland-protocols").path(b, "staging/cursor-shape/cursor-shape-v1.xml"),
         dep.namedLazyPath("wayland-protocols").path(b, "unstable/text-input/text-input-unstable-v3.xml"),
         dep.namedLazyPath("wayland-protocols").path(b, "unstable/primary-selection/primary-selection-unstable-v1.xml"),
+        dep.namedLazyPath("wayland-protocols").path(b, "staging/xdg-activation/xdg-activation-v1.xml"),
     };
     const extra_protocols = base_protocols ++ [_]std.Build.LazyPath{
         dep.namedLazyPath("wayland-protocols").path(b, "stable/linux-dmabuf/linux-dmabuf-v1.xml"),
@@ -92,7 +93,7 @@ pub fn build(b: *std.Build) void {
         lib.addImport("role-abi", abi.createModule());
         lib.addImport("socket-proof", socket_proof);
         lib.addImport("resources", resources);
-        for ([_][]const u8{ "protocols/xdg-shell.c", "protocols/layer-shell.c", "protocols/viewporter.c", "protocols/fractional-scale.c", "protocols/tablet.c", "protocols/cursor-shape.c", "protocols/text-input.c", "protocols/primary-selection.c" }) |file| lib.addCSourceFile(.{ .file = b.path(file) });
+        for ([_][]const u8{ "protocols/xdg-shell.c", "protocols/layer-shell.c", "protocols/viewporter.c", "protocols/fractional-scale.c", "protocols/tablet.c", "protocols/cursor-shape.c", "protocols/text-input.c", "protocols/primary-selection.c", "protocols/xdg-activation.c" }) |file| lib.addCSourceFile(.{ .file = b.path(file) });
         lib.linkSystemLibrary("wayland-client", .{});
         addConsumerModules(b, target, optimize, "libwayland", lib, wire, protocols, input_abi, model, entries);
         addTest(b, test_step, lib);

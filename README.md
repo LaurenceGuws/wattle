@@ -32,7 +32,9 @@ selected transport. Independent channel identities and one shared
 selection implementation are qualified by controlled and live consumers.
 Incoming and outgoing copy-only pointer drag/drop reuse the ordinary
 device, bounded read/send jobs and immutable source ownership.
-Move/ask, touch drags, drag icons and attention remain open.
+Window optionally owns serial-free attention hints and explicit
+input-authorized XDG activation requests; compositor policy remains
+independent. Move/ask, touch drags and drag icons remain open.
 CPU drawing and presentation are implemented; GPU
 rendering and presentation are not implied by the public exports. The
 private GPU, driver WSI and explicit DMA-BUF qualification graphs are

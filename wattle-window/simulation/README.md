@@ -25,7 +25,7 @@ Binaries: `zig-out/bin/wattle-window-sim-{native,libwayland,all}`
 scenario; the combined simulator first selects a transport, or `mixed`
 for two independent connections in one domain. Scenarios: `topology`,
 `immutable`, `input` (optional `compose`), `cursor` (`prefer_shape` or
-`shm`), `ime`.
+`shm`), `ime`, `activation`.
 
 ## Private live fixture
 
@@ -61,6 +61,21 @@ no general multi-C claim. Socket tests cover interrupted waits, timeout,
 peer closure and resource retirement. These transport scenarios are diagnostic consumers, not proof of a
 migrated C application. The separate single-output, explicit render-node
 GPU fixture is used by the [Zoo live WSI benchmark](../../zoo/README.md#private-live-wsi).
+
+## Activation witness
+
+The input-enabled combined simulator also supports
+`activation`. Run `simulation/controller/activation_live.py` with
+the same explicit fixture environment, `--binary`, `--backend`
+and a fresh `--out`. It maps two actual windows, focuses the origin
+with private pointer input, verifies a serial-free attention submission
+without focus change, then supplies a genuine held pointer press.
+Both the client's keyboard-focus delivery and the frozen Snowman
+compositor's grant diagnostics must confirm the target focus.
+The serial-free denial is intentional compositor policy, not a
+visible urgency indication. Allocation, idle and retirement receipts
+are retained. This separate scenario requires the frozen activation
+policy; it is not silently added to the older suite's 29-run profile.
 
 ## Transport benchmark
 
