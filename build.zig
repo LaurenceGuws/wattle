@@ -66,7 +66,7 @@ pub fn build(b: *std.Build) void {
     if (b.modules.get("wattle_platform")) |platform| {
         if (b.modules.get("wattle_window_native")) |window| {
             const clipboard_test = b.createModule(.{ .root_source_file = b.path("zoo/clipboard_tests.zig"), .target = target, .optimize = optimize });
-            clipboard_test.addImport("platform", platform);
+            clipboard_test.addImport("wattle_platform", platform);
             clipboard_test.addImport("window", window);
             clipboard_test.addImport("socket-proof", b.createModule(.{ .root_source_file = b.path("wattle-window/src/socket_test_support.zig"), .target = target, .optimize = optimize }));
             const run = b.addRunArtifact(b.addTest(.{ .root_module = clipboard_test, .use_llvm = true, .use_lld = false }));

@@ -10,7 +10,8 @@ const Surface = Window.Surface;
 const wire = api.wire;
 const wl = api.protocols.wl;
 const proof = @import("socket-proof");
-const platform = @import("platform");
+const platform = @import("wattle_platform");
+const payloads = @import("clipboard_payloads.zig");
 const clipboard = platform.clipboard;
 const Clipboard = clipboard.Owner(api);
 const endian = @import("builtin").cpu.arch.endian();
@@ -933,34 +934,11 @@ test "publication captures exact opaque multi-MIME bytes and retains cancelled s
         const trigger = try p.deliveredTrigger(s);
 
         var text = [_]u8{ 'W', 'a', 't', 't', 'l', 'e' };
-        const large = try t.allocator.alloc(u8, 16 * 1024 * 1024);
+        const large = try t.allocator.alloc(u8, payloads.large_size);
         defer t.allocator.free(large);
-        for (large, 0..) |*byte, i| byte.* = @truncate(i *% 31 +% (i >> 9));
-        const blobs = [_][]const u8{
-            &text,
-            "<b>Wattle</b><i> styled</i>",
-            "{\\rtf1\\ansi\\b Wattle\\b0}",
-            @embedFile("fixtures/clipboard/sample.png"),
-            @embedFile("fixtures/clipboard/sample.jpg"),
-            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"2\" height=\"2\"><rect width=\"2\" height=\"2\" fill=\"red\"/></svg>",
-            "file:///synthetic/clipboard-test.png\r\n",
-            large,
-            &.{ 0, 255, 1, 128, 0 },
-            "",
-        };
-        const reps = [_]clipboard.Representation{
-            .{ .mime = "text/plain;charset=utf-8", .blob = 0 },
-            .{ .mime = "UTF8_STRING", .blob = 0 },
-            .{ .mime = "text/html", .blob = 1 },
-            .{ .mime = "text/rtf", .blob = 2 },
-            .{ .mime = "image/png", .blob = 3 },
-            .{ .mime = "image/jpeg", .blob = 4 },
-            .{ .mime = "image/svg+xml", .blob = 5 },
-            .{ .mime = "text/uri-list", .blob = 6 },
-            .{ .mime = "application/octet-stream", .blob = 7 },
-            .{ .mime = "application/x-wattle-test", .blob = 8 },
-            .{ .mime = "application/x-wattle-empty", .blob = 9 },
-        };
+        payloads.fillLarge(large);
+        const blobs = payloads.bundle(&text, large);
+        const reps = payloads.representations;
         var bytes: usize = 0;
         for (blobs) |blob| bytes += blob.len;
         const allocs = account.allocations;

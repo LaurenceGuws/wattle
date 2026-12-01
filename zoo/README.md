@@ -43,6 +43,58 @@ run bounded headless scene and CLI proofs when all required packages are
 selected. Building the library does not require a live compositor, video
 libraries or Python.
 
+## Clipboard Lab
+
+A finite, interactive consumer of the exact Window, Platform, UI, Render
+and Image modules. It requires input-enabled Zig-wire Window and the
+existing private fixture marker; unmarked or inherited desktop
+authority refuses before opening a connection. No SDL, GPU or
+clipboard-manager privilege is required.
+
+```sh
+zig build clipboard-lab-build -Dwindow-backends=native -Doptimize=ReleaseFast
+python -B zoo/clipboard_live.py --binary zig-out/bin/wattle-clipboard-lab \
+  --fixture-root /path/to/frozen-snowman \
+  --fixture-manifest /path/to/four-file-fixture.sha256 \
+  --scratch /path/to/short-owned-scratch --out /path/to/new-evidence
+```
+
+The controller owns a fresh private 1024x720 seat and uses the frozen
+fixture's virtual input actor, ordinary independent wl-copy/wl-paste,
+grim and Linux procfs. Exact input, window geometry, MIME inventory and
+completed redraw receipts precede the next action. Actual core protocol
+traces refuse data-control requests. The reference bytes are independent
+of the application; verify all eleven outbound representations,
+seven inbound representations (including 16 MiB), self-receive,
+decoded PNG/JPEG previews, explicit selection refusal, replacement,
+clear, idle/FD census and allocator retirement. Synthetic fixtures
+are shared with the controlled wire suite. Captures and receipts
+belong in the requested evidence directory, not tracked source.
+No physical desktop or ordinary user clipboard is accessed.
+
+The Lab publishes a synthetic eleven-format bundle with either a tiny
+binary blob or a 16 MiB binary stream. The caller's genuine matched
+pointer press/release selects the intended action. Choose an exact MIME
+row and then Read selected format; changes of offer or focus reset
+that choice. A received stream is hashed incrementally, limited to
+32 MiB, with explicit total/idle deadlines and cancellation.
+No maximum-sized receive buffer is preallocated. Opaque binary is not
+interpreted. Text previews are inert, printable and bounded to 512
+captured bytes (160 displayed); HTML/RTF/SVG and URI references are
+never executed or opened. PNG/JPEG preview decoding uses the Image
+package with 4 MiB encoded and explicit decoded allocation limits.
+The payload hash is independent of preview success.
+
+The application owns one poll set covering the selected display, one
+receive and up to eight send interests. Redraw occurs on state changes,
+not an idle timer. Exit via Close lab or Escape; the default lifetime
+is 300 seconds (optional single integer argument 1..900). Diagnostic
+stdout records exact MIME hashes, counts, payload hashes and lifecycle
+facts, not arbitrary payload bytes. Actual screenshot content is
+synthetic test data. Tracker totals exclude foreign-library and kernel
+allocations. A successful hash computation does not by itself certify
+the received bytes; the live controller compares its independent oracle.
+
 ## Private live WSI
 
 Build the actual private WSI raster/compute canaries and matched
