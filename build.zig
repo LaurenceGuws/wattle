@@ -63,18 +63,27 @@ pub fn build(b: *std.Build) void {
         drawing_bench.addSteps(b, target, optimize, b.path("wattle-render/bench"), b.path("utils"), b.path("zoo/ui_benchmark.zig"), bench_options);
     }
     zoo.addSteps(b, target, optimize, test_step, selection.vulkan_tests, selection.compute(), selection.wsi, selection.dmabuf and window_dmabuf);
+    const clipboard_step = b.step("clipboard-test", "Run selected integrated clipboard wire and ownership proofs");
     if (b.modules.get("wattle_platform")) |platform| {
-        if (b.modules.get("wattle_window_native")) |window| {
+        const socket_proof = b.createModule(.{ .root_source_file = b.path("wattle-window/src/socket_test_support.zig"), .target = target, .optimize = optimize });
+        for ([_][]const u8{ "native", "libwayland" }) |lane| {
+            const window = b.modules.get(b.fmt("wattle_window_{s}", .{lane})) orelse continue;
             const clipboard_test = b.createModule(.{ .root_source_file = b.path("zoo/clipboard_tests.zig"), .target = target, .optimize = optimize });
             clipboard_test.addImport("wattle_platform", platform);
             clipboard_test.addImport("window", window);
-            clipboard_test.addImport("socket-proof", b.createModule(.{ .root_source_file = b.path("wattle-window/src/socket_test_support.zig"), .target = target, .optimize = optimize }));
-            const run = b.addRunArtifact(b.addTest(.{ .root_module = clipboard_test, .use_llvm = true, .use_lld = false }));
+            const proof = if (std.mem.eql(u8, lane, "libwayland"))
+                window.import_table.get("client").?.import_table.get("socket-proof").?
+            else
+                socket_proof;
+            clipboard_test.addImport("socket-proof", proof);
+            const run = b.addRunArtifact(b.addTest(.{ .name = b.fmt("clipboard-{s}-tests", .{lane}), .root_module = clipboard_test, .use_llvm = true, .use_lld = false }));
             run.has_side_effects = true;
             test_step.dependOn(&run.step);
-            b.step("clipboard-test", "Run integrated clipboard wire and ownership proofs").dependOn(&run.step);
+            clipboard_step.dependOn(&run.step);
         }
     }
+    if (b.modules.get("wattle_platform") == null or (b.modules.get("wattle_window_native") == null and b.modules.get("wattle_window_libwayland") == null))
+        clipboard_step.dependOn(&b.addFail("Clipboard tests require Platform and input-enabled Window").step);
     if (target.result.os.tag == .linux) {
         const utility_tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path("utils/harness.zig"),

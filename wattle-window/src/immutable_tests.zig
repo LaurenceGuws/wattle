@@ -306,6 +306,12 @@ test "immutable layer exact wire and server-owned backing survive replacement wi
         try t.expectEqual(@as(usize, 0), (try p.request(ids.viewport, 0)).len);
         try t.expectEqual(@as(usize, 0), (try p.request(ids.role, 7)).len);
         try t.expectEqual(@as(usize, 0), (try p.request(ids.surface, 0)).len);
+        if (comptime is_c) {
+            const fence_id = try word(try p.request(1, 0), 0);
+            try p.event(1, &wl.Display.interface, 1, &.{.{ .uint = ids.surface }});
+            try p.event(fence_id, &wl.Callback.interface, 0, &.{.{ .uint = 9 }});
+            try p.event(1, &wl.Display.interface, 1, &.{.{ .uint = fence_id }});
+        }
         try p.end();
         try expectBacking(p.backing[0], 0x11);
         try expectBacking(p.backing[1], 0x22);

@@ -46,8 +46,8 @@ libraries or Python.
 ## Clipboard Lab
 
 A finite, interactive consumer of the exact Window, Platform, UI, Render
-and Image modules. It requires input-enabled Zig-wire Window and the
-existing private fixture marker; unmarked or inherited desktop
+and Image modules. It requires an explicitly selected input-enabled
+Window transport and the existing private fixture marker; unmarked or inherited desktop
 authority refuses before opening a connection. No SDL, GPU or
 clipboard-manager privilege is required.
 
@@ -58,6 +58,11 @@ python -B zoo/clipboard_live.py --binary zig-out/bin/wattle-clipboard-lab \
   --fixture-manifest /path/to/four-file-fixture.sha256 \
   --scratch /path/to/short-owned-scratch --out /path/to/new-evidence
 ```
+
+Select `-Dwindow-backends=libwayland` and use
+`zig-out/bin/wattle-clipboard-lab-libwayland` for the C transport,
+or build both with `-Dwindow-backends=all`. Both executables use
+the exact same application and Platform source.
 
 The controller owns a fresh private 1024x720 seat and uses the frozen
 fixture's virtual input actor, ordinary independent wl-copy/wl-paste,

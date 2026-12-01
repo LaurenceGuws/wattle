@@ -94,8 +94,7 @@ pub const SendInterest = struct { id: SendId, poll: linux.pollfd, deadline_ns: u
 pub const Retirement = enum { retired, connection_failed };
 
 /// Specialize on a Window transport with input/seat authority.
-/// Currently the Zig-wire lane is admitted. The C adapter needs explicit
-/// server-object and descriptor event admission before it can participate.
+/// Both explicitly selected transports provide the same typed clipboard seam.
 pub fn Owner(comptime api: type) type {
     const wl = api.protocols.wl;
     const client = api.client;
@@ -400,7 +399,7 @@ pub fn Owner(comptime api: type) type {
             // The pinned core release opcode is 2, data_offer event 0,
             // and wl_data_offer.destroy opcode 2. A late introduced offer
             // is independent of its retired parent. The transport owns
-            // its exact destructor until ordered device delete_id.
+            // its exact destructor through the ordered retirement boundary.
             try conn.retireWithLateChild(s.device, 2, 0, 2);
         }
     };

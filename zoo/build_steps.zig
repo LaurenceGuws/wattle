@@ -12,23 +12,27 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     const image = b.modules.get("wattle_image");
     const ui = b.modules.get("wattle_ui");
     const window = b.modules.get("wattle_window_native_cpu");
-    const lab_build = b.step("clipboard-lab-build", "Build the private interactive Clipboard Lab");
+    const lab_build = b.step("clipboard-lab-build", "Build the selected private interactive Clipboard Lab transports");
     if (render != null and image != null and ui != null and target.result.os.tag == .linux and
-        b.modules.get("wattle_platform") != null and b.modules.get("wattle_window_native") != null)
+        b.modules.get("wattle_platform") != null and
+        (b.modules.get("wattle_window_native") != null or b.modules.get("wattle_window_libwayland") != null))
     {
-        const lab = b.createModule(.{ .root_source_file = b.path("zoo/clipboard_lab.zig"), .target = target, .optimize = optimize });
-        lab.addImport("wattle_render", render.?);
-        lab.addImport("wattle_image", image.?);
-        lab.addImport("wattle_ui", ui.?);
-        lab.addImport("wattle_platform", b.modules.get("wattle_platform").?);
-        lab.addImport("window", b.modules.get("wattle_window_native").?);
-        lab.addImport("harness", b.createModule(.{ .root_source_file = b.path("utils/harness.zig"), .target = target, .optimize = optimize }));
-        lab.addImport("private_fixture", b.createModule(.{ .root_source_file = b.path("wattle-window/simulation/private.zig"), .target = target, .optimize = optimize }));
-        const executable = b.addExecutable(.{ .name = "wattle-clipboard-lab", .root_module = lab, .use_llvm = true, .use_lld = false });
-        lab_build.dependOn(&b.addInstallArtifact(executable, .{}).step);
-        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = lab, .use_llvm = true, .use_lld = false })).step);
+        for ([_][]const u8{ "native", "libwayland" }) |lane| {
+            const selected_window = b.modules.get(b.fmt("wattle_window_{s}", .{lane})) orelse continue;
+            const lab = b.createModule(.{ .root_source_file = b.path("zoo/clipboard_lab.zig"), .target = target, .optimize = optimize });
+            lab.addImport("wattle_render", render.?);
+            lab.addImport("wattle_image", image.?);
+            lab.addImport("wattle_ui", ui.?);
+            lab.addImport("wattle_platform", b.modules.get("wattle_platform").?);
+            lab.addImport("window", selected_window);
+            lab.addImport("harness", b.createModule(.{ .root_source_file = b.path("utils/harness.zig"), .target = target, .optimize = optimize }));
+            lab.addImport("private_fixture", b.createModule(.{ .root_source_file = b.path("wattle-window/simulation/private.zig"), .target = target, .optimize = optimize }));
+            const executable = b.addExecutable(.{ .name = if (std.mem.eql(u8, lane, "native")) "wattle-clipboard-lab" else "wattle-clipboard-lab-libwayland", .root_module = lab, .use_llvm = true, .use_lld = false });
+            lab_build.dependOn(&b.addInstallArtifact(executable, .{}).step);
+            test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = lab, .use_llvm = true, .use_lld = false })).step);
+        }
     } else {
-        lab_build.dependOn(&b.addFail("Clipboard Lab requires Linux, Platform, input-enabled Zig-wire Window, Render, UI and Image").step);
+        lab_build.dependOn(&b.addFail("Clipboard Lab requires Linux, Platform, input-enabled Window, Render, UI and Image").step);
     }
     if (render == null or image == null or ui == null or target.result.os.tag != .linux) {
         const refusal = b.addFail("Zoo requires Linux and render, image and UI");

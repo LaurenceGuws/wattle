@@ -92,7 +92,7 @@ fn model(comptime client: type, comptime Input: type) type {
 
             fn validate(l: Limits) !void {
                 if (l.dmabuf != null and !has_dmabuf) return error.BackendUnavailable;
-                if (l.clipboard and (Input == void or @hasDecl(client.Connection, "WsiHandles"))) return error.BackendUnavailable;
+                if (l.clipboard and Input == void) return error.BackendUnavailable;
                 if (l.surfaces == 0 or l.surfaces > max_surfaces or
                     l.buffers_per_surface == 0 or l.buffers_per_surface > max_buffers or
                     l.max_side == 0 or l.max_side > 16384 or
@@ -271,7 +271,7 @@ fn model(comptime client: type, comptime Input: type) type {
             /// Claim the exact selected seat and manager on this display.
             /// The borrower owns the data device and its child objects.
             pub fn claimDataDevice(d: *Display) !DataDeviceLease {
-                if (comptime Input == void or @hasDecl(client.Connection, "WsiHandles")) return error.BackendUnavailable;
+                if (comptime Input == void) return error.BackendUnavailable;
                 try d.available();
                 if (!d.ready()) return error.NotReady;
                 if (!d.input.data_requested or d.input.data_removed) return error.ClipboardUnavailable;
@@ -288,7 +288,7 @@ fn model(comptime client: type, comptime Input: type) type {
             /// Borrow the exact connection for local progress and device
             /// retirement, even after seat loss. No new data-device use.
             pub fn dataDeviceRetirementConnection(d: *Display, lease: DataDeviceLease) !*client.Connection {
-                if (comptime Input == void or @hasDecl(client.Connection, "WsiHandles")) return error.BackendUnavailable;
+                if (comptime Input == void) return error.BackendUnavailable;
                 if (d.driving or d.painting) return error.Reentrant;
                 if (lease.connection != d.conn.requests().display().stamp or lease.serial == 0 or lease.serial != d.input.data_lease or
                     d.input.data_manager == null or !std.meta.eql(d.input.data_manager.?, lease.manager) or
@@ -298,7 +298,7 @@ fn model(comptime client: type, comptime Input: type) type {
 
             /// Borrow the live connection only for the exact attached device.
             pub fn borrowDataDevice(d: *Display, lease: DataDeviceLease) !*client.Connection {
-                if (comptime Input == void or @hasDecl(client.Connection, "WsiHandles")) return error.BackendUnavailable;
+                if (comptime Input == void) return error.BackendUnavailable;
                 const conn = try d.dataDeviceRetirementConnection(lease);
                 try d.available();
                 if (d.input.data_removed or d.input.selected == null or
@@ -308,7 +308,7 @@ fn model(comptime client: type, comptime Input: type) type {
 
             /// Check current eligible keyboard focus without inventing input serials.
             pub fn dataDeviceFocus(d: *Display, lease: DataDeviceLease) !?DataFocus {
-                if (comptime Input == void or @hasDecl(client.Connection, "WsiHandles")) return error.BackendUnavailable;
+                if (comptime Input == void) return error.BackendUnavailable;
                 // zig-audit: acknowledge discard
                 // reason: Only the exact live authority check is needed for the focus snapshot.
                 _ = try d.borrowDataDevice(lease);
@@ -319,7 +319,7 @@ fn model(comptime client: type, comptime Input: type) type {
 
             /// Check exact trigger authority before preparing a publication.
             pub fn checkDataDeviceTrigger(d: *Display, lease: DataDeviceLease, trigger: DataTrigger) !void {
-                if (comptime Input == void or @hasDecl(client.Connection, "WsiHandles")) return error.BackendUnavailable;
+                if (comptime Input == void) return error.BackendUnavailable;
                 // zig-audit: acknowledge discard
                 // reason: Verify the selected healthy lease before checking its input authority.
                 _ = try d.borrowDataDevice(lease);
@@ -328,7 +328,7 @@ fn model(comptime client: type, comptime Input: type) type {
 
             /// Consume one genuine delivered trigger for the exact live seat lease.
             pub fn takeDataDeviceSerial(d: *Display, lease: DataDeviceLease, trigger: DataTrigger) !u32 {
-                if (comptime Input == void or @hasDecl(client.Connection, "WsiHandles")) return error.BackendUnavailable;
+                if (comptime Input == void) return error.BackendUnavailable;
                 // zig-audit: acknowledge discard
                 // reason: The exact healthy borrowed seat is the authority for this input occurrence.
                 _ = try d.borrowDataDevice(lease);
@@ -338,7 +338,7 @@ fn model(comptime client: type, comptime Input: type) type {
             /// Retire the borrow only after its device/listeners no longer
             /// own callback authority. A poisoned connection cannot dispatch.
             pub fn releaseDataDevice(d: *Display, lease: DataDeviceLease) !void {
-                if (comptime Input == void or @hasDecl(client.Connection, "WsiHandles")) return error.BackendUnavailable;
+                if (comptime Input == void) return error.BackendUnavailable;
                 // zig-audit: acknowledge discard
                 // reason: Check the exact live borrow independently of seat or connection health.
                 _ = try d.dataDeviceRetirementConnection(lease);

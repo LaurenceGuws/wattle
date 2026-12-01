@@ -27,10 +27,10 @@ obligation. SDL remains a comparison reference where capabilities overlap.
 | [wattle-platform](wattle-platform/README.md) | Clipboard transfers and focused selection ownership | Zig standard library; caller-selected Window API for clipboard |
 
 Platform owns bounded clipboard pipe transfers and ordinary focused
-Wayland selection receive/source publication on the Zig-wire transport.
-The controlled peer qualifies both paths; real compositor clipboard
-exchange, libwayland parity, primary selection, drag/drop acceptance
-and attention remain separate qualification work.
+Wayland selection receive/source publication on either explicitly
+selected transport. The same controlled and live clipboard consumers
+qualify both implementations within their transport contracts.
+Primary selection, drag/drop acceptance and attention remain open.
 CPU drawing and presentation are implemented; GPU
 rendering and presentation are not implied by the public exports. The
 private GPU, driver WSI and explicit DMA-BUF qualification graphs are

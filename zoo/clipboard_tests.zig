@@ -15,6 +15,7 @@ const payloads = @import("clipboard_payloads.zig");
 const clipboard = platform.clipboard;
 const Clipboard = clipboard.Owner(api);
 const endian = @import("builtin").cpu.arch.endian();
+const is_c = @hasDecl(api.client.Connection, "WsiHandles");
 const input_keymap = "xkb_keymap { xkb_keycodes { minimum=8; maximum=255; <AC01>=38; <AC02>=39; <TAB>=23; <LFSH>=50; <LCTL>=37; }; xkb_types { type \"ONE_LEVEL\" { modifiers=None; level_name[Level1]=\"Any\"; }; type \"TWO_LEVEL\" { modifiers=Shift; map[Shift]=Level2; level_name[Level1]=\"Base\"; level_name[Level2]=\"Shift\"; }; }; xkb_compatibility {}; xkb_symbols { key <AC01> { type=\"TWO_LEVEL\", [ a, A ] }; key <AC02> { type=\"ONE_LEVEL\", [ dead_acute ] }; key <TAB> { type=\"ONE_LEVEL\", [ Tab ] }; key <LFSH> { type=\"ONE_LEVEL\", [ Shift_L ] }; key <LCTL> { type=\"ONE_LEVEL\", [ Control_L ] }; modifier_map Shift { <LFSH> }; modifier_map Control { <LCTL> }; }; };\x00";
 
 fn closeClipboard(clip: *Clipboard) void {
@@ -38,6 +39,8 @@ const Peer = struct {
     length: usize = 0,
     offset: usize = 0,
     registry: wire.ObjectId = .null,
+    compositor: wire.ObjectId = .null,
+    surface_ids: [2]wire.ObjectId = @splat(.null),
     manager: wire.ObjectId = .null,
     seat: wire.ObjectId = .null,
     keyboard: wire.ObjectId = .null,
@@ -57,7 +60,7 @@ const Peer = struct {
             .mapped_bytes = 4096,
             .seat_name = "seat0",
             .clipboard = enabled,
-            .transport = .{ .outgoing_bytes = 4096 },
+            .transport = .{ .incoming_bytes = 4096, .outgoing_bytes = 4096 },
         });
         errdefer p.display.destroy() catch |err| std.debug.panic("fixture display: {t}", .{err});
         try p.flushMetadata();
@@ -82,6 +85,7 @@ const Peer = struct {
             if (r.header.object == p.registry and r.header.opcode == 0) {
                 const id: wire.ObjectId = @fromBackingInt(word(r.payload[r.payload.len - 4 ..]));
                 switch (word(r.payload)) {
+                    1 => p.compositor = id,
                     2 => shm = id,
                     4 => {
                         try t.expectEqual(@as(u32, 3), word(r.payload[r.payload.len - 8 ..]));
@@ -116,7 +120,7 @@ const Peer = struct {
         try proof.sendFragment(p.fd, bytes[0..size], &.{});
         var ready = try p.display.interest();
         ready.poll.revents = linux.POLL.IN;
-        try p.display.advance(ready);
+        p.display.advance(ready) catch |err| return p.display.conn.failure() orelse err;
     }
 
     fn eventFd(p: *Peer, object: wire.ObjectId, iface: *const wire.Interface, opcode: u16, args: []const wire.Arg, fd: wire.Fd) !void {
@@ -126,7 +130,7 @@ const Peer = struct {
         try proof.sendFragment(p.fd, bytes[0..size], &.{fd});
         var ready = try p.display.interest();
         ready.poll.revents = linux.POLL.IN;
-        try p.display.advance(ready);
+        p.display.advance(ready) catch |err| return p.display.conn.failure() orelse err;
     }
 
     fn keymap(p: *Peer) !void {
@@ -227,15 +231,23 @@ const Peer = struct {
     fn top(p: *Peer) !*Surface {
         const s = try Surface.create(p.display, .{ .width = 16, .height = 16 }, .{ .toplevel = .{ .title = "clipboard", .app_id = "fixture" } });
         try p.flushMetadata();
+        var id: wire.ObjectId = .null;
+        while (p.offset < p.length) {
+            const r = try p.next();
+            if (r.header.object == p.compositor and r.header.opcode == 0)
+                id = @fromBackingInt(word(r.payload));
+        }
+        try t.expect(id != .null);
+        p.surface_ids[s.index] = id;
         return s;
     }
 
     fn focus(p: *Peer, surface: *Surface, serial: u32) !void {
-        try p.event(p.keyboard, &wl.Keyboard.interface, 1, &.{ .{ .uint = serial }, .{ .object = surface.surface.id }, .{ .array = &.{} } });
+        try p.event(p.keyboard, &wl.Keyboard.interface, 1, &.{ .{ .uint = serial }, .{ .object = p.surface_ids[surface.index] }, .{ .array = &.{} } });
     }
 
     fn unfocus(p: *Peer, surface: *Surface, serial: u32) !void {
-        try p.event(p.keyboard, &wl.Keyboard.interface, 2, &.{ .{ .uint = serial }, .{ .object = surface.surface.id } });
+        try p.event(p.keyboard, &wl.Keyboard.interface, 2, &.{ .{ .uint = serial }, .{ .object = p.surface_ids[surface.index] } });
     }
 
     fn attach(p: *Peer, allocator: std.mem.Allocator, limits: clipboard.Limits) !*Clipboard {
@@ -261,33 +273,58 @@ const Peer = struct {
         try p.event(p.device, &wl.DataDevice.interface, 5, &.{.{ .object = id }});
     }
 
-    fn flush(p: *Peer, fds: []wire.Fd, used: *usize) !void {
-        // Witness actual socket delivery, not merely queued bytes.
-        const pending = p.display.conn.testSession().pending();
-        var expected: [8192]u8 = undefined;
-        try t.expect(pending.bytes.len <= expected.len);
-        const size = pending.bytes.len;
-        const count = pending.fds.len;
-        @memcpy(expected[0..size], pending.bytes);
-        const before = used.*;
-        var sent = false;
-        for (0..16) |_| {
-            if (try p.display.flushSome() == .idle) {
-                sent = true;
-                break;
-            }
+    fn pending(p: *Peer) struct { bytes: usize, fds: usize } {
+        if (comptime is_c) {
+            const counts = p.display.conn.testPendingCounts();
+            return .{ .bytes = counts.bytes, .fds = counts.fds };
+        } else {
+            const queued = p.display.conn.testSession().pending();
+            return .{ .bytes = queued.bytes.len, .fds = queued.fds.len };
         }
-        try t.expect(sent);
+    }
+
+    fn flush(p: *Peer, fds: []wire.Fd, used: *usize) !void {
+        // Both transports use actual wire bytes and SCM_RIGHTS from the
+        // peer socket. C's conservative accepted-request counters are
+        // not a raw queue view; never treat local handle IDs as wire IDs.
+        const expected = p.pending();
+        const before = used.*;
         p.length = 0;
         p.offset = 0;
         for (0..16) |_| {
-            if (p.length == size) break;
-            const n = try proof.receiveFragment(p.fd, p.bytes[p.length..size], fds, used);
-            if (n == 0) return error.MissingRequest;
-            p.length += n;
+            const progress = try p.display.flushSome();
+            while (true) {
+                if (p.length == p.bytes.len) return error.FixtureCapacity;
+                const n = try proof.receiveFragment(p.fd, p.bytes[p.length..], fds, used);
+                if (n == 0) break;
+                p.length += n;
+            }
+            if (progress == .idle) {
+                try t.expectEqual(expected.bytes, p.length);
+                try t.expectEqual(expected.fds, used.* - before);
+                return;
+            }
         }
-        try t.expectEqualSlices(u8, expected[0..size], p.bytes[0..p.length]);
-        try t.expectEqual(count, used.* - before);
+        return error.FixtureFlush;
+    }
+
+    // C retains a released parent until its additional ordered sync.
+    // Decode the actual request, never inspect the opaque proxy table.
+    fn retirementFence(p: *Peer) !?wire.ObjectId {
+        if (comptime !is_c) return null;
+        const r = try p.next();
+        try t.expectEqual(wire.ObjectId.display, r.header.object);
+        try t.expectEqual(@as(u16, 0), r.header.opcode);
+        return @fromBackingInt(word(r.payload));
+    }
+
+    fn finishRetirement(p: *Peer, device: wire.ObjectId) !void {
+        const fence_id = try p.retirementFence();
+        try t.expectEqual(p.length, p.offset);
+        if (fence_id) |cb| {
+            try p.event(.display, &wl.Display.interface, 1, &.{.{ .uint = @backingInt(device) }});
+            try p.fence(cb);
+        }
     }
 
     fn flushMetadata(p: *Peer) !void {
@@ -361,7 +398,7 @@ test "one selected seat, real offer replacement and independent pipe occurrence"
         try clip.inventory(offer, &inventory);
         try t.expectEqual(@as(u16, 2), inventory.count);
         try t.expectEqualStrings("application/octet-stream", inventory.name(1).?);
-        try t.expectEqual(@as(usize, 0), p.display.conn.testSession().pending().bytes.len);
+        try t.expectEqual(@as(usize, 0), p.pending().bytes);
         try t.expectError(error.MimeUnavailable, clip.receive(offer, "text/html", 0, bounds(6)));
         try t.expectError(error.ReadBudget, clip.receive(offer, "application/octet-stream", 0, bounds(13)));
         const read = try clip.receive(offer, "application/octet-stream", 0, bounds(6));
@@ -404,7 +441,7 @@ test "one selected seat, real offer replacement and independent pipe occurrence"
 
         // An unaccepted drag is not a selection and sends no receive.
         try p.introduce(third, &.{"text/uri-list"});
-        try p.event(p.device, &wl.DataDevice.interface, 1, &.{ .{ .uint = 15 }, .{ .object = b.surface.id }, .{ .fixed = .fromInt(1) }, .{ .fixed = .fromInt(2) }, .{ .object = third } });
+        try p.event(p.device, &wl.DataDevice.interface, 1, &.{ .{ .uint = 15 }, .{ .object = p.surface_ids[b.index] }, .{ .fixed = .fromInt(1) }, .{ .fixed = .fromInt(2) }, .{ .object = third } });
         try p.flushMetadata();
         const reject = try p.next();
         try t.expectEqual(third, reject.header.object);
@@ -496,7 +533,7 @@ test "clipboard discovery is opt-in and selected manager retirement invalidates 
         const release = try p.next();
         try t.expectEqual(p.device, release.header.object);
         try t.expectEqual(@as(u16, 2), release.header.opcode);
-        try t.expectEqual(p.length, p.offset);
+        try p.finishRetirement(p.device);
         try p.global(7, "wl_data_device_manager", 4);
         try p.flushMetadata();
         try t.expectEqual(@as(usize, 0), p.length);
@@ -531,19 +568,22 @@ test "bounded metadata is lazy, complete, and retired under pressure" {
         var snapshot: clipboard.Inventory = .{};
         try clip.inventory(initial, &snapshot);
 
-        // Admit no partial inventory after an embedded NUL. The
-        // transport decoder preserves the exact length of the string.
-        try p.introduce(second, &.{});
-        // Deliberately bypass the request encoder, which correctly
-        // refuses embedded-NUL strings before producing wire bytes.
-        var malformed: [16]u8 = undefined;
-        (wire.wire.Header{ .object = second, .opcode = 0, .size = 16 }).encode(malformed[0..8]);
-        std.mem.writeInt(u32, malformed[8..12], 4, endian);
-        @memcpy(malformed[12..16], &[_]u8{ 'a', 0, 'b', 0 });
-        try proof.sendFragment(p.fd, &malformed, &.{});
-        var malformed_ready = try p.display.interest();
-        malformed_ready.poll.revents = linux.POLL.IN;
-        try p.display.advance(malformed_ready);
+        if (comptime is_c) {
+            // C exposes only NUL-terminated strings, not original
+            // encoded lengths. Empty names are invalid on both paths;
+            // malformed embedded-NUL wire rejection is native-only.
+            try p.introduce(second, &.{""});
+        } else {
+            try p.introduce(second, &.{});
+            var malformed: [16]u8 = undefined;
+            (wire.wire.Header{ .object = second, .opcode = 0, .size = 16 }).encode(malformed[0..8]);
+            std.mem.writeInt(u32, malformed[8..12], 4, endian);
+            @memcpy(malformed[12..16], &[_]u8{ 'a', 0, 'b', 0 });
+            try proof.sendFragment(p.fd, &malformed, &.{});
+            var malformed_ready = try p.display.interest();
+            malformed_ready.poll.revents = linux.POLL.IN;
+            try p.display.advance(malformed_ready);
+        }
         try p.select(second);
         try t.expectError(error.MimeLimit, clip.selection());
         try t.expectError(error.MimeLimit, clip.receive(initial, "text/plain", 0, bounds(1)));
@@ -574,15 +614,19 @@ test "bounded metadata is lazy, complete, and retired under pressure" {
         const alloc_count = account.allocations;
         for (0..170) |_| try s.surface.damageBuffer(p.display.conn.requests(), 0, 0, 1, 1);
         try p.display.barrier();
-        try t.expectEqual(@as(usize, 4092), p.display.conn.testSession().pending().bytes.len);
+        try t.expectEqual(@as(usize, 4092), p.pending().bytes);
         try t.expectError(error.CapacityExceeded, clip.receive(offer, "application/octet-stream", 0, bounds(6)));
         try t.expectEqual(@as(usize, 0), clip.committedBytes());
         try t.expectEqual(fd_count, try proof.fdCount());
         try t.expectEqual(alloc_count, account.allocations);
-        try t.expectEqual(@as(usize, 4092), p.display.conn.testSession().pending().bytes.len);
-        try t.expectEqual(@as(usize, 0), p.display.conn.testSession().pending().fds.len);
+        try t.expectEqual(@as(usize, 4092), p.pending().bytes);
+        try t.expectEqual(@as(usize, 0), p.pending().fds);
         try p.flushMetadata();
-        try p.fence(p.display.sync.?.id);
+        while (p.offset < p.length) {
+            const request = try p.next();
+            if (request.header.object == .display and request.header.opcode == 0)
+                try p.fence(@fromBackingInt(word(request.payload)));
+        }
         const read = try clip.receive(offer, "application/octet-stream", 0, bounds(6));
         defer if (!closed) cancelRead(clip, read);
         var writer = try p.receiveFd(second, "application/octet-stream");
@@ -654,6 +698,7 @@ test "selected seat replacement does not retarget the attached owner" {
         const release = try p.next();
         try t.expectEqual(old_device, release.header.object);
         try t.expectEqual(@as(u16, 2), release.header.opcode);
+        try p.finishRetirement(old_device);
         // Explicitly attach a new owner to the new seat occurrence.
         const replacement = try p.attach(t.allocator, .{ .committed_bytes = 8 });
         defer closeClipboard(replacement);
@@ -675,7 +720,7 @@ test "constructor and asynchronous metadata allocation refusal retain exact auth
         defer p.deinit();
         var failing = t.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
         try t.expectError(error.OutOfMemory, Clipboard.open(failing.allocator(), p.display, .{ .committed_bytes = 8 }));
-        try t.expectEqual(@as(usize, 0), p.display.conn.testSession().pending().bytes.len);
+        try t.expectEqual(@as(usize, 0), p.pending().bytes);
         // Successful retry proves the failed constructor did not claim
         // the seat. Fail the first asynchronous offer allocation.
         var account = t.FailingAllocator.init(t.allocator, .{ .fail_index = 1 });
@@ -713,7 +758,7 @@ test "connection loss cannot complete a queued receive as an empty clipboard" {
         const offer = (try clip.selection()).?;
         const read = try clip.receive(offer, "text/plain", 0, bounds(8));
         defer if (!closed) cancelRead(clip, read);
-        try t.expectEqual(@as(usize, 1), p.display.conn.testSession().pending().fds.len);
+        try t.expectEqual(@as(usize, 1), p.pending().fds);
         const fd = (try clip.interest(read)).poll.fd;
         try t.expectEqual(linux.E.SUCCESS, linux.errno(linux.shutdown(p.fd, linux.SHUT.RDWR)));
         var interest = try p.display.interest();
@@ -794,16 +839,18 @@ test "partial clipboard wire retirement poisons before freeing callback state" {
         for (0..169) |_| try s.surface.damageBuffer(p.display.conn.requests(), 0, 0, 1, 1);
         try s.surface.offset(p.display.conn.requests(), 0, 0);
         try s.surface.offset(p.display.conn.requests(), 0, 0);
-        try t.expectEqual(@as(usize, 4088), p.display.conn.testSession().pending().bytes.len);
+        try t.expectEqual(@as(usize, 4088), p.pending().bytes);
         try t.expectEqual(clipboard.Retirement.connection_failed, try clip.close());
         closed = true;
         try t.expect(p.display.conn.failure() != null);
         try t.expectEqual(account.allocated_bytes, account.freed_bytes);
-        const queued = p.display.conn.testSession().pending().bytes;
-        try t.expectEqual(@as(usize, 4096), queued.len);
-        const final = wire.wire.Header.decode(queued[4088..4096]);
-        try t.expectEqual(first, final.object);
-        try t.expectEqual(@as(u16, 2), final.opcode);
+        try t.expectEqual(@as(usize, 4096), p.pending().bytes);
+        if (comptime !is_c) {
+            const queued = p.display.conn.testSession().pending().bytes;
+            const final = wire.wire.Header.decode(queued[4088..4096]);
+            try t.expectEqual(first, final.object);
+            try t.expectEqual(@as(u16, 2), final.opcode);
+        }
     }
     try t.expectEqual(before, try proof.fdCount());
 }
@@ -821,17 +868,24 @@ test "late server offers on a released device get exact independent destructors"
         const release = try p.next();
         try t.expectEqual(old, release.header.object);
         try t.expectEqual(@as(u16, 2), release.header.opcode);
+        const retirement_fence = try p.retirementFence();
         // Already in-flight events may arrive after the client queues
         // release. The owner allocation is gone; independently created
         // server offers still need a real destructor.
         try p.introduce(first, &.{"text/plain"});
         try p.select(first);
+        if (comptime is_c) {
+            try t.expectEqual(@as(usize, 0), p.pending().bytes);
+            try p.event(.display, &wl.Display.interface, 1, &.{.{ .uint = @backingInt(old) }});
+            try p.fence(retirement_fence.?);
+        }
         try p.flushMetadata();
         const destroy = try p.next();
         try t.expectEqual(first, destroy.header.object);
         try t.expectEqual(@as(u16, 2), destroy.header.opcode);
         try t.expectEqual(p.length, p.offset);
-        try p.event(.display, &wl.Display.interface, 1, &.{.{ .uint = @backingInt(old) }});
+        if (comptime !is_c)
+            try p.event(.display, &wl.Display.interface, 1, &.{.{ .uint = @backingInt(old) }});
         const replacement = try p.attach(t.allocator, .{ .committed_bytes = 4 });
         defer closeClipboard(replacement);
         try p.focus(try p.top(), 1);
@@ -841,7 +895,7 @@ test "late server offers on a released device get exact independent destructors"
         var inventory: clipboard.Inventory = .{};
         try replacement.inventory(offer, &inventory);
         try t.expectEqualStrings("text/plain", inventory.name(0).?);
-        try t.expectEqual(@as(usize, 0), p.display.conn.testSession().pending().bytes.len);
+        try t.expectEqual(@as(usize, 0), p.pending().bytes);
         try t.expect(p.display.conn.failure() == null);
     }
     try t.expectEqual(before, try proof.fdCount());
@@ -856,13 +910,21 @@ test "late independent offer destructor refusal is terminal and locally clean" {
         const clip = try p.attach(t.allocator, .{ .committed_bytes = 4 });
         try t.expectEqual(clipboard.Retirement.retired, try clip.close());
         try p.flushMetadata();
+        const release = try p.next();
+        try t.expectEqual(p.device, release.header.object);
+        try t.expectEqual(@as(u16, 2), release.header.opcode);
+        const fence_id = try p.retirementFence();
         const s = try p.top();
         for (0..170) |_| try s.surface.damageBuffer(p.display.conn.requests(), 0, 0, 1, 1);
         try p.display.barrier();
-        try t.expectEqual(@as(usize, 4092), p.display.conn.testSession().pending().bytes.len);
-        try t.expectError(error.CapacityExceeded, p.introduce(first, &.{}));
+        try t.expectEqual(@as(usize, 4092), p.pending().bytes);
+        if (comptime is_c) {
+            try p.introduce(first, &.{});
+            try p.event(.display, &wl.Display.interface, 1, &.{.{ .uint = @backingInt(p.device) }});
+            try t.expectError(error.CapacityExceeded, p.fence(fence_id.?));
+        } else try t.expectError(error.CapacityExceeded, p.introduce(first, &.{}));
         try t.expect(p.display.conn.failure() != null);
-        try t.expectEqual(@as(usize, 4092), p.display.conn.testSession().pending().bytes.len);
+        try t.expectEqual(@as(usize, 4092), p.pending().bytes);
     }
     try t.expectEqual(before, try proof.fdCount());
 }
@@ -1077,7 +1139,7 @@ test "publication requires delivered physical input, not queued, synthetic or fo
         var forged = delivered;
         forged.ticket +%= 1;
         try t.expectError(error.StaleDataTrigger, clip.clear(forged));
-        try t.expectEqual(@as(usize, 0), p.display.conn.testSession().pending().bytes.len);
+        try t.expectEqual(@as(usize, 0), p.pending().bytes);
         try clip.clear(delivered);
         try t.expectError(error.StaleDataTrigger, clip.clear(delivered));
         try p.flushMetadata();
@@ -1124,7 +1186,7 @@ test "publication requires delivered physical input, not queued, synthetic or fo
         try t.expectEqual(p.seat, get.header.object);
         try t.expectEqual(@as(u16, 0), get.header.opcode);
         const pointer: wire.ObjectId = @fromBackingInt(word(get.payload));
-        try p.event(pointer, &wl.Pointer.interface, 0, &.{ .{ .uint = 17 }, .{ .object = s.surface.id }, .{ .fixed = .fromInt(1) }, .{ .fixed = .fromInt(2) } });
+        try p.event(pointer, &wl.Pointer.interface, 0, &.{ .{ .uint = 17 }, .{ .object = p.surface_ids[s.index] }, .{ .fixed = .fromInt(1) }, .{ .fixed = .fromInt(2) } });
         try p.event(pointer, &wl.Pointer.interface, 3, &.{ .{ .uint = 18 }, .{ .uint = 18 }, .{ .uint = 272 }, .{ .uint = 1 } });
         const pending = p.display.input.pending[p.display.input.pending_count - 1].dataTrigger().?;
         try t.expectError(error.StaleDataTrigger, clip.clear(pending));
@@ -1137,7 +1199,7 @@ test "publication requires delivered physical input, not queued, synthetic or fo
         try p.event(pointer, &wl.Pointer.interface, 3, &.{ .{ .uint = 19 }, .{ .uint = 19 }, .{ .uint = 272 }, .{ .uint = 0 } });
         try p.event(pointer, &wl.Pointer.interface, 5, &.{});
         const release = try p.deliveredTrigger(s);
-        try p.event(pointer, &wl.Pointer.interface, 1, &.{ .{ .uint = 20 }, .{ .object = s.surface.id } });
+        try p.event(pointer, &wl.Pointer.interface, 1, &.{ .{ .uint = 20 }, .{ .object = p.surface_ids[s.index] } });
         try p.event(pointer, &wl.Pointer.interface, 5, &.{});
         try t.expectError(error.StaleDataTrigger, clip.clear(release));
         try t.expect(p.display.conn.failure() == null);
@@ -1176,7 +1238,7 @@ test "publication preflight and allocation refusal preserve previous source and 
             try t.expectError(error.OutOfMemory, clip.publish(token, &.{"old"}, &one_representation));
             try t.expectEqual(idle, account.allocated_bytes - account.freed_bytes);
             try t.expectEqual(@as(usize, 0), clip.retainedBytes());
-            try t.expectEqual(@as(usize, 0), p.display.conn.testSession().pending().bytes.len);
+            try t.expectEqual(@as(usize, 0), p.pending().bytes);
         }
         account.fail_index = std.math.maxInt(usize);
         try clip.publish(token, &.{"old"}, &one_representation);
@@ -1185,7 +1247,7 @@ test "publication preflight and allocation refusal preserve previous source and 
         const next = try p.deliveredTrigger(s);
         try t.expectError(error.SourceBudget, clip.publish(next, &.{"123456"}, &one_representation));
         try t.expectEqual(@as(usize, 3), clip.retainedBytes());
-        try t.expectEqual(@as(usize, 0), p.display.conn.testSession().pending().bytes.len);
+        try t.expectEqual(@as(usize, 0), p.pending().bytes);
         // The existing source still serves the exact original bytes.
         const fd = try p.sendRequest(source, "text/plain");
         defer proof.close(fd);
@@ -1271,7 +1333,7 @@ test "partial source publication fails closed without retaining the prepared can
         try t.expect(p.display.conn.failure() != null);
         try t.expectEqual(@as(usize, 0), clip.retainedBytes());
         try t.expectEqual(idle, account.allocated_bytes - account.freed_bytes);
-        try t.expectEqual(@as(usize, 4092), p.display.conn.testSession().pending().bytes.len);
+        try t.expectEqual(@as(usize, 4092), p.pending().bytes);
         try t.expectEqual(clipboard.Retirement.connection_failed, try clip.close());
         closed = true;
         try t.expectEqual(account.allocated_bytes, account.freed_bytes);
@@ -1342,7 +1404,7 @@ test "publication is explicit and constructor allocation refusal leaves no lease
             var account = t.FailingAllocator.init(t.allocator, .{ .fail_index = index });
             try t.expectError(error.OutOfMemory, Clipboard.open(account.allocator(), p.display, .{ .committed_bytes = 4, .publication = publication_limits }));
             try t.expectEqual(account.allocated_bytes, account.freed_bytes);
-            try t.expectEqual(@as(usize, 0), p.display.conn.testSession().pending().bytes.len);
+            try t.expectEqual(@as(usize, 0), p.pending().bytes);
         }
         const clip = try p.attach(t.allocator, .{ .committed_bytes = 4 });
         defer closeClipboard(clip);
@@ -1355,7 +1417,7 @@ test "publication is explicit and constructor allocation refusal leaves no lease
         try t.expectError(error.PublicationDisabled, clip.publish(trigger, &.{"x"}, &one_representation));
         try t.expectError(error.PublicationDisabled, clip.clear(trigger));
         try t.expectError(error.PublicationDisabled, clip.sendInterest(0));
-        try t.expectEqual(@as(usize, 0), p.display.conn.testSession().pending().bytes.len);
+        try t.expectEqual(@as(usize, 0), p.pending().bytes);
     }
     try t.expectEqual(before, try proof.fdCount());
 }

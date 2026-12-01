@@ -1,4 +1,4 @@
-//! Experimental libwayland backend for the CPU role subset.
+//! Libwayland backend for the explicitly admitted role and input subset.
 //! Native proxies own the wire connection. Adapter slots are local handles,
 //! not Wayland IDs. No second raw Session or encoder is constructed.
 const std = @import("std");
@@ -40,6 +40,10 @@ fn abiInterface(iface: *const Interface) ?*const c.wl_interface {
         .{ wl.Seat, &c.wl_seat_interface },
         .{ wl.Keyboard, &c.wl_keyboard_interface },
         .{ wl.Pointer, &c.wl_pointer_interface },
+        .{ wl.DataDeviceManager, &c.wl_data_device_manager_interface },
+        .{ wl.DataDevice, &c.wl_data_device_interface },
+        .{ wl.DataOffer, &c.wl_data_offer_interface },
+        .{ wl.DataSource, &c.wl_data_source_interface },
         .{ wp.CursorShapeManagerV1, &c.wp_cursor_shape_manager_v1_interface },
         .{ wp.CursorShapeDeviceV1, &c.wp_cursor_shape_device_v1_interface },
         .{ zwp.TextInputManagerV3, &c.zwp_text_input_manager_v3_interface },
@@ -112,12 +116,19 @@ const Entry = struct {
     iface: ?*const Interface = null,
     version: u32 = 0,
     proxy: ?Proxy = null,
+    server: bool = false,
+    retired: bool = false,
+    late_parent: u64 = 0,
     wsi_pin: ?u64 = null,
     // zig-audit: acknowledge anyopaque
     // reason: Per-entry context is an erased borrowed pointer, never a separately owned allocation.
     context: ?*anyopaque = null,
     listener: ?Listener = null,
 };
+
+// Exact retained proxy and ordered callback. The retired object is
+// locally nonoperable; a data device also owns late independent offers.
+const Retirement = struct { object: Handle, fence: Handle };
 
 const State = struct {
     gpa: std.mem.Allocator,
@@ -129,6 +140,13 @@ const State = struct {
     serial: u32 = 1,
     limits: Limits,
     entries: std.ArrayList(Entry) = .empty,
+    clients: usize = 2, // null slot and display
+    servers: usize = 0,
+    retirements: std.ArrayList(Retirement) = .empty,
+    // Terminal dispatch-only rejected children use their otherwise
+    // unused C user-data field as the next pointer. No allocation
+    // is needed to retain them until the C closure batch has drained.
+    rejected: ?Proxy = null,
     // zig-audit: acknowledge anyerror
     // reason: Record the first transport/protocol/application callback error without erasing its identity.
     failure: ?anyerror = null,
@@ -158,7 +176,7 @@ const State = struct {
         if (i == 0 or i >= s.entries.items.len) return error.InvalidObject;
         const entry = &s.entries.items[i];
         if (entry.iface == null or entry.stamp != h.stamp or
-            (live and entry.proxy == null)) return error.InvalidObject;
+            (live and (entry.proxy == null or entry.retired))) return error.InvalidObject;
         if (iface) |expected| if (entry.iface != expected) return error.InvalidObject;
         return entry;
     }
@@ -168,38 +186,75 @@ const State = struct {
         return null;
     }
 
-    fn reserve(s: *State, iface: *const Interface, version: u32) RequestError!Handle {
-        if (s.failure != null or s.prepared != null or s.foreign_turn != null) return error.SessionFailed;
+    fn admitInterface(iface: *const Interface, version: u32) RequestError!void {
         const abi = abiInterface(iface) orelse return error.UnsupportedVersion;
         if (version == 0 or version > iface.version or version > abi.version) return error.UnsupportedVersion;
-        // Incoming descriptors are admitted only for the exact pinned
-        // keyboard.keymap event. Server-created objects remain outside
-        // this qualified subset.
         for (iface.events, 0..) |event, opcode| {
             if (event.since > version) continue;
             for (event.args) |arg| {
-                if (arg.kind == .new_id) return error.UnsupportedVersion;
-                if (arg.kind == .fd and (iface != &wl.Keyboard.interface or opcode != 0 or event.fdCount() != 1))
-                    return error.UnsupportedVersion;
+                // Only this pinned independent server child and these
+                // two exact FD event shapes enter the adapter.
+                if (arg.kind == .new_id and !(iface == &wl.DataDevice.interface and opcode == 0 and
+                    event.args.len == 1 and arg.interface == &wl.DataOffer.interface)) return error.UnsupportedVersion;
+                if (arg.kind == .fd and !(event.fdCount() == 1 and
+                    ((iface == &wl.Keyboard.interface and opcode == 0) or
+                        (iface == &wl.DataSource.interface and opcode == 1)))) return error.UnsupportedVersion;
             }
         }
+    }
+
+    fn reserveSlot(s: *State, iface: *const Interface, version: u32, server: bool) RequestError!Handle {
+        if (s.failure != null or s.prepared != null or s.foreign_turn != null) return error.SessionFailed;
+        try admitInterface(iface, version);
+        if (server) {
+            if (s.servers >= s.limits.server_slots) return error.CapacityExceeded;
+        } else if (s.clients >= s.limits.client_slots) return error.CapacityExceeded;
         if (s.serial == std.math.maxInt(u32)) return error.IdentityExhausted;
         var index: usize = 2;
         while (index < s.entries.items.len and s.entries.items[index].iface != null) : (index += 1) {}
         if (index == s.entries.items.len) {
-            if (index >= s.limits.client_slots) return error.CapacityExceeded;
+            const limit = if (server) s.clients + s.limits.server_slots else s.limits.client_slots + s.servers;
+            if (index >= limit) return error.CapacityExceeded;
             if (index == s.entries.capacity)
-                try s.entries.ensureTotalCapacityPrecise(s.gpa, @min(s.limits.client_slots, index + index / 2 + 8));
+                try s.entries.ensureTotalCapacityPrecise(s.gpa, @min(limit, index + index / 2 + 8));
             s.entries.appendAssumeCapacity(.{});
         }
         s.serial += 1;
         const stamp = s.prefix | s.serial;
-        s.entries.items[index] = .{ .stamp = stamp, .iface = iface, .version = version };
+        s.entries.items[index] = .{ .stamp = stamp, .iface = iface, .version = version, .server = server };
+        if (server) s.servers += 1 else s.clients += 1;
         return .{ .id = @fromBackingInt(@as(u32, @intCast(index))), .stamp = stamp };
     }
 
+    fn reserve(s: *State, iface: *const Interface, version: u32) RequestError!Handle {
+        return s.reserveSlot(iface, version, false);
+    }
+
     fn discard(s: *State, index: usize) void {
+        std.debug.assert(index >= 2 and s.entries.items[index].iface != null);
+        if (s.entries.items[index].server) s.servers -= 1 else s.clients -= 1;
         s.entries.items[index] = .{};
+    }
+
+    fn adoptOffer(s: *State, unadmitted: *?Proxy, parent: Entry) !Handle {
+        const proxy = unadmitted.* orelse return error.InvalidNewId;
+        const raw = c.wl_proxy_get_id(proxy);
+        if (raw < protocol.ObjectId.server_start or
+            raw - protocol.ObjectId.server_start >= s.limits.server_slots or
+            s.slotFor(proxy) != null or c.wl_proxy_get_display(proxy) != s.display or
+            c.wl_proxy_get_interface(proxy) != &c.wl_data_offer_interface)
+            return error.InvalidNewId;
+        // C's server-created proxy inherits its parent's version. The
+        // admitted protocol version is capped by the child interface.
+        const version = @min(parent.version, wl.DataOffer.interface.version);
+        if (c.wl_proxy_get_version(proxy) != parent.version) return error.UnsupportedVersion;
+        const h = try s.reserveSlot(&wl.DataOffer.interface, version, true);
+        const index: usize = @backingInt(h.id);
+        errdefer s.discard(index);
+        if (c.wl_proxy_add_dispatcher(proxy, dispatcher, s, s) != 0) return error.DispatcherSetup;
+        s.entries.items[index].proxy = proxy;
+        unadmitted.* = null;
+        return h;
     }
 
     fn assertLeaseBalance(s: *const State) void {
@@ -253,7 +308,7 @@ const State = struct {
         }
     };
 
-    fn request(s: *State, object: Handle, comptime iface: *const Interface, comptime opcode: u16, args: []const RequestArg) RequestError!void {
+    fn request(s: *State, object: Handle, comptime iface: *const Interface, comptime opcode: u16, args: []const RequestArg, comptime retain_destructor: bool) RequestError!void {
         if (s.failure != null or s.prepared != null or s.foreign_turn != null) return error.SessionFailed;
         const sig = comptime iface.requests[opcode];
         var checked: protocol.request.Checked(sig, RequestResolver) = undefined;
@@ -297,10 +352,10 @@ const State = struct {
                 .fd => .{ .h = source.?.number() },
             };
         }
-        const flags: u32 = if (sig.destructor) c.WL_MARSHAL_FLAG_DESTROY else 0;
+        const flags: u32 = if (sig.destructor and !retain_destructor) c.WL_MARSHAL_FLAG_DESTROY else 0;
         const created = c.wl_proxy_marshal_array_flags(entry.proxy.?, opcode, child_abi, child_version, flags, &native_args);
         // libwayland consumes a destructor proxy even on marshal failure.
-        if (sig.destructor) s.discard(@backingInt(object.id));
+        if (sig.destructor and !retain_destructor) s.discard(@backingInt(object.id));
         if (child) |h| {
             if (created) |p| {
                 s.entries.items[@backingInt(h.id)].proxy = p;
@@ -354,6 +409,13 @@ const State = struct {
         args: [*c]c.wl_argument,
     ) callconv(.c) c_int {
         defer closeUndelivered(message, args);
+        // C creates a proxy during demarshalling, before this callback.
+        // Only the pinned data_offer event has a new_id in this adapter.
+        // Keep exact local destruction responsibility even after poison.
+        // Do not modify the C object argument: its closure owns a ref.
+        // zig-audit: acknowledge ptr_cast
+        // reason: The admitted single new_id C event carries its freshly created wl_proxy as wl_object.
+        var unadmitted: ?Proxy = if (std.mem.eql(u8, std.mem.span(message.*.signature), "n") and args[0].o != null) @ptrCast(args[0].o) else null;
         // zig-audit: acknowledge ptr_cast
         // reason: wl_proxy_add_dispatcher installed exactly this State pointer as the C implementation cookie.
         // zig-audit: acknowledge align_cast
@@ -361,6 +423,15 @@ const State = struct {
         // zig-audit: acknowledge const_cast
         // reason: C exposes the implementation cookie as const; the original State is mutable and owned by this reactor.
         const s: *State = @ptrCast(@alignCast(@constCast(implementation.?)));
+        defer if (unadmitted) |child| {
+            // C may have queued later object arguments referring to
+            // this child. Preserve the exact proxy until the callback
+            // batch ends, even when its admission allocation failed.
+            // zig-audit: acknowledge ptr_cast
+            // reason: The rejected proxy has no installed application context; its unused user_data holds only our exact next proxy.
+            c.wl_proxy_set_user_data(child, if (s.rejected) |next| @ptrCast(next) else null);
+            s.rejected = child;
+        };
         if (s.failure != null) return 0;
         // WSI must use its own event queue. A foreign callback into our
         // registered default-queue owner is not an admitted dispatch.
@@ -373,11 +444,11 @@ const State = struct {
         s.deliver(@ptrCast(target orelse {
             s.poison(error.InvalidObject);
             return 0;
-        }), opcode, args) catch |err| s.poison(err);
+        }), opcode, args, &unadmitted) catch |err| s.poison(err);
         return 0;
     }
 
-    fn deliver(s: *State, proxy: Proxy, opcode: u32, native_args: [*c]c.wl_argument) !void {
+    fn deliver(s: *State, proxy: Proxy, opcode: u32, native_args: [*c]c.wl_argument, unadmitted: *?Proxy) !void {
         const index = s.slotFor(proxy) orelse return error.InvalidObject;
         const entry = s.entries.items[index];
         const iface = entry.iface.?;
@@ -385,6 +456,21 @@ const State = struct {
         const sig = iface.events[opcode];
         if (sig.since > entry.version or sig.args.len > protocol.wire.max_args) return error.InvalidMessage;
         if (sig.fdCount() > s.limits.incoming_fds) return error.CapacityExceeded;
+        if (entry.retired) {
+            // Keep a late child proxy in C's map until the ordered
+            // fence. Later in-flight selection/enter events can still
+            // reference its wire ID. Immediate proxy destruction makes
+            // C's demarshaller fail on those otherwise legal references.
+            if (iface == &wl.Surface.interface or (iface == &wl.DataOffer.interface and entry.late_parent != 0)) return;
+            if (iface != &wl.DataDevice.interface) return error.InvalidObject;
+            if (opcode == 0) {
+                const h = try s.adoptOffer(unadmitted, entry);
+                const child = &s.entries.items[@backingInt(h.id)];
+                child.retired = true;
+                child.late_parent = entry.stamp;
+            }
+            return;
+        }
         var args: [protocol.wire.max_args]protocol.Arg = undefined;
         var stamps: [protocol.wire.max_args]u64 = @splat(0);
         for (sig.args, 0..) |spec, i| {
@@ -406,16 +492,13 @@ const State = struct {
                     break :blk .{ .array = @as([*]const u8, @ptrCast(data))[0..array.size] };
                 },
                 .object => blk: {
+                    const retired_focus = (i == 1 and
+                        ((iface == &wl.Keyboard.interface and (opcode == 1 or opcode == 2)) or
+                            (iface == &wl.Pointer.interface and (opcode == 0 or opcode == 1)))) or
+                        (i == 0 and iface == &zwp.TextInputV3.interface and (opcode == 0 or opcode == 1));
                     if (a.o == null) {
-                        // The pinned C demarshaller rejects actual null
-                        // on a nonnullable wire argument. It then replaces
-                        // a locally retired proxy with NULL in focus
-                        // events. Preserve that as a nonoperable null
-                        // handle, never invent the retired occurrence.
-                        const retired_focus = (i == 1 and
-                            ((iface == &wl.Keyboard.interface and (opcode == 1 or opcode == 2)) or
-                                (iface == &wl.Pointer.interface and (opcode == 0 or opcode == 1)))) or
-                            (i == 0 and iface == &zwp.TextInputV3.interface and (opcode == 0 or opcode == 1));
+                        // A real null on a nonnullable argument was
+                        // already rejected by C. Never invent a handle.
                         if (!spec.nullable and !retired_focus) return error.InvalidObject;
                         break :blk .{ .object = .null };
                     }
@@ -424,6 +507,10 @@ const State = struct {
                     const other = s.slotFor(@ptrCast(a.o)) orelse return error.InvalidObject;
                     const value = s.entries.items[other];
                     if (spec.interface) |expected| if (value.iface != expected) return error.InvalidObject;
+                    if (value.retired) {
+                        if (value.iface == &wl.Surface.interface and retired_focus) break :blk .{ .object = .null };
+                        return error.InvalidObject;
+                    }
                     stamps[i] = value.stamp;
                     break :blk .{ .object = @fromBackingInt(@as(u32, @intCast(other))) };
                 },
@@ -431,7 +518,12 @@ const State = struct {
                     try socket.fd_ops.validate(a.h, true);
                     break :blk .{ .fd = a.h };
                 },
-                .new_id => return error.UnsupportedVersion, // Also refused at interface admission.
+                .new_id => blk: {
+                    if (iface != &wl.DataDevice.interface or opcode != 0 or i != 0) return error.UnsupportedVersion;
+                    const h = try s.adoptOffer(unadmitted, entry);
+                    stamps[i] = h.stamp;
+                    break :blk .{ .new_id = h.id };
+                },
             };
             if (spec.kind == .string and args[i].string == null and !spec.nullable) return error.InvalidMessage;
         }
@@ -455,6 +547,71 @@ const State = struct {
                 .user_data = entry.context,
                 .user_fn = null,
             });
+        } else if (iface == &wl.DataDevice.interface and opcode == 0) {
+            // No consumer accepted ownership. The child is locally
+            // tracked; fail closed instead of guessing a later
+            // selection/drag classification or destroying too early.
+            return error.UnownedServerOffer;
+        }
+    }
+
+    fn retireAtFence(s: *State, h: Handle, comptime iface: *const Interface, comptime opcode: u16) RequestError!void {
+        if (s.failure != null or s.prepared != null or s.foreign_turn != null) return error.SessionFailed;
+        const original = try s.lookup(h, iface, true);
+        if (original.wsi_pin != null) return error.InvalidObject;
+        if (s.retirements.items.len >= s.limits.client_slots) return error.CapacityExceeded;
+        if (s.retirements.items.len == s.retirements.capacity)
+            try s.retirements.ensureTotalCapacityPrecise(s.gpa, @min(s.limits.client_slots, s.retirements.capacity +| s.retirements.capacity / 2 +| 1));
+        try s.request(h, iface, opcode, &.{}, true);
+        const entry = try s.lookup(h, iface, true);
+        entry.retired = true;
+        entry.listener = null;
+        entry.context = null;
+        errdefer s.poison(error.ProxyRetirement);
+        const conn = s.borrow();
+        const req = conn.requests();
+        const fence = try (wl.Display{ .id = .display, .stamp = req.display().stamp }).sync(req);
+        conn.setListener(fence, s, State.retirementFence) catch {
+            s.poison(error.ProxyRetirement);
+            return error.SessionFailed;
+        };
+        s.retirements.appendAssumeCapacity(.{ .object = h, .fence = protocol.handle(fence) });
+    }
+
+    fn retirementFence(s: *State, _: *Connection, callback: wl.Callback, _: wl.Callback.Event) !void {
+        const fence = protocol.handle(callback);
+        for (s.retirements.items, 0..) |policy, i| {
+            if (!std.meta.eql(fence, policy.fence)) continue;
+            const parent = try s.lookup(policy.object, null, false);
+            if (!parent.retired or parent.proxy == null) return error.InvalidObject;
+            if (parent.iface == &wl.DataDevice.interface) {
+                for (s.entries.items, 0..) |*child, index| {
+                    if (child.late_parent != policy.object.stamp) continue;
+                    std.debug.assert(child.server and child.retired and child.iface == &wl.DataOffer.interface);
+                    const offer: wl.DataOffer = .{ .id = @fromBackingInt(@as(u32, @intCast(index))), .stamp = child.stamp };
+                    child.retired = false;
+                    // No application authority is restored.
+                    try offer.destroy(s.borrow().requests());
+                }
+            } else if (parent.iface != &wl.Surface.interface) return error.InvalidObject;
+            c.wl_proxy_destroy(parent.proxy.?);
+            s.discard(@backingInt(policy.object.id));
+            // zig-audit: acknowledge discard
+            // reason: The exact proxy and fence have retired; the removed value has no separate resources.
+            _ = s.retirements.swapRemove(i);
+            return;
+        }
+        return error.InvalidObject;
+    }
+
+    fn retireRejected(s: *State) void {
+        while (s.rejected) |child| {
+            // zig-audit: acknowledge ptr_cast
+            // reason: Only the terminal dispatcher stores this exact linked proxy pointer in the rejected child's unused user_data.
+            // zig-audit: acknowledge align_cast
+            // reason: The original value came from a correctly aligned C proxy.
+            s.rejected = if (c.wl_proxy_get_user_data(child)) |next| @ptrCast(@alignCast(next)) else null;
+            c.wl_proxy_destroy(child);
         }
     }
 
@@ -464,6 +621,7 @@ const State = struct {
         s.dispatching = true;
         defer s.dispatching = false;
         const result = c.wl_display_dispatch_pending(s.display);
+        s.retireRejected();
         if (result < 0) s.poison(error.LibwaylandError);
         try s.healthy();
         return @intCast(result);
@@ -496,8 +654,20 @@ const State = struct {
         std.debug.assert(s.foreign_turn == null);
         if (s.prepared != null) s.cancelPrepared();
         s.assertLeaseBalance();
+        // Retire C-created children already queued but not yet delivered.
+        // A failed C parser may prevent dispatch entirely; its private
+        // allocations are outside our observable adapter ownership.
+        // No application callback can run during this terminal drain.
+        s.poison(error.ConnectionClosed);
+        if (c.wl_display_get_error(s.display) == 0) {
+            // zig-audit: acknowledge discard
+            // reason: Only local cleanup is needed; the connection is terminal and no dispatch result can restore authority.
+            _ = c.wl_display_dispatch_pending(s.display);
+        }
+        s.retireRejected();
         for (s.entries.items[2..]) |entry| if (entry.proxy) |p| c.wl_proxy_destroy(p);
         c.wl_display_disconnect(s.display);
+        s.retirements.deinit(s.gpa);
         s.entries.deinit(s.gpa);
         s.gpa.destroy(s);
     }
@@ -541,7 +711,11 @@ pub const Requests = opaque {
     }
     /// Validate and marshal one generated request using the shared admission contract.
     pub fn requestKnown(r: *Requests, h: Handle, comptime iface: *const Interface, comptime opcode: u16, args: []const RequestArg) RequestError!void {
-        return r.inner().request(h, iface, opcode, args);
+        if (comptime iface == &wl.Surface.interface and opcode == 0) {
+            if (args.len != 0) return error.InvalidArgument;
+            return r.inner().retireAtFence(h, iface, opcode);
+        }
+        return r.inner().request(h, iface, opcode, args, false);
     }
     /// Return negotiated version only for a live exact handle.
     pub fn versionOf(r: *Requests, h: Handle) ?u32 {
@@ -584,6 +758,13 @@ pub const Connection = opaque {
     pub fn abandon(conn: *Connection, err: anyerror) void {
         conn.inner().poison(err);
     }
+    /// Test-only view of the adapter's conservative admitted queue counters.
+    pub fn testPendingCounts(conn: *Connection) struct { bytes: usize, fds: usize } {
+        if (!@import("builtin").is_test) @compileError("pending counters are test-only");
+        const s = conn.inner();
+        return .{ .bytes = s.pending_bytes, .fds = s.pending_fds };
+    }
+
     /// Perform one nonblocking C flush; preserve pending accounting on EAGAIN.
     pub fn flushSome(conn: *Connection) !Progress {
         return conn.inner().flush();
@@ -749,6 +930,17 @@ pub const Connection = opaque {
         entry.context = if (Ctx == void) null else @ptrCast(@constCast(context));
         entry.listener = Trampoline.call;
     }
+    /// Retire a data-device parent without retaining application context.
+    /// Keep the C proxy until an ordered sync proves earlier events have
+    /// dispatched. Its local handle is invalid immediately after release.
+    // zig-audit: acknowledge anytype
+    // reason: Match the Zig-wire typed late-child retirement contract for the admitted core tuple.
+    pub fn retireWithLateChild(conn: *Connection, object: anytype, comptime release_opcode: u16, comptime event_opcode: u16, comptime child_destroy_opcode: u16) RequestError!void {
+        if (comptime @TypeOf(object) != wl.DataDevice or release_opcode != 2 or event_opcode != 0 or child_destroy_opcode != 2)
+            @compileError("unsupported C late-child retirement tuple");
+        return conn.inner().retireAtFence(protocol.handle(object), &wl.DataDevice.interface, release_opcode);
+    }
+
     /// Same local-only callback retirement. libwayland owns the wire
     /// tombstone and delete_id processing after wl_proxy_destroy.
     // zig-audit: acknowledge anytype
@@ -819,7 +1011,7 @@ pub const Owner = struct {
         errdefer if (owns_fd) resources.closeOwned(fd);
         // C buffer limits round to a power of two, minimum 4096. Admit
         // exact equal power-of-two input/output limits for this subset.
-        if (limits.client_slots < 2 or limits.client_slots > 4096 or
+        if (limits.client_slots < 2 or limits.client_slots > 4096 or limits.server_slots > 4096 or
             limits.incoming_bytes != limits.outgoing_bytes or
             limits.incoming_bytes < 4096 or limits.incoming_bytes > 1024 * 1024 or
             !std.math.isPowerOfTwo(limits.incoming_bytes) or limits.outgoing_fds > 256)
@@ -969,7 +1161,7 @@ fn sync(conn: *Connection) !wl.Callback {
 }
 
 test "generated native and C metadata agree for all admitted role and input interfaces" {
-    inline for (.{ wl.Display, wl.Registry, wl.Callback, wl.Compositor, wl.Surface, wl.Region, wl.Shm, wl.ShmPool, wl.Buffer, wl.Output, wl.Seat, wl.Keyboard, wl.Pointer, wp.CursorShapeManagerV1, wp.CursorShapeDeviceV1, zwp.TextInputManagerV3, zwp.TextInputV3, xdg.WmBase, xdg.Surface, xdg.Toplevel, zwlr.LayerShellV1, zwlr.LayerSurfaceV1, wp.Viewporter, wp.Viewport, wp.FractionalScaleManagerV1, wp.FractionalScaleV1 }) |T| {
+    inline for (.{ wl.Display, wl.Registry, wl.Callback, wl.Compositor, wl.Surface, wl.Region, wl.Shm, wl.ShmPool, wl.Buffer, wl.Output, wl.Seat, wl.Keyboard, wl.Pointer, wl.DataDeviceManager, wl.DataDevice, wl.DataOffer, wl.DataSource, wp.CursorShapeManagerV1, wp.CursorShapeDeviceV1, zwp.TextInputManagerV3, zwp.TextInputV3, xdg.WmBase, xdg.Surface, xdg.Toplevel, zwlr.LayerShellV1, zwlr.LayerSurfaceV1, wp.Viewporter, wp.Viewport, wp.FractionalScaleManagerV1, wp.FractionalScaleV1 }) |T| {
         try testing.expect(metadataMatches(&T.interface, abiInterface(&T.interface).?));
     }
 }
@@ -1671,12 +1863,21 @@ test "actual retired surface references in input focus events remain nonoperable
         try surface.destroy(req);
         try testing.expect((try conn.dispatchPending()) > 0);
         try testing.expectEqual(@as(usize, 3), counter.count);
-        // Later leaves are parsed after local proxy destruction.
+        // Later leaves are parsed after application retirement but
+        // before the C proxy's ordered fence.
         const leaves = [_]u32{ key_id, 16 << 16 | 2, 3, surface_id, ptr_id, 16 << 16 | 1, 4, surface_id, text_id, 12 << 16 | 1, surface_id };
         try proof.sendFragment(sockets[1], std.mem.asBytes(&leaves), &.{});
         try owner.advance(try readyFor(&owner, linux.POLL.IN));
         try testing.expectEqual(@as(usize, 6), counter.count);
         try testing.expect(conn.failure() == null);
+        try testing.expectEqual(@as(?u32, null), req.versionOf(protocol.handle(surface)));
+        try testing.expectEqual(@as(usize, 1), state.retirements.items.len);
+        const fence_id = try rawId(&owner, state.retirements.items[0].fence);
+        try fixtureFlush(conn);
+        const retired = [_]u32{ 1, 12 << 16 | 1, surface_id, fence_id, 12 << 16, 5, 1, 12 << 16 | 1, fence_id };
+        try proof.sendFragment(sockets[1], std.mem.asBytes(&retired), &.{});
+        try owner.advance(try readyFor(&owner, linux.POLL.IN));
+        try testing.expectEqual(@as(usize, 0), state.retirements.items.len);
         // An actual null wire argument is still a protocol error.
         const malformed = [_]u32{ text_id, 12 << 16 | 1, 0 };
         try proof.sendFragment(sockets[1], std.mem.asBytes(&malformed), &.{});
@@ -1895,4 +2096,296 @@ test "actual proxy pin survives poisoned connection and admits exclusive retirem
         try testing.expectEqual(@as(usize, 0), domain.count);
     }
     try testing.expectEqual(baseline, try fdCount());
+}
+
+fn clipboardFixture(conn: *Connection) !struct { device: wl.DataDevice, manager: wl.DataDeviceManager } {
+    const req = conn.requests();
+    const reg = try (wl.Display{ .id = .display, .stamp = req.display().stamp }).getRegistry(req);
+    const seat = try reg.bind(req, 1, wl.Seat, 7);
+    const manager = try reg.bind(req, 2, wl.DataDeviceManager, 3);
+    return .{ .device = try manager.getDataDevice(req, seat), .manager = manager };
+}
+
+fn rawId(owner: *Owner, h: Handle) !u32 {
+    const entry = try owner.state.?.lookup(h, null, false);
+    return c.wl_proxy_get_id(entry.proxy orelse return error.InvalidObject);
+}
+
+fn emitOffer(owner: *Owner, peer: Fd, device: wl.DataDevice, child: u32) !void {
+    const words = [_]u32{ try rawId(owner, protocol.handle(device)), 12 << 16, child };
+    try fixture.sendFragment(peer, std.mem.asBytes(&words), &.{});
+}
+
+test "server-created C offers are bounded exact occurrences, with actual independent wire destruction" {
+    const baseline = try fdCount();
+    {
+        const sockets = try pair();
+        defer fixture.close(sockets[1]);
+        var domain = Domain.init(1);
+        defer domain.deinit() catch |err| std.debug.panic("C fixture owner retirement: {t}", .{err});
+        var owner: Owner = .{};
+        defer owner.close() catch |err| std.debug.panic("C fixture owner retirement: {t}", .{err});
+        var fd = sockets[0];
+        const conn = try owner.adopt(&domain, testing.allocator, &fd, .{ .client_slots = 6, .server_slots = 1 });
+        const clip = try clipboardFixture(conn);
+        const Handler = struct {
+            offer: ?wl.DataOffer = null,
+            selected: bool = false,
+            mime_count: usize = 0,
+            fn onOffer(self: *@This(), _: *Connection, _: wl.DataOffer, event: wl.DataOffer.Event) !void {
+                try testing.expectEqualStrings("text/plain", event.offer.mime_type);
+                self.mime_count += 1;
+            }
+            fn device(self: *@This(), connection: *Connection, _: wl.DataDevice, event: wl.DataDevice.Event) !void {
+                switch (event) {
+                    .data_offer => |e| {
+                        self.offer = e.id;
+                        try testing.expectEqual(@as(?u32, 3), connection.requests().versionOf(protocol.handle(e.id)));
+                        try connection.setListener(e.id, self, onOffer);
+                    },
+                    .selection => |e| {
+                        try testing.expectEqual(self.offer, e.id);
+                        self.selected = true;
+                    },
+                    else => return error.UnexpectedEvent,
+                }
+            }
+        };
+        var handler: Handler = .{};
+        try conn.setListener(clip.device, &handler, Handler.device);
+        try fixtureFlush(conn);
+        var bytes: [4096]u8 = undefined;
+        var fds: usize = 0;
+        const startup = try fixture.drainPeer(sockets[1], &bytes, &fds);
+        try testing.expect(startup > 0 and fds == 0);
+        const server = protocol.ObjectId.server_start;
+        const device_id = try rawId(&owner, protocol.handle(clip.device));
+        // All three events are already queued by C before the new-id
+        // callback installs the typed listener on the independent child.
+        var events: [64]u8 = undefined;
+        const a = [_]protocol.Arg{.{ .new_id = @fromBackingInt(server) }};
+        const b = [_]protocol.Arg{.{ .string = "text/plain" }};
+        const d = [_]protocol.Arg{.{ .object = @fromBackingInt(server) }};
+        const n1 = try protocol.wire.encodedSize(wl.DataDevice.interface.events[0].args, &a);
+        protocol.wire.encode(events[0..n1], @fromBackingInt(device_id), 0, &a);
+        const n2 = try protocol.wire.encodedSize(wl.DataOffer.interface.events[0].args, &b);
+        protocol.wire.encode(events[n1..][0..n2], @fromBackingInt(server), 0, &b);
+        const n3 = try protocol.wire.encodedSize(wl.DataDevice.interface.events[5].args, &d);
+        protocol.wire.encode(events[n1 + n2 ..][0..n3], @fromBackingInt(device_id), 5, &d);
+        try fixture.sendFragment(sockets[1], events[0 .. n1 + n2 + n3], &.{});
+        try owner.advance(try readyFor(&owner, linux.POLL.IN));
+        try testing.expect(handler.selected and handler.mime_count == 1);
+        const old = handler.offer.?;
+        try testing.expectEqual(@as(usize, 1), owner.state.?.servers);
+        try testing.expectEqual(server, try rawId(&owner, protocol.handle(old)));
+        try old.destroy(conn.requests());
+        try testing.expectEqual(@as(usize, 0), owner.state.?.servers);
+        try testing.expectEqual(@as(?u32, null), conn.requests().versionOf(protocol.handle(old)));
+        try fixtureFlush(conn);
+        const destroyed = try fixture.drainPeer(sockets[1], &bytes, &fds);
+        try testing.expectEqual(@as(usize, 8), destroyed);
+        try testing.expectEqualSlices(u8, std.mem.asBytes(&[_]u32{ server, 8 << 16 | 2 }), bytes[0..destroyed]);
+        // Server wire ID and adapter local slot can both be reused,
+        // but the occurrence identity cannot.
+        try emitOffer(&owner, sockets[1], clip.device, server);
+        try owner.advance(try readyFor(&owner, linux.POLL.IN));
+        const fresh = handler.offer.?;
+        try testing.expectEqual(old.id, fresh.id);
+        try testing.expect(old.stamp != fresh.stamp);
+        try testing.expectError(error.InvalidObject, old.destroy(conn.requests()));
+        try fresh.destroy(conn.requests());
+        try conn.clearListener(clip.device);
+        // No consumer: track the exact independent child, then fail
+        // closed. Terminal cleanup owns the proxy.
+        try emitOffer(&owner, sockets[1], clip.device, server);
+        try testing.expectError(error.ConnectionFailed, owner.advance(try readyFor(&owner, linux.POLL.IN)));
+        try testing.expectEqual(error.UnownedServerOffer, conn.failure().?);
+        try testing.expectEqual(@as(usize, 1), owner.state.?.servers);
+    }
+    try testing.expectEqual(baseline, try fdCount());
+}
+
+test "C server offer admission refuses bounds and retires unadmitted proxy" {
+    const baseline = try fdCount();
+    for ([_]usize{ 0, 1 }) |limit| {
+        const sockets = try pair();
+        defer fixture.close(sockets[1]);
+        var domain = Domain.init(1);
+        defer domain.deinit() catch |err| std.debug.panic("C fixture owner retirement: {t}", .{err});
+        var owner: Owner = .{};
+        defer owner.close() catch |err| std.debug.panic("C fixture owner retirement: {t}", .{err});
+        var fd = sockets[0];
+        const conn = try owner.adopt(&domain, testing.allocator, &fd, .{ .server_slots = limit });
+        const clip = try clipboardFixture(conn);
+        try fixtureFlush(conn);
+        if (limit != 0) {
+            // Introduce the first server ID legally before extending
+            // the C library's dense server map beyond our admitted range.
+            const Dispose = struct {
+                fn event(_: void, connection: *Connection, _: wl.DataDevice, e: wl.DataDevice.Event) !void {
+                    try e.data_offer.id.destroy(connection.requests());
+                }
+            };
+            try conn.setListener(clip.device, {}, Dispose.event);
+            try emitOffer(&owner, sockets[1], clip.device, protocol.ObjectId.server_start);
+            try owner.advance(try readyFor(&owner, linux.POLL.IN));
+            try testing.expectEqual(@as(usize, 0), owner.state.?.servers);
+            try fixtureFlush(conn);
+        }
+        try emitOffer(&owner, sockets[1], clip.device, protocol.ObjectId.server_start + @as(u32, @intCast(limit)));
+        try testing.expectError(error.ConnectionFailed, owner.advance(try readyFor(&owner, linux.POLL.IN)));
+        try testing.expectEqual(error.InvalidNewId, conn.failure().?);
+        try testing.expectEqual(@as(usize, 0), owner.state.?.servers);
+    }
+    try testing.expectEqual(baseline, try fdCount());
+}
+
+test "C late child retirement uses ordered sync and never calls retired application" {
+    const baseline = try fdCount();
+    {
+        const sockets = try pair();
+        defer fixture.close(sockets[1]);
+        var domain = Domain.init(1);
+        defer domain.deinit() catch |err| std.debug.panic("C fixture owner retirement: {t}", .{err});
+        var owner: Owner = .{};
+        defer owner.close() catch |err| std.debug.panic("C fixture owner retirement: {t}", .{err});
+        var fd = sockets[0];
+        const conn = try owner.adopt(&domain, testing.allocator, &fd, .{});
+        const clip = try clipboardFixture(conn);
+        const Handler = struct {
+            fn event(_: void, _: *Connection, _: wl.DataDevice, _: wl.DataDevice.Event) !void {
+                return error.RetiredCallback;
+            }
+        };
+        try conn.setListener(clip.device, {}, Handler.event);
+        try fixtureFlush(conn);
+        var bytes: [4096]u8 = undefined;
+        var fds: usize = 0;
+        try testing.expect((try fixture.drainPeer(sockets[1], &bytes, &fds)) > 0);
+        const device_id = try rawId(&owner, protocol.handle(clip.device));
+        // Queue an in-flight child before retirement, then prepare
+        // another late event after release but before ordered fence.
+        try emitOffer(&owner, sockets[1], clip.device, protocol.ObjectId.server_start);
+        try owner.finishRead(try readyFor(&owner, linux.POLL.IN));
+        try conn.retireWithLateChild(clip.device, 2, 0, 2);
+        try testing.expectEqual(@as(?u32, null), conn.requests().versionOf(protocol.handle(clip.device)));
+        try testing.expectError(error.InvalidObject, clip.device.release(conn.requests()));
+        try testing.expectEqual(@as(usize, 1), owner.state.?.retirements.items.len);
+        const fence = owner.state.?.retirements.items[0].fence;
+        const fence_id = try rawId(&owner, fence);
+        try fixtureFlush(conn);
+        const release = try fixture.drainPeer(sockets[1], &bytes, &fds);
+        try testing.expectEqual(@as(usize, 20), release);
+        try testing.expectEqualSlices(u8, std.mem.asBytes(&[_]u32{ device_id, 8 << 16 | 2, 1, 12 << 16, fence_id }), bytes[0..release]);
+        try testing.expect((try conn.dispatchPending()) > 0);
+        try testing.expectEqual(@as(usize, 1), owner.state.?.servers);
+        try testing.expectEqual(@as(usize, 0), owner.state.?.pending_bytes);
+        try emitOffer(&owner, sockets[1], clip.device, protocol.ObjectId.server_start + 1);
+        const select = [_]u32{ device_id, 12 << 16 | 5, protocol.ObjectId.server_start + 1 };
+        try fixture.sendFragment(sockets[1], std.mem.asBytes(&select), &.{});
+        // libwayland processes display-internal delete_id ahead of
+        // ordinary queued callbacks; the retained C parent is still
+        // valid until the ordinary sync done reaches our dispatcher.
+        const done = [_]u32{ 1, 12 << 16 | 1, device_id, fence_id, 12 << 16, 77, 1, 12 << 16 | 1, fence_id };
+        try fixture.sendFragment(sockets[1], std.mem.asBytes(&done), &.{});
+        try owner.advance(try readyFor(&owner, linux.POLL.IN));
+        try testing.expect(conn.failure() == null);
+        try testing.expectEqual(@as(usize, 0), owner.state.?.retirements.items.len);
+        try testing.expectEqual(@as(usize, 0), owner.state.?.servers);
+        try testing.expectError(error.InvalidObject, rawId(&owner, protocol.handle(clip.device)));
+        try fixtureFlush(conn);
+        const child_destroys = try fixture.drainPeer(sockets[1], &bytes, &fds);
+        try testing.expectEqual(@as(usize, 16), child_destroys);
+        try testing.expectEqualSlices(u8, std.mem.asBytes(&[_]u32{ protocol.ObjectId.server_start, 8 << 16 | 2, protocol.ObjectId.server_start + 1, 8 << 16 | 2 }), bytes[0..child_destroys]);
+    }
+    try testing.expectEqual(baseline, try fdCount());
+}
+
+test "C data-source send transfers exact FD once and closes refused or queued remainder" {
+    const baseline = try fdCount();
+    {
+        const sockets = try pair();
+        defer fixture.close(sockets[1]);
+        var domain = Domain.init(1);
+        defer domain.deinit() catch |err| std.debug.panic("C fixture owner retirement: {t}", .{err});
+        var owner: Owner = .{};
+        defer owner.close() catch |err| std.debug.panic("C fixture owner retirement: {t}", .{err});
+        var fd = sockets[0];
+        const conn = try owner.adopt(&domain, testing.allocator, &fd, .{});
+        const clip = try clipboardFixture(conn);
+        const source = try clip.manager.createDataSource(conn.requests());
+        const marker = try fixture.marker(93);
+        defer fixture.close(marker);
+        const replacement = try fixture.marker(42);
+        defer fixture.close(replacement);
+        const Handler = struct {
+            count: usize = 0,
+            replacement: Fd,
+            reused: Fd = -1,
+            fn event(self: *@This(), _: *Connection, _: wl.DataSource, e: wl.DataSource.Event) !void {
+                try testing.expectEqualStrings("text/plain", e.send.mime_type);
+                const received = e.send.fd;
+                {
+                    defer fixture.close(received);
+                    try fixture.expectMarker(received, 93);
+                }
+                try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.dup3(self.replacement, received, linux.SOCK.CLOEXEC)));
+                self.reused = received;
+                self.count += 1;
+                return error.HandlerFailed;
+            }
+        };
+        var handler: Handler = .{ .replacement = replacement };
+        defer if (handler.reused >= 0) fixture.close(handler.reused);
+        try conn.setListener(source, &handler, Handler.event);
+        try fixtureFlush(conn);
+        const before = try fdCount();
+        var bytes: [64]u8 = undefined;
+        const args = [_]protocol.Arg{ .{ .string = "text/plain" }, .{ .fd = marker } };
+        const size = try protocol.wire.encodedSize(wl.DataSource.interface.events[1].args, &args);
+        protocol.wire.encode(bytes[0..size], @fromBackingInt(try rawId(&owner, protocol.handle(source))), 1, &args);
+        @memcpy(bytes[size..][0..size], bytes[0..size]);
+        try fixture.sendFragment(sockets[1], bytes[0 .. size * 2], &.{ marker, marker });
+        try testing.expectError(error.ConnectionFailed, owner.advance(try readyFor(&owner, linux.POLL.IN)));
+        try testing.expectEqual(error.HandlerFailed, conn.failure().?);
+        try testing.expectEqual(@as(usize, 1), handler.count);
+        try fixture.expectMarker(handler.reused, 42);
+        try testing.expectEqual(before + 1, try fdCount());
+        try owner.close();
+        try fixture.expectMarker(handler.reused, 42);
+    }
+    try testing.expectEqual(baseline, try fdCount());
+}
+
+test "C rejected server children survive the remaining closure batch without application authority" {
+    const before = try fdCount();
+    {
+        const sockets = try pair();
+        defer fixture.close(sockets[1]);
+        var domain = Domain.init(1);
+        defer domain.deinit() catch |err| std.debug.panic("C fixture owner retirement: {t}", .{err});
+        var owner: Owner = .{};
+        defer owner.close() catch |err| std.debug.panic("C fixture owner retirement: {t}", .{err});
+        var fd = sockets[0];
+        const conn = try owner.adopt(&domain, testing.allocator, &fd, .{ .server_slots = 0 });
+        const clip = try clipboardFixture(conn);
+        try fixtureFlush(conn);
+        const device = try rawId(&owner, protocol.handle(clip.device));
+        const id = protocol.ObjectId.server_start;
+        // C creates both independent proxies while decoding. Our first
+        // refusal poisons the adapter, but neither child can be destroyed
+        // before the remaining queued reference closures retire.
+        const words = [_]u32{
+            device, 12 << 16,     id,
+            device, 12 << 16 | 5, id,
+            device, 12 << 16,     id + 1,
+            device, 12 << 16 | 5, id + 1,
+        };
+        try fixture.sendFragment(sockets[1], std.mem.asBytes(&words), &.{});
+        try testing.expectError(error.ConnectionFailed, owner.advance(try readyFor(&owner, linux.POLL.IN)));
+        try testing.expectEqual(error.InvalidNewId, conn.failure().?);
+        try testing.expect(owner.state.?.rejected == null);
+        try testing.expectEqual(@as(usize, 0), owner.state.?.servers);
+    }
+    try testing.expectEqual(before, try fdCount());
 }

@@ -65,7 +65,7 @@ readiness interests and preserve buffer/role ownership. A persistent caller
 must define its own reopen policy; inherited descriptor adoption is single-use.
 
 Optional clipboard integration selects `Display.Limits.clipboard`
-before discovery, on the input-enabled Zig-wire transport only.
+before discovery, on either input-enabled transport.
 Window binds one v3 core data-device manager, supplies an exclusive
 selected-seat occurrence lease and current keyboard-focus identity,
 and refuses Display destruction while the lease is held. Selection
@@ -76,6 +76,31 @@ authority. Manager removal invalidates the selected binding without accumulating
 seat replacement does not retarget a lease. Platform owns clipboard
 protocol objects and transfer policy above this seam. See the
 [Platform contract](../wattle-platform/README.md).
+
+The libwayland adapter admits the pinned core data-device interfaces,
+server-created data_offer proxies and exact single-descriptor keymap
+and source.send events. Local occurrence IDs are not wire IDs.
+Adapter client/server slot budgets are separately enforced, including
+the server ID range. On refusal, callback-visible rejected proxies
+remain alive only through the terminal C dispatch batch; their local
+retirement requires no extra allocation. Incoming FDs are transferred
+once to a typed consumer or closed on refusal. A released data device
+or destroyed surface loses application authority immediately, while
+its C proxy remains until an ordered display.sync callback. In-flight
+offers referencing the released parent are retained as nonoperable
+children through that fence and receive independent destroy requests.
+Queued focus references to the retired surface are delivered only as
+nonoperable null handles. This avoids destroying C proxies before
+their queued reference closures have retired.
+
+The C adapter relies on libwayland's public decoding ABI. Its slot
+bounds apply to admitted adapter ownership, not all private allocations
+the C parser makes before dispatch. Original encoded string lengths
+are unavailable through its C-string callback arguments; rejection
+of embedded-NUL malformed wire strings is a Zig-wire-only guarantee.
+The C qualification covers conforming protocol input and the exercised
+refusal/retirement cases, not equivalent arbitrary hostile wire
+decoding, private parser OOM or every fatal pre-dispatch C failure.
 
 For the private WSI seam, an explicit external-presentation XDG role
 admits no CPU attachment or Wattle-owned viewport. Its actual C proxy

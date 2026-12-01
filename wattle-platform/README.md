@@ -4,8 +4,9 @@ Caller-driven graphical application integration mechanisms. Linux
 clipboard pipe mechanics are independent of Window, rendering, text
 and foreign libraries. Ordinary focused clipboard receive specializes
 on the caller's exact selected Window API; no package-local connection
-or seat is created. The controlled peer qualifies ordinary receive
-and source publication; real compositor interoperability remains open.
+or seat is created. Ordinary receive and source publication have
+controlled and real compositor qualification on both selected
+transports. See the Window contract for transport-specific bounds.
 
 ## Transfer contract
 
@@ -58,15 +59,14 @@ payload buffers are outside the zero-Zig-heap transfer claim.
 
 ## Focused clipboard receive
 
-`clipboard.Owner(window)` specializes on the input-enabled Zig-wire
-Window module. Set `Display.Limits.clipboard = true` before opening
+`clipboard.Owner(window)` specializes on the selected input-enabled
+Window module (Zig-wire or libwayland). Set `Display.Limits.clipboard = true` before opening
 that Display. The selected core data-device manager must support v3.
 Attach once discovery and selected-seat admission have completed.
 The owner borrows the exact Window connection and seat occurrence;
 Display destruction refuses a live borrow. No independent registry,
-input serial, connection, worker or wait loop. Libwayland and CPU-only
-Window reject clipboard admission until their relevant capabilities
-are qualified.
+input serial, connection, worker or wait loop. CPU-only Window rejects
+clipboard admission.
 
 ```zig
 const window = @import("wattle_window");
@@ -83,7 +83,9 @@ A server-created data offer collects a complete MIME inventory before
 the selection event publishes it. Each lazy offer allocation holds at
 most 256 distinct names and 4096 bytes including terminators; at most
 four offers live at once. Empty, embedded-NUL or excessive metadata
-makes the whole inventory unavailable, not partially usable. The
+delivered to Platform makes the whole inventory unavailable, not
+partially usable. The C ABI does not preserve original encoded string
+lengths for malformed wire strings; see Window's transport contract. The
 caller can copy an inventory snapshot, with no implicit payload
 receive. The owner allocates fixed job state once, admits one to eight
 concurrent receivers, and checks the sum of their requested byte caps.
@@ -119,6 +121,8 @@ returned retirement variant. The exact device borrow survives until
 its protocol objects retire or the connection is poisoned. The native
 transport has explicit late-child disposal for independently introduced
 offers arriving on a released device before its ordered delete_id.
+Libwayland retains the released parent and late children through an
+ordered sync fence, without retaining any application callback context.
 A compound retirement failure poisons before freeing callback state;
 the Display then owns terminal connection retirement. Manager removal
 invalidates new requests without implicit rebinding. Seat replacement
@@ -204,8 +208,8 @@ bytes independently of read-cap commitments and metadata.
 The integrated proof uses a controlled Unix socket peer with actual
 SCM_RIGHTS for receive and source-send, including real key/pointer
 protocol input and exact independent kernel-reader byte comparisons.
-It does not establish actual compositor acceptance or cross-application
-interoperability.
+The separate Zoo Clipboard Lab verifies actual compositor acceptance
+and independent client interoperability on both transport selections.
 
 ## Build and consume
 
@@ -219,13 +223,14 @@ The child proofs exercise real Linux pipes, exact caps, EOF,
 backpressure, deadlines, descriptor refusal/reuse, broken pipes and
 shared immutable payloads. The distribution's cross-package
 `clipboard-test` runs the integrated controlled wire tests when
-Platform and input-enabled Zig-wire Window are selected:
-`zig build clipboard-test -Dpackages=platform -Dpackages=window -Dwindow-backends=native`.
+Platform and input-enabled Window are selected:
+`zig build clipboard-test -Dpackages=platform -Dpackages=window -Dwindow-backends=all`.
+Select either individual transport to run only its instantiation.
 
 ## Integration boundary
 
-Primary selection, drag/drop acceptance, attention and libwayland
-parity remain subsequent work. Consent, text validation, paste
+Primary selection, drag/drop acceptance and attention remain
+subsequent work. Consent, text validation, paste
 destination, payload interpretation, terminal consequences and
 scheduling remain with the application. No clipboard-manager
 privilege or hidden scheduler is introduced.
