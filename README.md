@@ -9,7 +9,7 @@ Its scope is driven by application requirements, and its implementations
 are qualified against the strongest relevant alternatives in correctness,
 performance and overall efficiency.
 
-Rendering, image, UI, windowing and future platform capabilities are
+Rendering, image, UI, windowing and platform capabilities are
 independently selectable packages in one repository. Howl and Wayspot are
 consumers, not scope limits. Applications retain their state, consent,
 editing and scheduling policy; Wattle is not a resident or application
@@ -24,9 +24,12 @@ obligation. SDL remains a comparison reference where capabilities overlap.
 | [wattle-image](wattle-image/README.md) | Bounded static raster decoding | Pinned private STB |
 | [wattle-ui](wattle-ui/README.md) | Text, widgets and optional icons | Render, pinned Howl Text |
 | [wattle-window](wattle-window/README.md) | Wayland connections, presentation and input | Pinned protocol inputs; optional XKB and libwayland |
+| [wattle-platform](wattle-platform/README.md) | Bounded clipboard transfer foundation | Zig standard library |
 
-Platform integration starts with clipboard ownership for Howl. It is planned,
-not a shipped package. CPU drawing and presentation are implemented; GPU
+Platform's initial Linux package owns bounded clipboard pipe transfers.
+Wayland selection/offer ownership, primary selection, drag/drop and attention
+remain planned; no complete clipboard provider is implied.
+CPU drawing and presentation are implemented; GPU
 rendering and presentation are not implied by the public exports. The
 private GPU, driver WSI and explicit DMA-BUF qualification graphs are
 explicit opt-in Zoo paths.

@@ -5,7 +5,7 @@ const drawing_bench = render_build.benchmark;
 const zoo = @import("zoo/build_steps.zig");
 
 /// Select independent child roots; UI includes the exact renderer it uses.
-const Package = enum { render, image, ui, window };
+const Package = enum { render, image, ui, window, platform };
 
 /// Forward selected child modules and their exact owned qualification graphs.
 pub fn build(b: *std.Build) void {
@@ -54,6 +54,10 @@ pub fn build(b: *std.Build) void {
         compose(b, window, test_step, audit, check, false);
         b.step("window-sim-build", "Build selected window simulator").dependOn(&window.builder.top_level_steps.get("sim-build").?.step);
         b.step("window-bench-build", "Build selected window benchmark").dependOn(&window.builder.top_level_steps.get("bench-build").?.step);
+    }
+    if (selected.contains(.platform)) {
+        const platform = b.dependency("wattle_platform", .{ .target = target, .optimize = optimize });
+        compose(b, platform, test_step, audit, check, false);
     }
     if (bench_options.workloads == .ui) {
         drawing_bench.addSteps(b, target, optimize, b.path("wattle-render/bench"), b.path("utils"), b.path("zoo/ui_benchmark.zig"), bench_options);

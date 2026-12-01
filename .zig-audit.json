@@ -3,5 +3,5 @@
   "source": "git",
   "minimum_ruleset": 3,
   "include": [],
-  "exclude": ["wattle-render", "wattle-image", "wattle-ui", "wattle-window", "vendor"]
+  "exclude": ["wattle-render", "wattle-image", "wattle-ui", "wattle-window", "wattle-platform", "vendor"]
 }

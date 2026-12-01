@@ -7,7 +7,7 @@ if [[ $# -ne 3 ]]; then
 fi
 package=$1
 case "$package" in
-    wattle|wattle-render|wattle-image|wattle-ui|wattle-window) ;;
+    wattle|wattle-render|wattle-image|wattle-ui|wattle-window|wattle-platform) ;;
     *) printf 'unknown Wattle package: %s\n' "$package" >&2; exit 2 ;;
 esac
 repo=$(git -C "$(dirname "${BASH_SOURCE[0]}")/.." rev-parse --show-toplevel)
@@ -51,7 +51,7 @@ fi
 # explicit mode normalizes permission bits but preserves executable files.
 tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner --mode='u+rwX,go+rX,go-w' -cf - -C "$work/source" . | gzip -n -9 > "$work/archive.tar.gz"
 hash=$(zig fetch "$work/archive.tar.gz")
-[[ $hash =~ ^(wattle|wattle_render|wattle_image|wattle_window)-[A-Za-z0-9._+-]+$ ]] || { printf 'unexpected Zig package hash: %s\n' "$hash" >&2; exit 1; }
+[[ $hash =~ ^(wattle|wattle_render|wattle_image|wattle_window|wattle_platform)-[A-Za-z0-9._+-]+$ ]] || { printf 'unexpected Zig package hash: %s\n' "$hash" >&2; exit 1; }
 # A same-filesystem hard-link admission fails rather than replacing an
 # existing archive, including if another release process won the race.
 ln -- "$work/archive.tar.gz" "$destination"

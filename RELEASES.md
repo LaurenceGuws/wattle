@@ -5,7 +5,8 @@
 The version in each package's `build.zig.zon` is authoritative. A release tag
 names an immutable repository commit and a particular package version. Use
 `wattle-vVERSION`, `wattle-render-vVERSION`, `wattle-image-vVERSION`,
-`wattle-ui-vVERSION`, and `wattle-window-vVERSION`. Versions may advance
+`wattle-ui-vVERSION`, `wattle-window-vVERSION`, and
+`wattle-platform-vVERSION`. Versions may advance
 independently. Multiple tags may identify the same tested commit. A Git tag
 alone does not select the child root or change its package hash.
 
@@ -22,9 +23,11 @@ installed binary or remote repository.
 ./tools/package-release wattle HEAD /path/to/new-evidence
 ```
 
-Render, image and window are independent child archives with the exact
-root Git ignore policy. Render and window include the exact committed shared `utils/` development sources for their
-standalone diagnostic builds. No production module depends on them. UI presently needs
+Render, image, window and the initial platform package are independent
+child archives with the exact root Git ignore policy. Render and window
+include the exact committed shared `utils/` development sources for
+their standalone diagnostic builds. No production module depends on
+them. UI presently needs
 its sibling render package and the pinned text engine; a UI release therefore
 uses the exact root distribution archive with the UI's independent release
 name/version. Its Zig hash is the distribution hash, not a fabricated UI

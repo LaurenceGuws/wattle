@@ -1,0 +1,8 @@
+.{
+    .name = .wattle_platform,
+    .version = "0.1.0-dev",
+    .fingerprint = 0x9ac65e591a78e4f9, // Changing this has security and trust implications.
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{},
+    .paths = .{ "build.zig", "build.zig.zon", ".zig-audit.json", ".gitignore", "README.md", "LICENSE", "src" },
+}
