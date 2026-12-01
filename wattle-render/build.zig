@@ -30,6 +30,8 @@ pub fn build(b: *std.Build) void {
     const vulkan_tests = b.option(bool, "vulkan-tests", "Qualify the offscreen Vulkan foundation on an actual GPU") orelse false;
     const compute_tests = b.option(bool, "vulkan-compute-tests", "Also qualify the private compute executor") orelse false;
     const wsi_enabled = b.option(bool, "vulkan-wsi", "Include private Wayland WSI presentation") orelse false;
+    const dmabuf_enabled = b.option(bool, "vulkan-dmabuf", "Include private explicit DMA-BUF image export") orelse false;
+    if (dmabuf_enabled and (!vulkan_tests or target.result.os.tag != .linux)) test_step.dependOn(&b.addFail("DMA-BUF requires Linux Vulkan").step);
     if (wsi_enabled and (!vulkan_tests or target.result.os.tag != .linux)) test_step.dependOn(&b.addFail("WSI requires Linux and -Dvulkan-tests=true").step);
     if (compute_tests and !vulkan_tests) {
         test_step.dependOn(&b.addFail("Compute tests require -Dvulkan-tests=true").step);
@@ -47,6 +49,7 @@ pub fn build(b: *std.Build) void {
         const executor_selection = b.addOptions();
         executor_selection.addOption(bool, "compute_enabled", compute_tests);
         executor_selection.addOption(bool, "wsi_enabled", wsi_enabled);
+        executor_selection.addOption(bool, "dmabuf_enabled", dmabuf_enabled);
         const executor_module = executor_selection.createModule();
         gpu.addImport("executor_selection", executor_module);
         gpu.addImport("wattle_render", module);

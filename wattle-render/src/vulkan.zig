@@ -4,6 +4,8 @@ const std = @import("std");
 const render = @import("wattle_render");
 const vk = @import("vulkan_abi");
 const wsi_enabled = @import("executor_selection").wsi_enabled;
+const dmabuf_enabled = @import("executor_selection").dmabuf_enabled;
+const export_image = @import("vulkan_export.zig");
 
 const format = vk.VK_FORMAT_B8G8R8A8_UNORM;
 const image_usage: vk.VkImageUsageFlags = vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
@@ -33,6 +35,12 @@ pub const Error = render.Error || std.mem.Allocator.Error || error{
     GpuBusy,
     ImageUnavailable,
     PresentationUnavailable,
+    ExportLimit,
+    StaleExport,
+    ExportBusy,
+    ExportReleaseRequired,
+    ExportCompletionRequired,
+    DescriptorFailure,
     SwapchainBudget,
     PresentationBound,
     StalePresentation,
@@ -114,6 +122,54 @@ pub const WaylandSurface = if (wsi_enabled) struct {
     limits: SwapchainLimits,
 } else struct {};
 
+/// Explicit Linux render-device identity and bounded exported-image count.
+pub const DmaBufOptions = struct {
+    render_major: u32,
+    render_minor: u32,
+    max_images: u32,
+};
+
+/// Exact allocation occurrence; independent of target selection and resizing.
+pub const ExportId = struct {
+    owner_identity: u64,
+    slot: u32,
+    generation: u64,
+};
+
+/// Exact producer write occurrence. A release belongs to this write only.
+pub const ExportWrite = struct {
+    image: ExportId,
+    serial: u64,
+};
+
+/// Borrowed sync-file fd proving the caller's exact external release.
+pub const ExportRelease = struct {
+    write: ExportWrite,
+    fd: i32,
+};
+
+/// Device identity from the selected Vulkan physical device's DRM properties.
+pub const DmaBufDevice = struct {
+    render: u64,
+    primary: ?u64,
+};
+
+/// One opaque packed XRGB8888 image; no CPU mapping or implicit modifier.
+pub const ExportInfo = struct {
+    extent: render.Extent,
+    modifier: u64,
+    stride: u32,
+    offset: u32,
+    allocation_bytes: u64,
+    fd_bytes: u64,
+};
+
+/// Memory export returns a new owned fd; the image owner remains live.
+pub const ExportMemory = struct {
+    info: ExportInfo,
+    fd: i32,
+};
+
 /// Initial image extent, actual allocation budget and bounded command list.
 /// Allocation budget covers all targets, resident textures and reusable
 /// coherent transfer buffer, including simultaneous replacement allocations
@@ -142,6 +198,7 @@ pub const Options = struct {
     mapping_coordinates: u32 = 0,
     device_index: u32 = 0,
     wayland: ?WaylandSurface = null,
+    dmabuf: ?DmaBufOptions = null,
     /// Aggregate logical reservations of all live presentation bindings.
     /// Null reserves only the initial surface limit; no implicit growth.
     max_wsi_payload_bytes: ?u64 = null,
@@ -214,6 +271,8 @@ pub const Info = struct {
     /// Aggregate actual allocation size of all independently owned targets.
     image_bytes: u64,
     target_count: u32,
+    export_bytes: u64,
+    export_count: u32,
     transfer_bytes: u64,
     texture_bytes: u64,
     /// Budget reserved for the arena, including before physical allocation.
@@ -251,7 +310,8 @@ pub const TargetInfo = struct {
     ready: bool,
 };
 
-fn checked(result: vk.VkResult) Error!void {
+/// Map the exact Vulkan result without treating a refusal as success.
+pub fn checked(result: vk.VkResult) Error!void {
     switch (result) {
         vk.VK_SUCCESS => {},
         vk.VK_ERROR_DEVICE_LOST => return error.DeviceLost,
@@ -273,6 +333,7 @@ const Device = struct {
     // Constructor rollback owns this until the initial Wsi adopts it.
     seed_surface: if (wsi_enabled) vk.VkSurfaceKHR else void = if (wsi_enabled) null else {},
     presentation_capable: bool = false,
+    export_device: if (dmabuf_enabled) ?DmaBufDevice else void = if (dmabuf_enabled) null else {},
     physical: vk.VkPhysicalDevice = null,
     logical: vk.VkDevice = null,
     queue: vk.VkQueue = null,
@@ -280,14 +341,15 @@ const Device = struct {
     properties: vk.VkPhysicalDeviceProperties = undefined,
     memory: vk.VkPhysicalDeviceMemoryProperties = undefined,
 
-    fn init(index: u32, compute: bool, wayland: ?WaylandSurface) Error!Device {
+    fn init(index: u32, compute: bool, wayland: ?WaylandSurface, dmabuf: ?DmaBufOptions) Error!Device {
         var self: Device = .{};
         if (!wsi_enabled and wayland != null) return error.PresentationUnavailable;
+        if (dmabuf != null and (!dmabuf_enabled or wayland != null)) return error.PresentationUnavailable;
         errdefer self.deinit();
         const app: vk.VkApplicationInfo = .{
             .sType = vk.VK_STRUCTURE_TYPE_APPLICATION_INFO,
             .pApplicationName = "wattle",
-            .apiVersion = if (compute) vk.VK_API_VERSION_1_2 else vk.VK_API_VERSION_1_1,
+            .apiVersion = if (compute or dmabuf != null) vk.VK_API_VERSION_1_2 else vk.VK_API_VERSION_1_1,
         };
         const instance_extensions = if (wsi_enabled) [_][*c]const u8{
             vk.VK_KHR_SURFACE_EXTENSION_NAME,
@@ -312,10 +374,23 @@ const Device = struct {
         const result = vk.vkEnumeratePhysicalDevices(self.instance, &count, &devices);
         if (result == vk.VK_INCOMPLETE) return error.DeviceUnavailable;
         try checked(result);
-        if (index >= count) return error.DeviceUnavailable;
-        self.physical = devices[index];
+        if (dmabuf_enabled and dmabuf != null) {
+            const requested = dmabuf.?;
+            for (devices[0..count]) |candidate| {
+                const identity = try export_image.deviceIdentity(candidate) orelse continue;
+                if (identity.render != export_image.deviceNumber(requested.render_major, requested.render_minor)) continue;
+                if (self.physical != null) return error.DeviceUnavailable;
+                self.physical = candidate;
+                self.export_device = identity;
+            }
+            if (self.physical == null) return error.DeviceUnavailable;
+            try export_image.admitDevice(self.physical);
+        } else {
+            if (index >= count) return error.DeviceUnavailable;
+            self.physical = devices[index];
+        }
         vk.vkGetPhysicalDeviceProperties(self.physical, &self.properties);
-        if (self.properties.apiVersion < (if (compute) vk.VK_API_VERSION_1_2 else vk.VK_API_VERSION_1_1)) return error.DeviceUnavailable;
+        if (self.properties.apiVersion < (if (compute or dmabuf != null) vk.VK_API_VERSION_1_2 else vk.VK_API_VERSION_1_1)) return error.DeviceUnavailable;
         vk.vkGetPhysicalDeviceMemoryProperties(self.physical, &self.memory);
 
         var queue_count: u32 = 0;
@@ -370,13 +445,14 @@ const Device = struct {
                 supported12.descriptorBindingPartiallyBound != vk.VK_TRUE) return error.DeviceUnavailable;
         }
         const device_extensions = [_][*c]const u8{ vk.VK_KHR_SWAPCHAIN_EXTENSION_NAME, vk.VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME };
+        const export_extensions = export_image.extensions;
         var info: vk.VkDeviceCreateInfo = .{
             .sType = vk.VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
             .queueCreateInfoCount = 1,
             .pQueueCreateInfos = &queue_info,
             .pEnabledFeatures = if (compute) &enabled else null,
-            .enabledExtensionCount = if (wayland != null) device_extensions.len else 0,
-            .ppEnabledExtensionNames = if (wayland != null) &device_extensions else null,
+            .enabledExtensionCount = if (wayland != null) device_extensions.len else if (dmabuf != null) export_extensions.len else 0,
+            .ppEnabledExtensionNames = if (wayland != null) &device_extensions else if (dmabuf != null) &export_extensions else null,
         };
         if (compute) {
             // zig-audit: acknowledge ptr_cast
@@ -1220,6 +1296,8 @@ const Overlap = struct {
 const Sampling = struct {
     sampler: vk.VkSampler = null,
     set_layout: vk.VkDescriptorSetLayout = null,
+    frame_layout: vk.VkDescriptorSetLayout = null,
+    frame_set: vk.VkDescriptorSet = null,
     pool: vk.VkDescriptorPool = null,
     layout: vk.VkPipelineLayout = null,
     pipeline: vk.VkPipeline = null,
@@ -1240,46 +1318,73 @@ const Sampling = struct {
         var sampler: vk.VkSampler = null;
         try checked(vk.vkCreateSampler(device, &sampler_info, null, &sampler));
         self.sampler = sampler;
-        var bindings = [_]vk.VkDescriptorSetLayoutBinding{
-            .{ .binding = 0, .descriptorType = vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1, .stageFlags = vk.VK_SHADER_STAGE_FRAGMENT_BIT },
-            .{ .binding = 1, .descriptorType = vk.VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, .descriptorCount = 1, .stageFlags = vk.VK_SHADER_STAGE_FRAGMENT_BIT },
-            .{ .binding = 2, .descriptorType = vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = vk.VK_SHADER_STAGE_FRAGMENT_BIT },
+        const source_binding: vk.VkDescriptorSetLayoutBinding = .{
+            .binding = 0,
+            .descriptorType = vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .descriptorCount = 1,
+            .stageFlags = vk.VK_SHADER_STAGE_FRAGMENT_BIT,
         };
-        if (mapped and !composite) bindings[1] = bindings[2];
-        const binding_count = 1 + @as(u32, @intFromBool(composite)) + @as(u32, @intFromBool(mapped));
-        const set_info: vk.VkDescriptorSetLayoutCreateInfo = .{
+        const source_info: vk.VkDescriptorSetLayoutCreateInfo = .{
             .sType = vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-            .bindingCount = binding_count,
-            .pBindings = &bindings,
+            .bindingCount = 1,
+            .pBindings = &source_binding,
         };
         var set_layout: vk.VkDescriptorSetLayout = null;
-        try checked(vk.vkCreateDescriptorSetLayout(device, &set_info, null, &set_layout));
+        try checked(vk.vkCreateDescriptorSetLayout(device, &source_info, null, &set_layout));
         self.set_layout = set_layout;
+        const shared = composite or mapped;
+        if (shared) {
+            var frame_bindings = [_]vk.VkDescriptorSetLayoutBinding{
+                .{ .binding = 1, .descriptorType = vk.VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, .descriptorCount = 1, .stageFlags = vk.VK_SHADER_STAGE_FRAGMENT_BIT },
+                .{ .binding = 2, .descriptorType = vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = vk.VK_SHADER_STAGE_FRAGMENT_BIT },
+            };
+            if (!composite) frame_bindings[0] = frame_bindings[1];
+            const frame_info: vk.VkDescriptorSetLayoutCreateInfo = .{
+                .sType = vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                .bindingCount = @as(u32, @intFromBool(composite)) + @as(u32, @intFromBool(mapped)),
+                .pBindings = &frame_bindings,
+            };
+            var frame_layout: vk.VkDescriptorSetLayout = null;
+            try checked(vk.vkCreateDescriptorSetLayout(device, &frame_info, null, &frame_layout));
+            self.frame_layout = frame_layout;
+        }
         var sizes = [_]vk.VkDescriptorPoolSize{
             .{ .type = vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = count },
-            .{ .type = vk.VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, .descriptorCount = count },
-            .{ .type = vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = count },
+            .{ .type = vk.VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, .descriptorCount = 1 },
+            .{ .type = vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1 },
         };
         if (mapped and !composite) sizes[1] = sizes[2];
         const pool_info: vk.VkDescriptorPoolCreateInfo = .{
             .sType = vk.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
             .flags = vk.VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
-            .maxSets = count,
-            .poolSizeCount = binding_count,
+            .maxSets = count + @as(u32, @intFromBool(shared)),
+            .poolSizeCount = 1 + @as(u32, @intFromBool(composite)) + @as(u32, @intFromBool(mapped)),
             .pPoolSizes = &sizes,
         };
         var pool: vk.VkDescriptorPool = null;
         try checked(vk.vkCreateDescriptorPool(device, &pool_info, null, &pool));
         self.pool = pool;
+        if (shared) {
+            const allocation: vk.VkDescriptorSetAllocateInfo = .{
+                .sType = vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                .descriptorPool = pool,
+                .descriptorSetCount = 1,
+                .pSetLayouts = &self.frame_layout,
+            };
+            var set: vk.VkDescriptorSet = null;
+            try checked(vk.vkAllocateDescriptorSets(device, &allocation, &set));
+            self.frame_set = set;
+        }
         const range: vk.VkPushConstantRange = .{
             .stageFlags = vk.VK_SHADER_STAGE_FRAGMENT_BIT,
             .offset = 0,
             .size = if (composite) @sizeOf(Mapping) else opaque_mapping_bytes,
         };
+        const layouts = [_]vk.VkDescriptorSetLayout{ self.set_layout, self.frame_layout };
         const layout_info: vk.VkPipelineLayoutCreateInfo = .{
             .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-            .setLayoutCount = 1,
-            .pSetLayouts = &self.set_layout,
+            .setLayoutCount = 1 + @as(u32, @intFromBool(shared)),
+            .pSetLayouts = &layouts,
             .pushConstantRangeCount = 1,
             .pPushConstantRanges = &range,
         };
@@ -1290,7 +1395,7 @@ const Sampling = struct {
         return self;
     }
 
-    fn allocateSet(self: *const Sampling, device: vk.VkDevice, view: vk.VkImageView, prior: ?vk.VkImageView, coordinates: ?vk.VkDescriptorBufferInfo) Error!vk.VkDescriptorSet {
+    fn allocateSet(self: *const Sampling, device: vk.VkDevice, view: vk.VkImageView) Error!vk.VkDescriptorSet {
         const allocation: vk.VkDescriptorSetAllocateInfo = .{
             .sType = vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
             .descriptorPool = self.pool,
@@ -1299,27 +1404,36 @@ const Sampling = struct {
         };
         var set: vk.VkDescriptorSet = null;
         try checked(vk.vkAllocateDescriptorSets(device, &allocation, &set));
-        self.writeSet(device, set, view, prior, coordinates);
-        return set;
-    }
-
-    fn writeSet(self: *const Sampling, device: vk.VkDevice, set: vk.VkDescriptorSet, view: vk.VkImageView, prior: ?vk.VkImageView, coordinates: ?vk.VkDescriptorBufferInfo) void {
         const image_info: vk.VkDescriptorImageInfo = .{
             .sampler = self.sampler,
             .imageView = view,
             .imageLayout = vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
         };
-        const prior_info: vk.VkDescriptorImageInfo = .{
-            .imageView = prior orelse null,
-            .imageLayout = vk.VK_IMAGE_LAYOUT_GENERAL,
+        const write: vk.VkWriteDescriptorSet = .{
+            .sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = set,
+            .dstBinding = 0,
+            .descriptorCount = 1,
+            .descriptorType = vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .pImageInfo = &image_info,
         };
+        vk.vkUpdateDescriptorSets(device, 1, &write, 0, null);
+        return set;
+    }
+
+    // One destination/coordinate set belongs to the serialized command
+    // lane, not to each independently retained sampled texture.
+    fn bindFrame(self: *const Sampling, device: vk.VkDevice, prior: ?vk.VkImageView, coordinates: ?vk.VkDescriptorBufferInfo) void {
+        if (self.frame_set == null) return;
+        const prior_info: vk.VkDescriptorImageInfo = .{ .imageView = prior orelse null, .imageLayout = vk.VK_IMAGE_LAYOUT_GENERAL };
         var writes = [_]vk.VkWriteDescriptorSet{
-            .{ .sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 0, .descriptorCount = 1, .descriptorType = vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &image_info },
-            .{ .sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 1, .descriptorCount = 1, .descriptorType = vk.VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, .pImageInfo = &prior_info },
-            .{ .sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 2, .descriptorCount = 1, .descriptorType = vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = if (coordinates) |*info| info else null },
+            .{ .sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = self.frame_set, .dstBinding = 1, .descriptorCount = 1, .descriptorType = vk.VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, .pImageInfo = &prior_info },
+            .{ .sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = self.frame_set, .dstBinding = 2, .descriptorCount = 1, .descriptorType = vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = if (coordinates) |*info| info else null },
         };
-        if (coordinates != null and prior == null) writes[1] = writes[2];
-        vk.vkUpdateDescriptorSets(device, 1 + @as(u32, @intFromBool(prior != null)) + @as(u32, @intFromBool(coordinates != null)), &writes, 0, null);
+        if (prior == null) writes[0] = writes[1];
+        const count = @as(u32, @intFromBool(prior != null)) + @as(u32, @intFromBool(coordinates != null));
+        std.debug.assert(count != 0);
+        vk.vkUpdateDescriptorSets(device, count, &writes, 0, null);
     }
 
     const Mapping = extern struct {
@@ -1439,6 +1553,7 @@ const Sampling = struct {
         if (self.pipeline != null) vk.vkDestroyPipeline(device, self.pipeline, null);
         if (self.layout != null) vk.vkDestroyPipelineLayout(device, self.layout, null);
         if (self.pool != null) vk.vkDestroyDescriptorPool(device, self.pool, null);
+        if (self.frame_layout != null) vk.vkDestroyDescriptorSetLayout(device, self.frame_layout, null);
         if (self.set_layout != null) vk.vkDestroyDescriptorSetLayout(device, self.set_layout, null);
         if (self.sampler != null) vk.vkDestroySampler(device, self.sampler, null);
     }
@@ -1487,7 +1602,9 @@ const Sampling = struct {
             // Admission resolved the same live slot before recording.
             const resource = &resources[sample.slot].?;
             if (bound_slot != sample.slot) {
-                vk.vkCmdBindDescriptorSets(command, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, self.layout, 0, 1, &resource.set, 0, null);
+                const sets = [_]vk.VkDescriptorSet{ resource.set, self.frame_set };
+                const count: u32 = if (bound_slot == null and self.frame_set != null) 2 else 1;
+                vk.vkCmdBindDescriptorSets(command, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, self.layout, 0, count, &sets, 0, null);
                 bound_slot = sample.slot;
             }
             const scissor: vk.VkRect2D = .{
@@ -1918,7 +2035,7 @@ const ColdUploads = struct {
     }
 };
 
-const Pending = union(enum) { none, draw, readback, upload: u32, cold };
+const Pending = union(enum) { none, draw, readback, upload: u32, cold, export_copy: u32 };
 
 const TargetImage = struct {
     slot: u32,
@@ -1959,6 +2076,11 @@ const State = struct {
     command: vk.VkCommandBuffer = null,
     fence: vk.VkFence = null,
     pending: Pending = .none,
+    exports: if (dmabuf_enabled) []?export_image.Image else void = if (dmabuf_enabled) &.{} else {},
+    export_bytes: u64 = 0,
+    export_count: u32 = 0,
+    next_export_generation: u64 = 1,
+    next_export_serial: u64 = 1,
     next_wsi_serial: u64 = 1,
     wsi_budget: u64 = 0,
     failed: bool = false,
@@ -2065,8 +2187,29 @@ const State = struct {
         return if (self.texture_memory.capacity != 0) 1 else self.usage.textures;
     }
 
+    fn invalidateExportSource(self: *State, source: vk.VkImage) void {
+        if (comptime dmabuf_enabled) {
+            for (self.exports) |*slot| {
+                if (slot.*) |*entry| entry.invalidateSource(source);
+            }
+        }
+    }
+
+    fn checkExportResult(self: *State, result: vk.VkResult) Error!void {
+        if (result == vk.VK_ERROR_DEVICE_LOST) self.failed = true;
+        try checked(result);
+    }
+
+    fn lookupExport(self: *State, id: ExportId) Error!*export_image.Image {
+        if (comptime !dmabuf_enabled) return error.PresentationUnavailable;
+        if (id.owner_identity != self.resources.identity) return error.WrongOwner;
+        if (id.slot >= self.exports.len) return error.StaleExport;
+        if (self.exports[id.slot]) |*entry| if (entry.generation == id.generation) return entry;
+        return error.StaleExport;
+    }
+
     fn targetBudget(self: *const State) u64 {
-        return self.options.max_allocation_bytes - self.target_bytes - self.transfer.bytes - self.texture_commitment;
+        return self.options.max_allocation_bytes - self.target_bytes - self.transfer.bytes - self.texture_commitment - self.export_bytes;
     }
 
     fn checkTargetCapacity(self: *const State, size: render.Extent, bytes: usize) Error!void {
@@ -2097,10 +2240,7 @@ const State = struct {
                 .buffer = transfer.buffer,
                 .range = @as(u64, self.options.mapping_coordinates) * 4,
             } else null;
-            for (self.resources.slots) |slot| {
-                const resource = slot orelse continue;
-                self.sampling.writeSet(self.device.logical, resource.set, resource.image.view, if (self.options.composite) view else null, coordinates);
-            }
+            self.sampling.bindFrame(self.device.logical, if (self.options.composite) view else null, coordinates);
         }
     }
 
@@ -2112,6 +2252,10 @@ const State = struct {
             for (self.extra_targets) |*slot| {
                 if (slot.*) |*entry| if (entry.wsi) |*wsi| wsi.deinit(&self.device);
             }
+        }
+        if (dmabuf_enabled) {
+            std.debug.assert(self.export_count == 0);
+            self.allocator.free(self.exports);
         }
         if (self.fence != null) vk.vkDestroyFence(device, self.fence, null);
         if (self.pool != null) vk.vkDestroyCommandPool(device, self.pool, null);
@@ -2347,6 +2491,10 @@ pub const Offscreen = opaque {
         if (@import("builtin").cpu.arch.endian() != .little) return error.BackendUnavailable;
         const extent = options.extent;
         try extent.validate();
+        if (options.dmabuf) |config| {
+            if (!dmabuf_enabled or options.wayland != null) return error.PresentationUnavailable;
+            if (config.max_images == 0 or config.max_images > 32) return error.ExportLimit;
+        }
         if (wsi_enabled) {
             if (options.wayland) |surface| {
                 try surface.limits.validate();
@@ -2392,12 +2540,17 @@ pub const Offscreen = opaque {
             errdefer allocator.destroy(allocation);
             const resources = try Registry.init(allocator, options.max_textures);
             errdefer resources.deinit(allocator);
-            allocation.* = .{ .allocator = allocator, .options = options, .resources = resources, .device = try Device.init(options.device_index, options.compute_tiles, options.wayland) };
+            allocation.* = .{ .allocator = allocator, .options = options, .resources = resources, .device = try Device.init(options.device_index, options.compute_tiles, options.wayland, options.dmabuf) };
             break :blk allocation;
         };
         errdefer impl.deinit();
         const texture_allocations: u64 = if (options.texture_pool_bytes != 0) 1 else options.max_textures;
-        if (texture_allocations + options.max_targets + 1 > impl.device.properties.limits.maxMemoryAllocationCount) return error.TextureLimit;
+        const export_limit = if (options.dmabuf) |config| config.max_images else 0;
+        if (texture_allocations + options.max_targets + 1 + export_limit > impl.device.properties.limits.maxMemoryAllocationCount) return error.TextureLimit;
+        if (dmabuf_enabled and export_limit != 0) {
+            impl.exports = try allocator.alloc(?export_image.Image, export_limit);
+            @memset(impl.exports, null);
+        }
         if (options.max_targets > 1) {
             impl.extra_targets = try allocator.alloc(?TargetImage, options.max_targets - 1);
             @memset(impl.extra_targets, null);
@@ -2430,6 +2583,7 @@ pub const Offscreen = opaque {
             impl.tiles = try Tiles.init(allocator, &impl.device, impl.target().image.view, impl.transfer, tile_bytes / 4, options.overlap_upload_bytes);
         } else if (options.max_textures != 0) {
             impl.sampling = try Sampling.init(impl.device.logical, impl.pass, options.max_textures, options.composite, mapping_bytes != 0);
+            impl.bindTarget(impl.target().image.view, impl.transfer, true);
         }
         const pool_info: vk.VkCommandPoolCreateInfo = .{
             .sType = vk.VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -2467,6 +2621,7 @@ pub const Offscreen = opaque {
     /// remains live and the caller can retry. Device loss permits retirement.
     pub fn deinit(self: *Offscreen) Error!void {
         const impl = self.state();
+        if (impl.export_count != 0) return error.ExportBusy;
         // Destruction may explicitly cancel a known acquired image or
         // finish an enqueued present. A timeout keeps this owner alive.
         if (wsi_enabled) if (impl.selectedWsi()) |wsi| {
@@ -2496,6 +2651,8 @@ pub const Offscreen = opaque {
             .queue_family = impl.device.family,
             .image_bytes = impl.target_bytes,
             .target_count = impl.target_count,
+            .export_count = impl.export_count,
+            .export_bytes = impl.export_bytes,
             .transfer_bytes = impl.transfer.bytes,
             .texture_bytes = if (impl.texture_memory.capacity != 0 and impl.texture_memory.memory == null) 0 else impl.texture_commitment,
             .texture_pool_bytes = impl.texture_memory.capacity,
@@ -2532,7 +2689,7 @@ pub const Offscreen = opaque {
         if (impl.next_target_generation == std.math.maxInt(u64)) return error.IdentityExhausted;
         const bytes = try impl.targetPayload(size);
         try impl.checkTargetCapacity(size, bytes);
-        if (impl.textureAllocationCount() + impl.target_count + 2 > impl.device.properties.limits.maxMemoryAllocationCount)
+        if (impl.textureAllocationCount() + impl.target_count + impl.export_count + 2 > impl.device.properties.limits.maxMemoryAllocationCount)
             return error.MemoryBudget;
         const budget = impl.targetBudget();
         if (bytes > budget) return error.MemoryBudget;
@@ -2576,6 +2733,7 @@ pub const Offscreen = opaque {
         if (wsi_enabled and entry.wsi != null) return error.PresentationBound;
         impl.target_bytes -= entry.image.bytes;
         impl.target_count -= 1;
+        impl.invalidateExportSource(entry.image.handle);
         entry.image.deinit(impl.device.logical);
         impl.targetSlot(id.slot).* = null;
     }
@@ -2604,7 +2762,7 @@ pub const Offscreen = opaque {
         const capacity = Transfer.requiredCapacity(impl.options, size, bytes);
         if (compute and capacity > impl.device.properties.limits.maxStorageBufferRange) return error.MappingBudget;
         const replace_transfer = !multi and capacity != impl.transfer.capacity;
-        const allocation_count = impl.textureAllocationCount() + impl.target_count + 2 + @intFromBool(replace_transfer);
+        const allocation_count = impl.textureAllocationCount() + impl.target_count + impl.export_count + 2 + @intFromBool(replace_transfer);
         if (allocation_count > impl.device.properties.limits.maxMemoryAllocationCount) return error.MemoryBudget;
         const budget = impl.targetBudget();
         if (bytes > budget or (replace_transfer and capacity > budget - bytes)) return error.MemoryBudget;
@@ -2628,6 +2786,7 @@ pub const Offscreen = opaque {
         if (entry == impl.target())
             impl.bindTarget(replacement.view, if (replace_transfer) transfer else impl.transfer, replace_transfer);
         impl.target_bytes -= entry.image.bytes;
+        impl.invalidateExportSource(entry.image.handle);
         entry.image.deinit(impl.device.logical);
         entry.image = replacement;
         impl.target_bytes += replacement.bytes;
@@ -2675,14 +2834,14 @@ pub const Offscreen = opaque {
     pub fn poll(self: *Offscreen) Error!bool {
         const impl = self.state();
         if (impl.failed) return error.BackendFailed;
-        if (impl.wsiBusy()) return error.GpuBusy;
+        if (impl.wsiBusy() or impl.pending == .export_copy) return error.GpuBusy;
         return impl.complete(0);
     }
 
     /// Retry retirement of the current submission.
     pub fn wait(self: *Offscreen) Error!void {
         const impl = self.state();
-        if (impl.wsiBusy()) return error.GpuBusy;
+        if (impl.wsiBusy() or impl.pending == .export_copy) return error.GpuBusy;
         try impl.wait();
     }
 
@@ -2718,7 +2877,7 @@ pub const Offscreen = opaque {
         const set = if (impl.options.compute_tiles) blk: {
             impl.tiles.bindTexture(impl.device.logical, handle.slot, image.view);
             break :blk null;
-        } else impl.sampling.allocateSet(impl.device.logical, image.view, if (impl.options.composite) impl.target().image.view else null, if (impl.options.mapping_coordinates != 0) .{ .buffer = impl.transfer.buffer, .range = @as(u64, impl.options.mapping_coordinates) * 4 } else null) catch |err| {
+        } else impl.sampling.allocateSet(impl.device.logical, image.view) catch |err| {
             if (err == error.DeviceLost) impl.failed = true;
             return err;
         };
@@ -2915,6 +3074,190 @@ pub const Offscreen = opaque {
     /// Aggregate logical reservations for all independently bound surfaces.
     pub fn presentationUsage(self: *Offscreen) Error!PresentationUsage {
         return self.state().wsiUsage();
+    }
+
+    /// Selected physical DRM identity, never an implicit render-node fallback.
+    pub fn dmabufDevice(self: *Offscreen) Error!DmaBufDevice {
+        if (comptime !dmabuf_enabled) return error.PresentationUnavailable;
+        return self.state().device.export_device orelse error.PresentationUnavailable;
+    }
+
+    /// Validate an exact external image against actual Vulkan capabilities.
+    pub fn supportsExport(self: *Offscreen, size: render.Extent, modifier: u64) Error!bool {
+        if (comptime !dmabuf_enabled) return error.PresentationUnavailable;
+        const impl = self.state();
+        if (impl.device.export_device == null) return error.PresentationUnavailable;
+        try size.validate();
+        return export_image.supports(impl.device.physical, size, modifier);
+    }
+
+    /// Allocate a separate export image inside the existing allocation budget.
+    pub fn createExport(self: *Offscreen, size: render.Extent, modifier: u64) Error!ExportId {
+        if (comptime !dmabuf_enabled) return error.PresentationUnavailable;
+        const impl = self.state();
+        try self.requireIdle();
+        if (impl.list != null) return error.FrameActive;
+        if (impl.device.export_device == null) return error.PresentationUnavailable;
+        if (impl.export_count == impl.exports.len) return error.ExportLimit;
+        if (impl.next_export_generation == std.math.maxInt(u64)) return error.IdentityExhausted;
+        if (!try self.supportsExport(size, modifier)) return error.FormatUnavailable;
+        if (impl.textureAllocationCount() + impl.target_count + impl.export_count + 2 > impl.device.properties.limits.maxMemoryAllocationCount) return error.MemoryBudget;
+        const slot: u32 = for (impl.exports, 0..) |entry, i| {
+            if (entry == null) break @intCast(i);
+        } else return error.ExportLimit;
+        const generation = impl.next_export_generation;
+        const entry = export_image.Image.init(impl.device.logical, impl.pool, impl.device.memory, size, modifier, impl.targetBudget(), generation) catch |err| {
+            if (err == error.DeviceLost) impl.failed = true;
+            return err;
+        };
+        impl.exports[slot] = entry;
+        impl.next_export_generation += 1;
+        impl.export_count += 1;
+        impl.export_bytes += entry.info.allocation_bytes;
+        return .{ .owner_identity = impl.resources.identity, .slot = slot, .generation = generation };
+    }
+
+    /// Borrow metadata for an exact live allocation.
+    pub fn exportInfo(self: *Offscreen, id: ExportId) Error!ExportInfo {
+        return (try self.state().lookupExport(id)).info;
+    }
+
+    /// Export the memory descriptor. Successful return transfers fd ownership.
+    pub fn exportMemory(self: *Offscreen, id: ExportId) Error!ExportMemory {
+        const impl = self.state();
+        const entry = try impl.lookupExport(id);
+        return .{ .info = entry.info, .fd = try entry.memoryFd(impl.device.logical) };
+    }
+
+    /// Queue an exact GPU copy from the selected completed target.
+    /// A reused image requires the preceding exact external release.
+    /// The fd is borrowed; only a duplicate can be consumed by Vulkan.
+    pub fn queueExport(self: *Offscreen, id: ExportId, release: ?ExportRelease) Error!ExportWrite {
+        if (comptime !dmabuf_enabled) return error.PresentationUnavailable;
+        const impl = self.state();
+        try self.requireIdle();
+        if (impl.list != null) return error.FrameActive;
+        const entry = try impl.lookupExport(id);
+        if (!impl.target().ready) return error.ImageUnavailable;
+        if (!std.meta.eql(entry.info.extent, impl.target().extent)) return error.InvalidExtent;
+        try entry.checkRelease(id, release);
+        if (release) |receipt| {
+            // zig-audit: acknowledge discard
+            // reason: Both pending and completed valid release fences may be imported.
+            _ = try export_image.syncFileReady(receipt.fd);
+        }
+        if (impl.next_export_serial == std.math.maxInt(u64)) return error.IdentityExhausted;
+        const serial = impl.next_export_serial;
+        // Constructor and recording failures enqueue no work. No live
+        // temporary import exists until the complete command is recorded.
+        entry.ensureSemaphores(impl.device.logical, release != null) catch |err| {
+            if (err == error.DeviceLost) impl.failed = true;
+            return err;
+        };
+        entry.prepareCopy(impl.device.family, impl.target().image.handle) catch |err| {
+            if (err == error.DeviceLost) impl.failed = true;
+            return err;
+        };
+        try impl.checkExportResult(vk.vkResetFences(impl.device.logical, 1, &impl.fence));
+        if (release) |receipt| entry.importRelease(impl.device.logical, receipt.fd) catch |err| {
+            entry.discardReuse(impl.device.logical);
+            if (err == error.DeviceLost) impl.failed = true;
+            return err;
+        };
+        const stage: vk.VkPipelineStageFlags = vk.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        const submission: vk.VkSubmitInfo = .{
+            .sType = vk.VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .waitSemaphoreCount = if (release != null) 1 else 0,
+            .pWaitSemaphores = if (release != null) &entry.reuse else null,
+            .pWaitDstStageMask = if (release != null) &stage else null,
+            .commandBufferCount = 1,
+            .pCommandBuffers = &entry.copy_command,
+            .signalSemaphoreCount = 1,
+            .pSignalSemaphores = &entry.completion,
+        };
+        checked(vk.vkQueueSubmit(impl.device.queue, 1, &submission, impl.fence)) catch |err| {
+            switch (err) {
+                // vkQueueSubmit guarantees no queued use and unchanged
+                // resources on allocation refusal. Retire only the
+                // unused temporary semaphore payload, not the image.
+                error.HostMemoryExhausted, error.DeviceMemoryExhausted => if (release != null) entry.discardReuse(impl.device.logical),
+                // Unknown enqueue: preserve the objects and refuse
+                // future execution. No blind destruction.
+                else => impl.failed = true,
+            }
+            return err;
+        };
+        impl.pending = .{ .export_copy = id.slot };
+        entry.serial = serial;
+        entry.phase = .submitted;
+        impl.next_export_serial += 1;
+        return .{ .image = id, .serial = serial };
+    }
+
+    /// Export the exact write's completion signal once, before or after
+    /// its producer fence completes. Failure retains the write identity.
+    pub fn exportCompletion(self: *Offscreen, write: ExportWrite) Error!i32 {
+        const impl = self.state();
+        const entry = try impl.lookupExport(write.image);
+        try entry.checkWrite(write);
+        if (entry.phase != .submitted) return error.StaleExport;
+        if (impl.failed) return error.BackendFailed;
+        return entry.completionFd(impl.device.logical) catch |err| {
+            if (err == error.DeviceLost) impl.failed = true;
+            return err;
+        };
+    }
+
+    /// Consume the producer fence only for this exact write.
+    pub fn finishExport(self: *Offscreen, write: ExportWrite) Error!void {
+        const impl = self.state();
+        const entry = try impl.lookupExport(write.image);
+        try entry.checkWrite(write);
+        if (impl.pending == .none) return;
+        if (impl.pending != .export_copy or impl.pending.export_copy != write.image.slot) return error.GpuBusy;
+        try impl.wait();
+    }
+
+    /// Consume a completion receipt into external ownership after the
+    /// caller queues the complete commit, before any foreign dispatch/flush.
+    /// There is no implicit publication on successful FD extraction.
+    pub fn publishExport(self: *Offscreen, write: ExportWrite) Error!void {
+        const impl = self.state();
+        const entry = try impl.lookupExport(write.image);
+        try entry.checkWrite(write);
+        if (entry.phase != .ready) return error.ExportCompletionRequired;
+        entry.phase = .published;
+    }
+
+    /// Retire an unpublished write, without fabricating a compositor
+    /// release. The caller guarantees no queued commit references it.
+    /// Timeout retains the exact write and semaphore for another attempt.
+    pub fn cancelExport(self: *Offscreen, write: ExportWrite) Error!void {
+        const impl = self.state();
+        const entry = try impl.lookupExport(write.image);
+        try entry.checkWrite(write);
+        if (entry.phase == .published) return error.ExportReleaseRequired;
+        if (impl.failed) return error.BackendFailed;
+        if (impl.list != null) return error.FrameActive;
+        try self.finishExport(write);
+        entry.cancel(impl.device.logical);
+    }
+
+    /// Retire unused storage or storage whose exact external release is
+    /// already signalled. GPU completion is independently required.
+    /// Caller has retired every external import/borrow of this storage.
+    pub fn destroyExport(self: *Offscreen, id: ExportId, release: ?ExportRelease) Error!void {
+        if (comptime !dmabuf_enabled) return error.PresentationUnavailable;
+        const impl = self.state();
+        try self.requireIdle();
+        if (impl.list != null) return error.FrameActive;
+        const entry = try impl.lookupExport(id);
+        try entry.checkRelease(id, release);
+        if (release) |receipt| try export_image.requireSignaled(receipt.fd);
+        impl.export_bytes -= entry.info.allocation_bytes;
+        impl.export_count -= 1;
+        entry.deinit(impl.device.logical, impl.pool);
+        impl.exports[id.slot] = null;
     }
 
     /// Snapshot an exact binding without selecting or mutating it.

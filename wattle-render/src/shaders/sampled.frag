@@ -12,12 +12,12 @@ layout(push_constant) uniform Mapping {
 } mapping;
 layout(location = 0) out vec4 pixel;
 #ifdef WATTLE_MAPPED
-layout(std430, set = 0, binding = 2) readonly buffer Coordinates {
+layout(std430, set = 1, binding = 2) readonly buffer Coordinates {
     uint edge[];
 } coordinates;
 #endif
 #ifdef WATTLE_COMPOSITE
-layout(input_attachment_index = 0, set = 0, binding = 1) uniform subpassInput prior_image;
+layout(input_attachment_index = 0, set = 1, binding = 1) uniform subpassInput prior_image;
 #define Channels uvec4
 #else
 #define Channels uvec3

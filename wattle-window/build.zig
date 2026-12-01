@@ -7,17 +7,23 @@ pub fn build(b: *std.Build) void {
     const optimize = optimizeOption(b);
     const backends = b.option(BackendSet, "backends", "Included transport modules") orelse .all;
     const dep = b.dependency("wayland", .{ .target = target, .optimize = optimize });
+    const dmabuf_enabled = b.option(bool, "dmabuf", "Include private Zig-wire DMA-BUF protocol ownership") orelse false;
+    const base_protocols = [_]std.Build.LazyPath{
+        b.path("protocols/wlr-layer-shell-unstable-v1.xml"),
+        dep.namedLazyPath("wayland-protocols").path(b, "stable/viewporter/viewporter.xml"),
+        dep.namedLazyPath("wayland-protocols").path(b, "staging/fractional-scale/fractional-scale-v1.xml"),
+        dep.namedLazyPath("wayland-protocols").path(b, "stable/tablet/tablet-v2.xml"),
+        dep.namedLazyPath("wayland-protocols").path(b, "staging/cursor-shape/cursor-shape-v1.xml"),
+        dep.namedLazyPath("wayland-protocols").path(b, "unstable/text-input/text-input-unstable-v3.xml"),
+    };
+    const extra_protocols = base_protocols ++ [_]std.Build.LazyPath{
+        dep.namedLazyPath("wayland-protocols").path(b, "stable/linux-dmabuf/linux-dmabuf-v1.xml"),
+        dep.namedLazyPath("wayland-protocols").path(b, "staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml"),
+    };
     const protocols = @import("wayland").addProtocols(b, dep, .{
         .target = target,
         .optimize = optimize,
-        .extra = &.{
-            b.path("protocols/wlr-layer-shell-unstable-v1.xml"),
-            dep.namedLazyPath("wayland-protocols").path(b, "stable/viewporter/viewporter.xml"),
-            dep.namedLazyPath("wayland-protocols").path(b, "staging/fractional-scale/fractional-scale-v1.xml"),
-            dep.namedLazyPath("wayland-protocols").path(b, "stable/tablet/tablet-v2.xml"),
-            dep.namedLazyPath("wayland-protocols").path(b, "staging/cursor-shape/cursor-shape-v1.xml"),
-            dep.namedLazyPath("wayland-protocols").path(b, "unstable/text-input/text-input-unstable-v3.xml"),
-        },
+        .extra = if (dmabuf_enabled) &extra_protocols else &base_protocols,
     });
     // Export the pinned protocol XML needed by existing C consumers.
     b.addNamedLazyPath("xdg-shell.xml", dep.namedLazyPath("wayland-protocols").path(b, "stable/xdg-shell/xdg-shell.xml"));
@@ -46,7 +52,18 @@ pub fn build(b: *std.Build) void {
             m.addImport("socket-proof", socket_proof);
             addTest(b, test_step, m);
         }
-        addTest(b, test_step, testModule(b, "src/window_tests.zig", target, optimize, native, wire, protocols, false, resources));
+        const window_test = testModule(b, "src/window_tests.zig", target, optimize, native, wire, protocols, false, resources);
+        window_test.addImport("socket-proof", socket_proof);
+        const window_run = b.addRunArtifact(b.addTest(.{ .root_module = window_test, .use_llvm = true, .use_lld = false }));
+        // DMA-BUF socket tests can explicitly admit an external DRM node.
+        // Re-run rather than treating an earlier environment-based skip
+        // as qualification of a later selected hardware invocation.
+        window_run.has_side_effects = dmabuf_enabled;
+        test_step.dependOn(&window_run.step);
+        if (dmabuf_enabled) {
+            addTest(b, test_step, testModule(b, "src/dmabuf.zig", target, optimize, native, wire, protocols, false, resources));
+            addTest(b, test_step, testModule(b, "src/drm_sync.zig", target, optimize, native, wire, protocols, false, resources));
+        }
         const immutable_test = testModule(b, "src/immutable_tests.zig", target, optimize, native, wire, protocols, false, resources);
         immutable_test.addImport("socket-proof", socket_proof);
         addTest(b, test_step, immutable_test);

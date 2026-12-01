@@ -62,8 +62,9 @@ pub fn expectMarker(fd: Fd, expected: u8) !void {
     try testing.expect(flags & linux.FD_CLOEXEC != 0);
 }
 
-/// Receive bounded bytes and validate all transferred marker descriptors.
-pub fn drainPeer(peer: Fd, bytes: []u8, fd_index: *usize) !usize {
+/// Receive one bounded fragment with owned descriptors. On success the
+/// caller owns every returned fd; on error this function retires them.
+pub fn receiveFragment(peer: Fd, bytes: []u8, fds: []Fd, used: *usize) !usize {
     var control: [@sizeOf(linux.cmsghdr) + 256 * @sizeOf(Fd)]u8 align(@alignOf(linux.cmsghdr)) = undefined;
     var iov: [1]std.posix.iovec = .{.{ .base = bytes.ptr, .len = bytes.len }};
     var msg: linux.msghdr = .{
@@ -103,10 +104,23 @@ pub fn drainPeer(peer: Fd, bytes: []u8, fd_index: *usize) !usize {
         offset += std.mem.alignForward(usize, header.len, @alignOf(linux.cmsghdr));
     }
     try testing.expect(msg.flags & linux.MSG.CTRUNC == 0);
-    try testing.expect(fd_index.* <= 64 and count <= 64 - fd_index.*);
-    for (received[0..count], fd_index.*..) |fd, index| try expectMarker(fd, @intCast(index));
-    fd_index.* += count;
+    try testing.expect(used.* <= fds.len and count <= fds.len - used.*);
+    @memcpy(fds[used.*..][0..count], received[0..count]);
+    used.* += count;
+    count = 0;
     return rc;
+}
+
+/// Receive bounded bytes and validate all transferred marker descriptors.
+pub fn drainPeer(peer: Fd, bytes: []u8, fd_index: *usize) !usize {
+    var received: [64]Fd = undefined;
+    var used: usize = 0;
+    defer for (received[0..used]) |fd| close(fd);
+    const size = try receiveFragment(peer, bytes, &received, &used);
+    try testing.expect(fd_index.* <= 64 and used <= 64 - fd_index.*);
+    for (received[0..used], fd_index.*..) |fd, index| try expectMarker(fd, @intCast(index));
+    fd_index.* += used;
+    return size;
 }
 
 /// Thread-targeted signal/timer witness, Linux x86_64 test only.

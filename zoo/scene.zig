@@ -54,22 +54,34 @@ pub const Scene = struct {
     }
 
     fn initWithTargets(allocator: std.mem.Allocator, extent: render.Extent, dose: u32, count: u32) !Scene {
-        return initOwner(allocator, extent, dose, count, if (use_gpu) null else {}, null);
+        return initOwner(allocator, extent, dose, count, if (use_gpu) null else {}, null, if (use_gpu) null else {});
     }
 
     /// Diagnostic actual WSI scene on the same renderer and resource path.
     pub fn initWsi(allocator: std.mem.Allocator, extent: render.Extent, dose: u32, wayland: if (use_gpu) gpu.WaylandSurface else void) !Scene {
         if (comptime !use_gpu) return error.BackendUnavailable;
-        return initOwner(allocator, extent, dose, 1, wayland, null);
+        return initOwner(allocator, extent, dose, 1, wayland, null, null);
     }
 
     /// Shared-device diagnostic with a fixed target and WSI reservation.
     pub fn initWsiTargets(allocator: std.mem.Allocator, extent: render.Extent, dose: u32, count: u32, wayland: if (use_gpu) gpu.WaylandSurface else void, budget: u64) !Scene {
         if (comptime !use_gpu) return error.BackendUnavailable;
-        return initOwner(allocator, extent, dose, count, wayland, budget);
+        return initOwner(allocator, extent, dose, count, wayland, budget, null);
     }
 
-    fn initOwner(allocator: std.mem.Allocator, extent: render.Extent, dose: u32, count: u32, wayland: if (use_gpu) ?gpu.WaylandSurface else void, budget: ?u64) !Scene {
+    /// Explicit exported-image owner, retaining the ordinary scene renderer.
+    pub fn initDmaBuf(allocator: std.mem.Allocator, extent: render.Extent, dose: u32, config: if (use_gpu) gpu.DmaBufOptions else void) !Scene {
+        if (comptime !use_gpu) return error.BackendUnavailable;
+        return initOwner(allocator, extent, dose, 1, null, null, config);
+    }
+
+    /// Shared direct-export device with fixed target and execution capacity.
+    pub fn initDmaBufTargets(allocator: std.mem.Allocator, extent: render.Extent, dose: u32, count: u32, config: if (use_gpu) gpu.DmaBufOptions else void) !Scene {
+        if (comptime !use_gpu) return error.BackendUnavailable;
+        return initOwner(allocator, extent, dose, count, null, null, config);
+    }
+
+    fn initOwner(allocator: std.mem.Allocator, extent: render.Extent, dose: u32, count: u32, wayland: if (use_gpu) ?gpu.WaylandSurface else void, budget: ?u64, dmabuf: if (use_gpu) ?gpu.DmaBufOptions else void) !Scene {
         try extent.validate();
         if (dose > max_dose) return error.DoseLimit;
         if (offscreen and (extent.width > 4096 or extent.height > 4096)) return error.InvalidExtent;
@@ -78,6 +90,7 @@ pub const Scene = struct {
             .extent = extent,
             .max_targets = count,
             .wayland = wayland,
+            .dmabuf = dmabuf,
             .max_wsi_payload_bytes = budget,
             .max_textures = ui.glyph_cache_capacity * 2 + 2,
             .max_texture_bytes = 1024 * 1024,

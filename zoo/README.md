@@ -128,6 +128,40 @@ commit, buffer and explicit-sync timeline identity through numeric
 Wayland object ID reuse. A cross-connection trace uses aggregate
 counts because numeric proxy IDs are connection-local.
 
+## Private live explicit DMA-BUF
+
+Select the separate direct presentation graph and actual render node:
+
+```sh
+zig build zoo-dmabuf-build zoo-build -Dvulkan-tests=true \
+  -Dvulkan-compute-tests=true -Dvulkan-dmabuf=true -Doptimize=ReleaseFast
+python -B zoo/live_multi.py --binary zig-out/bin/wattle-zoo-dmabuf-multi-compute \
+  --cpu-reference zig-out/bin/wattle-zoo --transport dmabuf --mode shared \
+  --bridge timeline --modifier 0300000000606010 \
+  --fixture-root /path/to/frozen-snowman \
+  --fixture-manifest /path/to/four-file-fixture.sha256 \
+  --scratch /path/to/short-owned-scratch --render-node /dev/dri/renderD128 \
+  --out /path/to/new-evidence
+```
+
+Use an explicitly admitted modifier for the actual selected device;
+the example is one qualified tiled NVIDIA modifier, not a default.
+The transfer bridge is the compatibility selection. The timeline
+bridge requires the actual point-FD kernel operations; refusal is
+not a fallback. Use the raster or compute executable, shared or
+separate owner and `--timing` for a matched uninstrumented cohort.
+The same three-role workload, fixture and independent CPU/GPU/
+compositor capture checks apply as above. The explicit path uses
+the Zig wire transport, so import and release identity receipts
+are not a libwayland debug-wire census. Diagnostic runs verify
+release notifications, stale identities, retained target replacement
+and independent resizing. The explicit disconnect mode shuts the
+private connection down and waits for genuine releases; unresolved
+releases are not treated as completion. The single-surface diagnostic
+executables and their separately preserved fault interposer/controller
+cover bounded recovery and actual resize. They are not public
+application hosts.
+
 ## Measurement
 
 From the distribution root:

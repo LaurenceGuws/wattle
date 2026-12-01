@@ -60,7 +60,17 @@ const TestPeer = struct {
         var bytes: [protocol.wire.max_message_size]u8 = undefined;
         const size = try protocol.wire.encodedSize(iface.events[opcode].args, args);
         protocol.wire.encode(bytes[0..size], object, opcode, args);
-        try testing.expectEqual(size, linux.write(f.fd, &bytes, size));
+        try @import("socket-proof").sendFragment(f.fd, bytes[0..size], &.{});
+        var ready = try f.display.interest();
+        ready.poll.revents = linux.POLL.IN;
+        try f.display.advance(ready);
+    }
+
+    fn eventFd(f: *TestPeer, object: protocol.ObjectId, iface: *const protocol.Interface, opcode: u16, args: []const protocol.Arg, fd: protocol.Fd) !void {
+        var bytes: [protocol.wire.max_message_size]u8 = undefined;
+        const size = try protocol.wire.encodedSize(iface.events[opcode].args, args);
+        protocol.wire.encode(bytes[0..size], object, opcode, args);
+        try @import("socket-proof").sendFragment(f.fd, bytes[0..size], &.{fd});
         var ready = try f.display.interest();
         ready.poll.revents = linux.POLL.IN;
         try f.display.advance(ready);
@@ -573,4 +583,403 @@ test "multiple entered outputs, replacement occurrence and integer preferred sca
     try f.event(replacement.id, &wl.Output.interface, 3, &.{.{ .int = 4 }});
     try f.event(replacement.id, &wl.Output.interface, 2, &.{});
     try testing.expectEqual(@as(u32, 240), s.scale);
+}
+
+const DmaPeer = struct {
+    const feedback = protocols.zwp.LinuxDmabufFeedbackV1.interface;
+    const params = protocols.zwp.LinuxBufferParamsV1.interface;
+    const endian = @import("builtin").cpu.arch.endian();
+
+    fn table(f: *TestPeer, object: protocol.ObjectId, modifiers: []const u64) !void {
+        // An actual immutable protocol table, transmitted by SCM_RIGHTS.
+        var bytes: [64]u8 = @splat(0);
+        try testing.expect(modifiers.len > 0 and modifiers.len <= 4);
+        for (modifiers, 0..) |modifier, i| {
+            std.mem.writeInt(u32, bytes[i * 16 ..][0..4], 0x34325258, endian);
+            std.mem.writeInt(u64, bytes[i * 16 + 8 ..][0..8], modifier, endian);
+        }
+        const result = linux.memfd_create("fixture-feedback", linux.MFD.CLOEXEC | linux.MFD.ALLOW_SEALING);
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(result));
+        const fd: protocol.Fd = @intCast(result);
+        defer @import("socket-proof").close(fd);
+        const size = modifiers.len * 16;
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.ftruncate(fd, @intCast(size))));
+        try testing.expectEqual(size, linux.pwrite(fd, &bytes, size, 0));
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fcntl(fd, linux.F.ADD_SEALS, linux.F.SEAL_SHRINK | linux.F.SEAL_GROW | linux.F.SEAL_WRITE | linux.F.SEAL_SEAL)));
+        try f.eventFd(object, &feedback, 1, &.{ .{ .fd = fd }, .{ .uint = @intCast(size) } }, fd);
+    }
+
+    fn batch(f: *TestPeer, object: protocol.ObjectId, number: u64, indices: []const u16) !void {
+        var device: [8]u8 = undefined;
+        std.mem.writeInt(u64, &device, number, endian);
+        try f.event(object, &feedback, 2, &.{.{ .array = &device }});
+        try f.event(object, &feedback, 4, &.{.{ .array = &device }});
+        try f.event(object, &feedback, 6, &.{.{ .uint = 0 }});
+        try f.event(object, &feedback, 5, &.{.{ .array = std.mem.sliceAsBytes(indices) }});
+        try f.event(object, &feedback, 3, &.{});
+    }
+
+    fn done(f: *TestPeer, object: protocol.ObjectId) !void {
+        try f.event(object, &feedback, 0, &.{});
+    }
+
+    // Drain an exact bounded request batch over the actual socket.
+    // The independent fixture never treats queued bytes as sent bytes.
+    fn flush(f: *TestPeer, expected: []const u8, fds: []protocol.Fd, used: *usize) !void {
+        const proof = @import("socket-proof");
+        var bytes: [4096]u8 = undefined;
+        try testing.expect(expected.len <= bytes.len);
+        var sent = false;
+        for (0..16) |_| {
+            if (try f.display.flushSome() == .idle) {
+                sent = true;
+                break;
+            }
+        }
+        try testing.expect(sent);
+        var length: usize = 0;
+        for (0..16) |_| {
+            if (length == expected.len) break;
+            const n = try proof.receiveFragment(f.fd, bytes[length..expected.len], fds, used);
+            if (n == 0) return error.MissingFixtureRequest;
+            length += n;
+        }
+        try testing.expectEqualSlices(u8, expected, bytes[0..length]);
+    }
+
+    // Discard the known fixture setup/retirement request prefix. No
+    // ancillary fd is admitted here, and the byte count is exact.
+    fn flushMetadata(f: *TestPeer) !void {
+        const pending = f.display.conn.testSession().pending();
+        var expected: [4096]u8 = undefined;
+        try testing.expect(pending.bytes.len <= expected.len and pending.fds.len == 0);
+        const size = pending.bytes.len;
+        @memcpy(expected[0..size], pending.bytes);
+        var used: usize = 0;
+        try flush(f, expected[0..size], &.{}, &used);
+        try testing.expectEqual(@as(usize, 0), used);
+    }
+
+    const PeerTimeline = struct {
+        node: @import("drm_sync.zig").Device,
+        handle: u32,
+
+        fn close(self: PeerTimeline) void {
+            self.node.destroy(self.handle) catch |err| std.debug.panic("peer timeline retirement: {t}", .{err});
+            self.node.close();
+        }
+    };
+
+    fn receiveImport(f: *TestPeer, s: *Surface, id: window.DmaBufId, plane: window.DmaBufPlane, node: [:0]const u8) !PeerTimeline {
+        const proof = @import("socket-proof");
+        const d = f.display;
+        const slot = s.dma.?.slots[id.slot].?;
+        const p = @backingInt(slot.params.?.id);
+        // Independent request encoding: import_timeline, create_params,
+        // add one plane, create (not create_immed). FDs occupy no wire words.
+        const expected = [_]u32{
+            @backingInt(d.dma.?.manager.?.id), 12 << 16 | 2,        @backingInt(slot.timeline.id),
+            @backingInt(d.dma.?.factory.?.id), 12 << 16 | 1,        p,
+            p,                                 28 << 16 | 1,        0,
+            plane.offset,                      plane.stride,        @truncate(plane.modifier >> 32),
+            @truncate(plane.modifier),         p,                   24 << 16 | 2,
+            plane.extent.width,                plane.extent.height, 0x34325258,
+            0,
+        };
+        var received: [2]protocol.Fd = undefined;
+        var count: usize = 0;
+        defer for (received[0..count]) |fd| proof.close(fd);
+        try flush(f, std.mem.sliceAsBytes(&expected), &received, &count);
+        try testing.expectEqual(@as(usize, 2), count);
+        try proof.expectMarker(received[1], 0x5a);
+        // Independently open the same explicit node and import the actual
+        // received timeline descriptor. A memfd or arbitrary integer
+        // cannot satisfy this kernel operation.
+        const drm = @import("drm_sync.zig");
+        const peer = try drm.Device.open(node, .transfer);
+        errdefer peer.close();
+        const Handle = extern struct { handle: u32 = 0, flags: u32 = 0, fd: i32, pad: u32 = 0, point: u64 = 0 };
+        var imported: Handle = .{ .fd = received[0] };
+        try testing.expectEqual(@as(usize, 24), @sizeOf(Handle));
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.ioctl(peer.fd, 0xc01864c2, @intFromPtr(&imported))));
+        try testing.expect(imported.handle != 0);
+        errdefer peer.destroy(imported.handle) catch |err| std.debug.panic("peer timeline rollback: {t}", .{err});
+        try testing.expect(!try peer.ready(imported.handle, 1, 0));
+        return .{ .node = peer, .handle = imported.handle };
+    }
+
+    fn discover(f: *TestPeer) !window.DmaBufDevice {
+        const d = f.display;
+        try f.global(1, "wl_compositor", 6);
+        try f.global(2, "wl_shm", 1);
+        try f.global(3, "xdg_wm_base", 1);
+        try f.global(4, "zwp_linux_dmabuf_v1", 4);
+        try f.global(5, "wp_linux_drm_syncobj_manager_v1", 1);
+        try f.fence();
+        try f.event(d.shm.?.id, &wl.Shm.interface, 0, &.{.{ .uint = 1 }});
+        const identity = try d.dmabufNode();
+        const object = d.dma.?.feedback.object.?.id;
+        try table(f, object, &.{ 0, 7 });
+        try batch(f, object, identity.number, &.{ 0, 1 });
+        try testing.expect(!d.ready());
+        try done(f, object);
+        try f.fence();
+        try testing.expect(d.ready());
+        return .{ .render = identity.number, .primary = null };
+    }
+};
+
+test "wire feedback replacement and async import refusal retain exact ownership" {
+    if (comptime !@hasDecl(protocols.zwp, "LinuxDmabufV1")) return error.SkipZigTest;
+    // The caller explicitly admits the real DRM node. Ordinary CPU-only
+    // tests neither search for nor open a GPU node.
+    const node = testing.environ.getPosix("WATTLE_TEST_DRM_NODE") orelse return error.SkipZigTest;
+    const proof = @import("socket-proof");
+    const before = try proof.fdCount();
+    {
+        var f: TestPeer = .{};
+        var limits = test_limits;
+        limits.dmabuf = .{ .render_node = node, .max_import_bytes = 8192 };
+        limits.transport.outgoing_bytes = 4096;
+        try f.init(limits);
+        defer f.deinit();
+        const device = try DmaPeer.discover(&f);
+        const d = f.display;
+        const s = try Surface.createDmaBuf(d, .{ .width = 16, .height = 16 }, .{ .toplevel = .{ .title = "DMA-BUF refusal", .app_id = "fixture" } });
+        // On an assertion failure, preserve the terminal rule: this test
+        // never publishes an image, so every local import can retire.
+        defer if (s.dma) |role| {
+            d.terminateDmaBuf() catch |err| std.debug.panic("fixture terminal: {t}", .{err});
+            for (role.slots) |slot| if (slot) |entry| {
+                s.destroyDmaBuf(entry.id) catch |err| std.debug.panic("fixture import retirement: {t}", .{err});
+            };
+            s.retireDmaBuf() catch |err| std.debug.panic("fixture role retirement: {t}", .{err});
+        };
+        const surface_feedback = s.dma.?.feedback.object.?.id;
+        const default_feedback = d.dma.?.feedback.object.?.id;
+        try testing.expectError(error.FeedbackPending, s.dmabufOffer(device));
+        try DmaPeer.table(&f, surface_feedback, &.{ 0, 7 });
+        try DmaPeer.batch(&f, surface_feedback, device.render, &.{ 0, 1 });
+        try testing.expectError(error.FeedbackPending, s.dmabufOffer(device));
+        try DmaPeer.done(&f, surface_feedback);
+        try f.topConfigure(s, 16, 16);
+        try f.topAck(s, 1);
+        const first = try s.dmabufOffer(device);
+        var modifiers: [4]u64 = undefined;
+        try testing.expectEqualSlices(u64, &.{ 0, 7 }, try s.dmabufModifiers(first, &modifiers));
+        // A new table and tranche are visible only at done. The old
+        // generation retains its copied pairs even across table replacement.
+        try DmaPeer.table(&f, surface_feedback, &.{ 7, 9 });
+        try DmaPeer.batch(&f, surface_feedback, device.render, &.{ 0, 1 });
+        try testing.expectEqual(first, try s.dmabufOffer(device));
+        try testing.expectEqualSlices(u64, &.{ 0, 7 }, try s.dmabufModifiers(first, &modifiers));
+        try DmaPeer.done(&f, surface_feedback);
+        const second = try s.dmabufOffer(device);
+        try testing.expectEqual(first.default_generation, second.default_generation);
+        try testing.expectEqual(first.surface_generation + 1, second.surface_generation);
+        try testing.expectError(error.StaleFeedback, s.dmabufModifiers(first, &modifiers));
+        try testing.expectEqualSlices(u64, &.{7}, try s.dmabufModifiers(second, &modifiers));
+        // Reuse the default format table. Withdraw modifier7 from its
+        // tranche without changing the surface's independent generation.
+        try DmaPeer.batch(&f, default_feedback, device.render, &.{0});
+        try testing.expectEqual(second, try s.dmabufOffer(device));
+        try DmaPeer.done(&f, default_feedback);
+        const third = try s.dmabufOffer(device);
+        try testing.expectEqual(second.default_generation + 1, third.default_generation);
+        try testing.expectEqual(second.surface_generation, third.surface_generation);
+        try testing.expectEqualSlices(u64, &.{}, try s.dmabufModifiers(third, &modifiers));
+        try testing.expectError(error.StaleFeedback, s.dmabufModifiers(second, &modifiers));
+        // Admit a new matching batch with the existing surface table.
+        try DmaPeer.table(&f, default_feedback, &.{7});
+        try DmaPeer.batch(&f, default_feedback, device.render, &.{0});
+        try DmaPeer.done(&f, default_feedback);
+        const current = try s.dmabufOffer(device);
+        try testing.expectEqualSlices(u64, &.{7}, try s.dmabufModifiers(current, &modifiers));
+
+        // Intentionally non-DMA-BUF memory: the independent test peer
+        // rejects this import. No renderer or real compositor admission
+        // is inferred from the client's checked descriptor extent.
+        const fd = try proof.marker(0x5a);
+        defer proof.close(fd);
+        const plane: window.DmaBufPlane = .{
+            .source = .{ .owner_identity = 13, .slot = 0, .generation = 1 },
+            .extent = .{ .width = 16, .height = 16 },
+            .modifier = 7,
+            .stride = 64,
+            .offset = 0,
+            .fd_bytes = 4096,
+            .fd = fd,
+        };
+        const queued = d.conn.testSession().pending().bytes.len;
+        try testing.expectError(error.StaleFeedback, s.importDmaBuf(third, plane));
+        var unavailable = plane;
+        unavailable.modifier = 0;
+        try testing.expectError(error.ModifierUnavailable, s.importDmaBuf(current, unavailable));
+        try testing.expectEqual(queued, d.conn.testSession().pending().bytes.len);
+        try testing.expectEqual(@as(u64, 0), d.dmabufImportedBytes());
+        try DmaPeer.flushMetadata(&f);
+        const id = try s.importDmaBuf(current, plane);
+        try testing.expectEqual(window.DmaBufStatus.creating, try s.dmabufStatus(id));
+        try testing.expectEqual(@as(u64, 4096), d.dmabufImportedBytes());
+        try testing.expectError(error.DuplicateBuffer, s.importDmaBuf(current, plane));
+        try testing.expectError(error.BufferBusy, s.destroyDmaBuf(id));
+        const create_params = s.dma.?.slots[id.slot].?.params.?.id;
+        try testing.expectEqual(@as(usize, 1), requestCount(d, create_params, 2)); // async create
+        try testing.expectError(error.InvalidBuffer, s.presentDmaBuf(current, id, .{ .source = plane.source, .serial = 1 }, -1));
+        (try DmaPeer.receiveImport(&f, s, id, plane, node)).close();
+        // Withdraw the pending import's modifier. Its descriptor
+        // commitment and creation occurrence must survive the update.
+        try DmaPeer.batch(&f, surface_feedback, device.render, &.{1});
+        try DmaPeer.done(&f, surface_feedback);
+        const withdrawn = try s.dmabufOffer(device);
+        try testing.expectEqualSlices(u64, &.{}, try s.dmabufModifiers(withdrawn, &modifiers));
+        try testing.expectEqual(window.DmaBufStatus.creating, try s.dmabufStatus(id));
+        try testing.expectEqual(@as(u64, 4096), d.dmabufImportedBytes());
+        try testing.expectError(error.StaleFeedback, s.presentDmaBuf(current, id, .{ .source = plane.source, .serial = 1 }, -1));
+        try f.event(create_params, &DmaPeer.params, 1, &.{});
+        try testing.expectEqual(window.DmaBufStatus.failed, try s.dmabufStatus(id));
+        try testing.expectEqual(@as(usize, 1), requestCount(d, create_params, 0)); // params.destroy
+        try testing.expectError(error.DuplicateBuffer, s.importDmaBuf(withdrawn, plane));
+        try testing.expectError(error.InvalidBuffer, s.presentDmaBuf(withdrawn, id, .{ .source = plane.source, .serial = 1 }, -1));
+        try testing.expect(s.callback == null and s.presents == 0);
+        try testing.expectEqual(@as(u64, 4096), d.dmabufImportedBytes());
+        try s.destroyDmaBuf(id);
+        try testing.expectError(error.StaleBuffer, s.dmabufStatus(id));
+        try testing.expectEqual(@as(u64, 0), d.dmabufImportedBytes());
+        try DmaPeer.batch(&f, surface_feedback, device.render, &.{0});
+        try DmaPeer.done(&f, surface_feedback);
+        const restored = try s.dmabufOffer(device);
+        try DmaPeer.flushMetadata(&f);
+        const retry = try s.importDmaBuf(restored, plane);
+        try testing.expectEqual(id.slot, retry.slot);
+        try testing.expect(retry.serial > id.serial);
+        const retry_params = s.dma.?.slots[retry.slot].?.params.?.id;
+        (try DmaPeer.receiveImport(&f, s, retry, plane, node)).close();
+        try f.event(retry_params, &DmaPeer.params, 1, &.{});
+        try s.destroyDmaBuf(retry);
+        try proof.expectMarker(fd, 0x5a);
+        try testing.expect(d.conn.failure() == null);
+        try DmaPeer.flushMetadata(&f);
+
+        // Genuine callback retirement refusal, with no partial request
+        // published. Fill the bounded queue to leave four bytes, while
+        // the incoming failed event needs an eight-byte destroy request.
+        const blocked = try s.importDmaBuf(restored, plane);
+        const blocked_params = s.dma.?.slots[blocked.slot].?.params.?.id;
+        (try DmaPeer.receiveImport(&f, s, blocked, plane, node)).close();
+        for (0..170) |_| try s.surface.damageBuffer(d.conn.requests(), 0, 0, 1, 1);
+        try d.barrier();
+        try testing.expectEqual(@as(usize, 4092), d.conn.testSession().pending().bytes.len);
+        try testing.expectError(error.CapacityExceeded, f.event(blocked_params, &DmaPeer.params, 1, &.{}));
+        try testing.expect(d.conn.failure() != null);
+        try testing.expectEqual(window.DmaBufStatus.creating, try s.dmabufStatus(blocked));
+        try testing.expectEqual(@as(u64, 4096), d.dmabufImportedBytes());
+        try testing.expectError(error.ConnectionFailed, s.destroyDmaBuf(blocked));
+        try d.terminateDmaBuf();
+        try s.destroyDmaBuf(blocked);
+        try testing.expectError(error.StaleBuffer, s.dmabufStatus(blocked));
+        try s.retireDmaBuf();
+        try testing.expectEqual(@as(u64, 0), d.dmabufImportedBytes());
+    }
+    try testing.expectEqual(before, try proof.fdCount());
+}
+
+test "terminal wire loss cannot invent a compositor release" {
+    if (comptime !@hasDecl(protocols.zwp, "LinuxDmabufV1")) return error.SkipZigTest;
+    const node = testing.environ.getPosix("WATTLE_TEST_DRM_NODE") orelse return error.SkipZigTest;
+    const proof = @import("socket-proof");
+    const before = try proof.fdCount();
+    {
+        var f: TestPeer = .{};
+        var limits = test_limits;
+        limits.dmabuf = .{ .render_node = node, .max_import_bytes = 8192 };
+        try f.init(limits);
+        defer f.deinit();
+        const device = try DmaPeer.discover(&f);
+        const d = f.display;
+        const s = try Surface.createDmaBuf(d, .{ .width = 16, .height = 16 }, .{ .toplevel = .{ .title = "Terminal hold", .app_id = "fixture" } });
+        // This is a controlled protocol peer, not a GPU image import.
+        // Keep the independently imported kernel timeline past disconnect.
+        var peer: ?DmaPeer.PeerTimeline = null;
+        defer {
+            // On an assertion failure, only the test peer may settle its
+            // own simulated release; never teach the client to invent one.
+            if (s.dma) |role| {
+                d.terminateDmaBuf() catch |err| std.debug.panic("fixture terminal: {t}", .{err});
+                for (role.slots) |slot| if (slot) |entry| {
+                    if (entry.last_write != null) {
+                        const timeline = peer.?;
+                        timeline.node.importSyncFile(timeline.handle, entry.release_point, -1) catch |err| std.debug.panic("peer release cleanup: {t}", .{err});
+                    }
+                    s.destroyDmaBuf(entry.id) catch |err| std.debug.panic("fixture import retirement: {t}", .{err});
+                };
+                s.retireDmaBuf() catch |err| std.debug.panic("fixture role retirement: {t}", .{err});
+            }
+            if (peer) |timeline| timeline.close();
+        }
+        const object = s.dma.?.feedback.object.?.id;
+        try DmaPeer.table(&f, object, &.{0});
+        try DmaPeer.batch(&f, object, device.render, &.{0});
+        try DmaPeer.done(&f, object);
+        try f.topConfigure(s, 16, 16);
+        try f.topAck(s, 1);
+        const offer = try s.dmabufOffer(device);
+        try DmaPeer.flushMetadata(&f);
+        const fd = try proof.marker(0x5a);
+        defer proof.close(fd);
+        const plane: window.DmaBufPlane = .{
+            .source = .{ .owner_identity = 17, .slot = 0, .generation = 1 },
+            .extent = .{ .width = 16, .height = 16 },
+            .modifier = 0,
+            .stride = 64,
+            .offset = 0,
+            .fd_bytes = 4096,
+            .fd = fd,
+        };
+        const id = try s.importDmaBuf(offer, plane);
+        const params = s.dma.?.slots[id.slot].?.params.?.id;
+        peer = try DmaPeer.receiveImport(&f, s, id, plane, node);
+        const buffer: protocol.ObjectId = @fromBackingInt(protocol.ObjectId.server_start);
+        try f.event(params, &DmaPeer.params, 0, &.{.{ .new_id = buffer }});
+        try testing.expectEqual(window.DmaBufStatus.ready, try s.dmabufStatus(id));
+        // A synthetic already-completed producer and a controlled peer's
+        // accepted buffer exercise the real window/DRM release contract.
+        const write: window.DmaBufWrite = .{ .source = plane.source, .serial = 1 };
+        try s.presentDmaBuf(offer, id, write, -1);
+        try DmaPeer.flushMetadata(&f);
+        try testing.expect(try peer.?.node.ready(peer.?.handle, 1, 0));
+        try testing.expect(!try peer.?.node.ready(peer.?.handle, 2, 0));
+        const token = (try s.dmabufReleaseInterest(id)) orelse return error.MissingInterest;
+        try testing.expectEqual(@as(u64, 2), token.point);
+        try testing.expect(!try s.dmabufObserveRelease(token));
+        // The peer ceases wire communication but retains its kernel
+        // reference. Real socket EOF poisons transport, not the timeline.
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.shutdown(f.fd, linux.SHUT.RDWR)));
+        var ready = try d.interest();
+        ready.poll.revents = linux.POLL.IN | linux.POLL.HUP;
+        if (d.advance(ready)) |_| return error.ExpectedConnectionFailure else |_| {}
+        try testing.expect(d.conn.failure() != null);
+        try d.terminateDmaBuf();
+        try testing.expect(!try s.dmabufObserveRelease(token));
+        try testing.expectError(error.BufferBusy, s.dmabufRelease(id, try client.wait.nowNs()));
+        try testing.expectError(error.BufferBusy, s.destroyDmaBuf(id));
+        try testing.expectError(error.BuffersLive, s.retireDmaBuf());
+        try testing.expectError(error.SurfacesLive, d.destroy());
+        try testing.expectEqual(@as(u64, 4096), d.dmabufImportedBytes());
+        // Only the independent simulated compositor signals its exact
+        // release. The client must observe the real eventfd and point.
+        try peer.?.node.importSyncFile(peer.?.handle, token.point, -1);
+        var poll: [1]linux.pollfd = .{.{ .fd = token.fd, .events = linux.POLL.IN, .revents = 0 }};
+        try testing.expect((try client.wait.until(&poll, (try client.wait.nowNs()) + std.time.ns_per_s)) == .ready);
+        try testing.expect(poll[0].revents & linux.POLL.IN != 0);
+        try testing.expect(try s.dmabufObserveRelease(token));
+        const release = (try s.dmabufRelease(id, try client.wait.nowNs())) orelse return error.MissingRelease;
+        defer if (release.fd >= 0) proof.close(release.fd);
+        try testing.expectEqual(write, release.write);
+        try s.destroyDmaBuf(id);
+        try testing.expectError(error.StaleBuffer, s.dmabufObserveRelease(token));
+        try s.retireDmaBuf();
+        try testing.expectEqual(@as(u64, 0), d.dmabufImportedBytes());
+    }
+    try testing.expectEqual(before, try proof.fdCount());
 }

@@ -415,5 +415,55 @@ queue/device-wide idle fallback or implicit scheduling. See the
 independent-surface qualification for actual proofs. Genuine device loss and other driver families are not
 yet physically qualified.
 
+### Private explicit DMA-BUF image export
+
+The opt-in Linux graph `-Dvulkan-tests=true -Dvulkan-dmabuf=true`
+admits an explicit physical DRM render-node identity and a bounded
+export-image count (1..32). An owner selects export or driver WSI,
+not both. Admission requires Vulkan 1.2, the selected external
+memory/semaphore and DRM modifier extensions, and actual
+single-plane explicit-modifier BGRA8 export capability. No opaque
+Vulkan timeline FD is assumed to be a DRM syncobj. The renderer
+has no Wayland transport dependency.
+
+`createExport` owns dedicated allocation and reusable copy recording
+under the same allocation budget as other renderer resources.
+`ExportId` identifies an exact allocation occurrence; `ExportWrite`
+identifies one producer submission. `exportMemory` transfers an
+owned descriptor with checked layout and extent. Caller retains the
+allocation while any external import references it. `queueExport`
+copies the selected completed target on the GPU, with explicit
+FOREIGN ownership transitions. The copy recording is reused only
+for the exact live source image and layout history; source retirement
+invalidates it. No CPU image upload or direct external rendering
+is implied. The prior published write requires its exact external
+release sync-file; Vulkan consumes only a duplicate of that fd.
+
+Extract the exact binary producer completion with `exportCompletion`
+(owned sync-file or -1 already-signalled sentinel). On known
+allocation refusal the extraction can be retried; a consumed
+signal cannot be extracted twice. Record `publishExport` only after
+the caller has queued the entire external commit and before
+dispatch or flush. `finishExport` observes only the corresponding
+producer fence. The caller may cancel a write only while unpublished,
+with no queued external commit referring to it, and after exact
+producer retirement. Cancellation timeout retains the obligation.
+Retiring an export requires its producer retired, all external
+imports retired and its exact published release signalled (or no
+external use for a locally cancelled/unused image). The owner
+refuses deinit with live exports. No general recovery from actual
+device loss or unknown enqueue is promised; the finite controller
+supervises terminal process lifetime. No private vendor ioctl
+dependency or implicit scheduling.
+
+The retained renderer uses independent texture and shared frame
+descriptor sets for raster sampling; changing a target does not
+rewrite every texture descriptor. Compute ownership is unchanged.
+Actual private opaque scale-one XDG copy qualification and independent
+surface comparisons are described in [Zoo](../zoo/README.md).
+This is a private qualification seam, not a public GPU API.
+Other device families, fractional/alpha/layer-shell GPU presentation,
+physical scanout and arbitrary device/peer loss remain unqualified.
+
 Build with `zig build check` or consume `wattle_render` from the distribution.
 See [drawing benchmarks](bench/README.md) for isolated measurements.

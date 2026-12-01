@@ -12,7 +12,8 @@ pub fn build(b: *std.Build) void {
     const vulkan_tests = b.option(bool, "vulkan-tests", "Run actual offscreen Vulkan renderer tests") orelse false;
     const compute_tests = b.option(bool, "vulkan-compute-tests", "Also qualify the private compute executor") orelse false;
     const wsi_enabled = b.option(bool, "vulkan-wsi", "Include the private Wayland WSI qualification lane") orelse false;
-    const render = b.dependency("wattle_render", .{ .target = target, .optimize = optimize, .backends = backends, .@"vulkan-tests" = vulkan_tests, .@"vulkan-compute-tests" = compute_tests, .@"vulkan-wsi" = wsi_enabled });
+    const dmabuf_enabled = b.option(bool, "vulkan-dmabuf", "Include private explicit DMA-BUF image export") orelse false;
+    const render = b.dependency("wattle_render", .{ .target = target, .optimize = optimize, .backends = backends, .@"vulkan-tests" = vulkan_tests, .@"vulkan-compute-tests" = compute_tests, .@"vulkan-wsi" = wsi_enabled, .@"vulkan-dmabuf" = dmabuf_enabled });
     if (vulkan_tests) {
         b.step("vulkan-bench-build", "Build renderer sampling benchmarks").dependOn(&render.builder.top_level_steps.get("vulkan-bench-build").?.step);
         b.step("vulkan-bench", "Measure matched CPU and Vulkan sampling").dependOn(&render.builder.top_level_steps.get("vulkan-bench").?.step);

@@ -18,9 +18,9 @@ fallback or live transport switch.
   link graph excludes libwayland-client; CPU-only excludes XKB runtime.
 
 Pre-release CPU API. The libwayland transport additionally provides a
-private WSI ABI seam for the opt-in renderer qualification; the public
-GPU API, Zig-owned DMA-BUF presentation and complete Wayland protocol
-implementation remain outside the current contract.
+private WSI ABI seam; the native Zig transport offers opt-in explicit
+DMA-BUF qualification. These are private renderer integration seams,
+not a public GPU API or complete Wayland protocol implementation.
 
 ## Build and consume
 
@@ -83,6 +83,57 @@ terminal for the role, preventing unbounded uncommitted callbacks.
 Recreate the role rather than silently reuse it. Native Zig transport
 refuses the WSI role; it does not fabricate libwayland objects. The
 actual private XDG qualification is documented by Zoo.
+
+### Private explicit DMA-BUF
+
+Select `-Ddmabuf=true` in this child (`-Dvulkan-dmabuf=true` at
+the distribution root with Vulkan tests). This adds linux-dmabuf v4
+and linux-drm-syncobj v1 on the native Zig transport. It adds no
+libdrm, libwayland or Vulkan link dependency to that transport.
+The caller supplies an explicit DRM render node, chooses the transfer
+bridge (temporary binary syncobj) or the timeline-point FD bridge
+(actual kernel admission required), and bounds live import bytes.
+There is no node search or silent bridge fallback.
+
+The admitted role is opaque XRGB8888, one explicit modifier and one
+plane, scale-one XDG toplevel. Default and surface feedback publish
+independent complete generations at done. The decoder assumes the
+protocol's immutable format-table file contract; malicious concurrent
+file truncation is not covered. A fresh offer identifies the exact
+surface and both generations; admission intersects same-device
+explicit modifiers. Withdrawal refuses new imports and presents,
+not retirement of an existing import. Pending and failed asynchronous
+imports retain their exact identity and budget until explicit retirement;
+creation status becomes final only after queuing params destruction.
+Memory descriptors remain caller-owned; the wire queue duplicates them.
+Descriptor extent accounting is not physical VRAM accounting.
+
+The caller owns GPU storage and exact write identities. The window
+owns the imported buffer and its DRM timeline. Reuse requires the
+previous exact signalled release; `dmabufRelease` returns an owned
+sync-file. The borrowed release interest is poll-only, valid until
+the corresponding committed write is replaced or retired; observe
+revalidates identity and the kernel point. `presentDmaBuf` queues a
+complete commit with fresh acquire/release points and a frame callback.
+The caller must record renderer publication before dispatch/flush.
+A partially queued compound request poisons the connection.
+
+Detach, connection failure and shutdown do not establish release.
+`terminateDmaBuf` stops wire traffic while preserving local import
+and timeline obligations. Destroying a committed import refuses
+until its actual release is observed. An unresolved release holds
+the import, role and display; there is no fabricated fence or forced
+destruction. The caller must supervise terminal lifetime. No
+automatic recovery from arbitrary peer death is promised.
+Retire all imports and their role before destroying the surface
+and display.
+
+Controlled actual socket/SCM_RIGHTS feedback, import rejection and
+terminal hold tests use an explicitly selected real DRM node:
+`WATTLE_TEST_DRM_NODE=/dev/dri/renderD128 zig build check -Ddmabuf=true`.
+Without that environment selection those hardware cases skip; other
+tests do not search for a node. Actual GPU-backed compositor proofs
+use the private Zoo fixture, not the physical desktop.
 
 The opt-in [simulator and benchmark](simulation/README.md) exercise real private
 compositor behavior, independent pixel oracles and matched transport cost.

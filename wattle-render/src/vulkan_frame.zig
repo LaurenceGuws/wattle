@@ -6,6 +6,20 @@ const vulkan = @import("vulkan");
 
 /// Copyable identity of an independently owned GPU target.
 pub const TargetId = vulkan.TargetId;
+/// Explicit Linux export device and exact image/write identities.
+pub const DmaBufOptions = vulkan.DmaBufOptions;
+/// Selected physical DRM device.
+pub const DmaBufDevice = vulkan.DmaBufDevice;
+/// Exact independently owned exported image.
+pub const ExportId = vulkan.ExportId;
+/// Exact producer submission receipt.
+pub const ExportWrite = vulkan.ExportWrite;
+/// Borrowed external release sync-file and its exact occurrence.
+pub const ExportRelease = vulkan.ExportRelease;
+/// Actual image allocation and plane metadata.
+pub const ExportInfo = vulkan.ExportInfo;
+/// Owned external descriptor and metadata.
+pub const ExportMemory = vulkan.ExportMemory;
 /// Read-only extent, allocation and completion metadata.
 pub const TargetInfo = vulkan.TargetInfo;
 /// Exact target-bound surface occurrence, independent of swapchain generation.
@@ -272,6 +286,72 @@ pub const Renderer = opaque {
         const list = try impl.gpu.beginOverlapList();
         impl.active = .{ .serial = list.serial, .viewport = geometry.viewport, .list = list, .overlap = true };
         return .{ .owner = self, .owner_identity = list.owner_identity, .serial = list.serial };
+    }
+
+    /// Selected DRM device for explicit export.
+    pub fn dmabufDevice(self: *Renderer) vulkan.Error!DmaBufDevice {
+        return self.state().gpu.dmabufDevice();
+    }
+
+    /// Exact external format admission on the selected physical device.
+    pub fn supportsExport(self: *Renderer, size: render.Extent, modifier: u64) vulkan.Error!bool {
+        return self.state().gpu.supportsExport(size, modifier);
+    }
+
+    /// Admit external image storage in the existing GPU owner.
+    pub fn createExport(self: *Renderer, size: render.Extent, modifier: u64) vulkan.Error!ExportId {
+        const impl = self.state();
+        if (impl.active != null) return error.FrameActive;
+        try impl.requireIdle();
+        return impl.gpu.createExport(size, modifier);
+    }
+
+    /// Borrow allocation metadata.
+    pub fn exportInfo(self: *Renderer, id: ExportId) vulkan.Error!ExportInfo {
+        return self.state().gpu.exportInfo(id);
+    }
+
+    /// Export one owned memory fd.
+    pub fn exportMemory(self: *Renderer, id: ExportId) vulkan.Error!ExportMemory {
+        return self.state().gpu.exportMemory(id);
+    }
+
+    /// Queue a copy of the completed selected target into the exact image.
+    pub fn queueExport(self: *Renderer, id: ExportId, release: ?ExportRelease) vulkan.Error!ExportWrite {
+        const impl = self.state();
+        if (impl.active != null) return error.FrameActive;
+        try impl.requireIdle();
+        return impl.gpu.queueExport(id, release);
+    }
+
+    /// Export one exact completion sync-file.
+    pub fn exportCompletion(self: *Renderer, write: ExportWrite) vulkan.Error!i32 {
+        return self.state().gpu.exportCompletion(write);
+    }
+
+    /// Observe only the specified producer fence.
+    pub fn finishExport(self: *Renderer, write: ExportWrite) vulkan.Error!void {
+        return self.state().gpu.finishExport(write);
+    }
+
+    /// Record external publication before the next transport flush.
+    pub fn publishExport(self: *Renderer, write: ExportWrite) vulkan.Error!void {
+        return self.state().gpu.publishExport(write);
+    }
+
+    /// Cancel an exact unpublished write after its producer retires.
+    pub fn cancelExport(self: *Renderer, write: ExportWrite) vulkan.Error!void {
+        const impl = self.state();
+        if (impl.active != null or impl.pending_serial != null) return error.GpuBusy;
+        try impl.gpu.cancelExport(write);
+    }
+
+    /// Retire one exact externally released allocation.
+    pub fn destroyExport(self: *Renderer, id: ExportId, release: ?ExportRelease) vulkan.Error!void {
+        const impl = self.state();
+        if (impl.active != null) return error.FrameActive;
+        try impl.requireIdle();
+        try impl.gpu.destroyExport(id, release);
     }
 
     /// Exact selected binding, if present.

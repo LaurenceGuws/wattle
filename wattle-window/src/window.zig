@@ -10,6 +10,7 @@ const xdg = protocols.xdg;
 const zwlr = protocols.zwlr;
 const wp = protocols.wp;
 const geometry = @import("geometry.zig");
+const direct = @import("dmabuf.zig");
 /// CPU surface model with no input owner or XKB dependency.
 pub fn Model(comptime client: type) type {
     return model(client, void);
@@ -21,7 +22,31 @@ pub fn InputModel(comptime client: type, comptime xkb: type) type {
 }
 
 fn model(comptime client: type, comptime Input: type) type {
+    const has_dmabuf = @hasDecl(protocols.zwp, "LinuxDmabufV1") and !@hasDecl(client.Connection, "WsiHandles");
+    const Dma = if (has_dmabuf) direct.Model(client) else struct {
+        const Role = void;
+    };
     return struct {
+        /// Explicit export device and import bounds, independent of Vulkan.
+        pub const DmaBufConfig = direct.Config;
+        /// Exact selected physical-device node identity.
+        pub const DmaBufDevice = direct.PhysicalDevice;
+        /// Exact foreign GPU storage occurrence.
+        pub const DmaBufSource = direct.Source;
+        /// Exact producer write identity.
+        pub const DmaBufWrite = direct.Write;
+        /// Owned compositor release sync-file receipt.
+        pub const DmaBufRelease = direct.Release;
+        /// Exact surface import occurrence.
+        pub const DmaBufId = direct.Id;
+        /// Borrowed notification of one exact compositor release.
+        pub const DmaBufInterest = direct.Interest;
+        /// Borrowed external image descriptor.
+        pub const DmaBufPlane = direct.Plane;
+        /// Atomic feedback generation receipt.
+        pub const DmaBufOffer = direct.Offer;
+        /// Asynchronous import creation status.
+        pub const DmaBufStatus = direct.Status;
         /// Checked shared logical/physical extent representation.
         pub const Extent = geometry.Extent;
         /// Concrete input owner type, or void for CPU-only selection.
@@ -40,12 +65,16 @@ fn model(comptime client: type, comptime Input: type) type {
             max_side: u32,
             max_buffer_bytes: usize,
             mapped_bytes: usize,
+            dmabuf: ?DmaBufConfig = null,
+            // Explicit bounds forwarded to the owning transport.
+            transport: protocol.Session.Limits = .{},
             seat_name: if (Input == void) void else ?[]const u8 = if (Input == void) {} else null,
             compose_locale: if (Input == void) void else ?[]const u8 = if (Input == void) {} else null,
             cursor_mode: if (Input == void) void else @import("cursor.zig").Mode = if (Input == void) {} else .disabled,
             ime: if (Input == void) void else bool = if (Input == void) {} else false,
 
             fn validate(l: Limits) !void {
+                if (l.dmabuf != null and !has_dmabuf) return error.BackendUnavailable;
                 if (l.surfaces == 0 or l.surfaces > max_surfaces or
                     l.buffers_per_surface == 0 or l.buffers_per_surface > max_buffers or
                     l.max_side == 0 or l.max_side > 16384 or
@@ -100,6 +129,7 @@ fn model(comptime client: type, comptime Input: type) type {
             mapped_bytes: usize = 0,
             peak_mapped_bytes: usize = 0,
             input: Input = if (Input == void) {} else .{},
+            dma: if (has_dmabuf) ?*Dma.Display else void = if (has_dmabuf) null else {},
             driving: bool = false,
             painting: bool = false,
 
@@ -109,6 +139,11 @@ fn model(comptime client: type, comptime Input: type) type {
                 const d = try gpa.create(Display);
                 errdefer gpa.destroy(d);
                 d.* = .{ .allocator = gpa, .limits = limits };
+                if (has_dmabuf) if (limits.dmabuf) |config| {
+                    d.dma = try Dma.Display.open(gpa, config);
+                    d.limits.dmabuf = null;
+                };
+                errdefer if (has_dmabuf) if (d.dma) |dma| dma.close(gpa);
                 if (comptime Input != void) {
                     try d.input.init(gpa, limits.seat_name orelse return error.SeatRequired, limits.compose_locale);
                     // Name copied into the input owner; retain no caller slice.
@@ -118,7 +153,7 @@ fn model(comptime client: type, comptime Input: type) type {
                     d.input.ime_requested = limits.ime;
                 }
                 errdefer if (comptime Input != void) d.input.deinit();
-                d.conn = try d.owner.connect(domain, gpa, env, .{});
+                d.conn = try d.owner.connect(domain, gpa, env, limits.transport);
                 errdefer d.owner.close() catch |err| std.debug.panic("display constructor rollback: {t}", .{err});
                 try d.start();
                 return d;
@@ -130,6 +165,11 @@ fn model(comptime client: type, comptime Input: type) type {
                 const d = try gpa.create(Display);
                 errdefer gpa.destroy(d);
                 d.* = .{ .allocator = gpa, .limits = limits };
+                if (has_dmabuf) if (limits.dmabuf) |config| {
+                    d.dma = try Dma.Display.open(gpa, config);
+                    d.limits.dmabuf = null;
+                };
+                errdefer if (has_dmabuf) if (d.dma) |dma| dma.close(gpa);
                 if (comptime Input != void) {
                     try d.input.init(gpa, limits.seat_name orelse return error.SeatRequired, limits.compose_locale);
                     // Name copied into the input owner; retain no caller slice.
@@ -139,13 +179,16 @@ fn model(comptime client: type, comptime Input: type) type {
                     d.input.ime_requested = limits.ime;
                 }
                 errdefer if (comptime Input != void) d.input.deinit();
-                d.conn = try d.owner.adopt(domain, gpa, fd, .{});
+                d.conn = try d.owner.adopt(domain, gpa, fd, limits.transport);
                 errdefer d.owner.close() catch |err| std.debug.panic("display constructor rollback: {t}", .{err});
                 try d.start();
                 return d;
             }
 
             fn start(d: *Display) !void {
+                if (has_dmabuf) if (d.dma) |dma| {
+                    dma.transport_fd = (try d.conn.pollInterest()).fd;
+                };
                 const req = d.conn.requests();
                 const registry = try (wl.Display{ .id = .display, .stamp = req.display().stamp }).getRegistry(req);
                 try d.conn.setListener(registry, d, onRegistry);
@@ -181,6 +224,7 @@ fn model(comptime client: type, comptime Input: type) type {
                     },
                     .properties => {
                         if (d.compositor == null or d.shm == null or !d.xrgb) return error.RequiredGlobals;
+                        if (has_dmabuf) if (d.dma) |dma| if (!dma.ready()) return error.RequiredGlobals;
                         if (comptime Input != void) {
                             d.input.cursor.compositor = d.compositor;
                             d.input.cursor.shm = d.shm;
@@ -292,12 +336,35 @@ fn model(comptime client: type, comptime Input: type) type {
                 return d.conn.flushSome();
             }
 
+            /// Exact caller-selected DRM render node.
+            pub fn dmabufNode(d: *const Display) !struct { major: u32, minor: u32, number: u64 } {
+                if (comptime !has_dmabuf) return error.BackendUnavailable;
+                const dma = d.dma orelse return error.BackendUnavailable;
+                return .{ .major = dma.node.major, .minor = dma.node.minor, .number = dma.node.number() };
+            }
+
+            /// Current bounded descriptor extent commitments, not VRAM.
+            pub fn dmabufImportedBytes(d: *const Display) u64 {
+                if (comptime !has_dmabuf) return 0;
+                return if (d.dma) |dma| dma.imported_bytes else 0;
+            }
+
+            /// Terminal direct-presentation connection retirement. Stop
+            /// wire traffic but retain all local timeline ownership.
+            pub fn terminateDmaBuf(d: *Display) !void {
+                if (comptime !has_dmabuf) return error.BackendUnavailable;
+                if (d.driving or d.painting) return error.Reentrant;
+                const dma = d.dma orelse return error.BackendUnavailable;
+                try dma.terminate(d.conn);
+            }
+
             /// Retire a display after all surface owners have been consumed.
             pub fn destroy(d: *Display) !void {
                 if (d.driving or d.painting) return error.Reentrant;
                 for (d.surfaces) |slot| if (slot != null) return error.SurfacesLive;
                 std.debug.assert(d.mapped_bytes == 0);
                 try d.owner.close();
+                if (has_dmabuf) if (d.dma) |dma| dma.close(d.allocator);
                 if (comptime Input != void) d.input.deinit();
                 d.allocator.destroy(d);
             }
@@ -329,6 +396,7 @@ fn model(comptime client: type, comptime Input: type) type {
                     .global => |g| g,
                     .global_remove => |r| {
                         for (d.manager_names) |name| if (name == r.name) return error.RequiredGlobalRemoved;
+                        if (has_dmabuf) if (d.dma) |dma| if (dma.removed(r.name)) return error.RequiredGlobalRemoved;
                         for (&d.outputs, 0..) |*slot, i| {
                             const out = slot.* orelse continue;
                             if (out.global != r.name) continue;
@@ -345,6 +413,7 @@ fn model(comptime client: type, comptime Input: type) type {
                     },
                 };
                 const req = c.requests();
+                if (has_dmabuf) if (d.dma) |dma| try dma.registry(c, registry, g.name, g.interface, g.version);
                 if (std.mem.eql(u8, g.interface, "wl_compositor") and d.compositor == null) {
                     if (g.version < 4) return error.RequiredVersion;
                     d.compositor = try registry.bind(req, g.name, wl.Compositor, @min(g.version, 6));
@@ -536,25 +605,33 @@ fn model(comptime client: type, comptime Input: type) type {
             releases: u64 = 0,
             presents: u64 = 0,
             buffer_scale: i32 = 1,
-            // WSI exclusively owns buffer attach/commit for this role.
-            external_presentation: bool = false,
+            // Exactly one publication owner; no SHM/WSI mixing.
+            mode: enum { cpu, wsi, dmabuf } = .cpu,
+            dma: if (has_dmabuf) ?*Dma.Role else void = if (has_dmabuf) null else {},
             wsi_frame_prepared: bool = false,
             wsi_abandoned: bool = false,
             last_layout: ?Layout = null,
 
             /// Admit a role and queue its initial empty commit, without drawing.
             pub fn create(d: *Display, requested: Extent, role: Role) !*Surface {
-                return createMode(d, requested, role, false);
+                return createMode(d, requested, role, .cpu);
             }
 
             /// Diagnostic libwayland role without CPU attach or viewport ownership.
             pub fn createWsi(d: *Display, requested: Extent, role: Role) !*Surface {
                 if (comptime !@hasDecl(client.Connection, "WsiHandles")) return error.BackendUnavailable;
                 if (role != .toplevel) return error.RoleUnavailable;
-                return createMode(d, requested, role, true);
+                return createMode(d, requested, role, .wsi);
             }
 
-            fn createMode(d: *Display, requested: Extent, role: Role, external: bool) !*Surface {
+            /// Create a direct explicit-sync XDG role on the Zig wire transport.
+            pub fn createDmaBuf(d: *Display, requested: Extent, role: Role) !*Surface {
+                if (comptime !has_dmabuf) return error.BackendUnavailable;
+                if (role != .toplevel or d.dma == null) return error.RoleUnavailable;
+                return createMode(d, requested, role, .dmabuf);
+            }
+
+            fn createMode(d: *Display, requested: Extent, role: Role, mode: @FieldType(Surface, "mode")) !*Surface {
                 try d.available();
                 if (!d.ready()) return error.NotReady;
                 // zig-audit: acknowledge discard
@@ -580,11 +657,17 @@ fn model(comptime client: type, comptime Input: type) type {
                 const slot = index orelse return error.SurfaceLimit;
                 const s = try d.allocator.create(Surface);
                 errdefer d.allocator.destroy(s);
-                s.* = .{ .display = d, .index = slot, .requested = requested, .external_presentation = external };
+                s.* = .{ .display = d, .index = slot, .requested = requested, .mode = mode };
                 s.createWire(role) catch |err| {
                     d.conn.abandon(err);
                     return err;
                 };
+                if (has_dmabuf and mode == .dmabuf) {
+                    s.dma = Dma.Role.create(d.allocator, d.conn, d.dma.?, s.surface) catch |err| {
+                        d.conn.abandon(err);
+                        return err;
+                    };
+                }
                 d.surfaces[slot] = s;
                 if (comptime Input != void) d.input.register(slot, s.surface, switch (role) {
                     .toplevel => true,
@@ -599,7 +682,7 @@ fn model(comptime client: type, comptime Input: type) type {
                 const req = d.conn.requests();
                 s.surface = try d.compositor.?.createSurface(req);
                 try d.conn.setListener(s.surface, s, onSurface);
-                if (!s.external_presentation and d.viewporter != null and d.fractional_manager != null) {
+                if (s.mode == .cpu and d.viewporter != null and d.fractional_manager != null) {
                     s.viewport = try d.viewporter.?.getViewport(req, s.surface);
                     s.fractional = try d.fractional_manager.?.getFractionalScale(req, s.surface);
                     try d.conn.setListener(s.fractional.?, s, onFractional);
@@ -761,7 +844,7 @@ fn model(comptime client: type, comptime Input: type) type {
 
             fn checkWsi(s: *Surface, lease: WsiLease) !void {
                 if (comptime !@hasDecl(client.Connection, "WsiLease")) return error.BackendUnavailable;
-                if (!s.external_presentation) return error.StaleWsiLease;
+                if (s.mode != .wsi) return error.StaleWsiLease;
                 try s.display.conn.checkWsi(s.surface, lease);
             }
 
@@ -769,7 +852,7 @@ fn model(comptime client: type, comptime Input: type) type {
             pub fn acquireWsi(s: *Surface) !WsiLease {
                 if (comptime !@hasDecl(client.Connection, "WsiLease")) return error.BackendUnavailable;
                 try s.display.available();
-                if (!s.external_presentation or s.closed or s.wsi_abandoned) return error.RoleUnavailable;
+                if (s.mode != .wsi or s.closed or s.wsi_abandoned) return error.RoleUnavailable;
                 return s.display.conn.pinWsi(s.surface);
             }
 
@@ -870,6 +953,139 @@ fn model(comptime client: type, comptime Input: type) type {
                 s.wsi_abandoned = true;
             }
 
+            fn dmaRole(s: *Surface) !*Dma.Role {
+                if (comptime !has_dmabuf) return error.BackendUnavailable;
+                if (s.mode != .dmabuf) return error.RoleUnavailable;
+                return s.dma orelse error.RoleUnavailable;
+            }
+
+            /// Exact currently published default and surface feedback.
+            pub fn dmabufOffer(s: *Surface, device: DmaBufDevice) !DmaBufOffer {
+                if (comptime !has_dmabuf) return error.BackendUnavailable;
+                try s.display.available();
+                return (try s.dmaRole()).offer(s.display.dma.?, device);
+            }
+
+            /// Intersect same-device default and surface XRGB modifiers.
+            pub fn dmabufModifiers(s: *Surface, offer: DmaBufOffer, output: []u64) ![]const u64 {
+                if (comptime !has_dmabuf) return error.BackendUnavailable;
+                try s.display.available();
+                return (try s.dmaRole()).modifiers(s.display.dma.?, offer, output);
+            }
+
+            /// Queue bounded async import. The memory fd remains borrowed.
+            pub fn importDmaBuf(s: *Surface, offer: DmaBufOffer, plane: DmaBufPlane) !DmaBufId {
+                if (comptime !has_dmabuf) return error.BackendUnavailable;
+                const d = s.display;
+                try d.available();
+                if (s.closed) return error.RoleUnavailable;
+                const role = try s.dmaRole();
+                for (d.surfaces) |slot| if (slot) |other| {
+                    if (other.dma) |importer| if (importer.containsSource(plane.source)) return error.DuplicateBuffer;
+                };
+                return role.register(d.conn, d.dma.?, offer, plane, d.limits.buffers_per_surface, d.limits.max_side, d.limits.max_buffer_bytes);
+            }
+
+            /// Exact asynchronous creation status.
+            pub fn dmabufStatus(s: *Surface, id: DmaBufId) !DmaBufStatus {
+                if (comptime !has_dmabuf) return error.BackendUnavailable;
+                return (try s.dmaRole()).status(id);
+            }
+
+            fn dmaRetirementAvailable(s: *Surface) !void {
+                if (comptime !has_dmabuf) return error.BackendUnavailable;
+                const d = s.display;
+                if (d.driving or d.painting) return error.Reentrant;
+                if (d.conn.failure() != null and !d.dma.?.terminal) return error.ConnectionFailed;
+            }
+
+            /// Nonblocking readiness, including terminal local retirement.
+            pub fn dmabufReleaseReady(s: *Surface, id: DmaBufId) !bool {
+                if (comptime !has_dmabuf) return error.BackendUnavailable;
+                const role = try s.dmaRole();
+                try s.dmaRetirementAvailable();
+                return role.releaseReady(s.display.dma.?, id, try client.wait.nowNs());
+            }
+
+            /// Borrow one eventfd for the exact last committed buffer write.
+            /// Caller may poll it until this write is replaced or retired.
+            pub fn dmabufReleaseInterest(s: *Surface, id: DmaBufId) !?DmaBufInterest {
+                if (comptime !has_dmabuf) return error.BackendUnavailable;
+                const role = try s.dmaRole();
+                try s.dmaRetirementAvailable();
+                return role.interest(s.display.dma.?, id);
+            }
+
+            /// Verify a live release notification and its actual timeline point.
+            pub fn dmabufObserveRelease(s: *Surface, token: DmaBufInterest) !bool {
+                if (comptime !has_dmabuf) return error.BackendUnavailable;
+                const role = try s.dmaRole();
+                try s.dmaRetirementAvailable();
+                return role.observe(s.display.dma.?, token, try client.wait.nowNs());
+            }
+
+            /// Obtain a fresh owned sync-file for an exact released write.
+            pub fn dmabufRelease(s: *Surface, id: DmaBufId, deadline: u64) !?DmaBufRelease {
+                if (comptime !has_dmabuf) return error.BackendUnavailable;
+                const role = try s.dmaRole();
+                try s.dmaRetirementAvailable();
+                return role.release(s.display.dma.?, id, deadline);
+            }
+
+            /// Publish a completed or pending GPU write with explicit points.
+            /// No foreign WSI, SHM or internal blocking dispatch.
+            pub fn presentDmaBuf(s: *Surface, offer: DmaBufOffer, id: DmaBufId, write: DmaBufWrite, completion_fd: i32) !void {
+                if (comptime !has_dmabuf) return error.BackendUnavailable;
+                const d = s.display;
+                try d.available();
+                const role = try s.dmaRole();
+                if (s.closed or s.callback != null or s.scale != scale_unit) return error.InvalidFrame;
+                const logical = s.logical orelse return error.NotReady;
+                const points = try role.prepare(d.dma.?, offer, id, write, logical, completion_fd, try client.wait.nowNs());
+                errdefer d.conn.abandon(error.PartialPresent);
+                const req = d.conn.requests();
+                if (s.xdg_surface) |xs| try xs.setWindowGeometry(req, 0, 0, @intCast(logical.width), @intCast(logical.height));
+                const cb = try s.surface.frame(req);
+                try d.conn.setListener(cb, s, onFrame);
+                s.callback = cb;
+                try role.attach(d.conn, id, points);
+                try s.surface.damageBuffer(req, 0, 0, @intCast(logical.width), @intCast(logical.height));
+                try s.surface.commit(req);
+                role.committed(id, write, points);
+                s.presents += 1;
+                s.dirty = false;
+            }
+
+            /// Explicitly unmap the current attachment. Release remains a
+            /// separate obligation; an empty commit is not a release receipt.
+            pub fn detachDmaBuf(s: *Surface) !void {
+                if (comptime !has_dmabuf) return error.BackendUnavailable;
+                try s.display.available();
+                if (s.callback != null) return error.InvalidFrame;
+                try (try s.dmaRole()).detach(s.display.conn);
+            }
+
+            /// Retire one import only after its exact release is signalled.
+            pub fn destroyDmaBuf(s: *Surface, id: DmaBufId) !void {
+                if (comptime !has_dmabuf) return error.BackendUnavailable;
+                const role = try s.dmaRole();
+                try s.dmaRetirementAvailable();
+                try role.destroyBuffer(s.display.conn, s.display.dma.?, id, try client.wait.nowNs());
+            }
+
+            /// Consume direct protocol ownership before destroying the role.
+            pub fn retireDmaBuf(s: *Surface) !void {
+                if (comptime !has_dmabuf) return error.BackendUnavailable;
+                const role = try s.dmaRole();
+                try s.dmaRetirementAvailable();
+                const terminal = s.display.dma.?.terminal;
+                if (s.callback != null and !terminal) return error.InvalidFrame;
+                try role.retire(s.display.allocator, s.display.conn, terminal);
+                s.dma = null;
+                // Poisoned transport cannot dispatch the retained callback.
+                if (terminal) s.callback = null;
+            }
+
             /// Mark content dirty; caller decides when to attempt presentation.
             pub fn invalidate(s: *Surface) void {
                 s.dirty = true;
@@ -879,7 +1095,7 @@ fn model(comptime client: type, comptime Input: type) type {
             /// stale idle mappings can make room for the next extent.
             pub fn canDraw(s: *const Surface) bool {
                 const d = s.display;
-                if (s.external_presentation or d.conn.failure() != null or d.driving or d.painting or s.closed or s.callback != null) return false;
+                if (s.mode != .cpu or d.conn.failure() != null or d.driving or d.painting or s.closed or s.callback != null) return false;
                 const logical = s.logical orelse return false;
                 const layout = s.admit(logical, s.scale) catch return false;
                 var available = d.limits.mapped_bytes - d.mapped_bytes;
@@ -908,7 +1124,7 @@ fn model(comptime client: type, comptime Input: type) type {
             ) !Draw {
                 const d = s.display;
                 try d.available();
-                if (s.external_presentation) return error.RoleUnavailable;
+                if (s.mode != .cpu) return error.RoleUnavailable;
                 if (s.closed) return .closed;
                 const logical = s.logical orelse return .not_configured;
                 if (!s.dirty) return .clean;
@@ -981,6 +1197,7 @@ fn model(comptime client: type, comptime Input: type) type {
             pub fn destroy(s: *Surface) !void {
                 const d = s.display;
                 if (d.driving or d.painting) return error.Reentrant;
+                if (has_dmabuf and s.dma != null) return error.BuffersLive;
                 if (comptime @hasDecl(client.Connection, "wsiPinned")) {
                     if (d.conn.wsiPinned(s.surface)) return error.SurfaceBorrowed;
                     if (d.conn.foreignActive()) return error.Reentrant;

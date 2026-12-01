@@ -14,6 +14,9 @@ def main():
     for flag in ("binary","cpu-reference","fixture-root","fixture-manifest","scratch","render-node","out"):
         p.add_argument("--"+flag,type=Path,required=True)
     p.add_argument("--mode",choices=("shared","separate"),required=True)
+    p.add_argument("--transport",choices=("wsi","dmabuf"),default="wsi")
+    p.add_argument("--modifier",help="Exact 16-digit hexadecimal modifier for DMA-BUF")
+    p.add_argument("--bridge",choices=("transfer","timeline"),help="Explicit DRM sync-file bridge selection")
     p.add_argument("--timing",action="store_true")
     p.add_argument("--fault",choices=("present_oom","attach_surface","attach_queue","attach_semaphore_first","attach_semaphore_second","attach_fence","disconnect","cross_connection"))
     p.add_argument("--interposer",type=Path,help="Explicit private diagnostic fault library")
@@ -22,7 +25,14 @@ def main():
     p.add_argument("--client-cpu",type=int,default=11)
     args=p.parse_args()
     require(not args.fault or (args.mode=="shared" and not args.timing),"fault mode requires traced shared owner")
-    require((args.interposer is not None)==(args.fault is not None and args.fault!="cross_connection"),"explicit fault library")
+    direct=args.transport=="dmabuf"
+    require((args.modifier is not None)==direct,"explicit direct modifier")
+    require(args.bridge is None or direct,"direct bridge only")
+    if direct:
+        require(re.fullmatch(r"[0-9a-f]{16}",args.modifier) is not None,"canonical modifier")
+        require(args.fault in (None,"disconnect") and args.interposer is None,"direct diagnostic fault selection")
+    else:
+        require((args.interposer is not None)==(args.fault is not None and args.fault!="cross_connection"),"explicit fault library")
     cpus={args.controller_cpu,args.server_cpu,args.client_cpu}
     require(len(cpus)==3 and cpus<=os.sched_getaffinity(0),"distinct admitted CPUs")
     args.binary=args.binary.resolve(strict=True);args.cpu_reference=args.cpu_reference.resolve(strict=True)
@@ -46,7 +56,8 @@ def main():
     receipt={"result":"started","mode":args.mode,"binary":digest(args.binary),
              "cpu_reference":digest(args.cpu_reference),"fixture_manifest":args.fixture_manifest.read_text(),
              "render_node":str(args.render_node.resolve(strict=True)),"cpus":{"client":args.client_cpu,"server":args.server_cpu,"controller":args.controller_cpu},
-             "timing":args.timing,"fault":args.fault,"epochs":[],"inputs":identities}
+             "timing":args.timing,"fault":args.fault,"epochs":[],"inputs":identities,
+             "transport":args.transport,"modifier":args.modifier,"bridge":args.bridge,"imports":[]}
     f=child=None
     names=["HEADLESS-1","HEADLESS-2","HEADLESS-3"]
     apps=["wattle-multi-primary","wattle-multi-occasional","wattle-multi-idle"]
@@ -76,9 +87,11 @@ def main():
         require(set(ids)==set(names),"exact output topology")
         f.start_input()
         client_env=dict(f.env)
-        if not args.timing:client_env.update(VK_INSTANCE_LAYERS="VK_LAYER_KHRONOS_validation",VK_LAYER_VALIDATE_SYNC="1",WAYLAND_DEBUG="client")
+        if not args.timing:
+            client_env.update(VK_INSTANCE_LAYERS="VK_LAYER_KHRONOS_validation",VK_LAYER_VALIDATE_SYNC="1")
+            if not direct:client_env["WAYLAND_DEBUG"]="client"
         extra=[]
-        if args.fault:
+        if args.fault and not direct:
             require(args.mode=="shared" and not args.timing,"fault admission")
             extra=[args.fault]
             if args.fault=="present_oom":
@@ -87,13 +100,25 @@ def main():
                 client_env.update(LD_PRELOAD=str(args.interposer.resolve(strict=True)),WATTLE_ATTACH_FAULT=args.fault)
             elif args.fault=="disconnect":
                 client_env.update(LD_PRELOAD=str(args.interposer.resolve(strict=True)))
+        if direct:
+            extra=[str(args.render_node.resolve(strict=True)),args.modifier,args.fault or "none","timing" if args.timing else "watch"]
+            if args.bridge:extra.append(args.bridge)
         with (out/"client.stderr").open("wb") as err, (out/"client.stdout").open("w") as log:
             child=subprocess.Popen(["taskset","-c",str(args.client_cpu),str(args.binary),args.mode,*extra],env=client_env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=err,start_new_session=True,bufsize=0)
             pipe=Pipe(child,timeout=25,line_limit=2048)
             def rec(name):
                 fields=pipe.line();log.write(" ".join(fields)+"\n");log.flush()
-                if fields[0] in ("RECOVER","ATTACH_RECOVER","CROSS_CONNECTION"):
-                    receipt[fields[0].lower()]=json.loads(" ".join(fields[1:]))
+                while fields[0] in ("RECOVER","ATTACH_RECOVER","CROSS_CONNECTION","BUFFER","WATCH","SOURCE_REPLACE"):
+                    value=json.loads(" ".join(fields[1:]))
+                    if fields[0]=="BUFFER":
+                        require(direct and value["modifier"]==args.modifier,"direct import receipt")
+                        receipt["imports"].append(value)
+                    elif fields[0]=="SOURCE_REPLACE":
+                        require(direct and not args.timing and value["retained_exports"]==2,"exact source replacement")
+                        receipt.setdefault("source_replacements",[]).append(value)
+                    else:
+                        require(fields[0].lower() not in receipt,"duplicate special receipt")
+                        receipt[fields[0].lower()]=value
                     fields=pipe.line();log.write(" ".join(fields)+"\n");log.flush()
                 require(fields[0]==name,f"expected {name}: {fields}")
                 j=json.loads(" ".join(fields[1:]));print(name,j,flush=True);return j
@@ -139,15 +164,17 @@ def main():
                 if stage==2:
                     old=receipt["stages"][-1]["roles"][0]["gpu"]
                     require(rows[0]["gpu"]["sha256"]==old["sha256"] and rows[0]["gpu"]["presents"]==old["presents"],"primary unaffected by resize")
-                    require(rows[1]["gpu"]["swapchain_generation"]>receipt["stages"][-1]["roles"][1]["gpu"]["swapchain_generation"],"new swapchain generation")
+                    generation="pool_generation" if direct else "swapchain_generation"
+                    require(rows[1]["gpu"][generation]>receipt["stages"][-1]["roles"][1]["gpu"][generation],"new presentation generation")
                 expected_counts=((2,2,2),(122,17,2),(122,18,2),(242,17,2))[stage]
                 require(tuple(v["gpu"]["frames"] for v in rows)==expected_counts and
                         tuple(v["gpu"]["presents"] for v in rows)==expected_counts,"role callback/present census")
                 if stage==3 and args.mode=="shared":
                     previous=receipt["stages"][2]["roles"][1]["gpu"]
                     fresh=rows[1]["gpu"]
+                    binding="surface_stamp" if direct else "binding"
                     require((fresh["target_slot"],fresh["target_generation"])==(previous["target_slot"],previous["target_generation"]) and
-                            fresh["binding"]!=previous["binding"],"fresh binding on retained target")
+                            fresh[binding]!=previous[binding],"fresh binding on retained target")
                 receipt["stages"].append({"info":info,"memory":memory,"compositor":compositor,"roles":rows,"idle":idle})
                 dump(out/"receipt.json",receipt)
                 if stage==1:
@@ -163,7 +190,10 @@ def main():
                     receipt["resize"]=f.call("display","apply",path)
                     require(receipt["resize"]["status"]=="applied","real independent output resize")
                 pipe.send(b"n")
-            if args.fault=="disconnect":
+            if args.fault=="disconnect" and direct:
+                receipt["disconnect"]=rec("DISCONNECT")
+                require(receipt["disconnect"]["pending_before"]>0 and receipt["disconnect"]["observed_releases"]==3,"real terminal releases")
+            elif args.fault=="disconnect":
                 receipt["disconnect"]=rec("DISCONNECT")
                 receipt["pending_neighbour"]=rec("PENDING_NEIGHBOUR")
                 require(receipt["pending_neighbour"]=={"binding":1,"presents":3,"frames":2},"neighbour callback retained until retirement")
@@ -171,12 +201,25 @@ def main():
                 require(receipt["disconnect"]=={"binding":2,"surface_lost":True},"exact rejected binding")
                 require(receipt["detached"]=={"bindings":0,"reserved_bytes":0},"all bindings retired")
             receipt["retire"]=rec("PASS")
+            if direct:
+                require(receipt["retire"]=={"exports":0,"import_bytes":0},"direct owner retirement")
+                require(len(receipt["imports"])==(12 if args.fault=="disconnect" else 18),"import allocation census")
+                imports=receipt["imports"]
+                require(len({(x["owner_identity"],x["image_slot"],x["image_generation"]) for x in imports})==len(imports),"unique export occurrences")
+                require(len({(x["surface_stamp"],x["buffer_slot"],x["buffer_serial"]) for x in imports})==len(imports),"unique import occurrences")
+                from collections import Counter
+                by_surface=Counter(x["surface_stamp"] for x in imports)
+                require(sorted(by_surface.values())==([4,4,4] if args.fault=="disconnect" else [4,4,4,6]),"per-role import lifetime census")
+                receipt["imports_by_surface"]=dict(by_surface)
+                if not args.timing and not args.fault:
+                    require(receipt["watch"]["pending_before"] and receipt["watch"]["signalled_after"] and receipt["watch"]["idle_still_pending"],"actual eventfd wake")
+                    require(sum(e["stale_watches"] for e in receipt["epochs"])>0,"stale watch refusal")
             require(child.wait(timeout=10)==0,"client retirement")
             wait(lambda:f.call("window","list","--mapped")==[],"retired all roles")
             require(f.server.poll() is None,"private compositor survived")
         stderr=(out/"client.stderr").read_text(errors="replace")
-        require(not any(x in stderr for x in ("Validation Error","SYNC-HAZARD","VUID-","panic:")),"validation")
-        if not args.timing and args.fault!="disconnect":
+        require(not any(x in stderr for x in ("Validation Error","SYNC-HAZARD","VUID-","panic:","leaked [")),"validation")
+        if not direct and not args.timing and args.fault!="disconnect":
             require(".create_pool(" not in stderr,"CPU SHM observed")
             if args.fault=="cross_connection":
                 # libwayland logs do not name the owning connection; the
@@ -208,7 +251,7 @@ def main():
             }[args.fault]
             require(marks==expected,str(marks));receipt["attach_markers"]=marks
             require(receipt["stages"][0]["roles"][1]["gpu"]["binding"]==2,"serial not consumed by refusal")
-        if args.fault=="disconnect":
+        if not direct and args.fault=="disconnect":
             marks=[line.split("WSI_DISCONNECT ",1)[1] for line in stderr.splitlines() if line.startswith("WSI_DISCONNECT ")]
             require(marks.count("surface_destroyed")==3 and marks.count("swapchain_destroyed")==6 and marks.count("exact_surface_chain_census")==1,"actual Vulkan surface/chain retirement")
             require("actual present 8 result -1000000000" in marks,str(marks));receipt["disconnect_markers"]=marks
