@@ -766,8 +766,8 @@ test "recorder constructor rolls back every bounded host allocation" {
         .max_allocation_bytes = 1024 * 1024,
         .composite = true,
     };
-    // Raw state, registry, prepared list; recorder state and retirement.
-    for (0..5) |index| {
+    // Raw state, registry, prepared list, mapped axes; recorder state and retirement.
+    for (0..6) |index| {
         var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = index });
         try std.testing.expectError(error.OutOfMemory, Renderer.init(failing.allocator(), options));
     }

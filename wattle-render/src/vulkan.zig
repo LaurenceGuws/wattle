@@ -13,7 +13,7 @@ const image_usage: vk.VkImageUsageFlags = vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
 const timeout_ns = 5 * std.time.ns_per_s;
 const max_devices = 16;
 const max_queues = 64;
-const max_commands = 8192;
+const max_commands = 64 * 1024;
 const max_sample_side = 8192;
 const max_textures = 4096;
 const max_targets = 64;
@@ -1260,17 +1260,18 @@ const PreparedSample = struct {
     rect: render.Rect,
     slot: u32,
     mapping: Sampling.Mapping,
-    axes: ?struct {
-        mapping: render.sampling_mapping.Mapping,
-        x: u32,
-        y: u32,
-    } = null,
+};
+const MappedAxes = struct {
+    mapping: render.sampling_mapping.Mapping,
+    x: u32,
+    y: u32,
 };
 const ActiveList = struct {
     serial: u64,
     background: ?render.Rgb = null,
     used: usize = 0,
     coordinates: u32 = 0,
+    axis_count: usize = 0,
     overlap: bool = false,
     work: ?Tiles.Work = null,
     upload: ?struct { slot: u32, bytes: usize } = null,
@@ -1666,7 +1667,7 @@ const Tiles = struct {
         const reserved = grid(options.reserve_tile_extent orelse size);
         const count = @max(@as(usize, cells.width) * cells.height, @as(usize, reserved.width) * reserved.height);
         return 4 * (@as(usize, options.mapping_coordinates) + options.max_commands * record_words +
-            count * 2 + @min(max_links, count * options.max_commands));
+            count * 2 + @min(max_links, count *| options.max_commands));
     }
 
     fn init(allocator: std.mem.Allocator, device: *const Device, image: vk.VkImageView, transfer: Transfer, words: usize, upload_bytes: usize) Error!Tiles {
@@ -1820,6 +1821,7 @@ const Tiles = struct {
             const headers = words[header_start..link_start];
             @memset(headers, 0);
             var total: usize = 0;
+            var axis_index: usize = 0;
             for (commands, 0..) |*op, index| {
                 const rect = switch (op.*) {
                     .fill => |fill| fill.rect,
@@ -1850,7 +1852,9 @@ const Tiles = struct {
                         record[4..8].* = .{ sample.slot, m.linear_filter | (m.source_format << 2) | (m.opacity << 8), m.tint, 0 };
                         record[8..12].* = @bitCast(m.source);
                         record[12..16].* = @bitCast(m.destination);
-                        if (sample.axes) |axes| {
+                        if (m.linear_filter & 2 != 0) {
+                            const axes = impl.axes[axis_index];
+                            axis_index += 1;
                             const start: usize = @intCast(m.destination[3]);
                             impl.tiles.writeAxis(0, axes.mapping.horizontal, axes.x, words[start..][0..rect.width]);
                             impl.tiles.writeAxis(1, axes.mapping.vertical, axes.y, words[start + rect.width ..][0..rect.height]);
@@ -1858,6 +1862,7 @@ const Tiles = struct {
                     },
                 }
             }
+            std.debug.assert(axis_index == impl.list.?.axis_count);
             var offset: u32 = 0;
             for (0..count) |tile| {
                 headers[tile * 2] = offset;
@@ -2064,6 +2069,7 @@ const State = struct {
     transfer: Transfer = .{},
     resources: Registry,
     prepared: []Prepared = &.{},
+    axes: []MappedAxes = &.{},
     list: ?ActiveList = null,
     next_list_serial: u64 = 1,
     // Dedicated bytes or the complete reserved arena, never both.
@@ -2268,6 +2274,7 @@ const State = struct {
         }
         self.texture_memory.deinit(self.allocator, device);
         self.resources.deinit(self.allocator);
+        self.allocator.free(self.axes);
         self.allocator.free(self.prepared);
         self.transfer.deinit(device);
         if (self.initial_target) |*entry| entry.image.deinit(device);
@@ -2289,21 +2296,32 @@ const State = struct {
         return .{ .owner = owner, .owner_identity = self.resources.identity, .serial = serial };
     }
 
-    fn append(self: *State, operation: Prepared, coordinates: u32) Error!void {
+    fn append(self: *State, operation: Prepared, coordinates: u32, axes: ?MappedAxes) Error!void {
         const active = &self.list.?;
         if (active.background == null) return error.ImageUnavailable;
         if (active.used == self.prepared.len) return error.CommandBudget;
+        // Every mapped draw consumes at least one coordinate per axis.
+        // Preserve late aggregate MappingBudget refusal: once over budget,
+        // no submission can observe the omitted axis entries until clear.
+        comptime std.debug.assert(max_commands * 2 * max_sample_side <= std.math.maxInt(i32));
+        const next = active.coordinates + coordinates;
+        if (axes) |entry| {
+            std.debug.assert(coordinates >= 2);
+            if (next <= self.options.mapping_coordinates) {
+                std.debug.assert(active.axis_count < self.axes.len);
+                self.axes[active.axis_count] = entry;
+                active.axis_count += 1;
+            }
+        }
         self.prepared[active.used] = operation;
         active.used += 1;
-        // At most max_commands * 2 * max_sample_side entries.
-        comptime std.debug.assert(max_commands * 2 * max_sample_side <= std.math.maxInt(i32));
-        active.coordinates += coordinates;
+        active.coordinates = next;
     }
 
     fn admitFill(self: *State, fill: Fill) Error!void {
         try fill.rect.validate();
         const visible = fill.rect.intersect(self.target().extent.bounds()) orelse return;
-        try self.append(.{ .fill = .{ .rect = visible, .color = fill.color } }, 0);
+        try self.append(.{ .fill = .{ .rect = visible, .color = fill.color } }, 0, null);
     }
 
     fn admitSample(self: *State, sample: Sample, mask: ?bool) Error!void {
@@ -2332,6 +2350,7 @@ const State = struct {
             },
         };
         var coordinates: u32 = 0;
+        var axes: ?MappedAxes = null;
         switch (sample.destination) {
             .physical => |physical| {
                 try physical.validate();
@@ -2346,21 +2365,42 @@ const State = struct {
                 if (sample.clip) |clip| projection.visible = projection.visible.intersect(clip) orelse return;
                 const visible = projection.visible;
                 entry.rect = visible;
-                entry.mapping.destination = .{
-                    visible.x,                                        visible.y,
-                    @bitCast(visible.width | (visible.height << 16)), @intCast(self.list.?.coordinates),
-                };
-                entry.mapping.linear_filter |= 2;
-                entry.axes = .{
-                    .mapping = render.sampling_mapping.Mapping.init(projection.viewport, projection.absolute, crop),
-                    .x = @intCast(visible.x - projection.viewport.physical.x),
-                    .y = @intCast(visible.y - projection.viewport.physical.y),
-                };
-                coordinates = visible.width + visible.height;
+                const viewport = projection.viewport;
+                const destination = projection.absolute;
+                // An integral, one-to-one crop under a unit-scale viewport
+                // maps every visible pixel centre to its corresponding
+                // source texel centre. Preserve the original destination,
+                // not the clipped rectangle. All other mappings retain Q16.
+                const x = destination.x + @as(f64, @floatFromInt(viewport.physical.x));
+                const y = destination.y + @as(f64, @floatFromInt(viewport.physical.y));
+                if (viewport.logical.width == viewport.physical.width and
+                    viewport.logical.height == viewport.physical.height and
+                    destination.width == @as(f64, @floatFromInt(crop.width)) and
+                    destination.height == @as(f64, @floatFromInt(crop.height)) and
+                    destination.x == @trunc(destination.x) and destination.y == @trunc(destination.y) and
+                    x >= @as(f64, std.math.minInt(i32)) and
+                    y >= @as(f64, std.math.minInt(i32)) and
+                    x + destination.width <= @as(f64, std.math.maxInt(i32)) and
+                    y + destination.height <= @as(f64, std.math.maxInt(i32)))
+                {
+                    entry.mapping.destination = .{ @intFromFloat(x), @intFromFloat(y), @intCast(crop.width), @intCast(crop.height) };
+                } else {
+                    entry.mapping.destination = .{
+                        visible.x,                                        visible.y,
+                        @bitCast(visible.width | (visible.height << 16)), @intCast(self.list.?.coordinates),
+                    };
+                    entry.mapping.linear_filter |= 2;
+                    axes = .{
+                        .mapping = render.sampling_mapping.Mapping.init(projection.viewport, projection.absolute, crop),
+                        .x = @intCast(visible.x - projection.viewport.physical.x),
+                        .y = @intCast(visible.y - projection.viewport.physical.y),
+                    };
+                    coordinates = visible.width + visible.height;
+                }
             },
         }
         if (sample.opacity == 0) return;
-        try self.append(.{ .sample = entry }, coordinates);
+        try self.append(.{ .sample = entry }, coordinates, axes);
     }
 
     fn begin(self: *State) Error!void {
@@ -2561,7 +2601,9 @@ pub const Offscreen = opaque {
             try Tiles.validateExtent(&impl.device, extent);
             if (transfer_bytes > impl.device.properties.limits.maxStorageBufferRange) return error.MappingBudget;
         }
+        const axis_capacity = @min(options.max_commands, options.mapping_coordinates / 2);
         impl.prepared = try allocator.alloc(Prepared, options.max_commands);
+        if (axis_capacity != 0) impl.axes = try allocator.alloc(MappedAxes, axis_capacity);
         impl.cold = try ColdUploads.init(allocator, options.cold_upload_bytes, options.max_textures);
         impl.texture_memory = try TextureMemory.init(allocator, options.texture_pool_bytes, options.max_textures);
         impl.texture_commitment = options.texture_pool_bytes;
@@ -3394,6 +3436,7 @@ pub const Recording = struct {
         const impl = try self.writable();
         impl.list.?.used = 0;
         impl.list.?.coordinates = 0;
+        impl.list.?.axis_count = 0;
         impl.list.?.background = color;
         impl.list.?.upload = null;
     }
@@ -3402,7 +3445,7 @@ pub const Recording = struct {
     pub fn fillLogical(self: Recording, geometry: render.Geometry, local: render.FractionalRect, color: render.Rgb) Error!void {
         const impl = try self.writable();
         const rect = (try geometry.project(impl.target().extent, local)) orelse return;
-        try impl.append(.{ .fill = .{ .rect = rect, .color = color } }, 0);
+        try impl.append(.{ .fill = .{ .rect = rect, .color = color } }, 0, null);
     }
 
     /// Admit a logical retained draw once. Geometry is validated here;
@@ -3494,15 +3537,19 @@ pub const Recording = struct {
             // reason: The admitted mapping contains the aligned coordinate prefix and copied cold bytes.
             const payload: [*]u8 = @ptrCast(coordinates);
             @memcpy(payload[coordinate_bytes..][0..impl.cold.used], impl.cold.bytes[0..impl.cold.used]);
+            var axis_index: usize = 0;
             for (commands) |*operation| {
                 if (operation.* != .sample) continue;
                 const entry = &operation.sample;
-                const axes = entry.axes orelse continue;
+                if (entry.mapping.linear_filter & 2 == 0) continue;
+                const axes = impl.axes[axis_index];
+                axis_index += 1;
                 const visible = entry.rect;
                 const start: usize = @intCast(entry.mapping.destination[3]);
                 axes.mapping.horizontal.writeCoordinates(axes.x, coordinates[start..][0..visible.width]);
                 axes.mapping.vertical.writeCoordinates(axes.y, coordinates[start + visible.width ..][0..visible.height]);
             }
+            std.debug.assert(axis_index == active.axis_count);
         }
         try impl.begin();
         impl.target().ready = false;

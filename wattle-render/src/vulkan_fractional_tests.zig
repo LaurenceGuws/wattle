@@ -188,8 +188,8 @@ test "mapping capacity admission and preparation allocation rollback" {
     };
     try std.testing.expectError(error.MappingBudget, support.init(std.testing.allocator, options));
     options.mapping_coordinates = 64;
-    // State, registry and prepared-list allocations have independent rollback.
-    for (0..if (compute) 5 else 3) |index| {
+    // State, registry, prepared-list and mapped-axis allocations roll back independently.
+    for (0..if (compute) 6 else 4) |index| {
         var allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = index });
         try std.testing.expectError(error.OutOfMemory, support.init(allocator.allocator(), options));
     }

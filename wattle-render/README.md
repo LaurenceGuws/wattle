@@ -162,9 +162,9 @@ textures. A failed first admission rolls it back. `Info.texture_bytes`
 reports actual device allocations, `texture_pool_bytes` the reservation
 and `texture_pool_memory_type` the committed type (null if absent).
 Fill-only raster owners do not create a sampling pipeline or descriptor pool.
-The owner reserves one bounded prepared
-command list for both direct borrowed command lists and retained-frame
-recording. Admission resolves the exact texture identity, crop, clipped
+The owner reserves one caller-sized prepared command list (at most 65,536
+operations) for both direct borrowed command lists and retained-frame
+recording. The ceiling does not increase an existing caller's reservation. Admission resolves the exact texture identity, crop, clipped
 coverage and shader inputs once; no caller geometry borrow survives
 admission. A list interleaves opaque fills and sampled textures in
 painter order. Invisible operations still validate before becoming
@@ -218,9 +218,17 @@ owner does not acquire the input attachment or composite shader variant.
 
 Logical sampling is an explicitly admitted mode. Geometry retains the
 original translated fractional destination and exact visible coverage.
-CPU and GPU share binary64 inverse mapping; the GPU consumes Q16 axis
-tables (one entry per visible row or column, not per pixel). Tables are
-built into the existing coherent transfer allocation before recording.
+Integral one-to-one crops in unit-scale viewports use the exact physical
+mapping, including offset viewports and nested clips, without axis tables.
+All other logical samples retain the shared binary64 inverse mapping; the GPU
+consumes Q16 axis tables (one entry per visible row or column, not per pixel).
+Tables are built into the existing coherent transfer allocation before recording.
+Mapped-axis metadata occupies one separate bounded painter-order lane, sized
+to the lesser of the command capacity and half the coordinate capacity.
+Aligned samples and fills do not occupy that lane. A zero coordinate budget
+still disables logical sampling; a budget of one admits aligned logical draws
+but cannot admit a visible mapped sample. Aggregate mapping refusal still
+precedes submission, and clear resets both lanes.
 The shared inverse mapping evaluates the same binary64 operation order
 for scalar coordinates and four-coordinate packed batches, with scalar
 tails. No reciprocal approximation or reassociation changes Q16 rounding.
