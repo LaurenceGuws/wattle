@@ -554,8 +554,14 @@ fn run(init: std.process.Init, allocator: std.mem.Allocator, seconds: u64) !void
 
 /// Explicit private canary, finite lifetime. No physical clipboard fallback.
 pub fn main(init: std.process.Init) !void {
-    try @import("private_fixture").requirePrivate(init.environ_map);
-    const args = (try init.minimal.args.toSlice(init.arena.allocator()))[1..];
+    var args = (try init.minimal.args.toSlice(init.arena.allocator()))[1..];
+    // Explicit alternative fixture admission, not a fallback to the host.
+    if (args.len != 0 and std.mem.eql(u8, args[0], "--kwin-seat")) {
+        try @import("private_fixture").requireNamed(init.environ_map, "wayland-seat");
+        args = args[1..];
+    } else {
+        try @import("private_fixture").requirePrivate(init.environ_map);
+    }
     const seconds = if (args.len == 0) 300 else if (args.len == 1) try std.fmt.parseInt(u64, args[0], 10) else return error.InvalidArguments;
     if (seconds == 0 or seconds > 900) return error.InvalidArguments;
     var tracker: harness.Tracker = .{ .backing = init.gpa };
@@ -578,4 +584,27 @@ test "fixed logical actions and rows are distinct and half-open" {
     }
     var out: [3]u8 = undefined;
     try std.testing.expectEqualStrings("a..", printable(&out, "a\x00\xffextra"));
+}
+
+test "named private clipboard fixture admission" {
+    const fixture = @import("private_fixture");
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try std.testing.expectError(error.PrivateFixtureRequired, fixture.requirePrivate(&env));
+    try env.put("XDG_RUNTIME_DIR", "/owned/private-seat");
+    try env.put("WATTLE_SIM_RUNTIME", "/owned/private-seat");
+    try env.put("WAYLAND_DISPLAY", "wayland-0");
+    try fixture.requirePrivate(&env);
+    try std.testing.expectError(error.PrivateFixtureRequired, fixture.requireNamed(&env, "wayland-seat"));
+    try env.put("WAYLAND_DISPLAY", "wayland-seat");
+    try fixture.requireNamed(&env, "wayland-seat");
+    try std.testing.expectError(error.PrivateFixtureRequired, fixture.requirePrivate(&env));
+    try env.put("WATTLE_SIM_RUNTIME", "/different/private-seat");
+    try std.testing.expectError(error.PrivateFixtureRequired, fixture.requireNamed(&env, "wayland-seat"));
+    try env.put("WATTLE_SIM_RUNTIME", "relative");
+    try env.put("XDG_RUNTIME_DIR", "relative");
+    try std.testing.expectError(error.PrivateFixtureRequired, fixture.requireNamed(&env, "wayland-seat"));
+    try env.put("WAYLAND_SOCKET", "0");
+    try std.testing.expectError(error.InheritedSocketRefused, fixture.requireNamed(&env, "wayland-seat"));
+    try std.testing.expectError(error.InheritedSocketRefused, fixture.requirePrivate(&env));
 }

@@ -72,6 +72,18 @@ are shared with the controlled wire suite. Captures and receipts
 belong in the requested evidence directory, not tracked source.
 No physical desktop or ordinary user clipboard is accessed.
 
+For attended testing, the Lab also accepts `--kwin-seat [seconds]`
+when launched inside the explicitly owned private kwin-seat workload.
+The seat owner must provision the isolated runtime and D-Bus, verify
+its live attachment, and pass its exact runtime as WATTLE_SIM_RUNTIME.
+This option requires the private wayland-seat socket name instead of
+the Snowman fixture's wayland-0. Both modes reject inherited socket
+authority and require an absolute runtime equal to the explicit marker.
+The marker is an admission check, not proof of compositor identity or
+a security sandbox. No physical-session fallback or implicit socket
+discovery is supported. The attended private KWin seat can host an
+independent ordinary clipboard client alongside the Lab.
+
 The Lab publishes a synthetic eleven-format bundle with either a tiny
 binary blob or a 16 MiB binary stream. The caller's genuine matched
 pointer press/release selects the intended action. Choose an exact MIME
