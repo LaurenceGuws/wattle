@@ -118,10 +118,17 @@ not yet part of the public Renderer contract.
 
 ## Vulkan qualification
 
-`zig build check -Dvulkan-tests=true` opts into the actual offscreen GPU
-raster tests (also from the distribution root with render or UI selected).
-Add `-Dvulkan-compute-tests=true` to include the private compute executor
-and its hardware proofs. Raster requires a Vulkan 1.1+ graphics device;
+The child build option `-Dbackends=cpu|vulkan_raster|all` selects
+CPU only (default), CPU plus the private Vulkan raster module, or CPU
+plus both private Vulkan executors. The distribution root spells it
+`-Drenderer-backends`. These are module inclusion choices, not a unified
+runtime renderer. The common CPU/drawing module remains the exact
+shared type owner. Private GPU consumers specialize explicitly.
+
+`zig build check -Dbackends=vulkan_raster -Dvulkan-tests=true`
+executes actual offscreen raster hardware proofs; select `all` for both
+executors. The separate `vulkan-tests` switch never adds a backend.
+When it is false no Wattle Vulkan hardware renderer tests execute. Raster requires a Vulkan 1.1+ graphics device;
 compute requires Vulkan 1.2, a graphics/compute queue, shaderInt64,
 nonuniform sampled-image indexing, partially bound descriptors and the
 admitted descriptor, dispatch, image and buffer limits. Both require the
@@ -336,7 +343,7 @@ capacity for their extents and scenes.
 
 ### Private Wayland WSI qualification
 
-The explicitly selected Linux graph `-Dvulkan-tests=true -Dvulkan-wsi=true`
+The explicitly selected Linux graph `-Dbackends=all -Dvulkan-wsi=true`
 admits independent opaque scale-one XDG surfaces on one GPU owner. It requires
 Vulkan KHR Wayland surface, surface maintenance1, swapchain and swapchain
 maintenance1 support, including present fences. The caller supplies actual
@@ -417,7 +424,7 @@ yet physically qualified.
 
 ### Private explicit DMA-BUF image export
 
-The opt-in Linux graph `-Dvulkan-tests=true -Dvulkan-dmabuf=true`
+The opt-in Linux graph `-Dbackends=all -Dvulkan-dmabuf=true`
 admits an explicit physical DRM render-node identity and a bounded
 export-image count (1..32). An owner selects export or driver WSI,
 not both. Admission requires Vulkan 1.2, the selected external

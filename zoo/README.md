@@ -27,7 +27,14 @@ does not claim a configured FPS or presentation timestamps. A JSON
 receipt on stderr identifies the final completed raster. Actual pixels
 and presentation are measured independently by the qualification host.
 
-The ordinary live host uses Wayland CPU presentation. The opt-in private
+The ordinary live host uses Zig-wire Wayland CPU presentation when
+that Window module is selected; otherwise the same executable is
+headless-only and rejects live options. The explicit libwayland CPU
+live executable is built when that transport is selected. Neither
+silently substitutes a transport. Headless scene builds need render,
+UI and image, not Window. Hardware renderer proofs are separately
+selected with `-Dvulkan-tests=true`.
+The opt-in private
 Vulkan raster and compute lanes use the same scene and UI painter offscreen,
 with explicit target extent, completion and final diagnostic readback.
 Those headless GPU executables reject `--live` and `--hold`. The separate
@@ -42,7 +49,7 @@ Build the actual private WSI raster/compute canaries and matched
 libwayland CPU caller, without changing a desktop or product pin:
 
 ```sh
-zig build zoo-wsi-build -Dvulkan-tests=true -Dvulkan-compute-tests=true \
+zig build zoo-wsi-build -Drenderer-backends=all \
   -Dvulkan-wsi=true -Doptimize=ReleaseFast
 python -B zoo/live_benchmark.py --binary-dir zig-out/bin \
   --fixture-root /path/to/frozen-snowman \
@@ -133,8 +140,8 @@ counts because numeric proxy IDs are connection-local.
 Select the separate direct presentation graph and actual render node:
 
 ```sh
-zig build zoo-dmabuf-build zoo-build -Dvulkan-tests=true \
-  -Dvulkan-compute-tests=true -Dvulkan-dmabuf=true -Doptimize=ReleaseFast
+zig build zoo-dmabuf-build zoo-build -Drenderer-backends=all \
+  -Dvulkan-dmabuf=true -Dwindow-dmabuf=true -Doptimize=ReleaseFast
 python -B zoo/live_multi.py --binary zig-out/bin/wattle-zoo-dmabuf-multi-compute \
   --cpu-reference zig-out/bin/wattle-zoo --transport dmabuf --mode shared \
   --bridge timeline --modifier 0300000000606010 \
@@ -183,8 +190,8 @@ presented-frame timing.
 For actual CPU/Vulkan comparisons, build both lanes with the explicit
 hardware qualification gate:
 
-    zig build zoo-build -Dvulkan-tests=true -Doptimize=ReleaseFast
-    zig build zoo-vulkan-bench -Dvulkan-tests=true -Doptimize=ReleaseFast
+    zig build zoo-build -Drenderer-backends=vulkan_raster -Doptimize=ReleaseFast
+    zig build zoo-vulkan-bench -Drenderer-backends=vulkan_raster -Doptimize=ReleaseFast
     python -B zoo/benchmark.py --binary zig-out/bin/wattle-zoo --reference zig-out/bin/wattle-zoo-vulkan --width 3840 --height 2160 --frames 20 --doses 0 64 1024 4096 --repeats 3
 
 The comparison requires byte-identical final captures and records both
@@ -199,8 +206,8 @@ next raster with the previous GPU submission. Texture upload and new
 recording still wait for the exact previous completion. The explicit
 compute Zoo is built with:
 
-    zig build zoo-build -Dvulkan-tests=true -Dvulkan-compute-tests=true -Doptimize=ReleaseFast
-    zig build zoo-vulkan-compute-bench -Dvulkan-tests=true -Dvulkan-compute-tests=true -Doptimize=ReleaseFast
+    zig build zoo-build -Drenderer-backends=all -Doptimize=ReleaseFast
+    zig build zoo-vulkan-compute-bench -Drenderer-backends=all -Doptimize=ReleaseFast
 
 `wattle-zoo-vulkan-compute --async` additionally overlaps host command
 admission and tile preparation, then stages the stream upload and dispatch
@@ -257,14 +264,14 @@ SDL is development-only. The opt-in Zoo graph uses the installed SDL3
 headers and shared library (3.4.0 or newer, matching compile/runtime
 version); it does not restore vendored SDL, SDL_ttf, public renderer
 selection, window integration or a fallback. Build CPU, raster and SDL
-lanes (add `-Dvulkan-compute-tests=true` for the compute lane):
+lanes (select `-Drenderer-backends=all` for the compute lane):
 
-    zig build zoo-build zoo-sdl-build -Dvulkan-tests=true -Dsdl-bench=true -Doptimize=ReleaseFast
+    zig build zoo-build zoo-sdl-build -Drenderer-backends=vulkan_raster -Dsdl-bench=true -Doptimize=ReleaseFast
 
 Run the fixed-target five-lane competition, including a previously frozen
 Wattle Vulkan executable:
 
-    zig build zoo-competition -Dvulkan-tests=true -Dsdl-bench=true -Doptimize=ReleaseFast -Dzoo-bench-baseline=/path/to/previous-vulkan-executable
+    zig build zoo-competition -Drenderer-backends=vulkan_raster -Dsdl-bench=true -Doptimize=ReleaseFast -Dzoo-bench-baseline=/path/to/previous-vulkan-executable
 
 For explicit extents and doses:
 

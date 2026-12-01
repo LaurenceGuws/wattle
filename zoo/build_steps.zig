@@ -2,7 +2,7 @@ const std = @import("std");
 const Sdl = enum { none, software, vulkan };
 
 /// Build the real cross-package canary, without acquiring unselected packages.
-pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, test_step: *std.Build.Step, compute_tests: bool, wsi_enabled: bool, dmabuf_enabled: bool) void {
+pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, test_step: *std.Build.Step, vulkan_tests: bool, compute_enabled: bool, wsi_enabled: bool, dmabuf_enabled: bool) void {
     const sdl_enabled = b.option(bool, "sdl-bench", "Build opt-in SDL3 reference Zoo executables") orelse false;
     const build_step = b.step("zoo-build", "Build Wattle Zoo");
     const bench = b.step("zoo-bench", "Measure the finite CPU sprite dose curve");
@@ -12,8 +12,8 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     const image = b.modules.get("wattle_image");
     const ui = b.modules.get("wattle_ui");
     const window = b.modules.get("wattle_window_native_cpu");
-    if (render == null or image == null or ui == null or window == null or target.result.os.tag != .linux) {
-        const refusal = b.addFail("Zoo requires Linux and render, image, UI and native Window");
+    if (render == null or image == null or ui == null or target.result.os.tag != .linux) {
+        const refusal = b.addFail("Zoo requires Linux and render, image and UI");
         build_step.dependOn(&refusal.step);
         bench.dependOn(&refusal.step);
         wsi_build.dependOn(&refusal.step);
@@ -33,10 +33,15 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     root.addImport("wattle_render", render.?);
     root.addImport("wattle_image", image.?);
     root.addImport("wattle_ui", ui.?);
-    root.addImport("window", window.?);
-    root.addImport("reactor", b.createModule(.{ .root_source_file = b.path("wattle-window/simulation/reactor.zig"), .target = target, .optimize = optimize }));
-    root.addImport("private_fixture", b.createModule(.{ .root_source_file = b.path("wattle-window/simulation/private.zig"), .target = target, .optimize = optimize }));
+    const reactor = b.createModule(.{ .root_source_file = b.path("wattle-window/simulation/reactor.zig"), .target = target, .optimize = optimize });
+    const fixture = b.createModule(.{ .root_source_file = b.path("wattle-window/simulation/private.zig"), .target = target, .optimize = optimize });
+    if (window) |native| {
+        root.addImport("window", native);
+        root.addImport("reactor", reactor);
+        root.addImport("private_fixture", fixture);
+    }
     const selection = b.addOptions();
+    selection.addOption(bool, "live", window != null);
     selection.addOption(bool, "gpu", false);
     selection.addOption(bool, "compute", false);
     selection.addOption(Sdl, "sdl", .none);
@@ -56,29 +61,44 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     if (frames) |count| runner.addArgs(&.{ "--frames", b.fmt("{d}", .{count}) });
     if (repeats) |count| runner.addArgs(&.{ "--repeats", b.fmt("{d}", .{count}) });
     bench.dependOn(&runner.step);
-    if (wsi_enabled) if (b.modules.get("wattle_window_libwayland_cpu")) |lib_window| {
+    if (b.modules.get("wattle_window_libwayland_cpu")) |lib_window| {
         const cpu_live = b.createModule(.{ .root_source_file = b.path("zoo/main.zig"), .target = target, .optimize = optimize });
         var imports = root.import_table.iterator();
         while (imports.next()) |entry| {
-            cpu_live.addImport(entry.key_ptr.*, if (std.mem.eql(u8, entry.key_ptr.*, "window")) lib_window else entry.value_ptr.*);
+            if (!std.mem.eql(u8, entry.key_ptr.*, "window") and !std.mem.eql(u8, entry.key_ptr.*, "selection"))
+                cpu_live.addImport(entry.key_ptr.*, entry.value_ptr.*);
         }
+        cpu_live.addImport("window", lib_window);
+        if (window == null) {
+            cpu_live.addImport("reactor", reactor);
+            cpu_live.addImport("private_fixture", fixture);
+        }
+        const live_selection = b.addOptions();
+        live_selection.addOption(bool, "live", true);
+        live_selection.addOption(bool, "gpu", false);
+        live_selection.addOption(bool, "compute", false);
+        live_selection.addOption(Sdl, "sdl", .none);
+        cpu_live.addOptions("selection", live_selection);
         const cpu_live_exe = b.addExecutable(.{ .name = "wattle-zoo-live-libwayland", .root_module = cpu_live, .use_llvm = true, .use_lld = false });
-        wsi_build.dependOn(&b.addInstallArtifact(cpu_live_exe, .{}).step);
-    };
+        const install = b.addInstallArtifact(cpu_live_exe, .{});
+        build_step.dependOn(&install.step);
+        if (wsi_enabled) wsi_build.dependOn(&install.step);
+    }
     var vulkan_exe: ?*std.Build.Step.Compile = null;
     if (!wsi_enabled or b.modules.get("wattle_render_vulkan_frame") == null or b.modules.get("wattle_window_libwayland_cpu") == null)
         wsi_build.dependOn(&b.addFail("WSI requires -Dvulkan-wsi=true and explicit Vulkan and libwayland graphs").step);
-    if (!dmabuf_enabled or b.modules.get("wattle_render_vulkan_frame") == null)
-        dmabuf_build.dependOn(&b.addFail("DMA-BUF requires -Dvulkan-dmabuf=true and Vulkan + Zig-wire Window").step);
+    if (!dmabuf_enabled or window == null or b.modules.get("wattle_render_vulkan_frame") == null)
+        dmabuf_build.dependOn(&b.addFail("DMA-BUF requires -Dvulkan-dmabuf=true -Dwindow-dmabuf=true and Vulkan + Zig-wire Window").step);
     if (b.modules.get("wattle_render_vulkan_frame")) |gpu| {
         for ([_]bool{ false, true }) |compute| {
-            if (compute and !compute_tests) continue;
+            if (compute and !compute_enabled) continue;
             const gpu_root = b.createModule(.{ .root_source_file = b.path("zoo/main.zig"), .target = target, .optimize = optimize });
             var imports = root.import_table.iterator();
             while (imports.next()) |entry| {
-                if (!std.mem.eql(u8, entry.key_ptr.*, "selection")) gpu_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
+                if (!std.mem.eql(u8, entry.key_ptr.*, "selection") and !std.mem.eql(u8, entry.key_ptr.*, "window") and !std.mem.eql(u8, entry.key_ptr.*, "reactor") and !std.mem.eql(u8, entry.key_ptr.*, "private_fixture")) gpu_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
             }
             const gpu_selection = b.addOptions();
+            gpu_selection.addOption(bool, "live", false);
             gpu_selection.addOption(bool, "gpu", true);
             gpu_selection.addOption(bool, "compute", compute);
             gpu_selection.addOption(Sdl, "sdl", .none);
@@ -89,9 +109,10 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
             if (wsi_enabled) if (b.modules.get("wattle_window_libwayland_cpu")) |lib_window| {
                 const wsi_root = b.createModule(.{ .root_source_file = b.path("zoo/wsi.zig"), .target = target, .optimize = optimize });
                 var wsi_imports = gpu_root.import_table.iterator();
-                while (wsi_imports.next()) |entry| {
-                    wsi_root.addImport(entry.key_ptr.*, if (std.mem.eql(u8, entry.key_ptr.*, "window")) lib_window else entry.value_ptr.*);
-                }
+                while (wsi_imports.next()) |entry| wsi_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
+                wsi_root.addImport("window", lib_window);
+                wsi_root.addImport("reactor", reactor);
+                wsi_root.addImport("private_fixture", fixture);
                 const wsi_exe = b.addExecutable(.{ .name = if (compute) "wattle-zoo-wsi-compute" else "wattle-zoo-wsi-raster", .root_module = wsi_root, .use_llvm = true, .use_lld = false });
                 wsi_build.dependOn(&b.addInstallArtifact(wsi_exe, .{}).step);
                 const multi_root = b.createModule(.{ .root_source_file = b.path("zoo/wsi_multi.zig"), .target = target, .optimize = optimize });
@@ -100,10 +121,13 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
                 const multi_exe = b.addExecutable(.{ .name = if (compute) "wattle-zoo-wsi-multi-compute" else "wattle-zoo-wsi-multi-raster", .root_module = multi_root, .use_llvm = true, .use_lld = false });
                 wsi_build.dependOn(&b.addInstallArtifact(multi_exe, .{}).step);
             };
-            if (dmabuf_enabled) {
+            if (dmabuf_enabled and window != null) {
                 const direct = b.createModule(.{ .root_source_file = b.path("zoo/dmabuf.zig"), .target = target, .optimize = optimize });
                 var direct_imports = gpu_root.import_table.iterator();
                 while (direct_imports.next()) |entry| direct.addImport(entry.key_ptr.*, entry.value_ptr.*);
+                direct.addImport("window", window.?);
+                direct.addImport("reactor", reactor);
+                direct.addImport("private_fixture", fixture);
                 const direct_exe = b.addExecutable(.{ .name = if (compute) "wattle-zoo-dmabuf-compute" else "wattle-zoo-dmabuf-raster", .root_module = direct, .use_llvm = true, .use_lld = false });
                 dmabuf_build.dependOn(&b.addInstallArtifact(direct_exe, .{}).step);
                 const multi = b.createModule(.{ .root_source_file = b.path("zoo/dmabuf_multi.zig"), .target = target, .optimize = optimize });
@@ -127,10 +151,12 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
             if (frames) |count| gpu_runner.addArgs(&.{ "--frames", b.fmt("{d}", .{count}) });
             if (repeats) |count| gpu_runner.addArgs(&.{ "--repeats", b.fmt("{d}", .{count}) });
             gpu_bench.dependOn(&gpu_runner.step);
-            const gpu_tests = b.addTest(.{ .name = if (compute) "zoo-vulkan-compute-tests" else "zoo-vulkan-tests", .root_module = gpu_root, .use_llvm = true, .use_lld = false });
-            const gpu_run = b.addRunArtifact(gpu_tests);
-            gpu_run.has_side_effects = true;
-            test_step.dependOn(&gpu_run.step);
+            if (vulkan_tests) {
+                const gpu_tests = b.addTest(.{ .name = if (compute) "zoo-vulkan-compute-tests" else "zoo-vulkan-tests", .root_module = gpu_root, .use_llvm = true, .use_lld = false });
+                const gpu_run = b.addRunArtifact(gpu_tests);
+                gpu_run.has_side_effects = true;
+                test_step.dependOn(&gpu_run.step);
+            }
         }
     }
     if (sdl_enabled) {
@@ -146,7 +172,7 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
             competition_runner.addArg("--reference");
             competition_runner.addArtifactArg2(exe, .{});
             competition.dependOn(&competition_runner.step);
-        } else competition.dependOn(&b.addFail("Zoo competition requires -Dvulkan-tests=true").step);
+        } else competition.dependOn(&b.addFail("Zoo competition requires a selected Vulkan renderer").step);
         if (out) |path| competition_runner.addArgs(&.{ "--out", path });
         if (frames) |count| competition_runner.addArgs(&.{ "--frames", b.fmt("{d}", .{count}) });
         if (repeats) |count| competition_runner.addArgs(&.{ "--repeats", b.fmt("{d}", .{count}) });
@@ -169,9 +195,10 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
             const sdl_root = b.createModule(.{ .root_source_file = b.path("zoo/main.zig"), .target = target, .optimize = optimize });
             var imports = root.import_table.iterator();
             while (imports.next()) |entry| {
-                if (!std.mem.eql(u8, entry.key_ptr.*, "selection")) sdl_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
+                if (!std.mem.eql(u8, entry.key_ptr.*, "selection") and !std.mem.eql(u8, entry.key_ptr.*, "window") and !std.mem.eql(u8, entry.key_ptr.*, "reactor") and !std.mem.eql(u8, entry.key_ptr.*, "private_fixture")) sdl_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
             }
             const sdl_selection = b.addOptions();
+            sdl_selection.addOption(bool, "live", false);
             sdl_selection.addOption(bool, "gpu", false);
             sdl_selection.addOption(bool, "compute", false);
             sdl_selection.addOption(Sdl, "sdl", backend);

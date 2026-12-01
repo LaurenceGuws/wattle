@@ -52,9 +52,9 @@ Neither is a production renderer backend.
 
 From the distribution root:
 
-    zig build vulkan-bench -Dvulkan-tests=true -Dpackages=render -Doptimize=ReleaseFast
+    zig build vulkan-bench -Drenderer-backends=vulkan_raster -Dpackages=render -Doptimize=ReleaseFast
 
-The child also owns this step (omit the package selector in the child).
+The child owns this step; use `-Dbackends=vulkan_raster` and omit the package selector there.
 The built executables are wattle-sampled-cpu and wattle-sampled-vulkan.
 The measurement controller accepts --workloads opaque, linear, rgba, mask,
 mixed, mapped, ordered or composite for focused runs.

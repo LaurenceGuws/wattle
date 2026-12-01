@@ -86,8 +86,8 @@ actual private XDG qualification is documented by Zoo.
 
 ### Private explicit DMA-BUF
 
-Select `-Ddmabuf=true` in this child (`-Dvulkan-dmabuf=true` at
-the distribution root with Vulkan tests). This adds linux-dmabuf v4
+Select `-Ddmabuf=true` in this child (`-Dwindow-dmabuf=true` at
+the distribution root). This is independent of renderer selection. This adds linux-dmabuf v4
 and linux-drm-syncobj v1 on the native Zig transport. It adds no
 libdrm, libwayland or Vulkan link dependency to that transport.
 The caller supplies an explicit DRM render node, chooses the transfer

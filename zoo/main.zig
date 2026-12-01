@@ -2,8 +2,9 @@
 //! benchmark controller beyond the explicitly private capture mode.
 const std = @import("std");
 const render = @import("wattle_render");
-const api = @import("window");
-const Window = api.Window;
+const live_enabled = @import("selection").live;
+const api = if (live_enabled) @import("window") else struct {};
+const Window = if (live_enabled) api.Window else struct {};
 const Scene = @import("scene.zig").Scene;
 const use_gpu = @import("selection").gpu;
 const use_sdl = @import("selection").sdl != .none;
@@ -65,7 +66,7 @@ const Options = struct {
         }
         if (result.frames == 0 or result.frames > 3600 or result.dose > @import("scene.zig").max_dose or
             result.width < 96 or result.width > 4096 or result.height < 96 or result.height > 4096 or
-            (result.hold and !result.live) or (result.measure and result.live) or (offscreen and result.live) or (!use_gpu and result.asynchronous) or
+            (result.hold and !result.live) or (result.measure and result.live) or (!live_enabled and result.live) or (!use_gpu and result.asynchronous) or
             (result.resize != .none and (use_sdl or result.live or result.width < 192 or result.height < 192 or result.frames % 2 != 0))) return error.InvalidOptions;
         if (result.profile and (!result.live or !result.hold or result.measure or result.frames != live_profile.total_frames)) return error.InvalidOptions;
         if (result.resize == .letterbox) {
@@ -335,7 +336,7 @@ pub fn main(init: std.process.Init) !void {
     var scene = try Scene.init(init.gpa, .{ .width = options.width, .height = options.height }, options.dose);
     defer scene.deinit();
     scene.asynchronous = options.asynchronous;
-    if (!offscreen and options.live) try live(init, options, &scene) else try headless(init.gpa, options, &scene, null);
+    if (live_enabled and options.live) try live(init, options, &scene) else try headless(init.gpa, options, &scene, null);
 }
 
 test "finite bounded CLI admission" {
@@ -357,6 +358,7 @@ test "finite bounded CLI admission" {
     try t.expectError(error.InvalidOptions, Options.parse(&.{ "--resize", "--live" }));
     try t.expectError(error.InvalidOptions, Options.parse(&.{"--hold"}));
     try t.expectError(error.InvalidOptions, Options.parse(&.{ "--live", "--measure" }));
+    if (!live_enabled) try t.expectError(error.InvalidOptions, Options.parse(&.{"--live"}));
     if (use_gpu) {
         try t.expect((try Options.parse(&.{"--async"})).asynchronous);
     } else try t.expectError(error.InvalidOptions, Options.parse(&.{"--async"}));

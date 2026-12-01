@@ -3,6 +3,7 @@
 const std = @import("std");
 const render = @import("wattle_render");
 const vk = @import("vulkan_abi");
+const compute_enabled = @import("executor_selection").compute_enabled;
 const wsi_enabled = @import("executor_selection").wsi_enabled;
 const dmabuf_enabled = @import("executor_selection").dmabuf_enabled;
 const export_image = @import("vulkan_export.zig");
@@ -2487,7 +2488,7 @@ pub const Offscreen = opaque {
 
     /// Admit one device, bounded extent, actual allocation bytes and commands.
     pub fn init(allocator: std.mem.Allocator, options: Options) Error!*Offscreen {
-        if (options.compute_tiles and !@import("executor_selection").compute_enabled) return error.BackendUnavailable;
+        if (options.compute_tiles and !compute_enabled) return error.BackendUnavailable;
         if (@import("builtin").cpu.arch.endian() != .little) return error.BackendUnavailable;
         const extent = options.extent;
         try extent.validate();
@@ -2579,7 +2580,7 @@ pub const Offscreen = opaque {
             try impl.target().image.createFramebuffer(impl.device.logical, extent, impl.pass);
         }
         impl.transfer = try Transfer.init(&impl.device, transfer_bytes, initial_budget - impl.target().image.bytes, mapping_bytes != 0 or options.compute_tiles);
-        if (options.compute_tiles) {
+        if (compute_enabled and options.compute_tiles) {
             impl.tiles = try Tiles.init(allocator, &impl.device, impl.target().image.view, impl.transfer, tile_bytes / 4, options.overlap_upload_bytes);
         } else if (options.max_textures != 0) {
             impl.sampling = try Sampling.init(impl.device.logical, impl.pass, options.max_textures, options.composite, mapping_bytes != 0);
@@ -3468,7 +3469,7 @@ pub const Recording = struct {
         const coordinate_count = active.coordinates;
         if (coordinate_count > impl.options.mapping_coordinates) return error.MappingBudget;
         const commands = impl.prepared[0..active.used];
-        if (impl.options.compute_tiles) {
+        if (compute_enabled and impl.options.compute_tiles) {
             const work = active.work orelse try Tiles.prepare(impl, commands, coordinate_count, background);
             return Tiles.submit(impl, work);
         }

@@ -15,13 +15,17 @@ pub fn build(b: *std.Build) void {
         .initMany(requested)
     else
         .full;
-    const renderer_backends = b.option(render_build.BackendSet, "renderer-backends", "Included renderer backends") orelse .all;
-    const vulkan_tests = b.option(bool, "vulkan-tests", "Run actual offscreen Vulkan renderer tests") orelse false;
-    const compute_tests = b.option(bool, "vulkan-compute-tests", "Also qualify the private compute executor") orelse false;
-    const wsi_enabled = b.option(bool, "vulkan-wsi", "Include the private Wayland WSI qualification lane") orelse false;
-    const dmabuf_enabled = b.option(bool, "vulkan-dmabuf", "Include private explicit DMA-BUF image export") orelse false;
+    const selection = render_build.Selection.read(b, "renderer-backends");
+    const window_dmabuf = b.option(bool, "window-dmabuf", "Include Zig-wire DMA-BUF protocol ownership") orelse false;
+    selection.validate(target, selected.contains(.render) or selected.contains(.ui));
+    if (window_dmabuf and !selected.contains(.window))
+        render_build.Selection.refuse("window-dmabuf requires the window package");
     const window_backends = b.option(window_build.BackendSet, "window-backends", "Included Wayland transports") orelse .all;
     const window_input = b.option(bool, "window-input", "Include window input/XKB modules and tests") orelse true;
+
+    const bench_options = drawing_bench.Options.read(b);
+    var child_bench = bench_options;
+    if (bench_options.workloads == .ui) child_bench.workloads = .synthetic;
 
     const test_step = b.step("test", "Run selected child tests");
     const audit = b.step("audit", "Audit root and selected child source");
@@ -34,35 +38,27 @@ pub fn build(b: *std.Build) void {
     check.dependOn(audit);
     check.dependOn(test_step);
     b.default_step = check;
-    if (dmabuf_enabled and !vulkan_tests) test_step.dependOn(&b.addFail("DMA-BUF requires -Dvulkan-tests=true").step);
-    if (wsi_enabled and !vulkan_tests) test_step.dependOn(&b.addFail("WSI requires -Dvulkan-tests=true").step);
-    if (compute_tests and !vulkan_tests) {
-        test_step.dependOn(&b.addFail("Compute tests require -Dvulkan-tests=true").step);
-    }
-    if (vulkan_tests and !selected.contains(.render) and !selected.contains(.ui)) {
-        const failure = b.addFail("Vulkan tests require the render or ui package selection");
-        test_step.dependOn(&failure.step);
-    }
-
     if (selected.contains(.ui)) {
-        const ui = b.dependency("wattle_ui", .{ .target = target, .optimize = optimize, .backends = renderer_backends, .@"vulkan-tests" = vulkan_tests, .@"vulkan-compute-tests" = compute_tests, .@"vulkan-wsi" = wsi_enabled, .@"vulkan-dmabuf" = dmabuf_enabled });
-        compose(b, ui, test_step, audit, check);
+        const ui = b.dependency("wattle_ui", .{ .target = target, .optimize = optimize, .backends = selection.backends, .@"vulkan-tests" = selection.vulkan_tests, .@"vulkan-wsi" = selection.wsi, .@"vulkan-dmabuf" = selection.dmabuf, .@"drawing-bench-workloads" = child_bench.workloads, .@"drawing-bench-out" = child_bench.out, .@"drawing-bench-repeats" = child_bench.repeats, .@"drawing-bench-cpu" = child_bench.cpu, .@"drawing-bench-controller-cpu" = child_bench.controller_cpu, .@"drawing-bench-baseline" = child_bench.baseline, .@"drawing-bench-reference" = child_bench.reference, .@"drawing-bench-cwd" = child_bench.cwd });
+        compose(b, ui, test_step, audit, check, bench_options.workloads != .ui);
     } else if (selected.contains(.render)) {
-        const render = b.dependency("wattle_render", .{ .target = target, .optimize = optimize, .backends = renderer_backends, .@"vulkan-tests" = vulkan_tests, .@"vulkan-compute-tests" = compute_tests, .@"vulkan-wsi" = wsi_enabled, .@"vulkan-dmabuf" = dmabuf_enabled });
-        compose(b, render, test_step, audit, check);
+        const render = b.dependency("wattle_render", .{ .target = target, .optimize = optimize, .backends = selection.backends, .@"vulkan-tests" = selection.vulkan_tests, .@"vulkan-wsi" = selection.wsi, .@"vulkan-dmabuf" = selection.dmabuf, .@"drawing-bench-workloads" = child_bench.workloads, .@"drawing-bench-out" = child_bench.out, .@"drawing-bench-repeats" = child_bench.repeats, .@"drawing-bench-cpu" = child_bench.cpu, .@"drawing-bench-controller-cpu" = child_bench.controller_cpu, .@"drawing-bench-baseline" = child_bench.baseline, .@"drawing-bench-reference" = child_bench.reference, .@"drawing-bench-cwd" = child_bench.cwd });
+        compose(b, render, test_step, audit, check, bench_options.workloads != .ui);
     }
     if (selected.contains(.image)) {
         const image = b.dependency("wattle_image", .{ .target = target, .optimize = optimize });
-        compose(b, image, test_step, audit, check);
+        compose(b, image, test_step, audit, check, false);
     }
     if (selected.contains(.window)) {
-        const window = b.dependency("wattle_window", .{ .target = target, .optimize = optimize, .backends = window_backends, .input = window_input, .dmabuf = dmabuf_enabled });
-        compose(b, window, test_step, audit, check);
+        const window = b.dependency("wattle_window", .{ .target = target, .optimize = optimize, .backends = window_backends, .input = window_input, .dmabuf = window_dmabuf });
+        compose(b, window, test_step, audit, check, false);
         b.step("window-sim-build", "Build selected window simulator").dependOn(&window.builder.top_level_steps.get("sim-build").?.step);
         b.step("window-bench-build", "Build selected window benchmark").dependOn(&window.builder.top_level_steps.get("bench-build").?.step);
     }
-    drawing_bench.addSteps(b, target, optimize, b.path("wattle-render/bench"), b.path("utils"), b.path("zoo/ui_benchmark.zig"));
-    zoo.addSteps(b, target, optimize, test_step, compute_tests, wsi_enabled, dmabuf_enabled);
+    if (bench_options.workloads == .ui) {
+        drawing_bench.addSteps(b, target, optimize, b.path("wattle-render/bench"), b.path("utils"), b.path("zoo/ui_benchmark.zig"), bench_options);
+    }
+    zoo.addSteps(b, target, optimize, test_step, selection.vulkan_tests, selection.compute(), selection.wsi, selection.dmabuf and window_dmabuf);
     if (target.result.os.tag == .linux) {
         const utility_tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path("utils/harness.zig"),
@@ -73,7 +69,7 @@ pub fn build(b: *std.Build) void {
     }
 }
 
-fn compose(b: *std.Build, child: *std.Build.Dependency, test_step: *std.Build.Step, audit: *std.Build.Step, check: *std.Build.Step) void {
+fn compose(b: *std.Build, child: *std.Build.Dependency, test_step: *std.Build.Step, audit: *std.Build.Step, check: *std.Build.Step, forward_drawing: bool) void {
     // Child exports own module identity. A collision is a graph defect,
     // not permission to replace a module with an equivalent second copy.
     var modules = child.builder.modules.iterator();
@@ -82,6 +78,12 @@ fn compose(b: *std.Build, child: *std.Build.Dependency, test_step: *std.Build.St
         // zig-audit: acknowledge panic
         // reason: Build configuration cannot recover from allocation failure.
         b.modules.put(b.allocator, entry.key_ptr.*, entry.value_ptr.*) catch @panic("OOM");
+    }
+    if (forward_drawing) {
+        for ([_][]const u8{ "drawing-bench-build", "drawing-bench" }) |name| {
+            if (child.builder.top_level_steps.get(name)) |step|
+                b.step(name, step.description).dependOn(&step.step);
+        }
     }
     if (child.builder.top_level_steps.get("vulkan-bench-build")) |bench| {
         b.step("vulkan-bench-build", "Build matched CPU and Vulkan sampling benchmarks").dependOn(&bench.step);

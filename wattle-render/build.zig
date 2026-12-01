@@ -2,15 +2,60 @@ const std = @import("std");
 /// Renderer-owned diagnostic build composition.
 pub const benchmark = @import("bench/build_steps.zig");
 
-/// Compile-time subset of qualified rendering implementations.
-pub const BackendSet = enum { all, cpu };
+/// Explicit inclusion of private GPU implementations alongside the CPU
+/// module. No claim of a unified public runtime renderer.
+pub const BackendSet = enum { cpu, vulkan_raster, all };
+
+/// Implementation inclusion and hardware test selection are independent.
+pub const Selection = struct {
+    backends: BackendSet,
+    vulkan_tests: bool,
+    wsi: bool,
+    dmabuf: bool,
+
+    /// Read the one renderer-owned option vocabulary at either composition root.
+    pub fn read(b: *std.Build, comptime backend_option: []const u8) Selection {
+        return .{
+            .backends = b.option(BackendSet, backend_option, "Renderer modules: CPU, CPU + private raster, or CPU + both Vulkan executors") orelse .cpu,
+            .vulkan_tests = b.option(bool, "vulkan-tests", "Execute hardware proofs for included Vulkan executors") orelse false,
+            .wsi = b.option(bool, "vulkan-wsi", "Include private Wayland WSI presentation") orelse false,
+            .dmabuf = b.option(bool, "vulkan-dmabuf", "Include private explicit DMA-BUF image export") orelse false,
+        };
+    }
+
+    /// Whether this graph includes the private Vulkan module.
+    pub fn gpu(self: Selection) bool {
+        return self.backends != .cpu;
+    }
+
+    /// Whether the included Vulkan module admits the compute executor.
+    pub fn compute(self: Selection) bool {
+        return self.backends == .all;
+    }
+
+    /// Reject impossible selections during configuration, before exposing modules.
+    pub fn validate(self: Selection, target: std.Build.ResolvedTarget, selected: bool) void {
+        if (!selected and (self.gpu() or self.vulkan_tests or self.wsi or self.dmabuf))
+            refuse("Renderer selection requires the render or ui package");
+        if (!self.gpu() and (self.vulkan_tests or self.wsi or self.dmabuf))
+            refuse("Vulkan features and tests require vulkan_raster or all renderer backends");
+        if ((self.wsi or self.dmabuf) and target.result.os.tag != .linux)
+            refuse("Wayland WSI and DMA-BUF require Linux");
+    }
+
+    /// Refuse during configuration, including dependency consumers that
+    /// never execute the package test graph.
+    pub fn refuse(message: []const u8) noreturn {
+        std.log.err("Wattle selection: {s}", .{message});
+        std.process.exit(1);
+    }
+};
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = optimizeOption(b);
-    // zig-audit: acknowledge discard
-    // reason: Both admitted selections currently resolve to the same sole CPU graph; invalid choices fail build configuration.
-    _ = b.option(BackendSet, "backends", "Included renderer backends (default: all qualified, currently cpu)");
+    const selection = Selection.read(b, "backends");
+    selection.validate(target, true);
     const module = b.addModule("wattle_render", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -22,34 +67,25 @@ pub fn build(b: *std.Build) void {
         error.FileNotFound => b.path("../utils"),
         else => std.debug.panic("utility source admission: {t}", .{err}),
     };
-    benchmark.addSteps(b, target, optimize, b.path("bench"), utils_dir, null);
+    benchmark.addSteps(b, target, optimize, b.path("bench"), utils_dir, null, benchmark.Options.read(b));
     const tests = b.addTest(.{ .root_module = module, .use_llvm = true, .use_lld = false });
     const test_step = b.step("test", "Execute native physical-pixel proofs");
     test_step.dependOn(&b.addRunArtifact(tests).step);
 
-    const vulkan_tests = b.option(bool, "vulkan-tests", "Qualify the offscreen Vulkan foundation on an actual GPU") orelse false;
-    const compute_tests = b.option(bool, "vulkan-compute-tests", "Also qualify the private compute executor") orelse false;
-    const wsi_enabled = b.option(bool, "vulkan-wsi", "Include private Wayland WSI presentation") orelse false;
-    const dmabuf_enabled = b.option(bool, "vulkan-dmabuf", "Include private explicit DMA-BUF image export") orelse false;
-    if (dmabuf_enabled and (!vulkan_tests or target.result.os.tag != .linux)) test_step.dependOn(&b.addFail("DMA-BUF requires Linux Vulkan").step);
-    if (wsi_enabled and (!vulkan_tests or target.result.os.tag != .linux)) test_step.dependOn(&b.addFail("WSI requires Linux and -Dvulkan-tests=true").step);
-    if (compute_tests and !vulkan_tests) {
-        test_step.dependOn(&b.addFail("Compute tests require -Dvulkan-tests=true").step);
-    }
-    if (vulkan_tests) {
+    if (selection.gpu()) {
         const headers = b.dependency("vulkan_headers", .{});
         const abi = b.addTranslateC(.{ .root_source_file = headers.path("include/vulkan/vulkan.h"), .target = target, .optimize = optimize });
         abi.addSystemIncludePath(headers.path("include"));
-        if (wsi_enabled) abi.defineCMacro("VK_USE_PLATFORM_WAYLAND_KHR", "1");
+        if (selection.wsi) abi.defineCMacro("VK_USE_PLATFORM_WAYLAND_KHR", "1");
         const gpu = b.createModule(.{
             .root_source_file = b.path("src/vulkan.zig"),
             .target = target,
             .optimize = optimize,
         });
         const executor_selection = b.addOptions();
-        executor_selection.addOption(bool, "compute_enabled", compute_tests);
-        executor_selection.addOption(bool, "wsi_enabled", wsi_enabled);
-        executor_selection.addOption(bool, "dmabuf_enabled", dmabuf_enabled);
+        executor_selection.addOption(bool, "compute_enabled", selection.compute());
+        executor_selection.addOption(bool, "wsi_enabled", selection.wsi);
+        executor_selection.addOption(bool, "dmabuf_enabled", selection.dmabuf);
         const executor_module = executor_selection.createModule();
         gpu.addImport("executor_selection", executor_module);
         gpu.addImport("wattle_render", module);
@@ -66,19 +102,21 @@ pub fn build(b: *std.Build) void {
             const spv = compile.addOutputFileArg(b.fmt("{s}.spv", .{name}));
             const validate = b.addSystemCommand(&.{ "spirv-val", "--target-env", "vulkan1.1" });
             validate.addFileArg(spv);
-            gpu.addAnonymousImport(b.fmt("{s}.spv", .{name}), .{ .root_source_file = spv });
-            test_step.dependOn(&validate.step);
-            bench.dependOn(&validate.step);
+            const admitted = b.addWriteFiles();
+            admitted.step.dependOn(&validate.step);
+            gpu.addAnonymousImport(b.fmt("{s}.spv", .{name}), .{ .root_source_file = admitted.addCopyFile(spv, b.fmt("{s}.spv", .{name})) });
         }
-        const tile_compile = b.addSystemCommand(&.{ "glslangValidator", "-V", "--target-env", "vulkan1.2" });
-        tile_compile.addFileArg(b.path("src/shaders/tile.comp"));
-        tile_compile.addArg("-o");
-        const tile_spv = tile_compile.addOutputFileArg("tile.comp.spv");
-        const tile_validate = b.addSystemCommand(&.{ "spirv-val", "--target-env", "vulkan1.2" });
-        tile_validate.addFileArg(tile_spv);
-        gpu.addAnonymousImport("tile.comp.spv", .{ .root_source_file = tile_spv });
-        test_step.dependOn(&tile_validate.step);
-        bench.dependOn(&tile_validate.step);
+        if (selection.compute()) {
+            const tile_compile = b.addSystemCommand(&.{ "glslangValidator", "-V", "--target-env", "vulkan1.2" });
+            tile_compile.addFileArg(b.path("src/shaders/tile.comp"));
+            tile_compile.addArg("-o");
+            const tile_spv = tile_compile.addOutputFileArg("tile.comp.spv");
+            const tile_validate = b.addSystemCommand(&.{ "spirv-val", "--target-env", "vulkan1.2" });
+            tile_validate.addFileArg(tile_spv);
+            const admitted = b.addWriteFiles();
+            admitted.step.dependOn(&tile_validate.step);
+            gpu.addAnonymousImport("tile.comp.spv", .{ .root_source_file = admitted.addCopyFile(tile_spv, "tile.comp.spv") });
+        }
         const span_tests = b.addTest(.{ .name = "vulkan-texture-span-tests", .root_module = gpu, .use_llvm = true, .use_lld = false });
         test_step.dependOn(&b.addRunArtifact(span_tests).step);
         const frame = b.addModule("wattle_render_vulkan_frame", .{
@@ -89,10 +127,12 @@ pub fn build(b: *std.Build) void {
         frame.addImport("executor_selection", executor_module);
         frame.addImport("wattle_render", module);
         frame.addImport("vulkan", gpu);
-        const frame_tests = b.addTest(.{ .name = "vulkan-frame-tests", .root_module = frame, .use_llvm = true, .use_lld = false });
-        const frame_run = b.addRunArtifact(frame_tests);
-        frame_run.has_side_effects = true;
-        test_step.dependOn(&frame_run.step);
+        if (selection.vulkan_tests) {
+            const frame_tests = b.addTest(.{ .name = "vulkan-frame-tests", .root_module = frame, .use_llvm = true, .use_lld = false });
+            const frame_run = b.addRunArtifact(frame_tests);
+            frame_run.has_side_effects = true;
+            test_step.dependOn(&frame_run.step);
+        }
         const run_bench = b.step("vulkan-bench", "Measure matched opaque and alpha-aware sampling and uploads");
         const runner = benchmark.measurementCommand(b, target, optimize, b.path("bench"));
         runner.addArgs(&.{ "--workloads", "sampled", "--repeats", "3", "--require-reference-match" });
@@ -104,9 +144,9 @@ pub fn build(b: *std.Build) void {
                 .target = target,
                 .optimize = optimize,
             });
-            const selection = b.addOptions();
-            selection.addOption(bool, "gpu", use_gpu);
-            root.addOptions("selection", selection);
+            const bench_selection = b.addOptions();
+            bench_selection.addOption(bool, "gpu", use_gpu);
+            root.addOptions("selection", bench_selection);
             root.addImport("wattle_render", module);
             root.addImport("harness", b.createModule(.{ .root_source_file = utils_dir.path(b, "harness.zig"), .target = target, .optimize = optimize }));
             if (use_gpu) root.addImport("vulkan", gpu);
@@ -123,8 +163,8 @@ pub fn build(b: *std.Build) void {
         // Independent hardware suites have distinct process lifetimes.
         // Repeated instance creation in one NVIDIA process has a finite
         // observed limit; keep that evidence separate from shader proofs.
-        for ([_]bool{ false, true }) |compute| {
-            if (compute and !compute_tests) continue;
+        if (selection.vulkan_tests) for ([_]bool{ false, true }) |compute| {
+            if (compute and !selection.compute()) continue;
             const proof_selection = b.addOptions();
             proof_selection.addOption(bool, "compute", compute);
             const names: []const []const u8 = if (compute)
@@ -150,7 +190,7 @@ pub fn build(b: *std.Build) void {
                 gpu_run.has_side_effects = true;
                 test_step.dependOn(&gpu_run.step);
             }
-        }
+        };
     }
 
     const audit_command = b.addSystemCommand(&.{ "zig-audit", "check" });

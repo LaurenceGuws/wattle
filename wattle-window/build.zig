@@ -8,6 +8,10 @@ pub fn build(b: *std.Build) void {
     const backends = b.option(BackendSet, "backends", "Included transport modules") orelse .all;
     const dep = b.dependency("wayland", .{ .target = target, .optimize = optimize });
     const dmabuf_enabled = b.option(bool, "dmabuf", "Include private Zig-wire DMA-BUF protocol ownership") orelse false;
+    if (dmabuf_enabled and (backends == .libwayland or target.result.os.tag != .linux)) {
+        std.log.err("Wattle selection: DMA-BUF protocol ownership requires the Linux Zig-wire transport", .{});
+        std.process.exit(1);
+    }
     const base_protocols = [_]std.Build.LazyPath{
         b.path("protocols/wlr-layer-shell-unstable-v1.xml"),
         dep.namedLazyPath("wayland-protocols").path(b, "stable/viewporter/viewporter.xml"),
@@ -30,7 +34,7 @@ pub fn build(b: *std.Build) void {
     const input_enabled = b.option(bool, "input", "Include input/XKB modules and tests") orelse true;
     const test_step = b.step("test", "Run the selected window/transport qualification graph");
     const resources = b.createModule(.{ .root_source_file = b.path("src/resources.zig"), .target = target, .optimize = optimize });
-    const socket_proof = b.addModule("wattle_window_test_support", .{ .root_source_file = b.path("src/socket_test_support.zig"), .target = target, .optimize = optimize });
+    const socket_proof = b.createModule(.{ .root_source_file = b.path("src/socket_test_support.zig"), .target = target, .optimize = optimize });
     const xkb = if (input_enabled) b.addTranslateC(.{ .root_source_file = b.path("src/input_abi.h"), .target = target, .optimize = optimize }) else null;
     if (xkb) |translation| translation.linkSystemLibrary("xkbcommon", .{});
     const input_abi = if (xkb) |translation| translation.createModule() else null;

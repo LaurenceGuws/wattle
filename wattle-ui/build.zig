@@ -8,13 +8,15 @@ pub const BackendSet = render_build.BackendSet;
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = optimizeOption(b);
-    const backends = b.option(BackendSet, "backends", "Included renderer backends") orelse .all;
-    const vulkan_tests = b.option(bool, "vulkan-tests", "Run actual offscreen Vulkan renderer tests") orelse false;
-    const compute_tests = b.option(bool, "vulkan-compute-tests", "Also qualify the private compute executor") orelse false;
-    const wsi_enabled = b.option(bool, "vulkan-wsi", "Include the private Wayland WSI qualification lane") orelse false;
-    const dmabuf_enabled = b.option(bool, "vulkan-dmabuf", "Include private explicit DMA-BUF image export") orelse false;
-    const render = b.dependency("wattle_render", .{ .target = target, .optimize = optimize, .backends = backends, .@"vulkan-tests" = vulkan_tests, .@"vulkan-compute-tests" = compute_tests, .@"vulkan-wsi" = wsi_enabled, .@"vulkan-dmabuf" = dmabuf_enabled });
-    if (vulkan_tests) {
+    const selection = render_build.Selection.read(b, "backends");
+    selection.validate(target, true);
+    const bench_options = render_build.benchmark.Options.read(b);
+    const render = b.dependency("wattle_render", .{ .target = target, .optimize = optimize, .backends = selection.backends, .@"vulkan-tests" = selection.vulkan_tests, .@"vulkan-wsi" = selection.wsi, .@"vulkan-dmabuf" = selection.dmabuf, .@"drawing-bench-workloads" = bench_options.workloads, .@"drawing-bench-out" = bench_options.out, .@"drawing-bench-repeats" = bench_options.repeats, .@"drawing-bench-cpu" = bench_options.cpu, .@"drawing-bench-controller-cpu" = bench_options.controller_cpu, .@"drawing-bench-baseline" = bench_options.baseline, .@"drawing-bench-reference" = bench_options.reference, .@"drawing-bench-cwd" = bench_options.cwd });
+    for ([_][]const u8{ "drawing-bench-build", "drawing-bench" }) |name| {
+        if (render.builder.top_level_steps.get(name)) |step|
+            b.step(name, step.description).dependOn(&step.step);
+    }
+    if (selection.gpu()) {
         b.step("vulkan-bench-build", "Build renderer sampling benchmarks").dependOn(&render.builder.top_level_steps.get("vulkan-bench-build").?.step);
         b.step("vulkan-bench", "Measure matched CPU and Vulkan sampling").dependOn(&render.builder.top_level_steps.get("vulkan-bench").?.step);
     }
@@ -30,7 +32,7 @@ pub fn build(b: *std.Build) void {
     module.addImport("howl_text", text.module("howl_text"));
     module.addAnonymousImport("NotoSans-Regular.ttf", .{ .root_source_file = font });
     forward(b, "wattle_render", render.module("wattle_render"));
-    if (vulkan_tests) forward(b, "wattle_render_vulkan_frame", render.module("wattle_render_vulkan_frame"));
+    if (selection.gpu()) forward(b, "wattle_render_vulkan_frame", render.module("wattle_render_vulkan_frame"));
 
     const icons = b.addModule("wattle_icons", .{
         .root_source_file = b.path("src/icons.zig"),

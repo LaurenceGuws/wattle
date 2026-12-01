@@ -46,8 +46,14 @@ zig build test -Dpackages=window -Dwindow-backends=native -Dwindow-input=false
 ```
 
 Repeat `-Dpackages=NAME` for multiple selections. UI includes its exact
-renderer. Rendering and window transport selections are independent. Use
-`zig build --help` for current options. A renderer-only build fetches no external packages.
+renderer. Rendering and window transport selections are independent.
+Render defaults to `-Drenderer-backends=cpu`; opt into the private
+Vulkan modules with `vulkan_raster` or `all`. Hardware proofs are separately
+selected by `-Dvulkan-tests=true`. The renderer's private WSI and export
+features (`-Dvulkan-wsi`, `-Dvulkan-dmabuf`) are distinct from the
+window's transport capabilities (`-Dwindow-dmabuf`). See the owning
+package contracts for admission. CPU-only Render fetches no external
+packages. Use `zig build --help` for current options.
 
 ## Consume
 
