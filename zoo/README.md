@@ -85,6 +85,21 @@ are shared with the controlled wire suite. Captures and receipts
 belong in the requested evidence directory, not tracked source.
 No physical desktop or ordinary user clipboard is accessed.
 
+For incoming copy-drop qualification, the ordinary Lab accepts
+`--drop-mime MIME` after its private-seat option and before the lifetime.
+This explicit synthetic-fixture policy chooses one exact MIME for the
+whole test window, reads only after an accepted copy drop, hashes the
+bytes and explicitly finishes. It is not an application-default policy.
+The independent GTK4 source and WMIO private gesture controller in
+`zoo/drag_live.py` run as the application child of a Fleet-owned headless
+kwin-seat workload, with explicit binary, wmio executable, MIME and
+evidence output arguments. The controller verifies actual source
+performed/send/finished ordering, exact bytes, refusal without send,
+private input/geometry, idle and retirement. It never uses the physical
+seat or opens URI references. See kwin-seat's owner documentation for
+provisioning; the older frozen Snowman clipboard fixture does not admit
+drag start.
+
 For attended testing, the Lab also accepts `--kwin-seat [seconds]`
 when launched inside the explicitly owned private kwin-seat workload.
 The seat owner must provision the isolated runtime and D-Bus, verify

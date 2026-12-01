@@ -110,9 +110,9 @@ Same-client focus moves do not necessarily send a new selection event;
 the compositor is responsible for the protocol's fresh selection
 event on external focus acquisition. While unfocused the retained
 offer cannot be used. Superseding or null selection destroys the
-previous offer. A drag offer is explicitly refused, never published
-as clipboard, and retired at leave/drop. Primary selection has no
-drag lifecycle. No accepted drag operation is implemented here.
+previous offer. A drag offer never becomes a clipboard selection. By default it is
+explicitly refused and retired at leave/drop. Incoming copy-only
+acceptance is opt-in below; primary selection has no drag lifecycle.
 
 After caller authorization, `receive` checks the exact offer and
 offered MIME, available job capacity and byte cap, creates a bounded
@@ -143,6 +143,47 @@ requires explicit old-owner retirement and new admission.
 The allocation count and bytes are scoped to Platform metadata, not
 the Window transport or actual paste payloads. `metadataBytes` reports
 that exact retained object extent.
+
+## Incoming copy drops
+
+Enable `Limits.accept_drops` on the ordinary clipboard owner only.
+The primary owner refuses that option. No separate data-device,
+connection, input owner, worker or transfer engine. A drag's exact
+`DragId` combines the device, offer and entered surface occurrences;
+it cannot be used as a clipboard offer. The destination must be an
+exact live Window surface, not necessarily keyboard-focused.
+
+`dragHover` snapshots the entered surface, position in signed 1/256
+logical pixels, position revision, source copy capability and last
+compositor-selected action. `dragInventory` copies its bounded MIME
+inventory. No payload read or acceptance occurs on enter. The caller
+can invoke `chooseDrag(view, mime)` with an exact advertised MIME
+and current revision, or null to reject. Platform queues accept with
+the compositor's enter serial, then sets copy-only actions (or none).
+No caller-supplied serial, MIME fallback, move or ask negotiation.
+Motion invalidates old position decisions; the application decides
+whether the accepted representation remains appropriate at the new
+position. Only the compositor's real drop event with an accepted MIME
+and last selected copy action can create a retained drop. Leave after
+drop does not destroy it. One pending drop is admitted; a subsequent
+hover cannot be accepted until it retires.
+
+`pendingDrop` provides exact ID, coordinates and phase. `receiveDrop`
+admits one bounded read of the negotiated MIME, using the same read
+slots, aggregate byte budget, `interest`, `step` and `cancel` as the
+ordinary selection. No pre-drop payload acquisition. A successful EOF
+marks the drop ready, not finished. The application must consume the
+data and explicitly call `finishDrop` to queue finish then destroy.
+A failed, cancelled, oversized or incomplete read cannot finish.
+A retired target or lost seat/manager cannot authorize new reads or
+finish; the caller can discard the known drop or close the owner.
+`discardDrop` destroys the offer without finish, cancelling only its
+exact live read. Queue refusal leaves that read and drop intact; a
+partial finish/destroy or accept/action sequence poisons the connection.
+Close refuses outstanding reads and retires any remaining offers
+without a successful finish. No interpretation or opening of URI
+references, paths, styled text, images or application data is implied.
+No outgoing drag source, move/delete policy or ask resolution yet.
 
 ## Source publication
 
@@ -244,7 +285,8 @@ Select either individual transport to run only its instantiation.
 
 ## Integration boundary
 
-Drag/drop acceptance and attention remain subsequent work. Consent, text validation, paste
+Outgoing drag sources, move/ask actions and attention remain
+subsequent work. Consent, text validation, paste
 destination, payload interpretation, terminal consequences and
 scheduling remain with the application. No clipboard-manager
 privilege or hidden scheduler is introduced.

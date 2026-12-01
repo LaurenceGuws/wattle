@@ -30,7 +30,8 @@ Platform owns bounded clipboard pipe transfers and focused ordinary
 and primary selection receive/source publication on either explicitly
 selected transport. Independent channel identities and one shared
 selection implementation are qualified by controlled and live consumers.
-Drag/drop acceptance and attention remain open.
+Incoming copy-only drag/drop reuses the ordinary device and bounded
+read jobs; outgoing drag, move/ask and attention remain open.
 CPU drawing and presentation are implemented; GPU
 rendering and presentation are not implied by the public exports. The
 private GPU, driver WSI and explicit DMA-BUF qualification graphs are

@@ -332,6 +332,17 @@ fn model(comptime client: type, comptime Input: type) type {
                 return .{ .surface = surface, .sequence = d.input.keyboard_focus_sequence };
             }
 
+            /// Read-only exact surface membership, usable while dispatching
+            /// a data-device enter/drop event. No borrowed Surface pointer
+            /// or keyboard-focus authorization is created.
+            pub fn dataTargetLive(d: *const Display, object: wl.Surface) bool {
+                for (d.surfaces) |slot| {
+                    const surface = slot orelse continue;
+                    if (!surface.closed and std.meta.eql(surface.surface, object)) return true;
+                }
+                return false;
+            }
+
             /// Check exact trigger authority before preparing a publication.
             pub fn checkDataDeviceTrigger(d: *Display, comptime channel: SelectionChannel, lease: SelectionLease(channel), trigger: DataTrigger) !void {
                 if (comptime Input == void) return error.BackendUnavailable;

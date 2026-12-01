@@ -293,6 +293,62 @@ const Peer = struct {
         try p.event(p.device, &Device.interface, selection_event, &.{.{ .object = id }});
     }
 
+    fn enterDrag(p: *Peer, surface: wire.ObjectId, id: wire.ObjectId, names: []const [:0]const u8, actions: u32) !void {
+        try p.introduce(id, names);
+        try p.event(id, &wl.DataOffer.interface, 1, &.{.{ .uint = actions }});
+        try p.event(p.device, &wl.DataDevice.interface, 1, &.{
+            .{ .uint = 91 }, .{ .object = surface }, .{ .fixed = .fromInt(3) }, .{ .fixed = .fromInt(5) }, .{ .object = id },
+        });
+        try p.flushMetadata();
+        const reject = try p.next();
+        try t.expectEqual(id, reject.header.object);
+        try t.expectEqual(@as(u16, 0), reject.header.opcode);
+        try t.expectEqual(@as(u32, 91), word(reject.payload));
+        try t.expectEqual(@as(u32, 0), word(reject.payload[4..]));
+        try t.expectEqual(p.length, p.offset);
+    }
+
+    fn dragChoice(p: *Peer, id: wire.ObjectId, mime: ?[]const u8) !void {
+        try p.flushMetadata();
+        const accept = try p.next();
+        try t.expectEqual(id, accept.header.object);
+        try t.expectEqual(@as(u16, 0), accept.header.opcode);
+        try t.expectEqual(@as(u32, 91), word(accept.payload));
+        if (mime) |name| {
+            try t.expectEqual(name.len + 1, word(accept.payload[4..]));
+            try t.expectEqualSlices(u8, name, accept.payload[8..][0..name.len]);
+        } else try t.expectEqual(@as(u32, 0), word(accept.payload[4..]));
+        const actions = try p.next();
+        try t.expectEqual(id, actions.header.object);
+        try t.expectEqual(@as(u16, 4), actions.header.opcode);
+        const mask: u32 = if (mime != null) 1 else 0;
+        try t.expectEqual(mask, word(actions.payload));
+        try t.expectEqual(mask, word(actions.payload[4..]));
+        try t.expectEqual(p.length, p.offset);
+    }
+
+    fn dragAction(p: *Peer, id: wire.ObjectId, action: u32) !void {
+        try p.event(id, &wl.DataOffer.interface, 2, &.{.{ .uint = action }});
+    }
+
+    fn dropEvent(p: *Peer) !void {
+        try p.event(p.device, &wl.DataDevice.interface, 4, &.{});
+        try p.event(p.device, &wl.DataDevice.interface, 2, &.{});
+    }
+
+    fn dragDestroy(p: *Peer, id: wire.ObjectId, finished: bool) !void {
+        try p.flushMetadata();
+        if (finished) {
+            const finish = try p.next();
+            try t.expectEqual(id, finish.header.object);
+            try t.expectEqual(@as(u16, 3), finish.header.opcode);
+        }
+        const destroy = try p.next();
+        try t.expectEqual(id, destroy.header.object);
+        try t.expectEqual(@as(u16, 2), destroy.header.opcode);
+        try t.expectEqual(p.length, p.offset);
+    }
+
     fn pending(p: *Peer) struct { bytes: usize, fds: usize } {
         if (comptime is_c) {
             const counts = p.display.conn.testPendingCounts();
@@ -1612,4 +1668,332 @@ test "two selection channels share the seat but not offers, read jobs, sources o
         ordinary_closed = true;
     }
     try t.expectEqual(before, try proof.fdCount());
+}
+
+test "copy drop requires exact hover consent, selected action, real drop, EOF and explicit finish" {
+    if (comptime is_primary) return error.SkipZigTest;
+    const baseline = try proof.fdCount();
+    {
+        var p: Peer = .{};
+        try p.init(true, 3);
+        defer p.deinit();
+        var account = t.FailingAllocator.init(t.allocator, .{});
+        const clip = try p.attach(account.allocator(), .{ .readers = 2, .committed_bytes = 12, .accept_drops = true });
+        defer closeClipboard(clip);
+        const idle = clip.metadataBytes();
+        const keyboard = try p.top();
+        const target = try p.top();
+        try p.focus(keyboard, 1);
+        try p.introduce(first, &.{"text/plain"});
+        try p.select(first);
+        const ordinary = (try clip.selection()).?;
+        try p.enterDrag(p.surface_ids[target.index], second, &.{ "text/plain", "application/octet-stream" }, 3);
+        const hover = (try clip.dragHover()).?;
+        try t.expectEqual(target.surface.stamp, hover.id.surface);
+        try t.expect(hover.copy_offered and hover.action == .none);
+        try t.expectEqual(@as(i32, 768), hover.x_256);
+        try t.expectEqual(@as(i32, 1280), hover.y_256);
+        var inventory: clipboard.Inventory = .{};
+        try clip.dragInventory(hover.id, &inventory);
+        try t.expectEqual(@as(u16, 2), inventory.count);
+        try t.expectEqualStrings("application/octet-stream", inventory.name(1).?);
+        try t.expectError(error.StaleDrop, clip.receiveDrop(hover.id, 0, bounds(4)));
+        try t.expectError(error.MimeUnavailable, clip.chooseDrag(hover, "text/html"));
+        try p.event(p.device, &wl.DataDevice.interface, 3, &.{ .{ .uint = 92 }, .{ .fixed = .fromInt(-1) }, .{ .fixed = .fromInt(7) } });
+        const moved = (try clip.dragHover()).?;
+        try t.expectEqual(@as(i32, -256), moved.x_256);
+        try t.expectEqual(@as(i32, 1792), moved.y_256);
+        try t.expectError(error.StaleDrag, clip.chooseDrag(hover, "text/plain"));
+        try clip.chooseDrag(moved, "application/octet-stream");
+        try p.dragChoice(second, "application/octet-stream");
+        try p.dragAction(second, 1);
+        try t.expectEqual(clipboard.DragAction.copy, (try clip.dragHover()).?.action);
+        try t.expect((try clip.pendingDrop()) == null);
+        try p.dropEvent();
+        try t.expect((try clip.dragHover()) == null);
+        const drop = (try clip.pendingDrop()).?;
+        try t.expectEqual(moved.id, drop.id);
+        try t.expectEqual(clipboard.DropPhase.awaiting_read, drop.phase);
+        try t.expectEqual(ordinary, (try clip.selection()).?);
+        try t.expectError(error.StaleDrag, clip.chooseDrag(moved, "text/plain"));
+        try t.expectError(error.DropNotComplete, clip.finishDrop(drop.id));
+
+        const read = try clip.receive(ordinary, "text/plain", 0, bounds(4));
+        defer cancelRead(clip, read);
+        var core_writer = try p.receiveFd(first, "text/plain");
+        defer if (core_writer >= 0) proof.close(core_writer);
+        try t.expectError(error.ReadBudget, clip.receiveDrop(drop.id, 0, bounds(9)));
+        const allocs = account.allocations;
+        const drag_read = try clip.receiveDrop(drop.id, 0, bounds(8));
+        defer cancelRead(clip, drag_read);
+        var drag_writer = try p.receiveFd(second, "application/octet-stream");
+        defer if (drag_writer >= 0) proof.close(drag_writer);
+        try t.expectEqual(allocs, account.allocations);
+        try t.expectEqual(@as(usize, 12), clip.committedBytes());
+        try t.expectError(error.DropReadState, clip.receiveDrop(drop.id, 0, bounds(0)));
+        try t.expectError(error.DropNotComplete, clip.finishDrop(drop.id));
+        const payload = "a\x00\xffb";
+        try t.expectEqual(@as(usize, 4), linux.write(drag_writer, payload, payload.len));
+        proof.close(drag_writer);
+        drag_writer = -1;
+        var bytes: [8]u8 = undefined;
+        try t.expectEqual(platform.transfer.Progress{ .bytes = 4 }, try clip.step(drag_read, 1, true, &bytes));
+        try t.expectEqualSlices(u8, payload, bytes[0..4]);
+        try t.expectError(error.DropNotComplete, clip.finishDrop(drop.id));
+        try t.expectEqual(platform.transfer.Progress.complete, try clip.step(drag_read, 2, true, &bytes));
+        try t.expectEqual(clipboard.DropPhase.ready, (try clip.pendingDrop()).?.phase);
+        try t.expectEqual(@as(usize, 0), p.pending().bytes);
+        try clip.finishDrop(drop.id);
+        try p.dragDestroy(second, true);
+        try t.expectError(error.StaleDrop, clip.finishDrop(drop.id));
+        try t.expect((try clip.pendingDrop()) == null);
+        try t.expectEqual(@as(usize, 4), clip.committedBytes());
+        try t.expectEqual(@as(usize, 4), linux.write(core_writer, "core", 4));
+        proof.close(core_writer);
+        core_writer = -1;
+        try t.expectEqual(platform.transfer.Progress{ .bytes = 4 }, try clip.step(read, 3, true, &bytes));
+        try t.expectEqualStrings("core", bytes[0..4]);
+        try t.expectEqual(platform.transfer.Progress.complete, try clip.step(read, 4, true, &bytes));
+        try p.select(.null);
+        try p.flushMetadata();
+        try t.expectEqual(idle, clip.metadataBytes());
+        try t.expectEqual(idle, account.allocated_bytes - account.freed_bytes);
+        std.debug.print("Copy-drop owner: idle={d}B, exact drag/core bytes, zero read-admission allocations\n", .{idle});
+    }
+    try t.expectEqual(baseline, try proof.fdCount());
+}
+
+test "drag rejection, cancellation, next hover and dead target cannot finish a drop" {
+    if (comptime is_primary) return error.SkipZigTest;
+    const baseline = try proof.fdCount();
+    {
+        var p: Peer = .{};
+        try p.init(true, 3);
+        defer p.deinit();
+        const clip = try p.attach(t.allocator, .{ .committed_bytes = 8, .accept_drops = true });
+        defer closeClipboard(clip);
+        const target = try p.top();
+        const id = p.surface_ids[target.index];
+        // No keyboard focus: drag authority still follows enter.
+        try t.expectError(error.NotFocused, clip.selection());
+        try p.enterDrag(id, first, &.{"text/plain"}, 2);
+        var hover = (try clip.dragHover()).?;
+        try t.expectError(error.CopyUnavailable, clip.chooseDrag(hover, "text/plain"));
+        try p.dragAction(first, 2);
+        try p.dropEvent();
+        try p.dragDestroy(first, false);
+        try t.expect((try clip.pendingDrop()) == null);
+        for ([_]u32{ 0, 2, 4 }) |action| {
+            try p.enterDrag(id, first, &.{"text/plain"}, 7);
+            hover = (try clip.dragHover()).?;
+            try clip.chooseDrag(hover, "text/plain");
+            try p.dragChoice(first, "text/plain");
+            try p.dragAction(first, action);
+            try p.dropEvent();
+            try p.dragDestroy(first, false);
+            try t.expect((try clip.pendingDrop()) == null);
+        }
+        try p.enterDrag(id, first, &.{"text/plain"}, 1);
+        hover = (try clip.dragHover()).?;
+        try clip.chooseDrag(hover, "text/plain");
+        try p.dragChoice(first, "text/plain");
+        try p.dragAction(first, 1);
+        // Explicit rejection after negotiation must clear actions too.
+        try clip.chooseDrag((try clip.dragHover()).?, null);
+        try p.dragChoice(first, null);
+        try p.dropEvent();
+        try p.dragDestroy(first, false);
+        try t.expect((try clip.pendingDrop()) == null);
+        try p.enterDrag(id, first, &.{"text/plain"}, 1);
+        hover = (try clip.dragHover()).?;
+        try clip.chooseDrag(hover, "text/plain");
+        try p.dragChoice(first, "text/plain");
+        try p.dragAction(first, 1);
+        try p.dropEvent();
+        const drop = (try clip.pendingDrop()).?;
+        try p.enterDrag(id, second, &.{"text/plain"}, 1);
+        const later = (try clip.dragHover()).?;
+        try t.expectError(error.DropPending, clip.chooseDrag(later, "text/plain"));
+        try p.event(p.device, &wl.DataDevice.interface, 2, &.{});
+        try p.dragDestroy(second, false);
+        try t.expectEqual(drop.id, (try clip.pendingDrop()).?.id);
+        const read = try clip.receiveDrop(drop.id, 0, bounds(8));
+        defer cancelRead(clip, read);
+        const writer = try p.receiveFd(first, "text/plain");
+        defer proof.close(writer);
+        var bytes: [8]u8 = undefined;
+        try t.expectError(error.Timeout, clip.step(read, 100, false, &bytes));
+        try t.expectEqual(clipboard.DropPhase.failed, (try clip.pendingDrop()).?.phase);
+        try t.expectError(error.DropNotComplete, clip.finishDrop(drop.id));
+        try t.expectError(error.DropReadState, clip.receiveDrop(drop.id, 101, bounds(8)));
+        try clip.discardDrop(drop.id);
+        try p.dragDestroy(first, false);
+
+        // Destroy target with a live hover; its exact stamp cannot
+        // authorize another operation or turn a later drop into data.
+        try p.enterDrag(id, first, &.{"text/plain"}, 1);
+        hover = (try clip.dragHover()).?;
+        try clip.chooseDrag(hover, "text/plain");
+        try p.dragChoice(first, "text/plain");
+        try p.dragAction(first, 1);
+        try target.destroy();
+        try p.flushMetadata();
+        try t.expect((try clip.dragHover()) == null);
+        try t.expectError(error.StaleDrag, clip.chooseDrag(hover, "text/plain"));
+        try p.dropEvent();
+        try p.dragDestroy(first, false);
+        try t.expect((try clip.pendingDrop()) == null);
+        // A new in-flight enter may still name the retired surface.
+        // Both transports must refuse it without creating hover authority.
+        try p.enterDrag(id, first, &.{"text/plain"}, 1);
+        try t.expect((try clip.dragHover()) == null);
+        try p.event(p.device, &wl.DataDevice.interface, 2, &.{});
+        try p.dragDestroy(first, false);
+        try t.expect(p.display.conn.failure() == null);
+    }
+    try t.expectEqual(baseline, try proof.fdCount());
+}
+
+test "drop opt-in and partial wire negotiation fail closed" {
+    const baseline = try proof.fdCount();
+    {
+        var p: Peer = .{};
+        try p.init(true, 3);
+        defer p.deinit();
+        if (comptime is_primary) {
+            try t.expectError(error.DragDisabled, Clipboard.open(t.allocator, p.display, .{ .committed_bytes = 8, .accept_drops = true }));
+        } else {
+            var account = t.FailingAllocator.init(t.allocator, .{});
+            const clip = try p.attach(account.allocator(), .{ .committed_bytes = 8, .accept_drops = true });
+            var closed = false;
+            defer if (!closed) closeClipboard(clip);
+            const target = try p.top();
+            try p.enterDrag(p.surface_ids[target.index], first, &.{"text/plain"}, 1);
+            const hover = (try clip.dragHover()).?;
+            // 4056 damage bytes + 12 sync bytes leave space for accept
+            // but not set_actions. Partial negotiation is terminal.
+            for (0..169) |_| try target.surface.damageBuffer(p.display.conn.requests(), 0, 0, 1, 1);
+            try p.display.barrier();
+            try t.expectEqual(@as(usize, 4068), p.pending().bytes);
+            try t.expectError(error.CapacityExceeded, clip.chooseDrag(hover, "text/plain"));
+            try t.expect(p.display.conn.failure() != null);
+            try t.expectEqual(@as(usize, 4096), p.pending().bytes);
+            try t.expectEqual(@as(usize, 0), clip.committedBytes());
+            try t.expectEqual(clipboard.Retirement.connection_failed, try clip.close());
+            closed = true;
+            try t.expectEqual(account.allocated_bytes, account.freed_bytes);
+        }
+    }
+    try t.expectEqual(baseline, try proof.fdCount());
+}
+
+test "drop discard preserves a live read on queue refusal and finish suffix failure is terminal" {
+    if (comptime is_primary) return error.SkipZigTest;
+    const baseline = try proof.fdCount();
+    {
+        for ([_]bool{ false, true }) |finish| {
+            var p: Peer = .{};
+            try p.init(true, 3);
+            defer p.deinit();
+            var account = t.FailingAllocator.init(t.allocator, .{});
+            const clip = try p.attach(account.allocator(), .{ .committed_bytes = 8, .accept_drops = true });
+            var closed = false;
+            defer if (!closed) closeClipboard(clip);
+            const target = try p.top();
+            try p.enterDrag(p.surface_ids[target.index], first, &.{"text/plain"}, 1);
+            try clip.chooseDrag((try clip.dragHover()).?, "text/plain");
+            try p.dragChoice(first, "text/plain");
+            try p.dragAction(first, 1);
+            try p.dropEvent();
+            const drop = (try clip.pendingDrop()).?;
+            const read = try clip.receiveDrop(drop.id, 0, bounds(8));
+            var read_live = true;
+            defer if (read_live and !closed) cancelRead(clip, read);
+            var writer = try p.receiveFd(first, "text/plain");
+            defer if (writer >= 0) proof.close(writer);
+            if (finish) {
+                try t.expectEqual(@as(usize, 4), linux.write(writer, "copy", 4));
+                proof.close(writer);
+                writer = -1;
+                var bytes: [8]u8 = undefined;
+                try t.expectEqual(platform.transfer.Progress{ .bytes = 4 }, try clip.step(read, 1, true, &bytes));
+                try t.expectEqualStrings("copy", bytes[0..4]);
+                try t.expectEqual(platform.transfer.Progress.complete, try clip.step(read, 2, true, &bytes));
+                read_live = false;
+            }
+            // 4088 permits finish but not its destructor. 4096
+            // permits neither an eight-byte discard nor a finish.
+            for (0..169) |_| try target.surface.damageBuffer(p.display.conn.requests(), 0, 0, 1, 1);
+            try target.surface.offset(p.display.conn.requests(), 0, 0);
+            if (finish) {
+                try target.surface.offset(p.display.conn.requests(), 0, 0);
+                try t.expectEqual(@as(usize, 4088), p.pending().bytes);
+                try t.expectError(error.CapacityExceeded, clip.finishDrop(drop.id));
+                try t.expect(p.display.conn.failure() != null);
+                try t.expectEqual(@as(usize, 4096), p.pending().bytes);
+                try clip.discardDrop(drop.id);
+                try t.expectEqual(clipboard.Retirement.connection_failed, try clip.close());
+            } else {
+                try target.surface.offset(p.display.conn.requests(), 0, 0);
+                // Full queue; a final sync cannot fit. Fill the remaining
+                // eight bytes using an actual zero-argument request.
+                try target.surface.commit(p.display.conn.requests());
+                try t.expectEqual(@as(usize, 4096), p.pending().bytes);
+                const interest = try clip.interest(read);
+                try t.expectError(error.CapacityExceeded, clip.discardDrop(drop.id));
+                try t.expectEqual(interest.poll.fd, (try clip.interest(read)).poll.fd);
+                try t.expectEqual(clipboard.DropPhase.reading, (try clip.pendingDrop()).?.phase);
+                try t.expectEqual(@as(usize, 8), clip.committedBytes());
+                try p.flushMetadata();
+                try clip.discardDrop(drop.id);
+                read_live = false;
+                try p.dragDestroy(first, false);
+                try t.expectError(error.StaleRead, clip.interest(read));
+                try t.expectEqual(@as(usize, 0), clip.committedBytes());
+                try t.expectEqual(clipboard.Retirement.retired, try clip.close());
+            }
+            closed = true;
+            try t.expectEqual(account.allocated_bytes, account.freed_bytes);
+        }
+    }
+    try t.expectEqual(baseline, try proof.fdCount());
+}
+
+test "drop completion refuses a retired target and invalid action bits" {
+    if (comptime is_primary) return error.SkipZigTest;
+    const baseline = try proof.fdCount();
+    {
+        var p: Peer = .{};
+        try p.init(true, 3);
+        defer p.deinit();
+        const clip = try p.attach(t.allocator, .{ .committed_bytes = 8, .accept_drops = true });
+        defer closeClipboard(clip);
+        const target = try p.top();
+        try p.enterDrag(p.surface_ids[target.index], first, &.{"text/plain"}, 1);
+        try clip.chooseDrag((try clip.dragHover()).?, "text/plain");
+        try p.dragChoice(first, "text/plain");
+        try p.dragAction(first, 1);
+        try p.dropEvent();
+        const drop = (try clip.pendingDrop()).?;
+        const read = try clip.receiveDrop(drop.id, 0, bounds(8));
+        defer cancelRead(clip, read);
+        const writer = try p.receiveFd(first, "text/plain");
+        try t.expectEqual(@as(usize, 4), linux.write(writer, "copy", 4));
+        proof.close(writer);
+        var bytes: [8]u8 = undefined;
+        try t.expectEqual(platform.transfer.Progress{ .bytes = 4 }, try clip.step(read, 1, true, &bytes));
+        try t.expectEqualStrings("copy", bytes[0..4]);
+        try t.expectEqual(platform.transfer.Progress.complete, try clip.step(read, 2, true, &bytes));
+        try target.destroy();
+        try p.flushMetadata();
+        try t.expectError(error.StaleDrop, clip.finishDrop(drop.id));
+        try clip.discardDrop(drop.id);
+        try p.dragDestroy(first, false);
+        const replacement = try p.top();
+        try p.enterDrag(p.surface_ids[replacement.index], first, &.{"text/plain"}, 3);
+        // A selected action must be none or one known bit, never a mask.
+        try t.expectError(error.InvalidDragAction, p.dragAction(first, 3));
+        try t.expect(p.display.conn.failure() != null);
+    }
+    try t.expectEqual(baseline, try proof.fdCount());
 }

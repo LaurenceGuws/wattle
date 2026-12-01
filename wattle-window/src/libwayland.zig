@@ -507,7 +507,8 @@ const State = struct {
                 .object => blk: {
                     const retired_focus = (i == 1 and
                         ((iface == &wl.Keyboard.interface and (opcode == 1 or opcode == 2)) or
-                            (iface == &wl.Pointer.interface and (opcode == 0 or opcode == 1)))) or
+                            (iface == &wl.Pointer.interface and (opcode == 0 or opcode == 1)) or
+                            (iface == &wl.DataDevice.interface and opcode == 1))) or
                         (i == 0 and iface == &zwp.TextInputV3.interface and (opcode == 0 or opcode == 1));
                     if (a.o == null) {
                         // A real null on a nonnullable argument was

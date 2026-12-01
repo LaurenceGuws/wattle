@@ -1,6 +1,6 @@
 //! Focused selection ownership, specialized on the exact
 //! selected Window API. No separate registry, connection, seat or reactor.
-//! Payloads remain opaque bytes; drag acceptance is outside this slice.
+//! Payloads remain opaque bytes; incoming copy drops require explicit consent.
 const std = @import("std");
 const linux = std.os.linux;
 const transfer = @import("transfer.zig");
@@ -70,7 +70,32 @@ pub const Limits = struct {
     readers: u8 = 1,
     committed_bytes: usize,
     publication: ?PublicationLimits = null,
+    /// Optional incoming copy-only DnD on the ordinary device.
+    accept_drops: bool = false,
 };
+
+/// Exact offered drag occurrence, not an input serial or clipboard offer.
+pub const DragId = struct { device: u64, offer: u64, surface: u64 };
+
+/// Last compositor-selected action. Only copy can be negotiated here.
+pub const DragAction = enum(u32) { none = 0, copy = 1, move = 2, ask = 4 };
+
+/// Copyable hover snapshot. Coordinates are signed Wayland fixed units
+/// (1/256 logical pixel). Revision invalidates stale position decisions.
+pub const DragHover = struct {
+    id: DragId,
+    revision: u64,
+    x_256: i32,
+    y_256: i32,
+    copy_offered: bool,
+    action: DragAction,
+};
+
+/// Exact retained drop read/consumption phase; only ready can finish.
+pub const DropPhase = enum { awaiting_read, reading, ready, failed };
+
+/// Exact accepted drop remains separate from subsequent hover/selection.
+pub const DropView = struct { id: DragId, phase: DropPhase, x_256: i32, y_256: i32 };
 
 /// Explicit opt-in publication bounds, including retained cancelled sources.
 pub const PublicationLimits = struct {
@@ -118,10 +143,29 @@ fn SelectionOwner(comptime api: type, comptime channel: api.Window.SelectionChan
     const max_offers = 4;
     const Offer = struct {
         object: OfferObject,
-        kind: enum { pending, selection, drag } = .pending,
+        kind: enum { pending, selection, drag, drop } = .pending,
         inventory: Inventory = .{},
         usable: bool = true,
+        actions: if (primary) void else struct { source: u32 = 0, chosen: DragAction = .none } = if (primary) {} else .{},
     };
+    const Hover = struct {
+        id: DragId,
+        target: wl.Surface,
+        serial: u32,
+        revision: u64 = 1,
+        x_256: i32,
+        y_256: i32,
+        mime_index: ?u16 = null,
+    };
+    const Drop = struct {
+        offer: *Offer,
+        hover: Hover,
+        phase: DropPhase = .awaiting_read,
+        read: ?ReadId = null,
+    };
+    // One retained post-drop occurrence and one active hover. Both
+    // borrow the same bounded offer table. Allocate only on opt-in.
+    const Drops = struct { hover: ?Hover = null, pending: ?Drop = null };
     const Job = struct { serial: u64, receiver: transfer.Receiver, cap: usize };
     const max_writers = 8;
     const max_sources = 10;
@@ -236,6 +280,7 @@ fn SelectionOwner(comptime api: type, comptime channel: api.Window.SelectionChan
         current: ?*Offer = null,
         drag: if (primary) void else ?*Offer = if (primary) {} else null,
         drag_active: if (primary) void else bool = if (primary) {} else false,
+        drops: if (primary) void else ?*Drops = if (primary) {} else null,
         jobs: [max_readers]?Job = @splat(null),
         next_serial: u64 = 0,
         committed: usize = 0,
@@ -257,7 +302,11 @@ fn SelectionOwner(comptime api: type, comptime channel: api.Window.SelectionChan
         fn retireOffer(s: *S, conn: *client.Connection, offer: *Offer) !void {
             // A successful destructor removes callback authority. On
             // failure retain the allocation until terminal close.
-            try offer.object.destroy(conn.requests());
+            if (conn.failure() == null) try offer.object.destroy(conn.requests());
+            s.freeOffer(offer);
+        }
+
+        fn freeOffer(s: *S, offer: *Offer) void {
             const slot = for (&s.offers) |*entry| {
                 if (entry.* == offer) break entry;
                 // zig-audit: acknowledge unreachable
@@ -267,6 +316,14 @@ fn SelectionOwner(comptime api: type, comptime channel: api.Window.SelectionChan
             if (s.current == offer) s.current = null;
             if (comptime !primary) {
                 if (s.drag == offer) s.drag = null;
+                if (s.drops) |drops| {
+                    if (drops.pending) |drop| {
+                        if (drop.offer == offer) {
+                            std.debug.assert(drop.read == null);
+                            drops.pending = null;
+                        }
+                    }
+                }
             }
             s.allocator.destroy(offer);
         }
@@ -281,6 +338,24 @@ fn SelectionOwner(comptime api: type, comptime channel: api.Window.SelectionChan
                     offer.usable = false;
                     offer.inventory = .{};
                 };
+            } else if (comptime !primary) {
+                if (event == .source_actions) {
+                    const mask: u32 = @bitCast(event.source_actions.source_actions);
+                    if (mask & ~@as(u32, 7) != 0) return error.InvalidDragAction;
+                    if (offer.kind == .drop and mask & 1 == 0) return error.InvalidDragAction;
+                    offer.actions.source = mask;
+                } else if (event == .action) {
+                    const mask: u32 = @bitCast(event.action.dnd_action);
+                    const action: DragAction = switch (mask) {
+                        0 => .none,
+                        1 => .copy,
+                        2 => .move,
+                        4 => .ask,
+                        else => return error.InvalidDragAction,
+                    };
+                    if (offer.kind == .drop and action != .copy) return error.InvalidDragAction;
+                    offer.actions.chosen = action;
+                }
             }
         }
 
@@ -310,11 +385,46 @@ fn SelectionOwner(comptime api: type, comptime channel: api.Window.SelectionChan
                         try id.accept(conn.requests(), e.serial, null);
                         offer.kind = .drag;
                         s.drag = offer;
+                        if (s.drops) |drops| {
+                            if (s.display.dataTargetLive(e.surface)) drops.hover = .{
+                                .id = .{ .device = s.device.stamp, .offer = id.stamp, .surface = e.surface.stamp },
+                                .target = e.surface,
+                                .serial = e.serial,
+                                .x_256 = @backingInt(e.x),
+                                .y_256 = @backingInt(e.y),
+                            };
+                        }
                     }
                     s.drag_active = true;
+                } else if (event == .motion) {
+                    if (s.drops) |drops| if (drops.hover) |*hover| {
+                        hover.revision = std.math.add(u64, hover.revision, 1) catch return error.IdentityExhausted;
+                        hover.x_256 = @backingInt(event.motion.x);
+                        hover.y_256 = @backingInt(event.motion.y);
+                    };
                 } else if (event == .leave or event == .drop) {
-                    if (s.drag) |offer| try s.retireOffer(conn, offer);
+                    // A compositor may emit leave after drop. Retire
+                    // only the active hover, never an admitted drop.
+                    if (s.drag) |offer| {
+                        var accepted = false;
+                        if (s.drops) |drops| {
+                            if (event == .drop and drops.pending == null and offer.usable and
+                                offer.actions.source & 1 != 0 and offer.actions.chosen == .copy)
+                            {
+                                if (drops.hover) |hover| {
+                                    if (hover.mime_index != null and s.display.dataTargetLive(hover.target)) {
+                                        offer.kind = .drop;
+                                        drops.pending = .{ .offer = offer, .hover = hover };
+                                        accepted = true;
+                                    }
+                                }
+                            }
+                        }
+                        if (!accepted) try s.retireOffer(conn, offer);
+                    }
+                    s.drag = null;
                     s.drag_active = false;
+                    if (s.drops) |drops| drops.hover = null;
                 }
             }
         }
@@ -339,10 +449,56 @@ fn SelectionOwner(comptime api: type, comptime channel: api.Window.SelectionChan
             return value;
         }
 
-        fn retireJob(s: *S, id: ReadId, value: *Job) void {
+        fn retireJob(s: *S, id: ReadId, value: *Job, complete: bool) void {
+            if (comptime !primary) {
+                if (s.drops) |drops| if (drops.pending) |*drop| {
+                    if (drop.read != null and std.meta.eql(drop.read.?, id)) {
+                        drop.read = null;
+                        drop.phase = if (complete) .ready else .failed;
+                    }
+                };
+            }
             value.receiver.cancel();
             s.committed -= value.cap;
             s.jobs[id.slot] = null;
+        }
+
+        fn beginRead(s: *S, conn: *client.Connection, offer: *Offer, name: [:0]const u8, now: u64, limits: transfer.Limits) !ReadId {
+            if (limits.max_bytes > s.read_budget - s.committed) return error.ReadBudget;
+            const slot = for (s.jobs[0..s.readers], 0..) |value, i| {
+                if (value == null) break i;
+            } else return error.ReadLimit;
+            const serial = std.math.add(u64, s.next_serial, 1) catch return error.IdentityExhausted;
+            var producer: transfer.Fd = -1;
+            var receiver = try transfer.Receiver.open(now, limits, &producer);
+            errdefer receiver.cancel();
+            defer if (producer >= 0) {
+                // zig-audit: acknowledge discard
+                // reason: Failed queue admission retains our producer FD; Linux close consumes it exactly once.
+                _ = linux.close(producer);
+            };
+            try offer.object.receive(conn.requests(), name, .{ .move = &producer });
+            std.debug.assert(producer == -1);
+            s.next_serial = serial;
+            s.jobs[slot] = .{ .serial = serial, .receiver = receiver, .cap = limits.max_bytes };
+            s.committed += limits.max_bytes;
+            return .{ .device = s.device.stamp, .slot = @intCast(slot), .serial = serial };
+        }
+
+        fn exactHover(s: *S, id: DragId) !*Hover {
+            if (comptime primary) return error.DragDisabled;
+            const drops = s.drops orelse return error.DragDisabled;
+            const hover = if (drops.hover) |*value| value else return error.StaleDrag;
+            if (!std.meta.eql(hover.id, id) or !s.display.dataTargetLive(hover.target) or s.drag == null) return error.StaleDrag;
+            return hover;
+        }
+
+        fn exactDrop(s: *S, id: DragId) !*Drop {
+            if (comptime primary) return error.DragDisabled;
+            const drops = s.drops orelse return error.DragDisabled;
+            const drop = if (drops.pending) |*value| value else return error.StaleDrop;
+            if (!std.meta.eql(drop.hover.id, id)) return error.StaleDrop;
+            return drop;
         }
 
         fn onSource(s: *S, conn: *client.Connection, object: SourceObject, event: SourceObject.Event) !void {
@@ -424,6 +580,7 @@ fn SelectionOwner(comptime api: type, comptime channel: api.Window.SelectionChan
         /// The Display refuses retirement while this owner is attached.
         pub fn open(allocator: std.mem.Allocator, display: *Display, limits: Limits) !*Self {
             if (limits.readers == 0 or limits.readers > max_readers) return error.InvalidLimits;
+            if (primary and limits.accept_drops) return error.DragDisabled;
             if (limits.publication) |config| {
                 if (config.writers == 0 or config.writers > max_writers or config.sources == 0 or config.sources > max_sources or
                     config.total_ns == 0 or config.idle_ns == 0) return error.InvalidLimits;
@@ -434,6 +591,12 @@ fn SelectionOwner(comptime api: type, comptime channel: api.Window.SelectionChan
                 break :blk value;
             } else null;
             errdefer if (pub_owner) |value| allocator.destroy(value);
+            const drops = if (!primary and limits.accept_drops) blk: {
+                const value = try allocator.create(Drops);
+                value.* = .{};
+                break :blk value;
+            } else null;
+            errdefer if (drops) |value| allocator.destroy(value);
             const s = try allocator.create(State);
             errdefer allocator.destroy(s);
             const lease = try display.claimDataDevice(channel);
@@ -444,6 +607,7 @@ fn SelectionOwner(comptime api: type, comptime channel: api.Window.SelectionChan
             else
                 try lease.manager.getDataDevice(conn.requests(), lease.seat);
             s.* = .{ .allocator = allocator, .display = display, .lease = lease, .device = device, .readers = limits.readers, .read_budget = limits.committed_bytes, .publication = pub_owner };
+            if (comptime !primary) s.drops = drops;
             conn.setListener(device, s, State.onDevice) catch |err| {
                 conn.abandon(err);
                 return err;
@@ -472,26 +636,134 @@ fn SelectionOwner(comptime api: type, comptime channel: api.Window.SelectionChan
             const s = self.state();
             const offer = try s.exactOffer(id);
             const name = offer.inventory.find(mime) orelse return error.MimeUnavailable;
-            if (limits.max_bytes > s.read_budget - s.committed) return error.ReadBudget;
-            const slot = for (s.jobs[0..s.readers], 0..) |value, i| {
-                if (value == null) break i;
-            } else return error.ReadLimit;
-            const serial = std.math.add(u64, s.next_serial, 1) catch return error.IdentityExhausted;
             const conn = try s.display.borrowDataDevice(channel, s.lease);
-            var producer: transfer.Fd = -1;
-            var receiver = try transfer.Receiver.open(now, limits, &producer);
-            errdefer receiver.cancel();
-            defer if (producer >= 0) {
-                // zig-audit: acknowledge discard
-                // reason: Failed queue admission retains our producer FD; Linux close consumes it exactly once.
-                _ = linux.close(producer);
-            };
-            try offer.object.receive(conn.requests(), name, .{ .move = &producer });
-            std.debug.assert(producer == -1);
-            s.next_serial = serial;
-            s.jobs[slot] = .{ .serial = serial, .receiver = receiver, .cap = limits.max_bytes };
-            s.committed += limits.max_bytes;
-            return .{ .device = s.device.stamp, .slot = @intCast(slot), .serial = serial };
+            return s.beginRead(conn, offer, name, now, limits);
+        }
+
+        /// Snapshot the exact live hover without reading data. DnD
+        /// authority follows enter's target, not keyboard focus.
+        pub fn dragHover(self: *Self) !?DragHover {
+            if (comptime primary) return error.DragDisabled;
+            const s = self.state();
+            // zig-audit: acknowledge discard
+            // reason: Check the live selected-seat lease before exposing hover authority.
+            _ = try s.display.borrowDataDevice(channel, s.lease);
+            const drops = s.drops orelse return error.DragDisabled;
+            const hover = drops.hover orelse return null;
+            if (!s.display.dataTargetLive(hover.target)) return null;
+            const offer = s.drag orelse return error.StaleDrag;
+            if (!offer.usable) return error.MimeLimit;
+            return .{ .id = hover.id, .revision = hover.revision, .x_256 = hover.x_256, .y_256 = hover.y_256, .copy_offered = offer.actions.source & 1 != 0, .action = offer.actions.chosen };
+        }
+
+        /// Copy only the exact hovered offer's complete MIME inventory.
+        pub fn dragInventory(self: *Self, id: DragId, out: *Inventory) !void {
+            if (comptime primary) return error.DragDisabled;
+            const s = self.state();
+            // zig-audit: acknowledge discard
+            // reason: Check selected-seat admission and exact current target before copying metadata.
+            _ = try s.display.borrowDataDevice(channel, s.lease);
+            // zig-audit: acknowledge discard
+            // reason: The matching live hover determines the offer.
+            _ = try s.exactHover(id);
+            const offer = s.drag.?;
+            if (!offer.usable) return error.MimeLimit;
+            out.len = offer.inventory.len;
+            out.count = offer.inventory.count;
+            @memcpy(out.bytes[0..out.len], offer.inventory.bytes[0..out.len]);
+        }
+
+        /// Explicitly negotiate copy of one exact MIME, or reject with
+        /// null. A stale position revision cannot grant fresh consent.
+        /// No pipe or transfer is admitted until compositor drop.
+        pub fn chooseDrag(self: *Self, view: DragHover, mime: ?[]const u8) !void {
+            if (comptime primary) return error.DragDisabled;
+            const s = self.state();
+            const conn = try s.display.borrowDataDevice(channel, s.lease);
+            const hover = try s.exactHover(view.id);
+            if (view.revision != hover.revision) return error.StaleDrag;
+            const offer = s.drag.?;
+            var index: ?u16 = null;
+            if (mime) |name| {
+                if (!offer.usable) return error.MimeLimit;
+                if (s.drops.?.pending != null) return error.DropPending;
+                if (offer.actions.source & 1 == 0) return error.CopyUnavailable;
+                for (0..offer.inventory.count) |i| {
+                    if (std.mem.eql(u8, offer.inventory.name(i).?, name)) {
+                        index = @intCast(i);
+                        break;
+                    }
+                }
+                if (index == null) return error.MimeUnavailable;
+            }
+            const name = if (index) |i| offer.inventory.name(i).? else null;
+            try offer.object.accept(conn.requests(), hover.serial, name);
+            // A partial negotiation cannot be retried as if nothing
+            // happened. No more application callbacks after poison.
+            errdefer conn.abandon(error.DragNegotiationInterrupted);
+            const actions: wl.DataDeviceManager.DndAction = .{ .copy = index != null };
+            try offer.object.setActions(conn.requests(), actions, actions);
+            hover.mime_index = index;
+        }
+
+        /// A retained copy drop, independent of a subsequent hover.
+        /// No keyboard focus requirement; the exact target must remain
+        /// live to admit a read or finish. Discard remains available.
+        pub fn pendingDrop(self: *Self) !?DropView {
+            if (comptime primary) return error.DragDisabled;
+            const s = self.state();
+            // zig-audit: acknowledge discard
+            // reason: The live channel lease is required for new drop use.
+            _ = try s.display.borrowDataDevice(channel, s.lease);
+            const drops = s.drops orelse return error.DragDisabled;
+            const drop = drops.pending orelse return null;
+            return .{ .id = drop.hover.id, .phase = drop.phase, .x_256 = drop.hover.x_256, .y_256 = drop.hover.y_256 };
+        }
+
+        /// Admit exactly one bounded read of the accepted representation.
+        /// Shares the ordinary read budget and reactor/job API.
+        pub fn receiveDrop(self: *Self, id: DragId, now: u64, limits: transfer.Limits) !ReadId {
+            if (comptime primary) return error.DragDisabled;
+            const s = self.state();
+            const conn = try s.display.borrowDataDevice(channel, s.lease);
+            const drop = try s.exactDrop(id);
+            if (!s.display.dataTargetLive(drop.hover.target)) return error.StaleDrop;
+            if (drop.phase != .awaiting_read) return error.DropReadState;
+            const name = drop.offer.inventory.name(drop.hover.mime_index.?).?;
+            const read = try s.beginRead(conn, drop.offer, name, now, limits);
+            drop.read = read;
+            drop.phase = .reading;
+            return read;
+        }
+
+        /// Only explicit caller consumption after successful EOF can
+        /// finish the copy. Finish and destroy are ordered exactly once.
+        pub fn finishDrop(self: *Self, id: DragId) !void {
+            if (comptime primary) return error.DragDisabled;
+            const s = self.state();
+            const conn = try s.display.borrowDataDevice(channel, s.lease);
+            const drop = try s.exactDrop(id);
+            if (!s.display.dataTargetLive(drop.hover.target)) return error.StaleDrop;
+            if (drop.phase != .ready or drop.offer.actions.chosen != .copy) return error.DropNotComplete;
+            try drop.offer.object.finish(conn.requests());
+            errdefer conn.abandon(error.DropRetirementInterrupted);
+            try s.retireOffer(conn, drop.offer);
+        }
+
+        /// Refuse a retained drop without successful finish. Retire only
+        /// its exact associated read; ordinary clipboard jobs survive.
+        pub fn discardDrop(self: *Self, id: DragId) !void {
+            if (comptime primary) return error.DragDisabled;
+            const s = self.state();
+            const conn = try s.display.dataDeviceRetirementConnection(channel, s.lease);
+            const drop = try s.exactDrop(id);
+            const job = if (drop.read) |read| try s.job(read) else null;
+            // A failed queue admission must preserve the active local
+            // read and its exact drop. After admission no fallible
+            // operation remains, even when discarding a live pipe.
+            if (conn.failure() == null) try drop.offer.object.destroy(conn.requests());
+            if (job) |value| s.retireJob(drop.read.?, value, false);
+            s.freeOffer(drop.offer);
         }
 
         /// Capture the caller's immutable representations once, sharing
@@ -601,6 +873,9 @@ fn SelectionOwner(comptime api: type, comptime channel: api.Window.SelectionChan
             for (self.state().offers) |slot| {
                 if (slot != null) bytes += @sizeOf(Offer);
             }
+            if (comptime !primary) {
+                if (self.state().drops != null) bytes += @sizeOf(Drops);
+            }
             if (self.state().publication) |pub_owner| {
                 bytes += @sizeOf(Publication);
                 for (pub_owner.sources) |slot| if (slot) |source| {
@@ -623,14 +898,14 @@ fn SelectionOwner(comptime api: type, comptime channel: api.Window.SelectionChan
             const conn = try s.display.dataDeviceRetirementConnection(channel, s.lease);
             const value = try s.job(id);
             if (conn.failure() != null) {
-                s.retireJob(id, value);
+                s.retireJob(id, value, false);
                 return error.ConnectionFailed;
             }
             const progress = value.receiver.step(now, ready, destination) catch |err| {
-                if (value.receiver.interest() == null) s.retireJob(id, value);
+                if (value.receiver.interest() == null) s.retireJob(id, value, false);
                 return err;
             };
-            if (progress == .complete) s.retireJob(id, value);
+            if (progress == .complete) s.retireJob(id, value, true);
             return progress;
         }
 
@@ -642,7 +917,7 @@ fn SelectionOwner(comptime api: type, comptime channel: api.Window.SelectionChan
             // reason: Validate the exact attached lifetime before retiring its local descriptor.
             _ = try s.display.dataDeviceRetirementConnection(channel, s.lease);
             const value = try s.job(id);
-            s.retireJob(id, value);
+            s.retireJob(id, value, false);
         }
 
         /// Retire after all local reads finish or are cancelled. On a
@@ -664,6 +939,9 @@ fn SelectionOwner(comptime api: type, comptime channel: api.Window.SelectionChan
             if (s.publication) |pub_owner| {
                 for (pub_owner.sources) |slot| if (slot) |source| source.deinit(s.allocator);
                 s.allocator.destroy(pub_owner);
+            }
+            if (comptime !primary) {
+                if (s.drops) |drops| s.allocator.destroy(drops);
             }
             try s.display.releaseDataDevice(channel, s.lease);
             s.allocator.destroy(s);

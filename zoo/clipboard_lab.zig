@@ -89,6 +89,7 @@ const Read = struct {
     hash: Sha = Sha.init(.{}),
     count: usize = 0,
     start: u64,
+    drop: ?clipboard.DragId = null,
 };
 
 const Lab = struct {
@@ -107,6 +108,10 @@ const Lab = struct {
     page: usize = 0,
     focused: bool = false,
     inventory_limited: bool = false,
+    // Private synthetic fixture policy only. No default drop consent.
+    drop_mime: ?[]const u8 = null,
+    drag_seen: ?clipboard.DragId = null,
+    drag_accepted: bool = false,
     read: ?Read = null,
     preview: std.ArrayList(u8) = .empty,
     preview_overflow: bool = false,
@@ -184,6 +189,58 @@ const Lab = struct {
         }
     }
 
+    // Explicit fixture opt-in permits one exact representation anywhere
+    // in this test window. Platform neither chooses it nor reads on hover.
+    fn refreshDrag(s: *Lab, surface: *Window.Surface) !void {
+        if (comptime primary) return;
+        const mime = s.drop_mime orelse return;
+        const hover = s.clip.dragHover() catch |err| switch (err) {
+            // The protocol owner already rejected the oversized offer.
+            error.MimeLimit => null,
+            else => return err,
+        };
+        if (hover) |view| {
+            if (s.drag_seen == null or !std.meta.eql(s.drag_seen.?, view.id)) {
+                s.drag_seen = view.id;
+                s.drag_accepted = false;
+                try harness.record("LAB drag-hover {d} {d} {d}\n", .{ view.id.offer, view.x_256, view.y_256 });
+            }
+            if (view.id.surface == surface.surface.stamp and view.copy_offered and !s.drag_accepted and s.read == null) {
+                var inventory: clipboard.Inventory = .{};
+                try s.clip.dragInventory(view.id, &inventory);
+                for (0..inventory.count) |index| {
+                    if (!std.mem.eql(u8, mime, inventory.name(index).?)) continue;
+                    try s.clip.chooseDrag(view, mime);
+                    s.drag_accepted = true;
+                    s.message("Copy drag accepted; waiting for actual drop");
+                    try harness.record("LAB drag-choice {s}\n", .{std.fmt.bytesToHex(digest(mime), .lower)});
+                    surface.invalidate();
+                    break;
+                }
+            }
+        } else if (s.drag_seen != null) {
+            s.drag_seen = null;
+            s.drag_accepted = false;
+            try harness.record("LAB drag-ended\n", .{});
+        }
+        if (try s.clip.pendingDrop()) |drop| {
+            if (drop.phase == .awaiting_read) {
+                if (s.read != null or drop.id.surface != surface.surface.stamp) {
+                    try s.clip.discardDrop(drop.id);
+                    return;
+                }
+                const now = try api.wait.nowNs();
+                const id = try s.clip.receiveDrop(drop.id, now, .{ .max_bytes = max_read, .deadline_ns = now + 30 * std.time.ns_per_s, .idle_ns = 5 * std.time.ns_per_s });
+                s.resetPreview();
+                s.read = .{ .id = id, .mime_len = mime.len, .start = now, .drop = drop.id };
+                @memcpy(s.read.?.mime[0..mime.len], mime);
+                s.message("Reading explicitly admitted copy drop");
+                try harness.record("LAB drop-read {d}\n", .{drop.id.offer});
+                surface.invalidate();
+            }
+        }
+    }
+
     fn paint(s: *Lab, frame: Window.Frame) !void {
         const target = try render.Target.init(std.mem.sliceAsBytes(frame.pixels), .{
             .width_px = frame.layout.extent.width,
@@ -206,7 +263,10 @@ const Lab = struct {
         const canvas = try draw.canvas();
         try canvas.fillRect(rect(0, 0, 1024, 83), panel);
         try painter.draw(canvas, if (primary) "WATTLE  /  PRIMARY SELECTION LAB" else "WATTLE  /  CLIPBOARD LAB", accent, 24, 15);
-        try painter.draw(canvas, "Synthetic sources | Exact MIME bytes | No automatic reads", quiet, 24, 42);
+        if (s.drop_mime) |mime| {
+            var label: [140]u8 = undefined;
+            try painter.draw(canvas, try std.fmt.bufPrint(&label, "Private copy-drop target: {s}", .{mime}), quiet, 24, 42);
+        } else try painter.draw(canvas, "Synthetic sources | Exact MIME bytes | No automatic reads", quiet, 24, 42);
         try painter.draw(canvas, "PUBLISH", ink, 24, 96);
         try painter.draw(canvas, if (s.focused) "CURRENT SELECTION  /  FOCUSED" else "CURRENT SELECTION  /  NOT FOCUSED", if (s.focused) accent else quiet, 314, 96);
         for (buttons) |button| {
@@ -289,7 +349,9 @@ const Lab = struct {
                 s.message("Reading exact selected MIME ...");
             },
             .cancel => if (s.read) |read| {
-                try s.clip.cancel(read.id);
+                if (read.drop) |drop| {
+                    try s.clip.discardDrop(drop);
+                } else try s.clip.cancel(read.id);
                 s.read = null;
                 s.resetPreview();
                 s.message("Read cancelled");
@@ -374,7 +436,9 @@ const Lab = struct {
                 error.StaleRead => {},
                 else => return cancel_err,
             };
+            const drop = read.drop;
             s.read = null;
+            if (drop) |id_drop| try s.clip.discardDrop(id_drop);
             s.resetPreview();
             s.message(@errorName(err));
             surface.invalidate();
@@ -442,7 +506,14 @@ const Lab = struct {
                 const mime_hash = digest(mime);
                 const count = read.count;
                 const latency = now -| read.start;
+                const drop = read.drop;
                 s.read = null;
+                if (drop) |id_drop| {
+                    // The fixture consumes opaque bytes by hashing them;
+                    // the live independent source must confirm completion.
+                    try s.clip.finishDrop(id_drop);
+                    try harness.record("LAB drop-finished {d} {s}\n", .{ count, std.fmt.bytesToHex(hash, .lower) });
+                }
                 try harness.record("LAB received {s} {d} {s} {d} {d}\n", .{ std.fmt.bytesToHex(mime_hash, .lower), count, std.fmt.bytesToHex(hash, .lower), latency, @intFromBool(s.decoded != null) });
                 surface.invalidate();
             },
@@ -451,7 +522,7 @@ const Lab = struct {
     }
 };
 
-fn run(init: std.process.Init, allocator: std.mem.Allocator, seconds: u64) !void {
+fn run(init: std.process.Init, allocator: std.mem.Allocator, seconds: u64, drop_mime: ?[]const u8) !void {
     var domain = api.Domain.init(1);
     defer domain.deinit() catch |err| std.debug.panic("lab domain retirement: {t}", .{err});
     const d = try Window.Display.open(allocator, &domain, init.environ_map, .{
@@ -481,6 +552,7 @@ fn run(init: std.process.Init, allocator: std.mem.Allocator, seconds: u64) !void
     const clip = try Clipboard.open(allocator, d, .{
         .readers = 1,
         .committed_bytes = max_read,
+        .accept_drops = drop_mime != null,
         .publication = .{ .writers = 8, .sources = 6, .retained_bytes = 64 * 1024 * 1024, .total_ns = 30 * std.time.ns_per_s, .idle_ns = 5 * std.time.ns_per_s },
     });
     defer switch (clip.close() catch |err| std.debug.panic("lab clipboard retirement: {t}", .{err})) {
@@ -490,7 +562,7 @@ fn run(init: std.process.Init, allocator: std.mem.Allocator, seconds: u64) !void
     defer surface.destroy() catch |err| std.debug.panic("lab surface retirement: {t}", .{err});
     const renderer = try render.Renderer.init(allocator, .{ .limits = .{ .max_textures = ui.glyph_cache_capacity, .max_texture_bytes = 1024 * 1024, .max_total_texture_bytes = 8 * 1024 * 1024 } });
     defer renderer.deinit();
-    var lab: Lab = .{ .allocator = allocator, .clip = clip, .renderer = renderer };
+    var lab: Lab = .{ .allocator = allocator, .clip = clip, .renderer = renderer, .drop_mime = drop_mime };
     defer lab.retire();
     lab.message("Choose a synthetic publication or explicitly read one MIME");
     const end = (try api.wait.nowNs()) + seconds * std.time.ns_per_s;
@@ -498,6 +570,7 @@ fn run(init: std.process.Init, allocator: std.mem.Allocator, seconds: u64) !void
     var observed_frames: u64 = 0;
     while (!lab.quit and !surface.closed) {
         try lab.refresh(surface);
+        try lab.refreshDrag(surface);
         while (d.input.popFor(surface.surface)) |fact| try lab.input(surface, fact);
         if (lab.quit) break;
         if (surface.dirty and surface.canDraw()) {
@@ -566,10 +639,18 @@ pub fn main(init: std.process.Init) !void {
     } else {
         try @import("private_fixture").requirePrivate(init.environ_map);
     }
+    var drop_mime: ?[]const u8 = null;
+    if (args.len >= 2 and std.mem.eql(u8, args[0], "--drop-mime")) {
+        if (primary or args[1].len == 0 or args[1].len > 96 or std.mem.indexOfScalar(u8, args[1], 0) != null)
+            return error.InvalidArguments;
+        for (args[1]) |ch| if (ch < 32 or ch >= 127) return error.InvalidArguments;
+        drop_mime = args[1];
+        args = args[2..];
+    }
     const seconds = if (args.len == 0) 300 else if (args.len == 1) try std.fmt.parseInt(u64, args[0], 10) else return error.InvalidArguments;
     if (seconds == 0 or seconds > 900) return error.InvalidArguments;
     var tracker: harness.Tracker = .{ .backing = init.gpa };
-    try run(init, tracker.allocator(), seconds);
+    try run(init, tracker.allocator(), seconds, drop_mime);
     try harness.record("LAB retired {d} {d} {d} {d}\n", .{ tracker.live, tracker.peak, tracker.allocations, tracker.frees });
     if (tracker.live != 0 or tracker.allocations != tracker.frees) return error.OwnershipLeak;
 }

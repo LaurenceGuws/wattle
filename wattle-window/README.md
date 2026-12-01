@@ -93,8 +93,10 @@ or destroyed surface loses application authority immediately, while
 its C proxy remains until an ordered display.sync callback. In-flight
 offers referencing the released parent are retained as nonoperable
 children through that fence and receive independent destroy requests.
-Queued focus references to the retired surface are delivered only as
-nonoperable null handles. This avoids destroying C proxies before
+Queued focus and data-device enter references to a retired surface
+are delivered only as nonoperable null handles. The read-only
+dataTargetLive check admits only exact live Window surface occurrences,
+including during data-device event dispatch. This avoids destroying C proxies before
 their queued reference closures have retired.
 
 The C adapter relies on libwayland's public decoding ABI. Its slot
