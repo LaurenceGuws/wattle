@@ -53,12 +53,17 @@ fn model(comptime client: type, comptime Input: type) type {
         pub const InputOwner = Input;
         /// Exact optional data-device borrow, never a second connection.
         /// Retain it until the attached protocol owner has retired.
-        pub const DataDeviceLease = struct {
-            connection: u64,
-            serial: u64,
-            manager: wl.DataDeviceManager,
-            seat: wl.Seat,
-        };
+        pub const SelectionChannel = @import("input.zig").SelectionChannel;
+
+        /// A typed channel lease cannot be substituted for its sibling.
+        pub fn SelectionLease(comptime channel: SelectionChannel) type {
+            return struct {
+                connection: u64,
+                serial: u64,
+                manager: @import("input.zig").SelectionManager(channel),
+                seat: wl.Seat,
+            };
+        }
 
         /// Current keyboard focus occurrence, not a serial granting publication.
         pub const DataFocus = struct { surface: wl.Surface, sequence: u64 };
@@ -80,9 +85,10 @@ fn model(comptime client: type, comptime Input: type) type {
             max_buffer_bytes: usize,
             mapped_bytes: usize,
             dmabuf: ?DmaBufConfig = null,
-            // Optional native core data-device discovery. The higher-level
-            // Platform package owns actual offers and transfers.
+            // Independent optional selection protocols. Platform owns
+            // actual offers, sources and transfers above this seam.
             clipboard: bool = false,
+            primary_selection: bool = false,
             // Explicit bounds forwarded to the owning transport.
             transport: protocol.Session.Limits = .{},
             seat_name: if (Input == void) void else ?[]const u8 = if (Input == void) {} else null,
@@ -92,7 +98,7 @@ fn model(comptime client: type, comptime Input: type) type {
 
             fn validate(l: Limits) !void {
                 if (l.dmabuf != null and !has_dmabuf) return error.BackendUnavailable;
-                if (l.clipboard and Input == void) return error.BackendUnavailable;
+                if ((l.clipboard or l.primary_selection) and Input == void) return error.BackendUnavailable;
                 if (l.surfaces == 0 or l.surfaces > max_surfaces or
                     l.buffers_per_surface == 0 or l.buffers_per_surface > max_buffers or
                     l.max_side == 0 or l.max_side > 16384 or
@@ -169,7 +175,8 @@ fn model(comptime client: type, comptime Input: type) type {
                     d.limits.compose_locale = null;
                     d.input.cursor.mode = limits.cursor_mode;
                     d.input.ime_requested = limits.ime;
-                    d.input.data_requested = limits.clipboard;
+                    d.input.selections.clipboard.requested = limits.clipboard;
+                    d.input.selections.primary.requested = limits.primary_selection;
                 }
                 errdefer if (comptime Input != void) d.input.deinit();
                 d.conn = try d.owner.connect(domain, gpa, env, limits.transport);
@@ -196,7 +203,8 @@ fn model(comptime client: type, comptime Input: type) type {
                     d.limits.compose_locale = null;
                     d.input.cursor.mode = limits.cursor_mode;
                     d.input.ime_requested = limits.ime;
-                    d.input.data_requested = limits.clipboard;
+                    d.input.selections.clipboard.requested = limits.clipboard;
+                    d.input.selections.primary.requested = limits.primary_selection;
                 }
                 errdefer if (comptime Input != void) d.input.deinit();
                 d.conn = try d.owner.adopt(domain, gpa, fd, limits.transport);
@@ -268,83 +276,90 @@ fn model(comptime client: type, comptime Input: type) type {
                 if (d.conn.failure() != null) return error.ConnectionFailed;
             }
 
-            /// Claim the exact selected seat and manager on this display.
-            /// The borrower owns the data device and its child objects.
-            pub fn claimDataDevice(d: *Display) !DataDeviceLease {
+            /// Claim the exact selected seat and manager for one channel.
+            /// The borrower owns the device and its child objects.
+            pub fn claimDataDevice(d: *Display, comptime channel: SelectionChannel) !SelectionLease(channel) {
                 if (comptime Input == void) return error.BackendUnavailable;
                 try d.available();
                 if (!d.ready()) return error.NotReady;
-                if (!d.input.data_requested or d.input.data_removed) return error.ClipboardUnavailable;
-                const manager = d.input.data_manager orelse return error.ClipboardUnavailable;
+                const binding = &@field(d.input.selections, @tagName(channel));
+                const unavailable = if (channel == .clipboard) error.ClipboardUnavailable else error.PrimarySelectionUnavailable;
+                if (!binding.requested or binding.removed) return unavailable;
+                const manager = binding.manager orelse return unavailable;
                 const seat = d.input.selected orelse return error.SeatRequired;
-                if (d.input.data_lease != 0) return error.DataDeviceBorrowed;
-                d.input.data_serial = std.math.add(u64, d.input.data_serial, 1) catch return error.IdentityExhausted;
-                d.input.revokeDataTrigger();
-                d.input.data_lease = d.input.data_serial;
-                d.input.data_seat = seat;
-                return .{ .connection = d.conn.requests().display().stamp, .serial = d.input.data_lease, .manager = manager, .seat = seat };
+                if (binding.lease != 0) return error.DataDeviceBorrowed;
+                binding.serial = std.math.add(u64, binding.serial, 1) catch return error.IdentityExhausted;
+                binding.revoke(d.input.trigger_sequence);
+                binding.lease = binding.serial;
+                binding.seat = seat;
+                return .{ .connection = d.conn.requests().display().stamp, .serial = binding.lease, .manager = manager, .seat = seat };
             }
 
-            /// Borrow the exact connection for local progress and device
-            /// retirement, even after seat loss. No new data-device use.
-            pub fn dataDeviceRetirementConnection(d: *Display, lease: DataDeviceLease) !*client.Connection {
+            /// Borrow exact connection for local progress and retirement
+            /// even after manager or seat loss. No new device use.
+            pub fn dataDeviceRetirementConnection(d: *Display, comptime channel: SelectionChannel, lease: SelectionLease(channel)) !*client.Connection {
                 if (comptime Input == void) return error.BackendUnavailable;
                 if (d.driving or d.painting) return error.Reentrant;
-                if (lease.connection != d.conn.requests().display().stamp or lease.serial == 0 or lease.serial != d.input.data_lease or
-                    d.input.data_manager == null or !std.meta.eql(d.input.data_manager.?, lease.manager) or
-                    d.input.data_seat == null or !std.meta.eql(d.input.data_seat.?, lease.seat)) return error.StaleDataDevice;
+                if (comptime @hasDecl(client.Connection, "foreignActive")) {
+                    if (d.conn.foreignActive()) return error.Reentrant;
+                }
+                const binding = &@field(d.input.selections, @tagName(channel));
+                if (lease.connection != d.conn.requests().display().stamp or lease.serial == 0 or lease.serial != binding.lease or
+                    binding.manager == null or !std.meta.eql(binding.manager.?, lease.manager) or
+                    binding.seat == null or !std.meta.eql(binding.seat.?, lease.seat)) return error.StaleDataDevice;
                 return d.conn;
             }
 
-            /// Borrow the live connection only for the exact attached device.
-            pub fn borrowDataDevice(d: *Display, lease: DataDeviceLease) !*client.Connection {
+            /// Borrow live connection only for the exact attached channel.
+            pub fn borrowDataDevice(d: *Display, comptime channel: SelectionChannel, lease: SelectionLease(channel)) !*client.Connection {
                 if (comptime Input == void) return error.BackendUnavailable;
-                const conn = try d.dataDeviceRetirementConnection(lease);
+                const conn = try d.dataDeviceRetirementConnection(channel, lease);
                 try d.available();
-                if (d.input.data_removed or d.input.selected == null or
+                const binding = &@field(d.input.selections, @tagName(channel));
+                if (binding.removed or d.input.selected == null or
                     !std.meta.eql(d.input.selected.?, lease.seat)) return error.StaleDataDevice;
                 return conn;
             }
 
-            /// Check current eligible keyboard focus without inventing input serials.
-            pub fn dataDeviceFocus(d: *Display, lease: DataDeviceLease) !?DataFocus {
+            /// Current eligible keyboard focus, not publication authority.
+            pub fn dataDeviceFocus(d: *Display, comptime channel: SelectionChannel, lease: SelectionLease(channel)) !?DataFocus {
                 if (comptime Input == void) return error.BackendUnavailable;
                 // zig-audit: acknowledge discard
                 // reason: Only the exact live authority check is needed for the focus snapshot.
-                _ = try d.borrowDataDevice(lease);
+                _ = try d.borrowDataDevice(channel, lease);
                 const surface = d.input.keyboard_focus orelse return null;
                 if (d.input.keyboard_focus_sequence == std.math.maxInt(u64)) return error.IdentityExhausted;
                 return .{ .surface = surface, .sequence = d.input.keyboard_focus_sequence };
             }
 
             /// Check exact trigger authority before preparing a publication.
-            pub fn checkDataDeviceTrigger(d: *Display, lease: DataDeviceLease, trigger: DataTrigger) !void {
+            pub fn checkDataDeviceTrigger(d: *Display, comptime channel: SelectionChannel, lease: SelectionLease(channel), trigger: DataTrigger) !void {
                 if (comptime Input == void) return error.BackendUnavailable;
                 // zig-audit: acknowledge discard
                 // reason: Verify the selected healthy lease before checking its input authority.
-                _ = try d.borrowDataDevice(lease);
-                try d.input.checkDataTrigger(trigger);
+                _ = try d.borrowDataDevice(channel, lease);
+                try d.input.checkDataTrigger(channel, trigger);
             }
 
-            /// Consume one genuine delivered trigger for the exact live seat lease.
-            pub fn takeDataDeviceSerial(d: *Display, lease: DataDeviceLease, trigger: DataTrigger) !u32 {
+            /// Consume one genuine delivered trigger for the exact live channel.
+            pub fn takeDataDeviceSerial(d: *Display, comptime channel: SelectionChannel, lease: SelectionLease(channel), trigger: DataTrigger) !u32 {
                 if (comptime Input == void) return error.BackendUnavailable;
                 // zig-audit: acknowledge discard
                 // reason: The exact healthy borrowed seat is the authority for this input occurrence.
-                _ = try d.borrowDataDevice(lease);
-                return d.input.takeDataSerial(trigger);
+                _ = try d.borrowDataDevice(channel, lease);
+                return d.input.takeDataSerial(channel, trigger);
             }
 
-            /// Retire the borrow only after its device/listeners no longer
-            /// own callback authority. A poisoned connection cannot dispatch.
-            pub fn releaseDataDevice(d: *Display, lease: DataDeviceLease) !void {
+            /// Retire this borrow after the device no longer owns callbacks.
+            pub fn releaseDataDevice(d: *Display, comptime channel: SelectionChannel, lease: SelectionLease(channel)) !void {
                 if (comptime Input == void) return error.BackendUnavailable;
                 // zig-audit: acknowledge discard
-                // reason: Check the exact live borrow independently of seat or connection health.
-                _ = try d.dataDeviceRetirementConnection(lease);
-                d.input.revokeDataTrigger();
-                d.input.data_lease = 0;
-                d.input.data_seat = null;
+                // reason: Check exact live borrow independently of seat or connection health.
+                _ = try d.dataDeviceRetirementConnection(channel, lease);
+                const binding = &@field(d.input.selections, @tagName(channel));
+                binding.revoke(d.input.trigger_sequence);
+                binding.lease = 0;
+                binding.seat = null;
             }
 
             /// Return the selected input owner's admissible repeat deadline.
@@ -460,7 +475,9 @@ fn model(comptime client: type, comptime Input: type) type {
             /// Retire a display after all surface owners have been consumed.
             pub fn destroy(d: *Display) !void {
                 if (d.driving or d.painting) return error.Reentrant;
-                if (comptime Input != void) if (d.input.data_lease != 0) return error.DataDeviceBorrowed;
+                if (comptime Input != void) {
+                    if (d.input.selections.clipboard.lease != 0 or d.input.selections.primary.lease != 0) return error.DataDeviceBorrowed;
+                }
                 for (d.surfaces) |slot| if (slot != null) return error.SurfacesLive;
                 std.debug.assert(d.mapped_bytes == 0);
                 try d.owner.close();

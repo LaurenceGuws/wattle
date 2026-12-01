@@ -2,11 +2,10 @@
 
 Caller-driven graphical application integration mechanisms. Linux
 clipboard pipe mechanics are independent of Window, rendering, text
-and foreign libraries. Ordinary focused clipboard receive specializes
+and foreign libraries. Ordinary and primary selection specialize
 on the caller's exact selected Window API; no package-local connection
-or seat is created. Ordinary receive and source publication have
-controlled and real compositor qualification on both selected
-transports. See the Window contract for transport-specific bounds.
+or seat is created. Both channels have controlled and real compositor
+receive/source qualification on both selected transports. See the Window contract for transport-specific bounds.
 
 ## Transfer contract
 
@@ -57,16 +56,20 @@ closed peers are recoverable errors; an impossible signal-mask
 restoration failure is terminal. Kernel pipe allocations and caller
 payload buffers are outside the zero-Zig-heap transfer claim.
 
-## Focused clipboard receive
+## Focused selection receive
 
 `clipboard.Owner(window)` specializes on the selected input-enabled
-Window module (Zig-wire or libwayland). Set `Display.Limits.clipboard = true` before opening
-that Display. The selected core data-device manager must support v3.
+Window module (Zig-wire or libwayland). Set `Display.Limits.clipboard = true`
+before opening that Display. The selected core data-device manager must
+support v3. `clipboard.PrimaryOwner(window)` selects the primary-selection
+v1 protocol instead; enable `Display.Limits.primary_selection = true`
+independently. Unsupported or disabled primary selection returns
+`PrimarySelectionUnavailable`, never an ordinary clipboard fallback.
 Attach once discovery and selected-seat admission have completed.
-The owner borrows the exact Window connection and seat occurrence;
-Display destruction refuses a live borrow. No independent registry,
-input serial, connection, worker or wait loop. CPU-only Window rejects
-clipboard admission.
+Both owners can coexist on the exact same Window connection and seat,
+with one exclusive lease per channel. Display destruction refuses any
+live borrow. CPU-only Window rejects either selection channel.
+No independent registry, input serial, connection, worker or wait loop.
 
 ```zig
 const window = @import("wattle_window");
@@ -78,6 +81,15 @@ const clip = try Clipboard.open(allocator, display, .{
     .committed_bytes = 32 * 1024 * 1024,
 });
 ```
+
+Use the same `open`, `selection`, `inventory`, `receive`, `publish`,
+`clear` and exact-job API for either owner. Each has its own device,
+offer/source table, transfer slots and byte limits. An offer, read ID
+or send ID from one channel cannot authorize work on the other.
+Withdrawal or retirement of one channel does not revoke its sibling.
+No duplicate semantic owner is maintained. Both channels carry opaque
+MIME representations; the application chooses highlight-to-copy,
+middle-button paste, explicit copy/paste, and consent policy.
 
 A server-created data offer collects a complete MIME inventory before
 the selection event publishes it. Each lazy offer allocation holds at
@@ -95,12 +107,12 @@ Selection can precede keyboard enter. New reads require the exact
 current eligible keyboard focus and selection occurrence. Leave/enter
 invalidates old focus tickets, including same-surface re-entry.
 Same-client focus moves do not necessarily send a new selection event;
-the compositor is responsible for the core protocol's fresh selection
+the compositor is responsible for the protocol's fresh selection
 event on external focus acquisition. While unfocused the retained
 offer cannot be used. Superseding or null selection destroys the
 previous offer. A drag offer is explicitly refused, never published
-as clipboard, and retired at leave/drop. No accepted drag operation
-or primary-selection authority is implemented here.
+as clipboard, and retired at leave/drop. Primary selection has no
+drag lifecycle. No accepted drag operation is implemented here.
 
 After caller authorization, `receive` checks the exact offer and
 offered MIME, available job capacity and byte cap, creates a bounded
@@ -146,7 +158,10 @@ The caller chooses consent and the input action. An ordinary delivered
 real key or framed pointer button transition on the keyboard-focused
 surface can carry `Event.dataTrigger()`. Window stores the actual
 compositor serial, verifies the selected lease and exact delivered
-occurrence, then consumes the trigger once. Queue membership, enter
+occurrence, then consumes the trigger once per attached channel.
+The application must explicitly invoke either or both publications;
+neither implicitly updates the sibling. Claim, release and manager
+withdrawal revoke only that channel's tickets. Queue membership, enter
 serials, synthetic repeats and caller-supplied raw serials are not
 authority. A newer eligible delivered transition or a focus/lease
 retirement invalidates the older trigger. Pointer-focus loss and
@@ -229,8 +244,7 @@ Select either individual transport to run only its instantiation.
 
 ## Integration boundary
 
-Primary selection, drag/drop acceptance and attention remain
-subsequent work. Consent, text validation, paste
+Drag/drop acceptance and attention remain subsequent work. Consent, text validation, paste
 destination, payload interpretation, terminal consequences and
 scheduling remain with the application. No clipboard-manager
 privilege or hidden scheduler is introduced.

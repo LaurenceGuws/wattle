@@ -44,6 +44,10 @@ fn abiInterface(iface: *const Interface) ?*const c.wl_interface {
         .{ wl.DataDevice, &c.wl_data_device_interface },
         .{ wl.DataOffer, &c.wl_data_offer_interface },
         .{ wl.DataSource, &c.wl_data_source_interface },
+        .{ zwp.PrimarySelectionDeviceManagerV1, &c.zwp_primary_selection_device_manager_v1_interface },
+        .{ zwp.PrimarySelectionDeviceV1, &c.zwp_primary_selection_device_v1_interface },
+        .{ zwp.PrimarySelectionOfferV1, &c.zwp_primary_selection_offer_v1_interface },
+        .{ zwp.PrimarySelectionSourceV1, &c.zwp_primary_selection_source_v1_interface },
         .{ wp.CursorShapeManagerV1, &c.wp_cursor_shape_manager_v1_interface },
         .{ wp.CursorShapeDeviceV1, &c.wp_cursor_shape_device_v1_interface },
         .{ zwp.TextInputManagerV3, &c.zwp_text_input_manager_v3_interface },
@@ -60,6 +64,13 @@ fn abiInterface(iface: *const Interface) ?*const c.wl_interface {
     }) |mapping| {
         if (iface == &mapping[0].interface) return mapping[1];
     }
+    return null;
+}
+
+// The admitted independent server-child constructors share one shape.
+fn offerInterface(parent: *const Interface) ?*const Interface {
+    if (parent == &wl.DataDevice.interface) return &wl.DataOffer.interface;
+    if (parent == &zwp.PrimarySelectionDeviceV1.interface) return &zwp.PrimarySelectionOfferV1.interface;
     return null;
 }
 
@@ -194,11 +205,12 @@ const State = struct {
             for (event.args) |arg| {
                 // Only this pinned independent server child and these
                 // two exact FD event shapes enter the adapter.
-                if (arg.kind == .new_id and !(iface == &wl.DataDevice.interface and opcode == 0 and
-                    event.args.len == 1 and arg.interface == &wl.DataOffer.interface)) return error.UnsupportedVersion;
+                if (arg.kind == .new_id and !(opcode == 0 and event.args.len == 1 and
+                    offerInterface(iface) != null and arg.interface == offerInterface(iface))) return error.UnsupportedVersion;
                 if (arg.kind == .fd and !(event.fdCount() == 1 and
                     ((iface == &wl.Keyboard.interface and opcode == 0) or
-                        (iface == &wl.DataSource.interface and opcode == 1)))) return error.UnsupportedVersion;
+                        (iface == &wl.DataSource.interface and opcode == 1) or
+                        (iface == &zwp.PrimarySelectionSourceV1.interface and opcode == 0)))) return error.UnsupportedVersion;
             }
         }
     }
@@ -238,17 +250,18 @@ const State = struct {
 
     fn adoptOffer(s: *State, unadmitted: *?Proxy, parent: Entry) !Handle {
         const proxy = unadmitted.* orelse return error.InvalidNewId;
+        const iface = offerInterface(parent.iface.?) orelse return error.InvalidNewId;
         const raw = c.wl_proxy_get_id(proxy);
         if (raw < protocol.ObjectId.server_start or
             raw - protocol.ObjectId.server_start >= s.limits.server_slots or
             s.slotFor(proxy) != null or c.wl_proxy_get_display(proxy) != s.display or
-            c.wl_proxy_get_interface(proxy) != &c.wl_data_offer_interface)
+            c.wl_proxy_get_interface(proxy) != (abiInterface(iface) orelse return error.InvalidNewId))
             return error.InvalidNewId;
         // C's server-created proxy inherits its parent's version. The
         // admitted protocol version is capped by the child interface.
-        const version = @min(parent.version, wl.DataOffer.interface.version);
+        const version = @min(parent.version, iface.version);
         if (c.wl_proxy_get_version(proxy) != parent.version) return error.UnsupportedVersion;
-        const h = try s.reserveSlot(&wl.DataOffer.interface, version, true);
+        const h = try s.reserveSlot(iface, version, true);
         const index: usize = @backingInt(h.id);
         errdefer s.discard(index);
         if (c.wl_proxy_add_dispatcher(proxy, dispatcher, s, s) != 0) return error.DispatcherSetup;
@@ -461,8 +474,8 @@ const State = struct {
             // fence. Later in-flight selection/enter events can still
             // reference its wire ID. Immediate proxy destruction makes
             // C's demarshaller fail on those otherwise legal references.
-            if (iface == &wl.Surface.interface or (iface == &wl.DataOffer.interface and entry.late_parent != 0)) return;
-            if (iface != &wl.DataDevice.interface) return error.InvalidObject;
+            if (iface == &wl.Surface.interface or (entry.server and entry.late_parent != 0)) return;
+            if (offerInterface(iface) == null) return error.InvalidObject;
             if (opcode == 0) {
                 const h = try s.adoptOffer(unadmitted, entry);
                 const child = &s.entries.items[@backingInt(h.id)];
@@ -519,7 +532,7 @@ const State = struct {
                     break :blk .{ .fd = a.h };
                 },
                 .new_id => blk: {
-                    if (iface != &wl.DataDevice.interface or opcode != 0 or i != 0) return error.UnsupportedVersion;
+                    if (offerInterface(iface) == null or opcode != 0 or i != 0) return error.UnsupportedVersion;
                     const h = try s.adoptOffer(unadmitted, entry);
                     stamps[i] = h.stamp;
                     break :blk .{ .new_id = h.id };
@@ -547,7 +560,7 @@ const State = struct {
                 .user_data = entry.context,
                 .user_fn = null,
             });
-        } else if (iface == &wl.DataDevice.interface and opcode == 0) {
+        } else if (offerInterface(iface) != null and opcode == 0) {
             // No consumer accepted ownership. The child is locally
             // tracked; fail closed instead of guessing a later
             // selection/drag classification or destroying too early.
@@ -584,14 +597,17 @@ const State = struct {
             if (!std.meta.eql(fence, policy.fence)) continue;
             const parent = try s.lookup(policy.object, null, false);
             if (!parent.retired or parent.proxy == null) return error.InvalidObject;
-            if (parent.iface == &wl.DataDevice.interface) {
+            if (offerInterface(parent.iface.?)) |expected| {
                 for (s.entries.items, 0..) |*child, index| {
                     if (child.late_parent != policy.object.stamp) continue;
-                    std.debug.assert(child.server and child.retired and child.iface == &wl.DataOffer.interface);
-                    const offer: wl.DataOffer = .{ .id = @fromBackingInt(@as(u32, @intCast(index))), .stamp = child.stamp };
+                    std.debug.assert(child.server and child.retired and child.iface == expected);
+                    const h: Handle = .{ .id = @fromBackingInt(@as(u32, @intCast(index))), .stamp = child.stamp };
                     child.retired = false;
                     // No application authority is restored.
-                    try offer.destroy(s.borrow().requests());
+                    if (expected == &wl.DataOffer.interface)
+                        try s.request(h, &wl.DataOffer.interface, 2, &.{}, false)
+                    else
+                        try s.request(h, &zwp.PrimarySelectionOfferV1.interface, 1, &.{}, false);
                 }
             } else if (parent.iface != &wl.Surface.interface) return error.InvalidObject;
             c.wl_proxy_destroy(parent.proxy.?);
@@ -936,9 +952,12 @@ pub const Connection = opaque {
     // zig-audit: acknowledge anytype
     // reason: Match the Zig-wire typed late-child retirement contract for the admitted core tuple.
     pub fn retireWithLateChild(conn: *Connection, object: anytype, comptime release_opcode: u16, comptime event_opcode: u16, comptime child_destroy_opcode: u16) RequestError!void {
-        if (comptime @TypeOf(object) != wl.DataDevice or release_opcode != 2 or event_opcode != 0 or child_destroy_opcode != 2)
+        const T = @TypeOf(object);
+        if (comptime event_opcode != 0 or
+            !((T == wl.DataDevice and release_opcode == 2 and child_destroy_opcode == 2) or
+                (T == zwp.PrimarySelectionDeviceV1 and release_opcode == 1 and child_destroy_opcode == 1)))
             @compileError("unsupported C late-child retirement tuple");
-        return conn.inner().retireAtFence(protocol.handle(object), &wl.DataDevice.interface, release_opcode);
+        return conn.inner().retireAtFence(protocol.handle(object), &T.interface, release_opcode);
     }
 
     /// Same local-only callback retirement. libwayland owns the wire
@@ -1161,7 +1180,7 @@ fn sync(conn: *Connection) !wl.Callback {
 }
 
 test "generated native and C metadata agree for all admitted role and input interfaces" {
-    inline for (.{ wl.Display, wl.Registry, wl.Callback, wl.Compositor, wl.Surface, wl.Region, wl.Shm, wl.ShmPool, wl.Buffer, wl.Output, wl.Seat, wl.Keyboard, wl.Pointer, wl.DataDeviceManager, wl.DataDevice, wl.DataOffer, wl.DataSource, wp.CursorShapeManagerV1, wp.CursorShapeDeviceV1, zwp.TextInputManagerV3, zwp.TextInputV3, xdg.WmBase, xdg.Surface, xdg.Toplevel, zwlr.LayerShellV1, zwlr.LayerSurfaceV1, wp.Viewporter, wp.Viewport, wp.FractionalScaleManagerV1, wp.FractionalScaleV1 }) |T| {
+    inline for (.{ wl.Display, wl.Registry, wl.Callback, wl.Compositor, wl.Surface, wl.Region, wl.Shm, wl.ShmPool, wl.Buffer, wl.Output, wl.Seat, wl.Keyboard, wl.Pointer, wl.DataDeviceManager, wl.DataDevice, wl.DataOffer, wl.DataSource, zwp.PrimarySelectionDeviceManagerV1, zwp.PrimarySelectionDeviceV1, zwp.PrimarySelectionOfferV1, zwp.PrimarySelectionSourceV1, wp.CursorShapeManagerV1, wp.CursorShapeDeviceV1, zwp.TextInputManagerV3, zwp.TextInputV3, xdg.WmBase, xdg.Surface, xdg.Toplevel, zwlr.LayerShellV1, zwlr.LayerSurfaceV1, wp.Viewporter, wp.Viewport, wp.FractionalScaleManagerV1, wp.FractionalScaleV1 }) |T| {
         try testing.expect(metadataMatches(&T.interface, abiInterface(&T.interface).?));
     }
 }

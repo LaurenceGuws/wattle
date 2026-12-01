@@ -61,8 +61,16 @@ python -B zoo/clipboard_live.py --binary zig-out/bin/wattle-clipboard-lab \
 
 Select `-Dwindow-backends=libwayland` and use
 `zig-out/bin/wattle-clipboard-lab-libwayland` for the C transport,
-or build both with `-Dwindow-backends=all`. Both executables use
-the exact same application and Platform source.
+or build both with `-Dwindow-backends=all`. The same build also
+produces `wattle-primary-lab` and `wattle-primary-lab-libwayland`.
+All four executables use the exact same application and Platform
+source. Run the controller with `--primary` and the matching primary
+Lab executable to exercise primary selection; it uses independent
+wl-copy/wl-paste primary requests and holds a distinct ordinary
+clipboard sentinel throughout publication, replacement and clear.
+The ordinary sentinel must remain byte-identical. The Lab retains
+explicit button-driven actions; highlight-to-copy and middle-button
+paste mapping belong to the eventual application, not Platform.
 
 The controller owns a fresh private 1024x720 seat and uses the frozen
 fixture's virtual input actor, ordinary independent wl-copy/wl-paste,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Finite real core clipboard exchange on the existing frozen private fixture.
+"""Finite real ordinary or primary selection exchange on the existing frozen private fixture.
 
 Only synthetic data is published. No physical session, clipboard-manager
 privilege, or fabricated input serial. Independent wl-clipboard traces and
@@ -102,15 +102,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("binary", "fixture-root", "fixture-manifest", "scratch", "out"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--primary", action="store_true", help="Exercise only the primary-selection channel")
     a = parser.parse_args()
+    channel_flag = ["--primary"] if a.primary else []
+    app_id = "wattle-primary-lab" if a.primary else "wattle-clipboard-lab"
     binary = a.binary.resolve(strict=True)
     out = a.out.resolve()
     out.mkdir(mode=0o700)
     os.environ.update(WATTLE_SIM_FIXTURE_ROOT=str(a.fixture_root.resolve(strict=True)),
                       WATTLE_SIM_FIXTURE_MANIFEST=str(a.fixture_manifest.resolve(strict=True)),
                       WATTLE_SIM_SCRATCH=str(a.scratch.resolve(strict=True)))
-    receipt = {"result": "started", "artifact": digest(binary), "outbound": [], "inbound": []}
-    f = child = source = None
+    receipt = {"result": "started", "artifact": digest(binary), "channel": "primary" if a.primary else "clipboard", "outbound": [], "inbound": []}
+    f = child = source = ordinary_source = None
     values = fixture_payloads()
     width, height = 1024, 720
     try:
@@ -135,7 +138,7 @@ def main():
 
         def window():
             windows = f.call("window", "list", "--mapped")
-            if len(windows) != 1 or windows[0]["app_id"] != "wattle-clipboard-lab":
+            if len(windows) != 1 or windows[0]["app_id"] != app_id:
                 return None
             w = windows[0]
             return w if w["geometry"] == {"x": 0, "y": 0, "width": width, "height": height} and w["focused_by_seats"] else None
@@ -164,7 +167,8 @@ def main():
             # client interoperability. Registry advertisements are fine.
             require(not re.search(r"-> .*?(zwlr_data_control_|ext_data_control_)", trace),
                     "data-control request not admitted")
-            require("get_data_device(" in trace, "missing core data device")
+            require(("zwp_primary_selection_device_manager_v1" in trace and ".get_device(" in trace) if a.primary else "get_data_device(" in trace,
+                    "missing selected ordinary device")
 
         def publish(large):
             previous = records.settled
@@ -174,11 +178,23 @@ def main():
             records.inventory(values, previous)
             capture("bundle-large" if large else "bundle")
 
+        if a.primary:
+            sentinel = b"Independent ordinary clipboard sentinel"
+            previous = records.settled
+            with tempfile.TemporaryFile(dir=f.root) as data, (out / "ordinary-copy.log").open("wb") as log:
+                data.write(sentinel)
+                data.seek(0)
+                ordinary_source = subprocess.Popen([str(paths["wl-copy"]), "--foreground", "--type",
+                                                    "text/plain", "--seat", "seat0"], env={**f.env, "WAYLAND_DEBUG": "1"},
+                                                   stdin=data, stdout=subprocess.DEVNULL, stderr=log, start_new_session=True)
+            records.inventory((), previous)
+            wait(window, "primary lab focus restored after ordinary publication")
+
         # Real pointer gesture publishes the bundle. The independent
         # client chooses every representation, including both aliases.
         publish(True)
         for index, (mime, expected) in enumerate(values.items()):
-            p = subprocess.run([str(paths["wl-paste"]), "--no-newline", "--type", mime, "--seat", "seat0"],
+            p = subprocess.run([str(paths["wl-paste"]), *channel_flag, "--no-newline", "--type", mime, "--seat", "seat0"],
                                env={**f.env, "WAYLAND_DEBUG": "1"}, capture_output=True, timeout=12)
             log = out / f"paste-{index:02d}.log"
             log.write_bytes(p.stderr)
@@ -239,7 +255,7 @@ def main():
             with tempfile.TemporaryFile(dir=f.root) as data, log_path.open("wb") as log:
                 data.write(expected)
                 data.seek(0)
-                source = subprocess.Popen([str(paths["wl-copy"]), "--foreground", "--type", mime, "--seat", "seat0"],
+                source = subprocess.Popen([str(paths["wl-copy"]), *channel_flag, "--foreground", "--type", mime, "--seat", "seat0"],
                                           env={**f.env, "WAYLAND_DEBUG": "1"}, stdin=data,
                                           stdout=subprocess.DEVNULL, stderr=log, start_new_session=True)
             # wl-copy may advertise additional textual aliases. They
@@ -266,6 +282,18 @@ def main():
         click(155, 251)
         records.expect("clear")
         records.inventory((), previous)
+        if a.primary:
+            previous = records.settled
+            ordinary_paste = subprocess.run([str(paths["wl-paste"]), "--no-newline", "--type", "text/plain", "--seat", "seat0"],
+                                            env={**f.env, "WAYLAND_DEBUG": "1"}, capture_output=True, timeout=12)
+            (out / "ordinary-paste.log").write_bytes(ordinary_paste.stderr)
+            require(ordinary_paste.returncode == 0 and ordinary_paste.stdout == sentinel, "ordinary clipboard unchanged by primary matrix")
+            trace = ordinary_paste.stderr.decode(errors="replace")
+            require("get_data_device(" in trace and '.receive("text/plain",' in trace and
+                    not re.search(r"-> .*?(zwlr_data_control_|ext_data_control_)", trace), "ordinary sentinel used core protocol")
+            receipt["ordinary_unchanged"] = {"bytes": len(sentinel), "sha256": sha(sentinel)}
+            records.inventory((), previous)
+            wait(window, "primary lab focus restored after ordinary sentinel read")
         warm = sample(child.pid)
         time.sleep(1)
         idle = sample(child.pid)
@@ -283,13 +311,15 @@ def main():
         require(not f.call("window", "list", "--mapped"), "lab surface retired")
         require(f.server.poll() is None and "error in client communication" not in (out / "compositor.log").read_text(), "compositor health")
         receipt.update(result="pass", retirement=retired, closing=closing)
-        print("PASS Clipboard Lab real core exchange", flush=True)
+        print("PASS Clipboard Lab real " + receipt["channel"] + " exchange", flush=True)
     except BaseException as err:
         receipt.update(result="failed", error=str(err))
         raise
     finally:
         if source:
             stop(source)
+        if ordinary_source:
+            stop(ordinary_source)
         if child:
             stop(child)
         if f:

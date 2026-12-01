@@ -64,22 +64,26 @@ facts. Keep one owning connection/domain; borrow typed APIs, retire exact
 readiness interests and preserve buffer/role ownership. A persistent caller
 must define its own reopen policy; inherited descriptor adoption is single-use.
 
-Optional clipboard integration selects `Display.Limits.clipboard`
-before discovery, on either input-enabled transport.
-Window binds one v3 core data-device manager, supplies an exclusive
-selected-seat occurrence lease and current keyboard-focus identity,
-and refuses Display destruction while the lease is held. Selection
-publication consumes one exact delivered real key or framed pointer
-button trigger on the keyboard-focused surface; Window retains the
-actual compositor serial and excludes stale, queued or synthetic
-authority. Manager removal invalidates the selected binding without accumulating rebinds;
-seat replacement does not retarget a lease. Platform owns clipboard
-protocol objects and transfer policy above this seam. See the
+Optional selection integration selects `Display.Limits.clipboard`
+(core data-device v3) and/or `Display.Limits.primary_selection`
+(primary-selection v1) before discovery on either input-enabled
+transport. Window binds at most one manager per enabled channel and
+supplies exclusive typed `SelectionLease(channel)` occurrences for
+the same selected seat and current keyboard focus. The low-level
+data-device seam takes an explicit compile-time `SelectionChannel`;
+Platform supplies the caller-facing owner APIs. Display destruction
+refuses either live lease. Selection publication consumes one exact
+delivered real key or framed pointer transition per channel. Window
+retains the actual compositor serial and excludes stale, queued or
+synthetic authority. Manager removal invalidates only the selected
+binding without accumulating rebinds; seat replacement does not
+retarget either lease. Platform owns selection protocol objects and
+transfer policy above this seam. See the
 [Platform contract](../wattle-platform/README.md).
 
-The libwayland adapter admits the pinned core data-device interfaces,
-server-created data_offer proxies and exact single-descriptor keymap
-and source.send events. Local occurrence IDs are not wire IDs.
+The libwayland adapter admits the pinned core data-device and
+primary-selection v1 interfaces, server-created offer proxies and
+exact single-descriptor keymap and source.send events. Local occurrence IDs are not wire IDs.
 Adapter client/server slot budgets are separately enforced, including
 the server ID range. On refusal, callback-visible rejected proxies
 remain alive only through the terminal C dispatch batch; their local

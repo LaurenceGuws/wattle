@@ -6,7 +6,10 @@ const api = @import("window");
 const Window = api.Window;
 const platform = @import("wattle_platform");
 const clipboard = platform.clipboard;
-const Clipboard = clipboard.Owner(api);
+const primary = @import("selection-options").primary;
+const Clipboard = if (primary) clipboard.PrimaryOwner(api) else clipboard.Owner(api);
+const app_id = if (primary) "wattle-primary-lab" else "wattle-clipboard-lab";
+const app_title = if (primary) "Wattle Primary Selection Lab" else "Wattle Clipboard Lab";
 const render = @import("wattle_render");
 const ui = @import("wattle_ui");
 const image = @import("wattle_image");
@@ -202,7 +205,7 @@ const Lab = struct {
         try draw.clear(.{ .red = 13, .green = 20, .blue = 30 });
         const canvas = try draw.canvas();
         try canvas.fillRect(rect(0, 0, 1024, 83), panel);
-        try painter.draw(canvas, "WATTLE  /  CLIPBOARD LAB", accent, 24, 15);
+        try painter.draw(canvas, if (primary) "WATTLE  /  PRIMARY SELECTION LAB" else "WATTLE  /  CLIPBOARD LAB", accent, 24, 15);
         try painter.draw(canvas, "Synthetic sources | Exact MIME bytes | No automatic reads", quiet, 24, 42);
         try painter.draw(canvas, "PUBLISH", ink, 24, 96);
         try painter.draw(canvas, if (s.focused) "CURRENT SELECTION  /  FOCUSED" else "CURRENT SELECTION  /  NOT FOCUSED", if (s.focused) accent else quiet, 314, 96);
@@ -458,7 +461,8 @@ fn run(init: std.process.Init, allocator: std.mem.Allocator, seconds: u64) !void
         .max_buffer_bytes = 64 * 1024 * 1024,
         .mapped_bytes = 192 * 1024 * 1024,
         .seat_name = "seat0",
-        .clipboard = true,
+        .clipboard = !primary,
+        .primary_selection = primary,
     });
     defer d.destroy() catch |err| std.debug.panic("lab display retirement: {t}", .{err});
     const ready = (try api.wait.nowNs()) + 5 * std.time.ns_per_s;
@@ -482,7 +486,7 @@ fn run(init: std.process.Init, allocator: std.mem.Allocator, seconds: u64) !void
     defer switch (clip.close() catch |err| std.debug.panic("lab clipboard retirement: {t}", .{err})) {
         .retired, .connection_failed => {},
     };
-    const surface = try Window.Surface.create(d, .{ .width = logical.width, .height = logical.height }, .{ .toplevel = .{ .title = "Wattle Clipboard Lab", .app_id = "wattle-clipboard-lab" } });
+    const surface = try Window.Surface.create(d, .{ .width = logical.width, .height = logical.height }, .{ .toplevel = .{ .title = app_title, .app_id = app_id } });
     defer surface.destroy() catch |err| std.debug.panic("lab surface retirement: {t}", .{err});
     const renderer = try render.Renderer.init(allocator, .{ .limits = .{ .max_textures = ui.glyph_cache_capacity, .max_texture_bytes = 1024 * 1024, .max_total_texture_bytes = 8 * 1024 * 1024 } });
     defer renderer.deinit();

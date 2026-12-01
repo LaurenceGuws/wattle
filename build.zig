@@ -68,18 +68,23 @@ pub fn build(b: *std.Build) void {
         const socket_proof = b.createModule(.{ .root_source_file = b.path("wattle-window/src/socket_test_support.zig"), .target = target, .optimize = optimize });
         for ([_][]const u8{ "native", "libwayland" }) |lane| {
             const window = b.modules.get(b.fmt("wattle_window_{s}", .{lane})) orelse continue;
-            const clipboard_test = b.createModule(.{ .root_source_file = b.path("zoo/clipboard_tests.zig"), .target = target, .optimize = optimize });
-            clipboard_test.addImport("wattle_platform", platform);
-            clipboard_test.addImport("window", window);
-            const proof = if (std.mem.eql(u8, lane, "libwayland"))
-                window.import_table.get("client").?.import_table.get("socket-proof").?
-            else
-                socket_proof;
-            clipboard_test.addImport("socket-proof", proof);
-            const run = b.addRunArtifact(b.addTest(.{ .name = b.fmt("clipboard-{s}-tests", .{lane}), .root_module = clipboard_test, .use_llvm = true, .use_lld = false }));
-            run.has_side_effects = true;
-            test_step.dependOn(&run.step);
-            clipboard_step.dependOn(&run.step);
+            for ([_]bool{ false, true }) |primary| {
+                const clipboard_test = b.createModule(.{ .root_source_file = b.path("zoo/clipboard_tests.zig"), .target = target, .optimize = optimize });
+                clipboard_test.addImport("wattle_platform", platform);
+                clipboard_test.addImport("window", window);
+                const proof = if (std.mem.eql(u8, lane, "libwayland"))
+                    window.import_table.get("client").?.import_table.get("socket-proof").?
+                else
+                    socket_proof;
+                clipboard_test.addImport("socket-proof", proof);
+                const options = b.addOptions();
+                options.addOption(bool, "primary", primary);
+                clipboard_test.addOptions("selection-options", options);
+                const run = b.addRunArtifact(b.addTest(.{ .name = b.fmt("{s}-{s}-tests", .{ if (primary) "primary" else "clipboard", lane }), .root_module = clipboard_test, .use_llvm = true, .use_lld = false }));
+                run.has_side_effects = true;
+                test_step.dependOn(&run.step);
+                clipboard_step.dependOn(&run.step);
+            }
         }
     }
     if (b.modules.get("wattle_platform") == null or (b.modules.get("wattle_window_native") == null and b.modules.get("wattle_window_libwayland") == null))

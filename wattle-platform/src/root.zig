@@ -4,7 +4,7 @@
 /// Bounded nonblocking clipboard byte transfer over real Linux pipes.
 pub const transfer = @import("transfer.zig");
 
-/// Ordinary clipboard ownership specialized on a selected Window API.
+/// Independent ordinary and primary selection owners, specialized on Window.
 pub const clipboard = @import("clipboard.zig");
 
 test {

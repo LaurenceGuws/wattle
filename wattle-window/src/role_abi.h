@@ -6,4 +6,5 @@
 #include "tablet.h"
 #include "cursor-shape.h"
 #include "text-input.h"
+#include "primary-selection.h"
 #include <errno.h>

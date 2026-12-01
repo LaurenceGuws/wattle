@@ -13,7 +13,21 @@ const proof = @import("socket-proof");
 const platform = @import("wattle_platform");
 const payloads = @import("clipboard_payloads.zig");
 const clipboard = platform.clipboard;
-const Clipboard = clipboard.Owner(api);
+const is_primary = @import("selection-options").primary;
+const zwp = api.protocols.zwp;
+const Clipboard = if (is_primary) clipboard.PrimaryOwner(api) else clipboard.Owner(api);
+const Manager = if (is_primary) zwp.PrimarySelectionDeviceManagerV1 else wl.DataDeviceManager;
+const Device = if (is_primary) zwp.PrimarySelectionDeviceV1 else wl.DataDevice;
+const Offer = if (is_primary) zwp.PrimarySelectionOfferV1 else wl.DataOffer;
+const Source = if (is_primary) zwp.PrimarySelectionSourceV1 else wl.DataSource;
+const manager_version: u32 = if (is_primary) 1 else 3;
+const unavailable = if (is_primary) error.PrimarySelectionUnavailable else error.ClipboardUnavailable;
+const selection_event: u16 = if (is_primary) 1 else 5;
+const selection_request: u16 = if (is_primary) 0 else 1;
+const destroy_request: u16 = if (is_primary) 1 else 2;
+const receive_request: u16 = if (is_primary) 0 else 1;
+const send_event: u16 = if (is_primary) 0 else 1;
+const cancel_event: u16 = if (is_primary) 1 else 2;
 const endian = @import("builtin").cpu.arch.endian();
 const is_c = @hasDecl(api.client.Connection, "WsiHandles");
 const input_keymap = "xkb_keymap { xkb_keycodes { minimum=8; maximum=255; <AC01>=38; <AC02>=39; <TAB>=23; <LFSH>=50; <LCTL>=37; }; xkb_types { type \"ONE_LEVEL\" { modifiers=None; level_name[Level1]=\"Any\"; }; type \"TWO_LEVEL\" { modifiers=Shift; map[Shift]=Level2; level_name[Level1]=\"Base\"; level_name[Level2]=\"Shift\"; }; }; xkb_compatibility {}; xkb_symbols { key <AC01> { type=\"TWO_LEVEL\", [ a, A ] }; key <AC02> { type=\"ONE_LEVEL\", [ dead_acute ] }; key <TAB> { type=\"ONE_LEVEL\", [ Tab ] }; key <LFSH> { type=\"ONE_LEVEL\", [ Shift_L ] }; key <LCTL> { type=\"ONE_LEVEL\", [ Control_L ] }; modifier_map Shift { <LFSH> }; modifier_map Control { <LCTL> }; }; };\x00";
@@ -42,6 +56,8 @@ const Peer = struct {
     compositor: wire.ObjectId = .null,
     surface_ids: [2]wire.ObjectId = @splat(.null),
     manager: wire.ObjectId = .null,
+    both: bool = false,
+    sibling_manager: wire.ObjectId = .null,
     seat: wire.ObjectId = .null,
     keyboard: wire.ObjectId = .null,
     device: wire.ObjectId = .null,
@@ -59,7 +75,8 @@ const Peer = struct {
             .max_buffer_bytes = 4096,
             .mapped_bytes = 4096,
             .seat_name = "seat0",
-            .clipboard = enabled,
+            .clipboard = (enabled and !is_primary) or p.both,
+            .primary_selection = (enabled and is_primary) or p.both,
             .transport = .{ .incoming_bytes = 4096, .outgoing_bytes = 4096 },
         });
         errdefer p.display.destroy() catch |err| std.debug.panic("fixture display: {t}", .{err});
@@ -75,7 +92,8 @@ const Peer = struct {
         try p.global(1, "wl_compositor", 6);
         try p.global(2, "wl_shm", 1);
         try p.global(3, "xdg_wm_base", 1);
-        if (version != 0) try p.global(4, "wl_data_device_manager", version);
+        if (version != 0) try p.global(4, Manager.interface.name, if (is_primary) 1 else version);
+        if (p.both) try p.global(7, if (is_primary) wl.DataDeviceManager.interface.name else zwp.PrimarySelectionDeviceManagerV1.interface.name, if (is_primary) 3 else 1);
         try p.fence(@fromBackingInt(word(first_sync.payload)));
         try p.flushMetadata();
         var shm: wire.ObjectId = .null;
@@ -88,9 +106,10 @@ const Peer = struct {
                     1 => p.compositor = id,
                     2 => shm = id,
                     4 => {
-                        try t.expectEqual(@as(u32, 3), word(r.payload[r.payload.len - 8 ..]));
+                        try t.expectEqual(manager_version, word(r.payload[r.payload.len - 8 ..]));
                         p.manager = id;
                     },
+                    7 => p.sibling_manager = id,
                     else => {},
                 }
             } else if (r.header.object == .display and r.header.opcode == 0) {
@@ -98,7 +117,8 @@ const Peer = struct {
             } else return error.UnexpectedDiscoveryRequest;
         }
         try t.expect(shm != .null and second_sync != .null);
-        try t.expectEqual(enabled and version >= 3, p.manager != .null);
+        try t.expectEqual(enabled and version != 0 and (is_primary or version >= 3), p.manager != .null);
+        try t.expectEqual(p.both, p.sibling_manager != .null);
         try p.event(shm, &wl.Shm.interface, 0, &.{.{ .uint = 1 }});
         try p.fence(second_sync);
         try t.expect(p.display.ready());
@@ -169,7 +189,7 @@ const Peer = struct {
         }
         const selection = try p.next();
         try t.expectEqual(p.device, selection.header.object);
-        try t.expectEqual(@as(u16, 1), selection.header.opcode);
+        try t.expectEqual(selection_request, selection.header.opcode);
         try t.expectEqual(@backingInt(id), word(selection.payload));
         try t.expectEqual(serial, word(selection.payload[4..]));
         try t.expectEqual(p.length, p.offset);
@@ -181,12 +201,12 @@ const Peer = struct {
         try t.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&pipe, .{ .CLOEXEC = true, .NONBLOCK = true })));
         errdefer proof.close(pipe[0]);
         defer proof.close(pipe[1]);
-        try p.eventFd(source, &wl.DataSource.interface, 1, &.{ .{ .string = mime }, .{ .fd = pipe[1] } }, pipe[1]);
+        try p.eventFd(source, &Source.interface, send_event, &.{ .{ .string = mime }, .{ .fd = pipe[1] } }, pipe[1]);
         return pipe[0];
     }
 
     fn cancelSource(p: *Peer, source: wire.ObjectId) !void {
-        try p.event(source, &wl.DataSource.interface, 2, &.{});
+        try p.event(source, &Source.interface, cancel_event, &.{});
         try p.flushMetadata();
         const destroy = try p.next();
         try t.expectEqual(source, destroy.header.object);
@@ -265,12 +285,12 @@ const Peer = struct {
     }
 
     fn introduce(p: *Peer, id: wire.ObjectId, names: []const [:0]const u8) !void {
-        try p.event(p.device, &wl.DataDevice.interface, 0, &.{.{ .new_id = id }});
-        for (names) |name| try p.event(id, &wl.DataOffer.interface, 0, &.{.{ .string = name }});
+        try p.event(p.device, &Device.interface, 0, &.{.{ .new_id = id }});
+        for (names) |name| try p.event(id, &Offer.interface, 0, &.{.{ .string = name }});
     }
 
     fn select(p: *Peer, id: wire.ObjectId) !void {
-        try p.event(p.device, &wl.DataDevice.interface, 5, &.{.{ .object = id }});
+        try p.event(p.device, &Device.interface, selection_event, &.{.{ .object = id }});
     }
 
     fn pending(p: *Peer) struct { bytes: usize, fds: usize } {
@@ -352,7 +372,7 @@ const Peer = struct {
         try t.expectEqual(@as(usize, 1), count);
         const r = try p.next();
         try t.expectEqual(offer, r.header.object);
-        try t.expectEqual(@as(u16, 1), r.header.opcode);
+        try t.expectEqual(receive_request, r.header.opcode);
         const length = word(r.payload);
         try t.expectEqual(mime.len + 1, length);
         try t.expectEqualSlices(u8, mime, r.payload[4..][0..mime.len]);
@@ -415,7 +435,7 @@ test "one selected seat, real offer replacement and independent pipe occurrence"
         try p.flushMetadata();
         const destroy = try p.next();
         try t.expectEqual(first, destroy.header.object);
-        try t.expectEqual(@as(u16, 2), destroy.header.opcode);
+        try t.expectEqual(destroy_request, destroy.header.opcode);
         try t.expectEqual(p.length, p.offset);
         try t.expectError(error.StaleOffer, clip.inventory(offer, &inventory));
         const next = (try clip.selection()).?;
@@ -439,21 +459,23 @@ test "one selected seat, real offer replacement and independent pipe occurrence"
         try p.focus(b, 14);
         try t.expectError(error.StaleOffer, clip.inventory(moved, &inventory));
 
-        // An unaccepted drag is not a selection and sends no receive.
-        try p.introduce(third, &.{"text/uri-list"});
-        try p.event(p.device, &wl.DataDevice.interface, 1, &.{ .{ .uint = 15 }, .{ .object = p.surface_ids[b.index] }, .{ .fixed = .fromInt(1) }, .{ .fixed = .fromInt(2) }, .{ .object = third } });
-        try p.flushMetadata();
-        const reject = try p.next();
-        try t.expectEqual(third, reject.header.object);
-        try t.expectEqual(@as(u16, 0), reject.header.opcode);
-        try t.expectEqual(@as(u32, 15), word(reject.payload));
-        try t.expectEqual(@as(u32, 0), word(reject.payload[4..]));
-        try p.event(p.device, &wl.DataDevice.interface, 2, &.{});
-        try p.flushMetadata();
-        const drag_destroy = try p.next();
-        try t.expectEqual(third, drag_destroy.header.object);
-        try t.expectEqual(@as(u16, 2), drag_destroy.header.opcode);
-        try t.expectEqual(next.offer, (try clip.selection()).?.offer);
+        if (comptime !is_primary) {
+            // An unaccepted drag is not a selection and sends no receive.
+            try p.introduce(third, &.{"text/uri-list"});
+            try p.event(p.device, &wl.DataDevice.interface, 1, &.{ .{ .uint = 15 }, .{ .object = p.surface_ids[b.index] }, .{ .fixed = .fromInt(1) }, .{ .fixed = .fromInt(2) }, .{ .object = third } });
+            try p.flushMetadata();
+            const reject = try p.next();
+            try t.expectEqual(third, reject.header.object);
+            try t.expectEqual(@as(u16, 0), reject.header.opcode);
+            try t.expectEqual(@as(u32, 15), word(reject.payload));
+            try t.expectEqual(@as(u32, 0), word(reject.payload[4..]));
+            try p.event(p.device, &wl.DataDevice.interface, 2, &.{});
+            try p.flushMetadata();
+            const drag_destroy = try p.next();
+            try t.expectEqual(third, drag_destroy.header.object);
+            try t.expectEqual(@as(u16, 2), drag_destroy.header.opcode);
+            try t.expectEqual(next.offer, (try clip.selection()).?.offer);
+        }
 
         // Server object number reuse must not resurrect an older identity.
         try p.introduce(first, &.{"text/plain"});
@@ -502,11 +524,11 @@ test "one selected seat, real offer replacement and independent pipe occurrence"
 test "clipboard discovery is opt-in and selected manager retirement invalidates the lease" {
     const fd_before = try proof.fdCount();
     {
-        for ([_]u32{ 0, 2, 4 }) |version| {
+        for (if (is_primary) [_]u32{ 0, 4 } else [_]u32{ 0, 2, 4 }) |version| {
             var p: Peer = .{};
             try p.init(version != 4, version);
             defer p.deinit();
-            try t.expectError(error.ClipboardUnavailable, Clipboard.open(t.allocator, p.display, .{ .committed_bytes = 1 }));
+            try t.expectError(unavailable, Clipboard.open(t.allocator, p.display, .{ .committed_bytes = 1 }));
         }
         var p: Peer = .{};
         try p.init(true, 3);
@@ -529,15 +551,15 @@ test "clipboard discovery is opt-in and selected manager retirement invalidates 
         try p.flushMetadata();
         const destroy = try p.next();
         try t.expectEqual(first, destroy.header.object);
-        try t.expectEqual(@as(u16, 2), destroy.header.opcode);
+        try t.expectEqual(destroy_request, destroy.header.opcode);
         const release = try p.next();
         try t.expectEqual(p.device, release.header.object);
-        try t.expectEqual(@as(u16, 2), release.header.opcode);
+        try t.expectEqual(destroy_request, release.header.opcode);
         try p.finishRetirement(p.device);
-        try p.global(7, "wl_data_device_manager", 4);
+        try p.global(7, Manager.interface.name, manager_version);
         try p.flushMetadata();
         try t.expectEqual(@as(usize, 0), p.length);
-        try t.expectError(error.ClipboardUnavailable, Clipboard.open(t.allocator, p.display, .{ .committed_bytes = 1 }));
+        try t.expectError(unavailable, Clipboard.open(t.allocator, p.display, .{ .committed_bytes = 1 }));
     }
     try t.expectEqual(fd_before, try proof.fdCount());
 }
@@ -694,10 +716,10 @@ test "selected seat replacement does not retarget the attached owner" {
         try p.flushMetadata();
         const destroy = try p.next();
         try t.expectEqual(first, destroy.header.object);
-        try t.expectEqual(@as(u16, 2), destroy.header.opcode);
+        try t.expectEqual(destroy_request, destroy.header.opcode);
         const release = try p.next();
         try t.expectEqual(old_device, release.header.object);
-        try t.expectEqual(@as(u16, 2), release.header.opcode);
+        try t.expectEqual(destroy_request, release.header.opcode);
         try p.finishRetirement(old_device);
         // Explicitly attach a new owner to the new seat occurrence.
         const replacement = try p.attach(t.allocator, .{ .committed_bytes = 8 });
@@ -849,7 +871,7 @@ test "partial clipboard wire retirement poisons before freeing callback state" {
             const queued = p.display.conn.testSession().pending().bytes;
             const final = wire.wire.Header.decode(queued[4088..4096]);
             try t.expectEqual(first, final.object);
-            try t.expectEqual(@as(u16, 2), final.opcode);
+            try t.expectEqual(destroy_request, final.opcode);
         }
     }
     try t.expectEqual(before, try proof.fdCount());
@@ -867,7 +889,7 @@ test "late server offers on a released device get exact independent destructors"
         try p.flushMetadata();
         const release = try p.next();
         try t.expectEqual(old, release.header.object);
-        try t.expectEqual(@as(u16, 2), release.header.opcode);
+        try t.expectEqual(destroy_request, release.header.opcode);
         const retirement_fence = try p.retirementFence();
         // Already in-flight events may arrive after the client queues
         // release. The owner allocation is gone; independently created
@@ -882,7 +904,7 @@ test "late server offers on a released device get exact independent destructors"
         try p.flushMetadata();
         const destroy = try p.next();
         try t.expectEqual(first, destroy.header.object);
-        try t.expectEqual(@as(u16, 2), destroy.header.opcode);
+        try t.expectEqual(destroy_request, destroy.header.opcode);
         try t.expectEqual(p.length, p.offset);
         if (comptime !is_c)
             try p.event(.display, &wl.Display.interface, 1, &.{.{ .uint = @backingInt(old) }});
@@ -912,7 +934,7 @@ test "late independent offer destructor refusal is terminal and locally clean" {
         try p.flushMetadata();
         const release = try p.next();
         try t.expectEqual(p.device, release.header.object);
-        try t.expectEqual(@as(u16, 2), release.header.opcode);
+        try t.expectEqual(destroy_request, release.header.opcode);
         const fence_id = try p.retirementFence();
         const s = try p.top();
         for (0..170) |_| try s.surface.damageBuffer(p.display.conn.requests(), 0, 0, 1, 1);
@@ -1030,7 +1052,7 @@ test "publication captures exact opaque multi-MIME bytes and retains cancelled s
         const invalid = try proof.marker(7);
         defer proof.close(invalid);
         const fd_count = try proof.fdCount();
-        try p.eventFd(source, &wl.DataSource.interface, 1, &.{ .{ .string = "text/html" }, .{ .fd = invalid } }, invalid);
+        try p.eventFd(source, &Source.interface, send_event, &.{ .{ .string = "text/html" }, .{ .fd = invalid } }, invalid);
         try t.expectEqual(fd_count, try proof.fdCount());
         try t.expectEqual(@as(u64, 2), clip.refusedSends());
 
@@ -1097,7 +1119,7 @@ test "publication captures exact opaque multi-MIME bytes and retains cancelled s
         try p.flushMetadata();
         const unset = try p.next();
         try t.expectEqual(p.device, unset.header.object);
-        try t.expectEqual(@as(u16, 1), unset.header.opcode);
+        try t.expectEqual(selection_request, unset.header.opcode);
         try t.expectEqual(@as(u32, 0), word(unset.payload));
         try t.expectEqual(@as(u32, 4), word(unset.payload[4..]));
         try p.cancelSource(replacement);
@@ -1418,6 +1440,176 @@ test "publication is explicit and constructor allocation refusal leaves no lease
         try t.expectError(error.PublicationDisabled, clip.clear(trigger));
         try t.expectError(error.PublicationDisabled, clip.sendInterest(0));
         try t.expectEqual(@as(usize, 0), p.pending().bytes);
+    }
+    try t.expectEqual(before, try proof.fdCount());
+}
+
+test "two selection channels share the seat but not offers, read jobs, sources or trigger consumption" {
+    // Run once per transport, from the ordinary instantiation. Both
+    // channels are real objects on the very same connection.
+    if (comptime is_primary) return error.SkipZigTest;
+    const before = try proof.fdCount();
+    {
+        var p: Peer = .{ .both = true };
+        try p.init(true, 3);
+        defer p.deinit();
+        const ordinary = try p.attach(t.allocator, .{ .committed_bytes = 8, .publication = publication_limits });
+        var ordinary_closed = false;
+        defer if (!ordinary_closed) closeClipboard(ordinary);
+        const Primary = clipboard.PrimaryOwner(api);
+        const primary = try Primary.open(t.allocator, p.display, .{ .committed_bytes = 8, .publication = publication_limits });
+        var primary_closed = false;
+        defer if (!primary_closed) {
+            switch (primary.close() catch |err| std.debug.panic("primary retirement: {t}", .{err})) {
+                .retired, .connection_failed => {},
+            }
+        };
+        try p.flushMetadata();
+        const get = try p.next();
+        try t.expectEqual(p.sibling_manager, get.header.object);
+        try t.expectEqual(@as(u16, 1), get.header.opcode);
+        const primary_device: wire.ObjectId = @fromBackingInt(word(get.payload));
+        try t.expectEqual(p.seat, @as(wire.ObjectId, @fromBackingInt(word(get.payload[4..]))));
+        try t.expectEqual(p.length, p.offset);
+        try t.expectError(error.DataDeviceBorrowed, Primary.open(t.allocator, p.display, .{ .committed_bytes = 8 }));
+        const surface = try p.top();
+        try p.keymap();
+        try p.focus(surface, 1);
+        try p.introduce(first, &.{"text/plain"});
+        try p.select(first);
+        const co = (try ordinary.selection()).?;
+        try p.event(primary_device, &zwp.PrimarySelectionDeviceV1.interface, 0, &.{.{ .new_id = second }});
+        try p.event(second, &zwp.PrimarySelectionOfferV1.interface, 0, &.{.{ .string = "text/plain" }});
+        try p.event(primary_device, &zwp.PrimarySelectionDeviceV1.interface, 1, &.{.{ .object = second }});
+        const po = (try primary.selection()).?;
+        try t.expect(co.device != po.device and co.offer != po.offer);
+        try t.expectError(error.StaleOffer, ordinary.receive(po, "text/plain", 0, bounds(4)));
+        try t.expectError(error.StaleOffer, primary.receive(co, "text/plain", 0, bounds(4)));
+        const read = try ordinary.receive(co, "text/plain", 0, bounds(4));
+        defer if (!ordinary_closed) cancelRead(ordinary, read);
+        var writer = try p.receiveFd(first, "text/plain");
+        defer if (writer >= 0) proof.close(writer);
+        const pr = try primary.receive(po, "text/plain", 0, bounds(4));
+        var primary_read_live = true;
+        defer if (primary_read_live) primary.cancel(pr) catch |err| std.debug.panic("primary read retirement: {t}", .{err});
+        var fds: [1]wire.Fd = undefined;
+        var count: usize = 0;
+        try p.flush(&fds, &count);
+        try t.expectEqual(@as(usize, 1), count);
+        var primary_writer = fds[0];
+        defer if (primary_writer >= 0) proof.close(primary_writer);
+        const request = try p.next();
+        try t.expectEqual(second, request.header.object);
+        try t.expectEqual(@as(u16, 0), request.header.opcode);
+        try t.expectEqualStrings("text/plain", request.payload[4..14]);
+        try t.expectEqual(p.length, p.offset);
+        try t.expectError(error.StaleRead, primary.cancel(read));
+        try t.expectError(error.StaleRead, ordinary.cancel(pr));
+
+        // Same real gesture permits one explicit call per channel.
+        try p.key(2, true);
+        const trigger = try p.deliveredTrigger(surface);
+        try ordinary.publish(trigger, &.{"core"}, &one_representation);
+        const source = try p.published(2, &one_representation);
+        try t.expectError(error.StaleDataTrigger, ordinary.clear(trigger));
+        try primary.publish(trigger, &.{"prim"}, &one_representation);
+        try t.expectError(error.StaleDataTrigger, primary.clear(trigger));
+        try p.flushMetadata();
+        const create = try p.next();
+        try t.expectEqual(p.sibling_manager, create.header.object);
+        try t.expectEqual(@as(u16, 0), create.header.opcode);
+        const ps: wire.ObjectId = @fromBackingInt(word(create.payload));
+        const advertised = try p.next();
+        try t.expectEqual(ps, advertised.header.object);
+        try t.expectEqual(@as(u16, 0), advertised.header.opcode);
+        const selection = try p.next();
+        try t.expectEqual(primary_device, selection.header.object);
+        try t.expectEqual(@as(u16, 0), selection.header.opcode);
+        try t.expectEqual(@backingInt(ps), word(selection.payload));
+        try t.expectEqual(@as(u32, 2), word(selection.payload[4..]));
+        try t.expectEqual(p.length, p.offset);
+
+        // Primary withdrawal cannot clear core or cancel a core send.
+        const core_fd = try p.sendRequest(source, "text/plain");
+        defer proof.close(core_fd);
+        const core_send = (try ordinary.sendInterest(0)).?.id;
+        defer if (!ordinary_closed) cancelSend(ordinary, core_send);
+        var pipe: [2]wire.Fd = undefined;
+        try t.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&pipe, .{ .CLOEXEC = true, .NONBLOCK = true })));
+        defer proof.close(pipe[0]);
+        {
+            defer proof.close(pipe[1]);
+            try p.eventFd(ps, &zwp.PrimarySelectionSourceV1.interface, 0, &.{ .{ .string = "text/plain" }, .{ .fd = pipe[1] } }, pipe[1]);
+        }
+        const primary_send = (try primary.sendInterest(0)).?.id;
+        var primary_send_live = true;
+        defer if (primary_send_live) primary.cancelSend(primary_send) catch |err| std.debug.panic("primary send retirement: {t}", .{err});
+        try t.expectError(error.StaleSend, ordinary.cancelSend(primary_send));
+        try t.expectError(error.StaleSend, primary.cancelSend(core_send));
+        try p.event(primary_device, &zwp.PrimarySelectionDeviceV1.interface, 1, &.{.{ .object = .null }});
+        try p.event(ps, &zwp.PrimarySelectionSourceV1.interface, 1, &.{});
+        try p.flushMetadata();
+        const destroy_offer = try p.next();
+        try t.expectEqual(second, destroy_offer.header.object);
+        try t.expectEqual(@as(u16, 1), destroy_offer.header.opcode);
+        const destroy_source = try p.next();
+        try t.expectEqual(ps, destroy_source.header.object);
+        try t.expectEqual(@as(u16, 1), destroy_source.header.opcode);
+        try t.expectEqual(p.length, p.offset);
+        try t.expect((try primary.selection()) == null);
+        try t.expectEqual(co, (try ordinary.selection()).?);
+        try t.expectEqual(@as(usize, 4), primary.retainedBytes());
+
+        try t.expectEqual(@as(usize, 4), linux.write(writer, "core", 4));
+        proof.close(writer);
+        writer = -1;
+        try t.expectEqual(@as(usize, 4), linux.write(primary_writer, "prim", 4));
+        proof.close(primary_writer);
+        primary_writer = -1;
+        var bytes: [8]u8 = undefined;
+        try t.expectEqual(platform.transfer.Progress{ .bytes = 4 }, try primary.step(pr, 1, true, &bytes));
+        try t.expectEqualStrings("prim", bytes[0..4]);
+        try t.expectEqual(platform.transfer.Progress.complete, try primary.step(pr, 2, true, &bytes));
+        primary_read_live = false;
+        try t.expectEqual(platform.transfer.Progress{ .bytes = 4 }, try ordinary.step(read, 1, true, &bytes));
+        try t.expectEqualStrings("core", bytes[0..4]);
+        try t.expectEqual(platform.transfer.Progress.complete, try ordinary.step(read, 2, true, &bytes));
+
+        const progress = try primary.stepSend(primary_send, try api.wait.nowNs(), true);
+        primary_send_live = progress != .complete;
+        try t.expectEqual(platform.transfer.Progress.complete, progress);
+        try t.expectEqual(@as(usize, 4), linux.read(pipe[0], &bytes, bytes.len));
+        try t.expectEqualStrings("prim", bytes[0..4]);
+        try verifyEof(pipe[0]);
+        try t.expectEqual(@as(usize, 0), primary.retainedBytes());
+        try drainSend(ordinary, core_send, core_fd, "core");
+
+        // Global removal revokes the removed channel, not the sibling's
+        // delivered publication authority or existing source.
+        try p.key(3, false);
+        const next = try p.deliveredTrigger(surface);
+        try p.remove(7);
+        try t.expectError(error.StaleDataDevice, primary.clear(next));
+        try ordinary.clear(next);
+        try p.flushMetadata();
+        const cleared = try p.next();
+        try t.expectEqual(p.device, cleared.header.object);
+        try t.expectEqual(@as(u16, 1), cleared.header.opcode);
+        try t.expectEqual(@as(u32, 0), word(cleared.payload));
+        try t.expectEqual(@as(u32, 3), word(cleared.payload[4..]));
+        try t.expectEqual(p.length, p.offset);
+        try t.expectEqual(clipboard.Retirement.retired, try primary.close());
+        primary_closed = true;
+        try t.expectError(error.DataDeviceBorrowed, p.display.destroy());
+        try p.flushMetadata();
+        const release = try p.next();
+        try t.expectEqual(primary_device, release.header.object);
+        try t.expectEqual(@as(u16, 1), release.header.opcode);
+        try p.finishRetirement(primary_device);
+        try t.expectEqual(co, (try ordinary.selection()).?);
+        try p.cancelSource(source);
+        try t.expectEqual(clipboard.Retirement.retired, try ordinary.close());
+        ordinary_closed = true;
     }
     try t.expectEqual(before, try proof.fdCount());
 }

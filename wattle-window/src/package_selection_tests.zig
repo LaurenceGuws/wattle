@@ -69,3 +69,29 @@ test "public input and CPU specializations share one model identity" {
     try exercise(native, li);
     try exercise(ni, lib);
 }
+
+test "CPU-only modules refuse either selection channel before consuming a socket" {
+    const before = try fixture.fdCount();
+    inline for (.{ native, lib }) |api| {
+        for ([_]bool{ false, true }) |primary| {
+            const sockets = try fixture.sockets();
+            defer fixture.close(sockets[1]);
+            var fd = sockets[0];
+            defer if (fd >= 0) fixture.close(fd);
+            var domain = api.Domain.init(1);
+            defer domain.deinit() catch |err| std.debug.panic("package fixture domain retirement: {t}", .{err});
+            try testing.expectError(error.BackendUnavailable, api.Window.Display.adopt(testing.allocator, &domain, &fd, .{
+                .surfaces = 1,
+                .buffers_per_surface = 2,
+                .max_side = 128,
+                .max_buffer_bytes = 4096,
+                .mapped_bytes = 8192,
+                .clipboard = !primary,
+                .primary_selection = primary,
+            }));
+            try testing.expectEqual(sockets[0], fd);
+            try testing.expectEqual(@as(usize, 0), domain.count);
+        }
+    }
+    try testing.expectEqual(before, try fixture.fdCount());
+}

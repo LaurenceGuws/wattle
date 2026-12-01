@@ -42,6 +42,38 @@ pub const Key = struct {
     }
 };
 
+/// Independent ordinary and primary selection channels on one seat.
+pub const SelectionChannel = enum { clipboard, primary };
+
+/// Exact manager type for the selected protocol.
+pub fn SelectionManager(comptime channel: SelectionChannel) type {
+    return switch (channel) {
+        .clipboard => wl.DataDeviceManager,
+        .primary => zwp.PrimarySelectionDeviceManagerV1,
+    };
+}
+
+fn SelectionBinding(comptime channel: SelectionChannel) type {
+    return struct {
+        const Binding = @This();
+        requested: bool = false,
+        global: ?u32 = null,
+        manager: ?SelectionManager(channel) = null,
+        removed: bool = false,
+        lease: u64 = 0,
+        seat: ?wl.Seat = null,
+        serial: u64 = 0,
+        floor: u64 = 0,
+        trigger: ?struct { id: DataTrigger, serial: u32 } = null,
+
+        /// Invalidate queued and delivered authority for this channel alone.
+        pub fn revoke(binding: *Binding, sequence: u64) void {
+            binding.floor = sequence;
+            binding.trigger = null;
+        }
+    };
+}
+
 /// One exact delivered real input occurrence; not a raw compositor serial.
 pub const DataTrigger = struct { surface: wl.Surface, ticket: u64 };
 
@@ -66,7 +98,7 @@ pub const Event = struct {
         ime, // Marker for a separately bounded payload; use popDeliveryFor.
     },
 
-    /// Candidate clipboard authority exists only for an admitted physical transition.
+    /// Candidate selection authority exists only for an admitted physical transition.
     pub fn dataTrigger(event: Event) ?DataTrigger {
         if (event.data_ticket == 0) return null;
         return .{ .surface = event.surface, .ticket = event.data_ticket };
@@ -103,16 +135,11 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
         // A leave/enter of the same surface must invalidate an older
         // authorization. Saturation permanently refuses fresh authority.
         keyboard_focus_sequence: u64 = 0,
-        data_requested: bool = false,
-        data_global: ?u32 = null,
-        data_manager: ?wl.DataDeviceManager = null,
-        data_removed: bool = false,
-        data_lease: u64 = 0,
-        data_seat: ?wl.Seat = null,
-        data_serial: u64 = 0,
+        selections: struct {
+            clipboard: SelectionBinding(.clipboard) = .{},
+            primary: SelectionBinding(.primary) = .{},
+        } = .{},
         trigger_sequence: u64 = 0,
-        trigger_floor: u64 = 0,
-        trigger: ?struct { id: DataTrigger, serial: u32 } = null,
         pointer_focus: ?wl.Surface = null,
         pointer_serial: ?u32 = null,
         pointer_sequence: u64 = 0,
@@ -210,48 +237,58 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
             std.mem.copyForwards(Event, p.queue[i..p.count], p.queue[i + 1 ..][0 .. p.count - i]);
             if (event.dataTrigger()) |id| {
                 // Delivery, not mere queue membership, grants authority.
-                // The focus/lease retirement floor excludes stale queued
-                // events, including events on the same re-entered surface.
-                if (id.ticket > p.trigger_floor) {
-                    p.trigger_floor = id.ticket;
-                    p.trigger = null;
-                    if (p.data_lease != 0 and p.keyboard_focus != null and same(p.keyboard_focus.?, id.surface)) {
-                        const serial = switch (event.value) {
-                            .key => |key| key.serial,
-                            .button => |button| if (p.pointer_focus != null and same(p.pointer_focus.?, id.surface)) button.serial else null,
-                            else => null,
-                        };
-                        if (serial) |value| p.trigger = .{ .id = id, .serial = value };
+                // Each channel has an independent lease, revocation floor
+                // and one-use trigger. Neither implicitly publishes.
+                inline for (std.enums.values(SelectionChannel)) |channel| {
+                    const binding = &@field(p.selections, @tagName(channel));
+                    if (id.ticket > binding.floor) {
+                        binding.revoke(id.ticket);
+                        if (binding.lease != 0 and !binding.removed and p.keyboard_focus != null and same(p.keyboard_focus.?, id.surface)) {
+                            const serial = switch (event.value) {
+                                .key => |key| key.serial,
+                                .button => |button| if (p.pointer_focus != null and same(p.pointer_focus.?, id.surface)) button.serial else null,
+                                else => null,
+                            };
+                            if (serial) |value| binding.trigger = .{ .id = id, .serial = value };
+                        }
                     }
                 }
             }
             return event;
         }
 
-        /// Invalidate both delivered and queued clipboard authorization.
+        /// Invalidate both channels on shared focus/input retirement.
         pub fn revokeDataTrigger(p: *Self) void {
-            p.trigger_floor = p.trigger_sequence;
-            p.trigger = null;
+            inline for (std.enums.values(SelectionChannel)) |channel|
+                @field(p.selections, @tagName(channel)).revoke(p.trigger_sequence);
         }
 
         fn issueDataTicket(p: *Self, surface: wl.Surface) !u64 {
-            if (p.data_lease == 0 or p.data_removed or p.keyboard_focus == null or !same(p.keyboard_focus.?, surface)) return 0;
+            if (p.keyboard_focus == null or !same(p.keyboard_focus.?, surface)) return 0;
+            var eligible = false;
+            inline for (std.enums.values(SelectionChannel)) |channel| {
+                const binding = &@field(p.selections, @tagName(channel));
+                if (binding.lease != 0 and !binding.removed) eligible = true;
+            }
+            if (!eligible) return 0;
             p.trigger_sequence = std.math.add(u64, p.trigger_sequence, 1) catch return error.IdentityExhausted;
             return p.trigger_sequence;
         }
 
         /// Check a delivered trigger before allocating publication storage.
-        pub fn checkDataTrigger(p: *const Self, id: DataTrigger) !void {
-            const trigger = p.trigger orelse return error.StaleDataTrigger;
+        pub fn checkDataTrigger(p: *const Self, comptime channel: SelectionChannel, id: DataTrigger) !void {
+            const binding = &@field(p.selections, @tagName(channel));
+            const trigger = binding.trigger orelse return error.StaleDataTrigger;
             if (!std.meta.eql(trigger.id, id) or p.keyboard_focus == null or !same(p.keyboard_focus.?, id.surface))
                 return error.StaleDataTrigger;
         }
 
-        /// Consume exactly one delivered trigger. Return only the internally retained serial.
-        pub fn takeDataSerial(p: *Self, id: DataTrigger) !u32 {
-            try p.checkDataTrigger(id);
-            const serial = p.trigger.?.serial;
-            p.trigger = null;
+        /// Consume one delivered trigger for this channel only.
+        pub fn takeDataSerial(p: *Self, comptime channel: SelectionChannel, id: DataTrigger) !u32 {
+            try p.checkDataTrigger(channel, id);
+            const binding = &@field(p.selections, @tagName(channel));
+            const serial = binding.trigger.?.serial;
+            binding.trigger = null;
             return serial;
         }
 
@@ -428,15 +465,19 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
             }
             switch (event) {
                 .global => |g| {
-                    if (p.data_requested and std.mem.eql(u8, g.interface, "wl_data_device_manager")) {
-                        // Core v3 has explicit device retirement and drag
-                        // rejection. The manager itself has no destructor
-                        // before v4; never accumulate rebindings.
-                        if (p.data_manager == null and !p.data_removed and g.version >= 3) {
-                            p.data_manager = try reg.bind(conn.requests(), g.name, wl.DataDeviceManager, 3);
-                            p.data_global = g.name;
+                    inline for (std.enums.values(SelectionChannel)) |channel| {
+                        const binding = &@field(p.selections, @tagName(channel));
+                        const Manager = SelectionManager(channel);
+                        const version = if (channel == .clipboard) 3 else 1;
+                        if (binding.requested and std.mem.eql(u8, g.interface, Manager.interface.name)) {
+                            // Bind once per channel. No implicit rebinding
+                            // after removal or competition between seats.
+                            if (binding.manager == null and !binding.removed and g.version >= version) {
+                                binding.manager = try reg.bind(conn.requests(), g.name, Manager, version);
+                                binding.global = g.name;
+                            }
+                            return true;
                         }
-                        return true;
                     }
                     if (p.ime_requested and std.mem.eql(u8, g.interface, "zwp_text_input_manager_v3")) {
                         if (p.ime_manager != null) return true;
@@ -461,11 +502,14 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
                     return error.SeatLimit;
                 },
                 .global_remove => |r| {
-                    if (p.data_global == r.name) {
-                        p.data_removed = true;
-                        p.data_global = null;
-                        p.revokeDataTrigger();
-                        return true;
+                    inline for (std.enums.values(SelectionChannel)) |channel| {
+                        const binding = &@field(p.selections, @tagName(channel));
+                        if (binding.global == r.name) {
+                            binding.removed = true;
+                            binding.global = null;
+                            binding.revoke(p.trigger_sequence);
+                            return true;
+                        }
                     }
                     if (p.ime_global == r.name) return error.ImeManagerRemoved;
                     for (&p.seats) |*slot| {
