@@ -24,11 +24,12 @@ obligation. SDL remains a comparison reference where capabilities overlap.
 | [wattle-image](wattle-image/README.md) | Bounded static raster decoding | Pinned private STB |
 | [wattle-ui](wattle-ui/README.md) | Text, widgets and optional icons | Render, pinned Howl Text |
 | [wattle-window](wattle-window/README.md) | Wayland connections, presentation and input | Pinned protocol inputs; optional XKB and libwayland |
-| [wattle-platform](wattle-platform/README.md) | Bounded clipboard transfer foundation | Zig standard library |
+| [wattle-platform](wattle-platform/README.md) | Clipboard transfers and focused offer receive | Zig standard library; caller-selected Window API for clipboard |
 
-Platform's initial Linux package owns bounded clipboard pipe transfers.
-Wayland selection/offer ownership, primary selection, drag/drop and attention
-remain planned; no complete clipboard provider is implied.
+Platform owns bounded clipboard pipe transfers and ordinary focused
+Wayland offer/receive ownership on the Zig-wire transport. Source
+publication, libwayland clipboard parity, primary selection, drag/drop
+acceptance and attention remain separate qualification work.
 CPU drawing and presentation are implemented; GPU
 rendering and presentation are not implied by the public exports. The
 private GPU, driver WSI and explicit DMA-BUF qualification graphs are

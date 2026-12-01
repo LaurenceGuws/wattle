@@ -1,9 +1,11 @@
 # Wattle Platform
 
-Caller-driven graphical application integration mechanisms. The initial
-Linux package owns bounded clipboard pipe transfer, not clipboard
-protocol ownership or application policy. No Window, renderer, text,
-SDL, libc or other foreign library dependency in this slice.
+Caller-driven graphical application integration mechanisms. Linux
+clipboard pipe mechanics are independent of Window, rendering, text
+and foreign libraries. Ordinary focused clipboard receive specializes
+on the caller's exact selected Window API; no package-local connection
+or seat is created. Source publication and other integrations are
+not yet admitted.
 
 ## Transfer contract
 
@@ -21,8 +23,7 @@ must not concurrently alter file status flags.
 These are unique caller-owned values, not copyable ownership tokens:
 do not copy a live transfer, overwrite its fields or retain its
 borrowed readiness descriptor after cancellation/retirement. The
-higher-level protocol owner will issue exact occurrence-scoped job
-identities. This package does not yet expose that owner.
+clipboard owner below supplies exact occurrence-scoped receive identities.
 
 The caller provides absolute monotonic total deadline, sliding idle
 duration and maximum bytes. A single service step performs at most
@@ -55,6 +56,80 @@ closed peers are recoverable errors; an impossible signal-mask
 restoration failure is terminal. Kernel pipe allocations and caller
 payload buffers are outside the zero-Zig-heap transfer claim.
 
+## Focused clipboard receive
+
+`clipboard.Owner(window)` specializes on the input-enabled Zig-wire
+Window module. Set `Display.Limits.clipboard = true` before opening
+that Display. The selected core data-device manager must support v3.
+Attach once discovery and selected-seat admission have completed.
+The owner borrows the exact Window connection and seat occurrence;
+Display destruction refuses a live borrow. No independent registry,
+input serial, connection, worker or wait loop. Libwayland and CPU-only
+Window reject clipboard admission until their relevant capabilities
+are qualified.
+
+```zig
+const window = @import("wattle_window");
+const platform = @import("wattle_platform");
+const Clipboard = platform.clipboard.Owner(window);
+// display is the already-discovered, clipboard-enabled Window Display.
+const clip = try Clipboard.open(allocator, display, .{
+    .readers = 2,
+    .committed_bytes = 32 * 1024 * 1024,
+});
+```
+
+A server-created data offer collects a complete MIME inventory before
+the selection event publishes it. Each lazy offer allocation holds at
+most 256 distinct names and 4096 bytes including terminators; at most
+four offers live at once. Empty, embedded-NUL or excessive metadata
+makes the whole inventory unavailable, not partially usable. The
+caller can copy an inventory snapshot, with no implicit payload
+receive. The owner allocates fixed job state once, admits one to eight
+concurrent receivers, and checks the sum of their requested byte caps.
+This is admission accounting, not actual kernel or payload memory.
+
+Selection can precede keyboard enter. New reads require the exact
+current eligible keyboard focus and selection occurrence. Leave/enter
+invalidates old focus tickets, including same-surface re-entry.
+Same-client focus moves do not necessarily send a new selection event;
+the compositor is responsible for the core protocol's fresh selection
+event on external focus acquisition. While unfocused the retained
+offer cannot be used. Superseding or null selection destroys the
+previous offer. A drag offer is explicitly refused, never published
+as clipboard, and retired at leave/drop. No accepted drag operation
+or primary-selection authority is implemented here.
+
+After caller authorization, `receive` checks the exact offer and
+offered MIME, available job capacity and byte cap, creates a bounded
+pipe and moves its producer descriptor into the one queued request.
+Atomic queue refusal closes both local pipe ends, with no job or
+byte-cap commitment. The job has an exact device/slot/serial ID,
+not a bare FD. Selection/focus/seat replacement cannot retarget
+an already admitted pipe. The caller decides whether to cancel it
+and owns destination/payload accumulation. Poll `interest` and service
+`step` against absolute caller deadlines; EOF completes the job,
+terminal errors/cancel retire it, stale IDs refuse. Connection failure
+does not prove an empty successful clipboard. No heap allocation in
+Platform receive admission/service; transport queues and caller
+buffers have separate ownership.
+
+Retire all local reads before `close`; it consumes the owner on either
+returned retirement variant. The exact device borrow survives until
+its protocol objects retire or the connection is poisoned. The native
+transport has explicit late-child disposal for independently introduced
+offers arriving on a released device before its ordered delete_id.
+A compound retirement failure poisons before freeing callback state;
+the Display then owns terminal connection retirement. Manager removal
+invalidates new requests without implicit rebinding. Seat replacement
+requires explicit old-owner retirement and new admission.
+
+The allocation count and bytes are scoped to Platform metadata, not
+the Window transport or actual paste payloads. `metadataBytes` reports
+that exact retained object extent. Real display and source publication
+qualification are still required; the initial integrated proof is a
+controlled Unix socket peer with actual SCM_RIGHTS pipe transfers.
+
 ## Build and consume
 
 Zig 0.17.0, Linux. `zig build check` or
@@ -63,20 +138,21 @@ Use `test` rather than the Git-scoped `check` in extracted archives.
 The root selects `-Dpackages=platform`. A pinned distribution
 or standalone child exposes the module `wattle_platform`.
 No desktop, external packages or GPU is needed for the tests.
-The initial proofs exercise real Linux pipes, exact caps, EOF,
+The child proofs exercise real Linux pipes, exact caps, EOF,
 backpressure, deadlines, descriptor refusal/reuse, broken pipes and
-shared immutable payloads. No Wayland clipboard provider is implied.
+shared immutable payloads. The distribution's cross-package
+`clipboard-test` runs the integrated controlled wire tests when
+Platform and input-enabled Zig-wire Window are selected:
+`zig build clipboard-test -Dpackages=platform -Dpackages=window -Dwindow-backends=native`.
 
 ## Integration boundary
 
-Clipboard selection, MIME inventory, data offers/sources, primary
-selection, drag-and-drop and attention are subsequent capabilities.
-They must borrow one existing Window connection and selected-seat
-authority. Platform must not open a competing connection or mint
-input serials. Consent, text validation, paste destination, terminal
-consequences and scheduling remain with the application. Retained
-source payloads will outlive every admitted receiver job; no
-per-recipient payload duplication. The Zig-wire and libwayland
-protocol mechanisms require their own actual qualification.
+Source publication needs exact compositor-derived triggering input
+authority, not invented serials. Primary selection, drag/drop
+acceptance, attention and libwayland parity remain subsequent work.
+Consent, text validation, paste destination, terminal consequences
+and scheduling remain with the application. Retained source payloads
+must outlive every admitted receiver job without per-recipient copies.
+No clipboard-manager privilege or hidden scheduler is introduced.
 
 MIT source; see LICENSE.

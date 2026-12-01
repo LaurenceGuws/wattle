@@ -51,6 +51,18 @@ fn model(comptime client: type, comptime Input: type) type {
         pub const Extent = geometry.Extent;
         /// Concrete input owner type, or void for CPU-only selection.
         pub const InputOwner = Input;
+        /// Exact optional data-device borrow, never a second connection.
+        /// Retain it until the attached protocol owner has retired.
+        pub const DataDeviceLease = struct {
+            connection: u64,
+            serial: u64,
+            manager: wl.DataDeviceManager,
+            seat: wl.Seat,
+        };
+
+        /// Current keyboard focus occurrence, not a serial granting publication.
+        pub const DataFocus = struct { surface: wl.Surface, sequence: u64 };
+
         const Layout = geometry.Layout;
         const scale_unit = geometry.scale_unit;
 
@@ -66,6 +78,9 @@ fn model(comptime client: type, comptime Input: type) type {
             max_buffer_bytes: usize,
             mapped_bytes: usize,
             dmabuf: ?DmaBufConfig = null,
+            // Optional native core data-device discovery. The higher-level
+            // Platform package owns actual offers and transfers.
+            clipboard: bool = false,
             // Explicit bounds forwarded to the owning transport.
             transport: protocol.Session.Limits = .{},
             seat_name: if (Input == void) void else ?[]const u8 = if (Input == void) {} else null,
@@ -75,6 +90,7 @@ fn model(comptime client: type, comptime Input: type) type {
 
             fn validate(l: Limits) !void {
                 if (l.dmabuf != null and !has_dmabuf) return error.BackendUnavailable;
+                if (l.clipboard and (Input == void or @hasDecl(client.Connection, "WsiHandles"))) return error.BackendUnavailable;
                 if (l.surfaces == 0 or l.surfaces > max_surfaces or
                     l.buffers_per_surface == 0 or l.buffers_per_surface > max_buffers or
                     l.max_side == 0 or l.max_side > 16384 or
@@ -151,6 +167,7 @@ fn model(comptime client: type, comptime Input: type) type {
                     d.limits.compose_locale = null;
                     d.input.cursor.mode = limits.cursor_mode;
                     d.input.ime_requested = limits.ime;
+                    d.input.data_requested = limits.clipboard;
                 }
                 errdefer if (comptime Input != void) d.input.deinit();
                 d.conn = try d.owner.connect(domain, gpa, env, limits.transport);
@@ -177,6 +194,7 @@ fn model(comptime client: type, comptime Input: type) type {
                     d.limits.compose_locale = null;
                     d.input.cursor.mode = limits.cursor_mode;
                     d.input.ime_requested = limits.ime;
+                    d.input.data_requested = limits.clipboard;
                 }
                 errdefer if (comptime Input != void) d.input.deinit();
                 d.conn = try d.owner.adopt(domain, gpa, fd, limits.transport);
@@ -246,6 +264,65 @@ fn model(comptime client: type, comptime Input: type) type {
                     if (d.conn.foreignActive()) return error.Reentrant;
                 }
                 if (d.conn.failure() != null) return error.ConnectionFailed;
+            }
+
+            /// Claim the exact selected seat and manager on this display.
+            /// The borrower owns the data device and its child objects.
+            pub fn claimDataDevice(d: *Display) !DataDeviceLease {
+                if (comptime Input == void or @hasDecl(client.Connection, "WsiHandles")) return error.BackendUnavailable;
+                try d.available();
+                if (!d.ready()) return error.NotReady;
+                if (!d.input.data_requested or d.input.data_removed) return error.ClipboardUnavailable;
+                const manager = d.input.data_manager orelse return error.ClipboardUnavailable;
+                const seat = d.input.selected orelse return error.SeatRequired;
+                if (d.input.data_lease != 0) return error.DataDeviceBorrowed;
+                d.input.data_serial = std.math.add(u64, d.input.data_serial, 1) catch return error.IdentityExhausted;
+                d.input.data_lease = d.input.data_serial;
+                d.input.data_seat = seat;
+                return .{ .connection = d.conn.requests().display().stamp, .serial = d.input.data_lease, .manager = manager, .seat = seat };
+            }
+
+            /// Borrow the exact connection for local progress and device
+            /// retirement, even after seat loss. No new data-device use.
+            pub fn dataDeviceRetirementConnection(d: *Display, lease: DataDeviceLease) !*client.Connection {
+                if (comptime Input == void or @hasDecl(client.Connection, "WsiHandles")) return error.BackendUnavailable;
+                if (d.driving or d.painting) return error.Reentrant;
+                if (lease.connection != d.conn.requests().display().stamp or lease.serial == 0 or lease.serial != d.input.data_lease or
+                    d.input.data_manager == null or !std.meta.eql(d.input.data_manager.?, lease.manager) or
+                    d.input.data_seat == null or !std.meta.eql(d.input.data_seat.?, lease.seat)) return error.StaleDataDevice;
+                return d.conn;
+            }
+
+            /// Borrow the live connection only for the exact attached device.
+            pub fn borrowDataDevice(d: *Display, lease: DataDeviceLease) !*client.Connection {
+                if (comptime Input == void or @hasDecl(client.Connection, "WsiHandles")) return error.BackendUnavailable;
+                const conn = try d.dataDeviceRetirementConnection(lease);
+                try d.available();
+                if (d.input.data_removed or d.input.selected == null or
+                    !std.meta.eql(d.input.selected.?, lease.seat)) return error.StaleDataDevice;
+                return conn;
+            }
+
+            /// Check current eligible keyboard focus without inventing input serials.
+            pub fn dataDeviceFocus(d: *Display, lease: DataDeviceLease) !?DataFocus {
+                if (comptime Input == void or @hasDecl(client.Connection, "WsiHandles")) return error.BackendUnavailable;
+                // zig-audit: acknowledge discard
+                // reason: Only the exact live authority check is needed for the focus snapshot.
+                _ = try d.borrowDataDevice(lease);
+                const surface = d.input.keyboard_focus orelse return null;
+                if (d.input.keyboard_focus_sequence == std.math.maxInt(u64)) return error.IdentityExhausted;
+                return .{ .surface = surface, .sequence = d.input.keyboard_focus_sequence };
+            }
+
+            /// Retire the borrow only after its device/listeners no longer
+            /// own callback authority. A poisoned connection cannot dispatch.
+            pub fn releaseDataDevice(d: *Display, lease: DataDeviceLease) !void {
+                if (comptime Input == void or @hasDecl(client.Connection, "WsiHandles")) return error.BackendUnavailable;
+                // zig-audit: acknowledge discard
+                // reason: Check the exact live borrow independently of seat or connection health.
+                _ = try d.dataDeviceRetirementConnection(lease);
+                d.input.data_lease = 0;
+                d.input.data_seat = null;
             }
 
             /// Return the selected input owner's admissible repeat deadline.
@@ -361,6 +438,7 @@ fn model(comptime client: type, comptime Input: type) type {
             /// Retire a display after all surface owners have been consumed.
             pub fn destroy(d: *Display) !void {
                 if (d.driving or d.painting) return error.Reentrant;
+                if (comptime Input != void) if (d.input.data_lease != 0) return error.DataDeviceBorrowed;
                 for (d.surfaces) |slot| if (slot != null) return error.SurfacesLive;
                 std.debug.assert(d.mapped_bytes == 0);
                 try d.owner.close();

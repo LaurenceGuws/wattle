@@ -31,3 +31,16 @@ path dependencies even when the parent selection is lazy; deferring these
 actual remote inputs avoids acquiring Wayland sources for render/image-only
 consumers. The vendor build requests them only when its build is configured.
 No runtime or generated protocol metadata change.
+
+
+R6 Platform integration adds explicit native late-child retirement:
+a caller may retire a client-created parent with one admitted
+single-new-id event and argument-free child destructor policy.
+The session owns that exact policy until ordered parent delete_id,
+with lazy bounded storage rather than extra per-object metadata.
+A late introduced independent child receives its real destructor
+without retaining application callback context. Refusal poisons the
+session. Ordinary zombie semantics are unchanged for unselected
+objects. The motivating core case is wl_data_device.release followed
+by an in-flight wl_data_device.data_offer; the offer is independent
+of the device. See Session tests and the distribution Zoo wire proof.

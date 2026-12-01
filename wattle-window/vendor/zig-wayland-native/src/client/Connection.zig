@@ -165,6 +165,12 @@ pub const Connection = opaque {
     pub inline fn clearListener(c: *Connection, object: anytype) error{InvalidObject}!void {
         return c.inner().clearListener(object);
     }
+    /// Destroy a parent while explicitly admitting retirement of any
+    /// independent server child introduced by its in-flight events.
+    pub fn retireWithLateChild(c: *Connection, object: anytype, comptime release_opcode: u16, comptime event_opcode: u16, comptime child_destroy_opcode: u16) protocol.Session.RequestError!void {
+        const T = @TypeOf(object);
+        try c.inner().session.retireWithLateChild(protocol.handle(object), &T.interface, release_opcode, event_opcode, child_destroy_opcode);
+    }
     pub inline fn retireCallback(c: *Connection, object: anytype) error{InvalidObject}!void {
         return c.inner().session.retireCallback(protocol.handle(object));
     }

@@ -83,6 +83,11 @@ owner_prefix: u64,
 serial: u32 = 0,
 limits: Limits = .{},
 objects: ObjectMap = .{},
+// Explicitly admitted retirement policies for client parents which can
+// create independently owned server children in already in-flight events.
+// No per-object metadata cost; storage is bounded by client_slots and
+// needed only when a caller actually retires such a parent.
+late_children: std.ArrayList(LateChild) = .empty,
 
 /// Received bytes. Everything before `in_head` has been decoded.
 in: std.ArrayList(u8) = .empty,
@@ -121,6 +126,7 @@ protocol_error: ?ProtocolError = null,
 error_message: std.ArrayList(u8) = .empty,
 
 const Mark = struct { end: usize, fds: usize };
+const LateChild = struct { parent: Handle, event: u16, destroy: u16 };
 
 /// An event, decoded as far as the wire format goes. The generated
 /// `Event.decode` of the object's interface turns it into a typed value.
@@ -179,6 +185,7 @@ pub const EventError = bounded.Error || wire.DecodeError || error{
     /// An event created an object with an id that is not the server's to use,
     /// or is already in use.
     InvalidNewId,
+    LateChildRetirement,
 };
 
 pub fn init(gpa: Allocator) InitError!Session {
@@ -205,6 +212,7 @@ pub fn initWithLimits(gpa: Allocator, limits: Limits) InitError!Session {
 pub fn deinit(s: *Session) void {
     const gpa = s.gpa;
     s.objects.deinit(gpa);
+    s.late_children.deinit(gpa);
     s.in.deinit(gpa);
     s.in_fds.deinit(gpa);
     s.out.deinit(gpa);
@@ -297,6 +305,35 @@ pub fn abortReservation(s: *Session, object: Handle) void {
     const entry = s.objects.get(object.id) orelse return;
     if (entry.info.state != .reserved or s.stampFor(entry) != object.stamp or object.id.isServer()) return;
     s.objects.release(object.id);
+}
+
+/// Retire a client-created parent and explicitly dispose of the single
+/// independent server child introduced by the selected late event.
+/// Only zero-argument destructor requests and a single-new-id event
+/// are admitted. No arbitrary callback context survives parent retirement.
+/// The policy ends at the exact parent's ordered delete_id.
+pub fn retireWithLateChild(s: *Session, parent: Handle, comptime iface: *const Interface, comptime release_opcode: u16, comptime event_opcode: u16, comptime child_destroy_opcode: u16) RequestError!void {
+    const release = comptime iface.requests[release_opcode];
+    const introduced = comptime iface.events[event_opcode];
+    comptime {
+        if (!release.destructor or release.args.len != 0 or introduced.destructor or introduced.args.len != 1 or
+            introduced.args[0].kind != .new_id or introduced.args[0].interface == null)
+            @compileError("late-child retirement requires exact destructor and single-new-id event metadata");
+        const destroy = introduced.args[0].interface.?.requests[child_destroy_opcode];
+        if (!destroy.destructor or destroy.args.len != 0)
+            @compileError("late-child retirement requires an argument-free child destructor");
+    }
+    if (s.failure != null) return error.SessionFailed;
+    if (parent.id.isServer()) return error.InvalidObject;
+    const entry = try s.lookup(parent, iface);
+    const child_iface = comptime introduced.args[0].interface.?;
+    if (entry.info.version < introduced.since or
+        @min(entry.info.version, child_iface.version) < child_iface.requests[child_destroy_opcode].since)
+        return error.UnsupportedVersion;
+    try bounded.reserve(&s.late_children, s.gpa, 1, s.limits.client_slots);
+    // No fallible operation after the parent destructor is queued.
+    try s.requestKnown(parent, iface, release_opcode, &.{});
+    s.late_children.appendAssumeCapacity(.{ .parent = parent, .event = event_opcode, .destroy = child_destroy_opcode });
 }
 
 /// A callback has no wire destructor request. Locally abandoning it
@@ -698,12 +735,26 @@ fn decodeNext(s: *Session) EventError!?Message {
             if (spec.kind != .new_id) continue;
             const iface = spec.interface orelse return error.InvalidNewId;
             const identity = try s.nextStamp();
+            const late: ?LateChild = if (entry.info.state == .zombie) for (s.late_children.items) |policy| {
+                if (policy.parent.id == header.object and policy.parent.stamp == s.stampFor(&entry) and policy.event == header.opcode)
+                    break policy;
+            } else null else null;
             try s.objects.insertServer(s.gpa, arg.new_id, .{
                 .interface = iface,
-                .info = .{ .version = @intCast(@min(entry.info.version, iface.version)), .state = entry.info.state },
+                .info = .{ .version = @intCast(@min(entry.info.version, iface.version)), .state = if (late != null) .live else entry.info.state },
                 .serial = @truncate(identity),
             });
             stamp.* = identity;
+            if (late) |policy| {
+                // The exact freshly introduced child is independent of
+                // its dead parent. Queue its admitted destructor before
+                // discarding the parent event; no listener or FD escapes.
+                s.request(arg.new_id, policy.destroy, &.{}) catch |err| return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    error.CapacityExceeded => error.CapacityExceeded,
+                    else => error.LateChildRetirement,
+                };
+            }
         }
 
         if (entry.info.state == .zombie) {
@@ -735,6 +786,11 @@ fn decodeNext(s: *Session) EventError!?Message {
                     if (id == .null or id == .display or id.isServer()) return error.InvalidMessage;
                     const dead = s.objects.get(id) orelse return error.InvalidMessage;
                     if (dead.info.state != .zombie) return error.InvalidMessage;
+                    for (s.late_children.items, 0..) |policy, index| {
+                        if (policy.parent.id != id or policy.parent.stamp != s.stampFor(dead)) continue;
+                        _ = s.late_children.swapRemove(index);
+                        break;
+                    }
                     s.objects.release(id);
                 },
                 else => unreachable,
@@ -1285,4 +1341,32 @@ test "R4 multi descriptor transaction closes staged copies and preserves moved a
     }));
     try testing.expectEqual(@as(Fd, 11), moved);
     try testing.expectEqual(@as(usize, 1), Fixture.count);
+}
+
+test "explicit late independent child retirement ends at exact parent delete_id" {
+    var s: Session = try .init(testing.allocator);
+    defer s.deinit();
+    const id = try s.newId(&test_iface, 2);
+    const parent: Handle = .{ .id = id, .stamp = s.stampFor(s.objects.getLive(id).?) };
+    try s.retireWithLateChild(parent, &test_iface, 2, 1, 2);
+    try testing.expectEqual(@as(usize, 1), s.late_children.items.len);
+    try testing.expectEqual(@as(usize, 8), s.pending().bytes.len);
+    s.consumed(8, 0);
+    var buf: [64]u8 = undefined;
+    const child: ObjectId = @fromBackingInt(ObjectId.server_start);
+    try s.feed(try event(&buf, id, &test_iface, 1, &.{.{ .new_id = child }}));
+    try testing.expectEqual(@as(?Message, null), try s.nextEvent());
+    const words: [2]u32 = @bitCast(s.pending().bytes[0..8].*);
+    try testing.expectEqualSlices(u32, &.{ @backingInt(child), 8 << 16 | 2 }, &words);
+    try testing.expectEqual(ObjectMap.Entry.State.zombie, s.objects.get(child).?.info.state);
+    s.consumed(8, 0);
+    try s.feed(try event(&buf, .display, &core.display, core.display_event.delete_id, &.{.{ .uint = @backingInt(id) }}));
+    try testing.expectEqual(@as(?Message, null), try s.nextEvent());
+    try testing.expectEqual(@as(usize, 0), s.late_children.items.len);
+    const replacement = try s.newId(&test_iface, 2);
+    try testing.expectEqual(id, replacement);
+    try s.feed(try event(&buf, replacement, &test_iface, 1, &.{.{ .new_id = child }}));
+    try testing.expect((try s.nextEvent()) != null);
+    try testing.expect(s.objects.getLive(child) != null);
+    try testing.expectEqual(@as(usize, 0), s.pending().bytes.len);
 }

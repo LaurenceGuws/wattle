@@ -1,6 +1,6 @@
 const std = @import("std");
 
-/// The first Platform slice owns Linux clipboard pipe mechanics only.
+/// Export Platform mechanisms; integrated Window proofs belong to Zoo.
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize: std.builtin.OptimizeMode = b.option(std.builtin.OptimizeMode, "optimize", "Optimization mode (default: ReleaseSafe)") orelse switch (b.graph.release_mode) {

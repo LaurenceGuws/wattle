@@ -4,8 +4,14 @@
 /// Bounded nonblocking clipboard byte transfer over real Linux pipes.
 pub const transfer = @import("transfer.zig");
 
+/// Ordinary clipboard ownership specialized on a selected Window API.
+pub const clipboard = @import("clipboard.zig");
+
 test {
     // zig-audit: acknowledge discard
     // reason: Collect the owned transfer proofs in the package test root.
     _ = @import("transfer_tests.zig");
+    // zig-audit: acknowledge discard
+    // reason: Collect the bounded MIME inventory proof.
+    _ = clipboard;
 }

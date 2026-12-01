@@ -64,6 +64,16 @@ facts. Keep one owning connection/domain; borrow typed APIs, retire exact
 readiness interests and preserve buffer/role ownership. A persistent caller
 must define its own reopen policy; inherited descriptor adoption is single-use.
 
+Optional clipboard integration selects `Display.Limits.clipboard`
+before discovery, on the input-enabled Zig-wire transport only.
+Window binds one v3 core data-device manager, supplies an exclusive
+selected-seat occurrence lease and current keyboard-focus identity,
+and refuses Display destruction while the lease is held. Manager
+removal invalidates the selected binding without accumulating rebinds;
+seat replacement does not retarget a lease. Platform owns clipboard
+protocol objects and transfer policy above this seam. See the
+[Platform contract](../wattle-platform/README.md).
+
 For the private WSI seam, an explicit external-presentation XDG role
 admits no CPU attachment or Wattle-owned viewport. Its actual C proxy
 table pins the exact surface stamp and lease serial; direct proxy

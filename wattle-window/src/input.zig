@@ -90,6 +90,16 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
         pointer: ?wl.Pointer = null,
         targets: [8]?Target = @splat(null),
         keyboard_focus: ?wl.Surface = null,
+        // A leave/enter of the same surface must invalidate an older
+        // authorization. Saturation permanently refuses fresh authority.
+        keyboard_focus_sequence: u64 = 0,
+        data_requested: bool = false,
+        data_global: ?u32 = null,
+        data_manager: ?wl.DataDeviceManager = null,
+        data_removed: bool = false,
+        data_lease: u64 = 0,
+        data_seat: ?wl.Seat = null,
+        data_serial: u64 = 0,
         pointer_focus: ?wl.Surface = null,
         pointer_serial: ?u32 = null,
         pointer_sequence: u64 = 0,
@@ -361,6 +371,16 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
             }
             switch (event) {
                 .global => |g| {
+                    if (p.data_requested and std.mem.eql(u8, g.interface, "wl_data_device_manager")) {
+                        // Core v3 has explicit device retirement and drag
+                        // rejection. The manager itself has no destructor
+                        // before v4; never accumulate rebindings.
+                        if (p.data_manager == null and !p.data_removed and g.version >= 3) {
+                            p.data_manager = try reg.bind(conn.requests(), g.name, wl.DataDeviceManager, 3);
+                            p.data_global = g.name;
+                        }
+                        return true;
+                    }
                     if (p.ime_requested and std.mem.eql(u8, g.interface, "zwp_text_input_manager_v3")) {
                         if (p.ime_manager != null) return true;
                         if (g.version < 1) return true;
@@ -384,6 +404,11 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
                     return error.SeatLimit;
                 },
                 .global_remove => |r| {
+                    if (p.data_global == r.name) {
+                        p.data_removed = true;
+                        p.data_global = null;
+                        return true;
+                    }
                     if (p.ime_global == r.name) return error.ImeManagerRemoved;
                     for (&p.seats) |*slot| {
                         const seat = slot.* orelse continue;
@@ -513,6 +538,7 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
         }
 
         fn resetKeyboard(p: *Self) void {
+            p.keyboard_focus_sequence +|= 1;
             p.cancelRepeat();
             p.resetCompose();
             p.keyboard_focus = null;
