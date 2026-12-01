@@ -62,6 +62,8 @@ fn model(comptime client: type, comptime Input: type) type {
 
         /// Current keyboard focus occurrence, not a serial granting publication.
         pub const DataFocus = struct { surface: wl.Surface, sequence: u64 };
+        /// Exact delivered physical key/button occurrence for selection publication.
+        pub const DataTrigger = @import("input.zig").DataTrigger;
 
         const Layout = geometry.Layout;
         const scale_unit = geometry.scale_unit;
@@ -277,6 +279,7 @@ fn model(comptime client: type, comptime Input: type) type {
                 const seat = d.input.selected orelse return error.SeatRequired;
                 if (d.input.data_lease != 0) return error.DataDeviceBorrowed;
                 d.input.data_serial = std.math.add(u64, d.input.data_serial, 1) catch return error.IdentityExhausted;
+                d.input.revokeDataTrigger();
                 d.input.data_lease = d.input.data_serial;
                 d.input.data_seat = seat;
                 return .{ .connection = d.conn.requests().display().stamp, .serial = d.input.data_lease, .manager = manager, .seat = seat };
@@ -314,6 +317,24 @@ fn model(comptime client: type, comptime Input: type) type {
                 return .{ .surface = surface, .sequence = d.input.keyboard_focus_sequence };
             }
 
+            /// Check exact trigger authority before preparing a publication.
+            pub fn checkDataDeviceTrigger(d: *Display, lease: DataDeviceLease, trigger: DataTrigger) !void {
+                if (comptime Input == void or @hasDecl(client.Connection, "WsiHandles")) return error.BackendUnavailable;
+                // zig-audit: acknowledge discard
+                // reason: Verify the selected healthy lease before checking its input authority.
+                _ = try d.borrowDataDevice(lease);
+                try d.input.checkDataTrigger(trigger);
+            }
+
+            /// Consume one genuine delivered trigger for the exact live seat lease.
+            pub fn takeDataDeviceSerial(d: *Display, lease: DataDeviceLease, trigger: DataTrigger) !u32 {
+                if (comptime Input == void or @hasDecl(client.Connection, "WsiHandles")) return error.BackendUnavailable;
+                // zig-audit: acknowledge discard
+                // reason: The exact healthy borrowed seat is the authority for this input occurrence.
+                _ = try d.borrowDataDevice(lease);
+                return d.input.takeDataSerial(trigger);
+            }
+
             /// Retire the borrow only after its device/listeners no longer
             /// own callback authority. A poisoned connection cannot dispatch.
             pub fn releaseDataDevice(d: *Display, lease: DataDeviceLease) !void {
@@ -321,6 +342,7 @@ fn model(comptime client: type, comptime Input: type) type {
                 // zig-audit: acknowledge discard
                 // reason: Check the exact live borrow independently of seat or connection health.
                 _ = try d.dataDeviceRetirementConnection(lease);
+                d.input.revokeDataTrigger();
                 d.input.data_lease = 0;
                 d.input.data_seat = null;
             }

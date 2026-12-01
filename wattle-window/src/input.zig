@@ -42,9 +42,13 @@ pub const Key = struct {
     }
 };
 
+/// One exact delivered real input occurrence; not a raw compositor serial.
+pub const DataTrigger = struct { surface: wl.Surface, ticket: u64 };
+
 /// One ordinary input fact or IME marker for an exact surface occurrence.
 pub const Event = struct {
     surface: wl.Surface,
+    data_ticket: u64 = 0,
     value: union(enum) {
         keyboard_enter: u32,
         keyboard_leave,
@@ -61,6 +65,12 @@ pub const Event = struct {
         pointer_frame,
         ime, // Marker for a separately bounded payload; use popDeliveryFor.
     },
+
+    /// Candidate clipboard authority exists only for an admitted physical transition.
+    pub fn dataTrigger(event: Event) ?DataTrigger {
+        if (event.data_ticket == 0) return null;
+        return .{ .surface = event.surface, .ticket = event.data_ticket };
+    }
 };
 
 /// Per-surface ordered ordinary fact or complete text-input delivery.
@@ -100,6 +110,9 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
         data_lease: u64 = 0,
         data_seat: ?wl.Seat = null,
         data_serial: u64 = 0,
+        trigger_sequence: u64 = 0,
+        trigger_floor: u64 = 0,
+        trigger: ?struct { id: DataTrigger, serial: u32 } = null,
         pointer_focus: ?wl.Surface = null,
         pointer_serial: ?u32 = null,
         pointer_sequence: u64 = 0,
@@ -195,7 +208,51 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
             const event = p.queue[i];
             p.count -= 1;
             std.mem.copyForwards(Event, p.queue[i..p.count], p.queue[i + 1 ..][0 .. p.count - i]);
+            if (event.dataTrigger()) |id| {
+                // Delivery, not mere queue membership, grants authority.
+                // The focus/lease retirement floor excludes stale queued
+                // events, including events on the same re-entered surface.
+                if (id.ticket > p.trigger_floor) {
+                    p.trigger_floor = id.ticket;
+                    p.trigger = null;
+                    if (p.data_lease != 0 and p.keyboard_focus != null and same(p.keyboard_focus.?, id.surface)) {
+                        const serial = switch (event.value) {
+                            .key => |key| key.serial,
+                            .button => |button| if (p.pointer_focus != null and same(p.pointer_focus.?, id.surface)) button.serial else null,
+                            else => null,
+                        };
+                        if (serial) |value| p.trigger = .{ .id = id, .serial = value };
+                    }
+                }
+            }
             return event;
+        }
+
+        /// Invalidate both delivered and queued clipboard authorization.
+        pub fn revokeDataTrigger(p: *Self) void {
+            p.trigger_floor = p.trigger_sequence;
+            p.trigger = null;
+        }
+
+        fn issueDataTicket(p: *Self, surface: wl.Surface) !u64 {
+            if (p.data_lease == 0 or p.data_removed or p.keyboard_focus == null or !same(p.keyboard_focus.?, surface)) return 0;
+            p.trigger_sequence = std.math.add(u64, p.trigger_sequence, 1) catch return error.IdentityExhausted;
+            return p.trigger_sequence;
+        }
+
+        /// Check a delivered trigger before allocating publication storage.
+        pub fn checkDataTrigger(p: *const Self, id: DataTrigger) !void {
+            const trigger = p.trigger orelse return error.StaleDataTrigger;
+            if (!std.meta.eql(trigger.id, id) or p.keyboard_focus == null or !same(p.keyboard_focus.?, id.surface))
+                return error.StaleDataTrigger;
+        }
+
+        /// Consume exactly one delivered trigger. Return only the internally retained serial.
+        pub fn takeDataSerial(p: *Self, id: DataTrigger) !u32 {
+            try p.checkDataTrigger(id);
+            const serial = p.trigger.?.serial;
+            p.trigger = null;
+            return serial;
         }
 
         /// Legacy ordinary input accessor. An IME marker is an ordering
@@ -407,6 +464,7 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
                     if (p.data_global == r.name) {
                         p.data_removed = true;
                         p.data_global = null;
+                        p.revokeDataTrigger();
                         return true;
                     }
                     if (p.ime_global == r.name) return error.ImeManagerRemoved;
@@ -489,6 +547,7 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
         }
 
         fn clearMap(p: *Self) void {
+            p.revokeDataTrigger();
             p.cancelRepeat();
             p.resetCompose();
             if (p.state) |state| xkb.xkb_state_unref(state);
@@ -538,6 +597,7 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
         }
 
         fn resetKeyboard(p: *Self) void {
+            p.revokeDataTrigger();
             p.keyboard_focus_sequence +|= 1;
             p.cancelRepeat();
             p.resetCompose();
@@ -750,7 +810,8 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
                         key.press_ticket = p.press_sequence;
                         p.candidate = .{ .surface = surface, .code = e.key, .ticket = key.press_ticket };
                     }
-                    try p.push(.{ .surface = surface, .value = .{ .key = key } });
+                    const ticket = try p.issueDataTicket(surface);
+                    try p.push(.{ .surface = surface, .data_ticket = ticket, .value = .{ .key = key } });
                 },
             }
         }
@@ -770,6 +831,7 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
         }
 
         fn resetPointer(p: *Self) void {
+            p.revokeDataTrigger();
             p.cursor.forgetFocus();
             p.pointer_focus = null;
             p.pointer_serial = null;
@@ -816,7 +878,8 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
                         },
                         else => return,
                     }
-                    try p.stagePointer(.{ .surface = surface, .value = .{ .button = .{ .serial = e.serial, .time = e.time, .code = e.button, .pressed = e.state == .pressed, .at = p.point } } });
+                    const ticket = try p.issueDataTicket(surface);
+                    try p.stagePointer(.{ .surface = surface, .data_ticket = ticket, .value = .{ .button = .{ .serial = e.serial, .time = e.time, .code = e.button, .pressed = e.state == .pressed, .at = p.point } } });
                 },
                 .axis => |e| if (p.pointer_focus) |surface| try p.stagePointer(.{ .surface = surface, .value = .{ .axis = .{ .time = e.time, .axis = e.axis, .value = e.value } } }),
                 .axis_source => |e| if (p.pointer_focus) |surface| try p.stagePointer(.{ .surface = surface, .value = .{ .axis_source = e.axis_source } }),

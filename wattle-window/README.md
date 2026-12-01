@@ -68,8 +68,11 @@ Optional clipboard integration selects `Display.Limits.clipboard`
 before discovery, on the input-enabled Zig-wire transport only.
 Window binds one v3 core data-device manager, supplies an exclusive
 selected-seat occurrence lease and current keyboard-focus identity,
-and refuses Display destruction while the lease is held. Manager
-removal invalidates the selected binding without accumulating rebinds;
+and refuses Display destruction while the lease is held. Selection
+publication consumes one exact delivered real key or framed pointer
+button trigger on the keyboard-focused surface; Window retains the
+actual compositor serial and excludes stale, queued or synthetic
+authority. Manager removal invalidates the selected binding without accumulating rebinds;
 seat replacement does not retarget a lease. Platform owns clipboard
 protocol objects and transfer policy above this seam. See the
 [Platform contract](../wattle-platform/README.md).

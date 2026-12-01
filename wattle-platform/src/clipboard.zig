@@ -1,6 +1,6 @@
-//! Ordinary focused clipboard receive ownership, specialized on the exact
+//! Ordinary focused clipboard ownership, specialized on the exact
 //! selected Window API. No separate registry, connection, seat or reactor.
-//! Publication and DnD acceptance are deliberately outside this slice.
+//! Payloads remain opaque bytes; drag acceptance is outside this slice.
 const std = @import("std");
 const linux = std.os.linux;
 const transfer = @import("transfer.zig");
@@ -69,7 +69,26 @@ pub const Interest = struct { id: ReadId, poll: linux.pollfd, deadline_ns: u64 }
 pub const Limits = struct {
     readers: u8 = 1,
     committed_bytes: usize,
+    publication: ?PublicationLimits = null,
 };
+
+/// Explicit opt-in publication bounds, including retained cancelled sources.
+pub const PublicationLimits = struct {
+    writers: u8,
+    sources: u8,
+    retained_bytes: usize,
+    total_ns: u64,
+    idle_ns: u64,
+};
+
+/// An exact advertised name maps to one captured blob. Multiple names
+/// may reference the same blob, without making another payload copy.
+pub const Representation = struct { mime: [:0]const u8, blob: usize };
+
+/// Exact send occurrence, distinct from receives and reused FD numbers.
+pub const SendId = struct { device: u64, slot: u8, serial: u64 };
+/// Borrowed interest in an admitted send.
+pub const SendInterest = struct { id: SendId, poll: linux.pollfd, deadline_ns: u64 };
 
 /// Actual device retirement result. Both outcomes consume the owner.
 pub const Retirement = enum { retired, connection_failed };
@@ -91,13 +110,115 @@ pub fn Owner(comptime api: type) type {
         usable: bool = true,
     };
     const Job = struct { serial: u64, receiver: transfer.Receiver, cap: usize };
+    const max_writers = 8;
+    const max_sources = 10;
+    const Range = struct { offset: usize, len: usize };
+    const Source = struct {
+        const Owned = @This();
+        object: ?wl.DataSource = null,
+        inventory: Inventory,
+        ranges: []Range,
+        bytes: []u8,
+        jobs: usize = 0,
+
+        fn capture(allocator: std.mem.Allocator, blobs: []const []const u8, representations: []const Representation, budget: usize) !*Owned {
+            if (blobs.len == 0 or blobs.len > Inventory.max_names or representations.len == 0 or representations.len > Inventory.max_names)
+                return error.InvalidPublication;
+            var names: Inventory = .{};
+            var used: std.StaticBitSet(Inventory.max_names) = .empty;
+            var ranges: [Inventory.max_names]Range = undefined;
+            var total: usize = 0;
+            for (blobs, 0..) |blob, i| {
+                if (blob.len > budget - total) return error.SourceBudget;
+                ranges[i] = .{ .offset = total, .len = blob.len };
+                total += blob.len;
+            }
+            for (representations) |representation| {
+                if (representation.blob >= blobs.len or names.find(representation.mime) != null) return error.InvalidPublication;
+                try names.append(representation.mime);
+                used.set(representation.blob);
+            }
+            if (used.count() != blobs.len) return error.InvalidPublication;
+            const source = try allocator.create(Owned);
+            errdefer allocator.destroy(source);
+            const map = try allocator.alloc(Range, representations.len);
+            errdefer allocator.free(map);
+            const bytes = try allocator.alloc(u8, total);
+            errdefer allocator.free(bytes);
+            for (blobs, ranges[0..blobs.len]) |blob, range|
+                @memcpy(bytes[range.offset..][0..range.len], blob);
+            for (representations, map) |representation, *range| range.* = ranges[representation.blob];
+            source.* = .{ .inventory = names, .ranges = map, .bytes = bytes };
+            return source;
+        }
+
+        fn payload(source: *const Owned, mime: []const u8) ?[]const u8 {
+            // Inventory and range entries have exactly the same order.
+            var offset: usize = 0;
+            for (source.ranges) |range| {
+                const end = offset + (std.mem.indexOfScalar(u8, source.inventory.bytes[offset..source.inventory.len], 0) orelse return null);
+                if (std.mem.eql(u8, mime, source.inventory.bytes[offset..end]))
+                    return source.bytes[range.offset..][0..range.len];
+                offset = end + 1;
+            }
+            return null;
+        }
+
+        fn deinit(source: *Owned, allocator: std.mem.Allocator) void {
+            std.debug.assert(source.jobs == 0);
+            allocator.free(source.bytes);
+            allocator.free(source.ranges);
+            allocator.destroy(source);
+        }
+    };
+    const SendJob = struct { serial: u64, source: *Source, sender: transfer.Sender };
+    const Publication = struct {
+        const P = @This();
+        limits: PublicationLimits,
+        sources: [max_sources]?*Source = @splat(null),
+        sends: [max_writers]?SendJob = @splat(null),
+        retained: usize = 0,
+        next_serial: u64 = 0,
+        refused: u64 = 0,
+
+        fn collect(pub_owner: *P, allocator: std.mem.Allocator, source: *Source) void {
+            if (source.object != null or source.jobs != 0) return;
+            for (&pub_owner.sources) |*slot| {
+                if (slot.* != source) continue;
+                pub_owner.retained -= source.bytes.len;
+                source.deinit(allocator);
+                slot.* = null;
+                return;
+            }
+            // zig-audit: acknowledge unreachable
+            // reason: Only exact sources retained in this owner's table enter collection.
+            unreachable;
+        }
+
+        fn job(pub_owner: *P, device: u64, id: SendId) !*SendJob {
+            if (id.device != device or id.slot >= pub_owner.limits.writers) return error.StaleSend;
+            const value = if (pub_owner.sends[id.slot]) |*value| value else return error.StaleSend;
+            if (id.serial != value.serial) return error.StaleSend;
+            return value;
+        }
+
+        fn retireJob(pub_owner: *P, allocator: std.mem.Allocator, id: SendId, value: *SendJob) void {
+            const source = value.source;
+            value.sender.cancel();
+            std.debug.assert(source.jobs != 0);
+            source.jobs -= 1;
+            pub_owner.sends[id.slot] = null;
+            pub_owner.collect(allocator, source);
+        }
+    };
     const State = struct {
         const S = @This();
         allocator: std.mem.Allocator,
         display: *Display,
         lease: Window.DataDeviceLease,
         device: wl.DataDevice,
-        limits: Limits,
+        readers: u8,
+        read_budget: usize,
         offers: [max_offers]?*Offer = @splat(null),
         current: ?*Offer = null,
         drag: ?*Offer = null,
@@ -105,6 +226,7 @@ pub fn Owner(comptime api: type) type {
         jobs: [max_readers]?Job = @splat(null),
         next_serial: u64 = 0,
         committed: usize = 0,
+        publication: ?*Publication = null,
 
         fn find(s: *S, object: wl.DataOffer) ?*Offer {
             for (s.offers) |slot| if (slot) |offer| {
@@ -204,7 +326,7 @@ pub fn Owner(comptime api: type) type {
         }
 
         fn job(s: *S, id: ReadId) !*Job {
-            if (id.device != s.device.stamp or id.slot >= s.limits.readers) return error.StaleRead;
+            if (id.device != s.device.stamp or id.slot >= s.readers) return error.StaleRead;
             const value = if (s.jobs[id.slot]) |*value| value else return error.StaleRead;
             if (id.serial != value.serial) return error.StaleRead;
             return value;
@@ -216,7 +338,64 @@ pub fn Owner(comptime api: type) type {
             s.jobs[id.slot] = null;
         }
 
+        fn onSource(s: *S, conn: *client.Connection, object: wl.DataSource, event: wl.DataSource.Event) !void {
+            // The event's descriptor belongs to this callback even when
+            // the MIME, source occurrence or job capacity is refused.
+            var fd: transfer.Fd = if (event == .send) event.send.fd else -1;
+            defer if (fd >= 0) {
+                // zig-audit: acknowledge discard
+                // reason: Refused incoming FD is exclusively ours; Linux close consumes it.
+                _ = linux.close(fd);
+            };
+            const pub_owner = s.publication orelse return error.SourceOccurrence;
+            const source = for (pub_owner.sources) |entry| {
+                const candidate = entry orelse continue;
+                if (candidate.object != null and std.meta.eql(candidate.object.?, object)) break candidate;
+            } else return error.SourceOccurrence;
+            switch (event) {
+                .send => |e| {
+                    const bytes = source.payload(e.mime_type) orelse {
+                        pub_owner.refused +|= 1;
+                        return;
+                    };
+                    const slot = for (pub_owner.sends[0..pub_owner.limits.writers], 0..) |entry, i| {
+                        if (entry == null) break i;
+                    } else {
+                        pub_owner.refused +|= 1;
+                        return;
+                    };
+                    const serial = std.math.add(u64, pub_owner.next_serial, 1) catch return error.IdentityExhausted;
+                    const now = try api.wait.nowNs();
+                    const sender = transfer.Sender.adopt(&fd, bytes, now, .{
+                        .deadline_ns = now +| pub_owner.limits.total_ns,
+                        .idle_ns = pub_owner.limits.idle_ns,
+                        .max_bytes = bytes.len,
+                    }) catch {
+                        pub_owner.refused +|= 1;
+                        return;
+                    };
+                    pub_owner.next_serial = serial;
+                    source.jobs += 1;
+                    pub_owner.sends[slot] = .{ .serial = serial, .source = source, .sender = sender };
+                },
+                .cancelled => {
+                    try object.destroy(conn.requests());
+                    source.object = null;
+                    pub_owner.collect(s.allocator, source);
+                },
+                .target => {},
+                // Clipboard-only sources have no accepted drag lifecycle.
+                .dnd_drop_performed, .dnd_finished, .action => return error.UnexpectedDragSourceEvent,
+            }
+        }
+
         fn retireWire(s: *S, conn: *client.Connection) !void {
+            if (s.publication) |pub_owner| {
+                for (pub_owner.sources) |entry| if (entry) |source| {
+                    if (source.object) |object| try object.destroy(conn.requests());
+                    source.object = null;
+                };
+            }
             for (s.offers) |slot| if (slot) |offer| try s.retireOffer(conn, offer);
             // The pinned core release opcode is 2, data_offer event 0,
             // and wl_data_offer.destroy opcode 2. A late introduced offer
@@ -243,13 +422,23 @@ pub fn Owner(comptime api: type) type {
         /// The Display refuses retirement while this owner is attached.
         pub fn open(allocator: std.mem.Allocator, display: *Display, limits: Limits) !*Self {
             if (limits.readers == 0 or limits.readers > max_readers) return error.InvalidLimits;
+            if (limits.publication) |config| {
+                if (config.writers == 0 or config.writers > max_writers or config.sources == 0 or config.sources > max_sources or
+                    config.total_ns == 0 or config.idle_ns == 0) return error.InvalidLimits;
+            }
+            const pub_owner = if (limits.publication) |config| blk: {
+                const value = try allocator.create(Publication);
+                value.* = .{ .limits = config };
+                break :blk value;
+            } else null;
+            errdefer if (pub_owner) |value| allocator.destroy(value);
             const s = try allocator.create(State);
             errdefer allocator.destroy(s);
             const lease = try display.claimDataDevice();
             errdefer display.releaseDataDevice(lease) catch |err| std.debug.panic("data device borrow rollback: {t}", .{err});
             const conn = try display.borrowDataDevice(lease);
             const device = try lease.manager.getDataDevice(conn.requests(), lease.seat);
-            s.* = .{ .allocator = allocator, .display = display, .lease = lease, .device = device, .limits = limits };
+            s.* = .{ .allocator = allocator, .display = display, .lease = lease, .device = device, .readers = limits.readers, .read_budget = limits.committed_bytes, .publication = pub_owner };
             conn.setListener(device, s, State.onDevice) catch |err| {
                 conn.abandon(err);
                 return err;
@@ -278,8 +467,8 @@ pub fn Owner(comptime api: type) type {
             const s = self.state();
             const offer = try s.exactOffer(id);
             const name = offer.inventory.find(mime) orelse return error.MimeUnavailable;
-            if (limits.max_bytes > s.limits.committed_bytes - s.committed) return error.ReadBudget;
-            const slot = for (s.jobs[0..s.limits.readers], 0..) |value, i| {
+            if (limits.max_bytes > s.read_budget - s.committed) return error.ReadBudget;
+            const slot = for (s.jobs[0..s.readers], 0..) |value, i| {
                 if (value == null) break i;
             } else return error.ReadLimit;
             const serial = std.math.add(u64, s.next_serial, 1) catch return error.IdentityExhausted;
@@ -300,6 +489,98 @@ pub fn Owner(comptime api: type) type {
             return .{ .device = s.device.stamp, .slot = @intCast(slot), .serial = serial };
         }
 
+        /// Capture the caller's immutable representations once, sharing
+        /// explicit aliases. Queue publication using one exact delivered
+        /// physical trigger. Success proves local queue admission only.
+        /// Old sources remain live until their compositor cancellation.
+        pub fn publish(self: *Self, trigger: Window.DataTrigger, blobs: []const []const u8, representations: []const Representation) !void {
+            const s = self.state();
+            const pub_owner = s.publication orelse return error.PublicationDisabled;
+            const conn = try s.display.borrowDataDevice(s.lease);
+            try s.display.checkDataDeviceTrigger(s.lease, trigger);
+            const slot = for (pub_owner.sources[0..pub_owner.limits.sources]) |*entry| {
+                if (entry.* == null) break entry;
+            } else return error.SourceLimit;
+            const source = try Source.capture(s.allocator, blobs, representations, pub_owner.limits.retained_bytes - pub_owner.retained);
+            errdefer source.deinit(s.allocator);
+            const serial = try s.display.takeDataDeviceSerial(s.lease, trigger);
+            const object = try s.lease.manager.createDataSource(conn.requests());
+            // A compound publication prefix is never retried as though
+            // nothing happened. No callback may run after this failure.
+            errdefer conn.abandon(error.PublicationInterrupted);
+            try conn.setListener(object, s, State.onSource);
+            for (0..source.inventory.count) |i| try object.offer(conn.requests(), source.inventory.name(i).?);
+            try s.device.setSelection(conn.requests(), object, serial);
+            source.object = object;
+            pub_owner.retained += source.bytes.len;
+            slot.* = source;
+        }
+
+        /// Explicitly queue a null selection using a fresh input trigger.
+        /// Existing sources and sends retain their independent lifetimes.
+        pub fn clear(self: *Self, trigger: Window.DataTrigger) !void {
+            const s = self.state();
+            if (s.publication == null) return error.PublicationDisabled;
+            const conn = try s.display.borrowDataDevice(s.lease);
+            const serial = try s.display.takeDataDeviceSerial(s.lease, trigger);
+            try s.device.setSelection(conn.requests(), null, serial);
+        }
+
+        /// Exact captured payload bytes still retained across all sources.
+        pub fn retainedBytes(self: *Self) usize {
+            return if (self.state().publication) |pub_owner| pub_owner.retained else 0;
+        }
+
+        /// Count refused source-send events, including unsupported MIME,
+        /// invalid descriptors and writer pressure. Saturating diagnostic.
+        pub fn refusedSends(self: *Self) u64 {
+            return if (self.state().publication) |pub_owner| pub_owner.refused else 0;
+        }
+
+        /// Number of caller-selectable send slots; zero when disabled.
+        pub fn sendSlots(self: *Self) usize {
+            return if (self.state().publication) |pub_owner| pub_owner.limits.writers else 0;
+        }
+
+        /// Discover one exact borrowed send interest without allocation.
+        pub fn sendInterest(self: *Self, slot: usize) !?SendInterest {
+            const s = self.state();
+            const pub_owner = s.publication orelse return error.PublicationDisabled;
+            if (slot >= pub_owner.limits.writers) return error.StaleSend;
+            const value = if (pub_owner.sends[slot]) |*value| value else return null;
+            return .{ .id = .{ .device = s.device.stamp, .slot = @intCast(slot), .serial = value.serial }, .poll = value.sender.interest().?, .deadline_ns = value.sender.deadline().? };
+        }
+
+        /// Advance the exact admitted send; completion is local delivery,
+        /// not proof of a consumer's receipt. Failure retires that job.
+        pub fn stepSend(self: *Self, id: SendId, now: u64, ready: bool) !transfer.Progress {
+            const s = self.state();
+            const conn = try s.display.dataDeviceRetirementConnection(s.lease);
+            const pub_owner = s.publication orelse return error.PublicationDisabled;
+            const value = try pub_owner.job(s.device.stamp, id);
+            if (conn.failure() != null) {
+                pub_owner.retireJob(s.allocator, id, value);
+                return error.ConnectionFailed;
+            }
+            const progress = value.sender.step(now, ready) catch |err| {
+                pub_owner.retireJob(s.allocator, id, value);
+                return err;
+            };
+            if (progress == .complete) pub_owner.retireJob(s.allocator, id, value);
+            return progress;
+        }
+
+        /// Cancel one exact admitted send without revoking sibling jobs.
+        pub fn cancelSend(self: *Self, id: SendId) !void {
+            const s = self.state();
+            // zig-audit: acknowledge discard
+            // reason: Verify retirement authority even when the connection is failed.
+            _ = try s.display.dataDeviceRetirementConnection(s.lease);
+            const pub_owner = s.publication orelse return error.PublicationDisabled;
+            const value = try pub_owner.job(s.device.stamp, id);
+            pub_owner.retireJob(s.allocator, id, value);
+        }
+
         /// Sum of admitted byte caps, not actual payload allocation.
         pub fn committedBytes(self: *Self) usize {
             return self.state().committed;
@@ -311,6 +592,12 @@ pub fn Owner(comptime api: type) type {
             var bytes: usize = @sizeOf(State);
             for (self.state().offers) |slot| {
                 if (slot != null) bytes += @sizeOf(Offer);
+            }
+            if (self.state().publication) |pub_owner| {
+                bytes += @sizeOf(Publication);
+                for (pub_owner.sources) |slot| if (slot) |source| {
+                    bytes += @sizeOf(Source) + source.ranges.len * @sizeOf(Range);
+                };
             }
             return bytes;
         }
@@ -357,12 +644,19 @@ pub fn Owner(comptime api: type) type {
             const s = self.state();
             const conn = try s.display.dataDeviceRetirementConnection(s.lease);
             for (s.jobs) |value| if (value != null) return error.ReadsLive;
+            if (s.publication) |pub_owner| {
+                for (pub_owner.sends) |value| if (value != null) return error.SendsLive;
+            }
             std.debug.assert(s.committed == 0);
             if (conn.failure() == null) s.retireWire(conn) catch |err| conn.abandon(err);
             const result: Retirement = if (conn.failure() == null) .retired else .connection_failed;
             // Failed transport never dispatches another callback. Free
             // any metadata retained across the failed destructor prefix.
             for (s.offers) |slot| if (slot) |offer| s.allocator.destroy(offer);
+            if (s.publication) |pub_owner| {
+                for (pub_owner.sources) |slot| if (slot) |source| source.deinit(s.allocator);
+                s.allocator.destroy(pub_owner);
+            }
             try s.display.releaseDataDevice(s.lease);
             s.allocator.destroy(s);
             return result;

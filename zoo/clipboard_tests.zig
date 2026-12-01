@@ -14,6 +14,7 @@ const platform = @import("platform");
 const clipboard = platform.clipboard;
 const Clipboard = clipboard.Owner(api);
 const endian = @import("builtin").cpu.arch.endian();
+const input_keymap = "xkb_keymap { xkb_keycodes { minimum=8; maximum=255; <AC01>=38; <AC02>=39; <TAB>=23; <LFSH>=50; <LCTL>=37; }; xkb_types { type \"ONE_LEVEL\" { modifiers=None; level_name[Level1]=\"Any\"; }; type \"TWO_LEVEL\" { modifiers=Shift; map[Shift]=Level2; level_name[Level1]=\"Base\"; level_name[Level2]=\"Shift\"; }; }; xkb_compatibility {}; xkb_symbols { key <AC01> { type=\"TWO_LEVEL\", [ a, A ] }; key <AC02> { type=\"ONE_LEVEL\", [ dead_acute ] }; key <TAB> { type=\"ONE_LEVEL\", [ Tab ] }; key <LFSH> { type=\"ONE_LEVEL\", [ Shift_L ] }; key <LCTL> { type=\"ONE_LEVEL\", [ Control_L ] }; modifier_map Shift { <LFSH> }; modifier_map Control { <LCTL> }; }; };\x00";
 
 fn closeClipboard(clip: *Clipboard) void {
     switch (clip.close() catch |err| std.debug.panic("fixture clipboard retirement: {t}", .{err})) {
@@ -115,6 +116,77 @@ const Peer = struct {
         var ready = try p.display.interest();
         ready.poll.revents = linux.POLL.IN;
         try p.display.advance(ready);
+    }
+
+    fn eventFd(p: *Peer, object: wire.ObjectId, iface: *const wire.Interface, opcode: u16, args: []const wire.Arg, fd: wire.Fd) !void {
+        var bytes: [wire.wire.max_message_size]u8 = undefined;
+        const size = try wire.wire.encodedSize(iface.events[opcode].args, args);
+        wire.wire.encode(bytes[0..size], object, opcode, args);
+        try proof.sendFragment(p.fd, bytes[0..size], &.{fd});
+        var ready = try p.display.interest();
+        ready.poll.revents = linux.POLL.IN;
+        try p.display.advance(ready);
+    }
+
+    fn keymap(p: *Peer) !void {
+        const result = linux.memfd_create("clipboard-keymap", linux.MFD.CLOEXEC);
+        try t.expectEqual(linux.E.SUCCESS, linux.errno(result));
+        const fd: wire.Fd = @intCast(result);
+        defer proof.close(fd);
+        try t.expectEqual(input_keymap.len, linux.write(fd, input_keymap.ptr, input_keymap.len));
+        try p.eventFd(p.keyboard, &wl.Keyboard.interface, 0, &.{ .{ .uint = 1 }, .{ .fd = fd }, .{ .uint = input_keymap.len } }, fd);
+    }
+
+    fn key(p: *Peer, serial: u32, pressed: bool) !void {
+        try p.event(p.keyboard, &wl.Keyboard.interface, 3, &.{ .{ .uint = serial }, .{ .uint = serial }, .{ .uint = 30 }, .{ .uint = @intFromBool(pressed) } });
+    }
+
+    fn deliveredTrigger(p: *Peer, surface: *Surface) !Window.DataTrigger {
+        while (p.display.input.popFor(surface.surface)) |fact| {
+            if (fact.dataTrigger()) |trigger| return trigger;
+        }
+        return error.MissingTrigger;
+    }
+
+    fn published(p: *Peer, serial: u32, representations: []const clipboard.Representation) !wire.ObjectId {
+        try p.flushMetadata();
+        const create = try p.next();
+        try t.expectEqual(p.manager, create.header.object);
+        try t.expectEqual(@as(u16, 0), create.header.opcode);
+        const id: wire.ObjectId = @fromBackingInt(word(create.payload));
+        for (representations) |representation| {
+            const offer = try p.next();
+            try t.expectEqual(id, offer.header.object);
+            try t.expectEqual(@as(u16, 0), offer.header.opcode);
+            try t.expectEqual(representation.mime.len + 1, word(offer.payload));
+            try t.expectEqualSlices(u8, representation.mime, offer.payload[4..][0..representation.mime.len]);
+            try t.expectEqual(@as(u8, 0), offer.payload[4 + representation.mime.len]);
+        }
+        const selection = try p.next();
+        try t.expectEqual(p.device, selection.header.object);
+        try t.expectEqual(@as(u16, 1), selection.header.opcode);
+        try t.expectEqual(@backingInt(id), word(selection.payload));
+        try t.expectEqual(serial, word(selection.payload[4..]));
+        try t.expectEqual(p.length, p.offset);
+        return id;
+    }
+
+    fn sendRequest(p: *Peer, source: wire.ObjectId, mime: [:0]const u8) !wire.Fd {
+        var pipe: [2]wire.Fd = undefined;
+        try t.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&pipe, .{ .CLOEXEC = true, .NONBLOCK = true })));
+        errdefer proof.close(pipe[0]);
+        defer proof.close(pipe[1]);
+        try p.eventFd(source, &wl.DataSource.interface, 1, &.{ .{ .string = mime }, .{ .fd = pipe[1] } }, pipe[1]);
+        return pipe[0];
+    }
+
+    fn cancelSource(p: *Peer, source: wire.ObjectId) !void {
+        try p.event(source, &wl.DataSource.interface, 2, &.{});
+        try p.flushMetadata();
+        const destroy = try p.next();
+        try t.expectEqual(source, destroy.header.object);
+        try t.expectEqual(@as(u16, 1), destroy.header.opcode);
+        try t.expectEqual(p.length, p.offset);
     }
 
     fn global(p: *Peer, number: u32, name: [:0]const u8, version: u32) !void {
@@ -790,6 +862,522 @@ test "late independent offer destructor refusal is terminal and locally clean" {
         try t.expectError(error.CapacityExceeded, p.introduce(first, &.{}));
         try t.expect(p.display.conn.failure() != null);
         try t.expectEqual(@as(usize, 4092), p.display.conn.testSession().pending().bytes.len);
+    }
+    try t.expectEqual(before, try proof.fdCount());
+}
+
+const publication_limits: clipboard.PublicationLimits = .{
+    .writers = 3,
+    .sources = 2,
+    .retained_bytes = 32 * 1024 * 1024,
+    .total_ns = 30 * std.time.ns_per_s,
+    .idle_ns = 5 * std.time.ns_per_s,
+};
+const one_representation = [_]clipboard.Representation{.{ .mime = "text/plain", .blob = 0 }};
+
+fn cancelSend(clip: *Clipboard, id: clipboard.SendId) void {
+    clip.cancelSend(id) catch |err| switch (err) {
+        error.StaleSend => {},
+        else => std.debug.panic("fixture send retirement: {t}", .{err}),
+    };
+}
+
+fn verifyEof(fd: wire.Fd) !void {
+    var scratch: [1]u8 = undefined;
+    try t.expectEqual(@as(usize, 0), linux.read(fd, &scratch, scratch.len));
+}
+
+// Independent kernel reader verifies original bytes, not a Platform
+// receiver that could share the sender's assumptions.
+fn drainSend(clip: *Clipboard, id: clipboard.SendId, fd: wire.Fd, expected: []const u8) !void {
+    var scratch: [65536]u8 = undefined;
+    var received: usize = 0;
+    var complete = false;
+    for (0..16384) |_| {
+        if (!complete) complete = (try clip.stepSend(id, try api.wait.nowNs(), true)) == .complete;
+        const n = linux.read(fd, &scratch, scratch.len);
+        switch (linux.errno(n)) {
+            .AGAIN => {},
+            .SUCCESS => {
+                if (n == 0) {
+                    try t.expect(complete);
+                    try t.expectEqual(expected.len, received);
+                    return;
+                }
+                try t.expect(n <= expected.len - received);
+                try t.expectEqualSlices(u8, expected[received..][0..n], scratch[0..n]);
+                received += n;
+            },
+            else => return error.ReadFailed,
+        }
+    }
+    return error.IncompleteFixture;
+}
+
+test "publication captures exact opaque multi-MIME bytes and retains cancelled sources for concurrent sends" {
+    const before = try proof.fdCount();
+    {
+        var p: Peer = .{};
+        try p.init(true, 3);
+        defer p.deinit();
+        var account = t.FailingAllocator.init(t.allocator, .{});
+        const clip = try p.attach(account.allocator(), .{ .committed_bytes = 32, .publication = publication_limits });
+        var closed = false;
+        defer if (!closed) closeClipboard(clip);
+        const idle = clip.metadataBytes();
+        try t.expectEqual(idle, account.allocated_bytes - account.freed_bytes);
+        const s = try p.top();
+        try p.keymap();
+        try p.focus(s, 1);
+        try p.key(2, true);
+        const trigger = try p.deliveredTrigger(s);
+
+        var text = [_]u8{ 'W', 'a', 't', 't', 'l', 'e' };
+        const large = try t.allocator.alloc(u8, 16 * 1024 * 1024);
+        defer t.allocator.free(large);
+        for (large, 0..) |*byte, i| byte.* = @truncate(i *% 31 +% (i >> 9));
+        const blobs = [_][]const u8{
+            &text,
+            "<b>Wattle</b><i> styled</i>",
+            "{\\rtf1\\ansi\\b Wattle\\b0}",
+            @embedFile("fixtures/clipboard/sample.png"),
+            @embedFile("fixtures/clipboard/sample.jpg"),
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"2\" height=\"2\"><rect width=\"2\" height=\"2\" fill=\"red\"/></svg>",
+            "file:///synthetic/clipboard-test.png\r\n",
+            large,
+            &.{ 0, 255, 1, 128, 0 },
+            "",
+        };
+        const reps = [_]clipboard.Representation{
+            .{ .mime = "text/plain;charset=utf-8", .blob = 0 },
+            .{ .mime = "UTF8_STRING", .blob = 0 },
+            .{ .mime = "text/html", .blob = 1 },
+            .{ .mime = "text/rtf", .blob = 2 },
+            .{ .mime = "image/png", .blob = 3 },
+            .{ .mime = "image/jpeg", .blob = 4 },
+            .{ .mime = "image/svg+xml", .blob = 5 },
+            .{ .mime = "text/uri-list", .blob = 6 },
+            .{ .mime = "application/octet-stream", .blob = 7 },
+            .{ .mime = "application/x-wattle-test", .blob = 8 },
+            .{ .mime = "application/x-wattle-empty", .blob = 9 },
+        };
+        var bytes: usize = 0;
+        for (blobs) |blob| bytes += blob.len;
+        const allocs = account.allocations;
+        try clip.publish(trigger, &blobs, &reps);
+        try t.expectEqual(allocs + 3, account.allocations);
+        try t.expectEqual(bytes, clip.retainedBytes());
+        try t.expectEqual(clip.metadataBytes() + bytes, account.allocated_bytes - account.freed_bytes);
+        const source = try p.published(2, &reps);
+        // The exact snapshot survives caller mutation.
+        @memset(&text, 'x');
+        try t.expectError(error.StaleDataTrigger, clip.publish(trigger, &.{"again"}, &one_representation));
+        const source_allocs = account.allocations;
+        for (reps) |representation| {
+            if (representation.blob == 7) continue;
+            const fd = try p.sendRequest(source, representation.mime);
+            defer proof.close(fd);
+            const interest = (try clip.sendInterest(0)).?;
+            defer cancelSend(clip, interest.id);
+            try drainSend(clip, interest.id, fd, if (representation.blob == 0) "Wattle" else blobs[representation.blob]);
+            try t.expect((try clip.sendInterest(0)) == null);
+        }
+        try t.expectEqual(source_allocs, account.allocations);
+        const unknown = try p.sendRequest(source, "application/x-unadvertised");
+        defer proof.close(unknown);
+        try verifyEof(unknown);
+        try t.expectEqual(@as(u64, 1), clip.refusedSends());
+        const invalid = try proof.marker(7);
+        defer proof.close(invalid);
+        const fd_count = try proof.fdCount();
+        try p.eventFd(source, &wl.DataSource.interface, 1, &.{ .{ .string = "text/html" }, .{ .fd = invalid } }, invalid);
+        try t.expectEqual(fd_count, try proof.fdCount());
+        try t.expectEqual(@as(u64, 2), clip.refusedSends());
+
+        const a = try p.sendRequest(source, "application/octet-stream");
+        defer proof.close(a);
+        const ai = (try clip.sendInterest(0)).?;
+        defer if (!closed) cancelSend(clip, ai.id);
+        const b = try p.sendRequest(source, "application/octet-stream");
+        defer proof.close(b);
+        const bi = (try clip.sendInterest(1)).?;
+        defer if (!closed) cancelSend(clip, bi.id);
+        const c = try p.sendRequest(source, "image/png");
+        defer proof.close(c);
+        const ci = (try clip.sendInterest(2)).?;
+        defer if (!closed) cancelSend(clip, ci.id);
+        const refused = try p.sendRequest(source, "image/jpeg");
+        defer proof.close(refused);
+        try verifyEof(refused);
+        try t.expectEqual(@as(u64, 3), clip.refusedSends());
+        try t.expectEqual(source_allocs, account.allocations);
+        try t.expectEqual(bytes, clip.retainedBytes());
+        try t.expectError(error.SendsLive, clip.close());
+
+        // Partially write both large receivers; replacement does not
+        // free the source or redirect either send.
+        try t.expect((try clip.stepSend(ai.id, try api.wait.nowNs(), true)) == .bytes);
+        try t.expect((try clip.stepSend(bi.id, try api.wait.nowNs(), true)) == .bytes);
+        try p.key(3, false);
+        const replace = try p.deliveredTrigger(s);
+        try clip.publish(replace, &.{"new"}, &one_representation);
+        const replacement = try p.published(3, &one_representation);
+        try t.expectEqual(bytes + 3, clip.retainedBytes());
+        try p.key(4, true);
+        const clear = try p.deliveredTrigger(s);
+        try t.expectError(error.SourceLimit, clip.publish(clear, &.{"third"}, &one_representation));
+        try p.cancelSource(source);
+        try t.expectEqual(bytes + 3, clip.retainedBytes());
+        // Late sends on the cancelled protocol object are discarded by
+        // the transport, including their SCM_RIGHTS descriptor.
+        const late = try p.sendRequest(source, "text/html");
+        defer proof.close(late);
+        try verifyEof(late);
+        // Drain the already written bytes independently, then finish
+        // the remaining sender. The read oracle is exact, not a hash
+        // match between two implementations sharing the same bug.
+        var scratch: [65536]u8 = undefined;
+        const n = linux.read(a, &scratch, scratch.len);
+        try t.expectEqual(linux.E.SUCCESS, linux.errno(n));
+        try t.expect(n > 0 and n < large.len);
+        try t.expectEqualSlices(u8, large[0..n], scratch[0..n]);
+        try drainSend(clip, ai.id, a, large[n..]);
+        try t.expectError(error.StaleSend, clip.cancelSend(ai.id));
+        try t.expectEqual(bytes + 3, clip.retainedBytes());
+        try clip.cancelSend(bi.id);
+        const partial = linux.read(b, &scratch, scratch.len);
+        try t.expectEqual(linux.E.SUCCESS, linux.errno(partial));
+        try t.expect(partial > 0 and partial < large.len);
+        try t.expectEqualSlices(u8, large[0..partial], scratch[0..partial]);
+        try verifyEof(b);
+        try t.expectEqual(bytes + 3, clip.retainedBytes());
+        try drainSend(clip, ci.id, c, blobs[3]);
+        try t.expectEqual(@as(usize, 3), clip.retainedBytes());
+        try clip.clear(clear);
+        try p.flushMetadata();
+        const unset = try p.next();
+        try t.expectEqual(p.device, unset.header.object);
+        try t.expectEqual(@as(u16, 1), unset.header.opcode);
+        try t.expectEqual(@as(u32, 0), word(unset.payload));
+        try t.expectEqual(@as(u32, 4), word(unset.payload[4..]));
+        try p.cancelSource(replacement);
+        try t.expectEqual(@as(usize, 0), clip.retainedBytes());
+        try t.expectEqual(idle, clip.metadataBytes());
+        std.debug.print("Clipboard publication: idle={d}B, captured={d}B, representations={d}, no per-send allocations, input event={d}B\n", .{ idle, bytes, reps.len, @sizeOf(api.input.Event) });
+        try t.expectEqual(clipboard.Retirement.retired, try clip.close());
+        closed = true;
+        try t.expectEqual(account.allocated_bytes, account.freed_bytes);
+        try t.expectEqual(account.allocations, account.deallocations);
+    }
+    try t.expectEqual(before, try proof.fdCount());
+}
+
+test "publication requires delivered physical input, not queued, synthetic or foreign authority" {
+    const before = try proof.fdCount();
+    {
+        var p: Peer = .{};
+        try p.init(true, 3);
+        defer p.deinit();
+        const clip = try p.attach(t.allocator, .{ .committed_bytes = 8, .publication = publication_limits });
+        defer closeClipboard(clip);
+        const s = try p.top();
+        const other = try p.top();
+        try p.keymap();
+        try p.focus(s, 10);
+        try p.event(p.keyboard, &wl.Keyboard.interface, 5, &.{ .{ .int = 10 }, .{ .int = 1 } });
+        try p.key(11, true);
+        // Only the test peer may inspect the actual queued occurrence
+        // before application delivery. A real serial is insufficient.
+        const queued = p.display.input.queue[p.display.input.count - 1];
+        const token = queued.dataTrigger().?;
+        try t.expectError(error.StaleDataTrigger, clip.clear(token));
+        const delivered = try p.deliveredTrigger(s);
+        try t.expectEqual(token, delivered);
+        var foreign = delivered;
+        foreign.surface = other.surface;
+        try t.expectError(error.StaleDataTrigger, clip.clear(foreign));
+        var forged = delivered;
+        forged.ticket +%= 1;
+        try t.expectError(error.StaleDataTrigger, clip.clear(forged));
+        try t.expectEqual(@as(usize, 0), p.display.conn.testSession().pending().bytes.len);
+        try clip.clear(delivered);
+        try t.expectError(error.StaleDataTrigger, clip.clear(delivered));
+        try p.flushMetadata();
+        const clear = try p.next();
+        try t.expectEqual(@as(u32, 11), word(clear.payload[4..]));
+
+        // A caller-armed software repeat is a genuine input fact for
+        // editing, but not compositor authority to publish selection.
+        const now = try api.wait.nowNs();
+        try t.expect(try p.display.armRepeat(queued, now, 10));
+        const allow = struct {
+            fn call(_: api.input.Key) bool {
+                return true;
+            }
+        }.call;
+        try t.expect(try p.display.advanceRepeat(now + 2 * std.time.ns_per_ms, allow));
+        const repeated = p.display.input.popFor(s.surface).?;
+        try t.expect(repeated.value == .key and repeated.value.key.repeated);
+        try t.expect(repeated.dataTrigger() == null);
+
+        // Focus revocation also excludes real input still in the queue.
+        try p.key(12, false);
+        const stale = p.display.input.queue[p.display.input.count - 1].dataTrigger().?;
+        try p.unfocus(s, 13);
+        try p.focus(s, 14);
+        const old = try p.deliveredTrigger(s);
+        try t.expectEqual(stale, old);
+        try t.expectError(error.StaleDataTrigger, clip.clear(old));
+        try p.key(15, true);
+        const fresh = try p.deliveredTrigger(s);
+        try p.key(16, false);
+        const next = try p.deliveredTrigger(s);
+        try t.expectError(error.StaleDataTrigger, clip.clear(fresh));
+        try clip.clear(next);
+        try p.flushMetadata();
+        const key_clear = try p.next();
+        try t.expectEqual(@as(u32, 16), word(key_clear.payload[4..]));
+
+        // Pointer button authority is not published until its frame
+        // enters the ordinary delivery queue.
+        try p.event(p.seat, &wl.Seat.interface, 0, &.{.{ .uint = 3 }});
+        try p.flushMetadata();
+        const get = try p.next();
+        try t.expectEqual(p.seat, get.header.object);
+        try t.expectEqual(@as(u16, 0), get.header.opcode);
+        const pointer: wire.ObjectId = @fromBackingInt(word(get.payload));
+        try p.event(pointer, &wl.Pointer.interface, 0, &.{ .{ .uint = 17 }, .{ .object = s.surface.id }, .{ .fixed = .fromInt(1) }, .{ .fixed = .fromInt(2) } });
+        try p.event(pointer, &wl.Pointer.interface, 3, &.{ .{ .uint = 18 }, .{ .uint = 18 }, .{ .uint = 272 }, .{ .uint = 1 } });
+        const pending = p.display.input.pending[p.display.input.pending_count - 1].dataTrigger().?;
+        try t.expectError(error.StaleDataTrigger, clip.clear(pending));
+        try p.event(pointer, &wl.Pointer.interface, 5, &.{});
+        const click = try p.deliveredTrigger(s);
+        try t.expectEqual(pending, click);
+        try clip.publish(click, &.{"pointer"}, &one_representation);
+        const source = try p.published(18, &one_representation);
+        try p.cancelSource(source);
+        try p.event(pointer, &wl.Pointer.interface, 3, &.{ .{ .uint = 19 }, .{ .uint = 19 }, .{ .uint = 272 }, .{ .uint = 0 } });
+        try p.event(pointer, &wl.Pointer.interface, 5, &.{});
+        const release = try p.deliveredTrigger(s);
+        try p.event(pointer, &wl.Pointer.interface, 1, &.{ .{ .uint = 20 }, .{ .object = s.surface.id } });
+        try p.event(pointer, &wl.Pointer.interface, 5, &.{});
+        try t.expectError(error.StaleDataTrigger, clip.clear(release));
+        try t.expect(p.display.conn.failure() == null);
+    }
+    try t.expectEqual(before, try proof.fdCount());
+}
+
+test "publication preflight and allocation refusal preserve previous source and input authority" {
+    const before = try proof.fdCount();
+    {
+        var p: Peer = .{};
+        try p.init(true, 3);
+        defer p.deinit();
+        var account = t.FailingAllocator.init(t.allocator, .{});
+        var config = publication_limits;
+        config.retained_bytes = 8;
+        const clip = try p.attach(account.allocator(), .{ .committed_bytes = 4, .publication = config });
+        var closed = false;
+        defer if (!closed) closeClipboard(clip);
+        const s = try p.top();
+        try p.keymap();
+        try p.focus(s, 1);
+        try p.key(2, true);
+        const token = try p.deliveredTrigger(s);
+        const idle = clip.metadataBytes();
+        try t.expectError(error.InvalidPublication, clip.publish(token, &.{"a"}, &.{
+            .{ .mime = "text/plain", .blob = 0 },
+            .{ .mime = "text/plain", .blob = 0 },
+        }));
+        try t.expectError(error.InvalidPublication, clip.publish(token, &.{"a"}, &.{.{ .mime = "text/plain", .blob = 1 }}));
+        try t.expectError(error.InvalidPublication, clip.publish(token, &.{ "a", "b" }, &one_representation));
+        try t.expectError(error.MimeLimit, clip.publish(token, &.{"a"}, &.{.{ .mime = "a\x00b", .blob = 0 }}));
+        try t.expectError(error.SourceBudget, clip.publish(token, &.{"123456789"}, &one_representation));
+        for (0..3) |index| {
+            account.fail_index = account.alloc_index + index;
+            try t.expectError(error.OutOfMemory, clip.publish(token, &.{"old"}, &one_representation));
+            try t.expectEqual(idle, account.allocated_bytes - account.freed_bytes);
+            try t.expectEqual(@as(usize, 0), clip.retainedBytes());
+            try t.expectEqual(@as(usize, 0), p.display.conn.testSession().pending().bytes.len);
+        }
+        account.fail_index = std.math.maxInt(usize);
+        try clip.publish(token, &.{"old"}, &one_representation);
+        const source = try p.published(2, &one_representation);
+        try p.key(3, false);
+        const next = try p.deliveredTrigger(s);
+        try t.expectError(error.SourceBudget, clip.publish(next, &.{"123456"}, &one_representation));
+        try t.expectEqual(@as(usize, 3), clip.retainedBytes());
+        try t.expectEqual(@as(usize, 0), p.display.conn.testSession().pending().bytes.len);
+        // The existing source still serves the exact original bytes.
+        const fd = try p.sendRequest(source, "text/plain");
+        defer proof.close(fd);
+        const id = (try clip.sendInterest(0)).?.id;
+        defer if (!closed) cancelSend(clip, id);
+        try drainSend(clip, id, fd, "old");
+        try clip.publish(next, &.{"new"}, &one_representation);
+        const replacement = try p.published(3, &one_representation);
+        try p.cancelSource(source);
+        try p.cancelSource(replacement);
+        try t.expectEqual(@as(usize, 0), clip.retainedBytes());
+        try t.expectEqual(idle, clip.metadataBytes());
+        try t.expectEqual(clipboard.Retirement.retired, try clip.close());
+        closed = true;
+        try t.expectEqual(account.allocated_bytes, account.freed_bytes);
+    }
+    try t.expectEqual(before, try proof.fdCount());
+}
+
+test "source send deadlines, closed peers and stale identities do not affect sibling payload" {
+    const before = try proof.fdCount();
+    {
+        var p: Peer = .{};
+        try p.init(true, 3);
+        defer p.deinit();
+        const clip = try p.attach(t.allocator, .{ .committed_bytes = 4, .publication = publication_limits });
+        defer closeClipboard(clip);
+        const s = try p.top();
+        try p.keymap();
+        try p.focus(s, 1);
+        try p.key(2, true);
+        try clip.publish(try p.deliveredTrigger(s), &.{"abc"}, &one_representation);
+        const source = try p.published(2, &one_representation);
+        const stalled = try p.sendRequest(source, "text/plain");
+        defer proof.close(stalled);
+        const first_job = (try clip.sendInterest(0)).?;
+        defer cancelSend(clip, first_job.id);
+        try t.expectError(error.Timeout, clip.stepSend(first_job.id, first_job.deadline_ns, false));
+        try verifyEof(stalled);
+        const broken = try p.sendRequest(source, "text/plain");
+        proof.close(broken);
+        const next = (try clip.sendInterest(0)).?;
+        defer cancelSend(clip, next.id);
+        try t.expect(first_job.id.serial != next.id.serial);
+        try t.expectError(error.StaleSend, clip.cancelSend(first_job.id));
+        try t.expectError(error.PeerClosed, clip.stepSend(next.id, try api.wait.nowNs(), true));
+        try t.expectEqual(@as(usize, 3), clip.retainedBytes());
+        const fd = try p.sendRequest(source, "text/plain");
+        defer proof.close(fd);
+        const last = (try clip.sendInterest(0)).?;
+        defer cancelSend(clip, last.id);
+        try t.expectEqual(linux.E.SUCCESS, linux.errno(linux.shutdown(p.fd, linux.SHUT.RDWR)));
+        var interest = try p.display.interest();
+        interest.poll.revents = linux.POLL.IN | linux.POLL.HUP;
+        if (p.display.advance(interest)) |_| return error.ExpectedConnectionFailure else |_| {}
+        try t.expectError(error.ConnectionFailed, clip.stepSend(last.id, try api.wait.nowNs(), true));
+        try verifyEof(fd);
+        try t.expectEqual(@as(usize, 3), clip.retainedBytes());
+    }
+    try t.expectEqual(before, try proof.fdCount());
+}
+
+test "partial source publication fails closed without retaining the prepared candidate" {
+    const before = try proof.fdCount();
+    {
+        var p: Peer = .{};
+        try p.init(true, 3);
+        defer p.deinit();
+        var account = t.FailingAllocator.init(t.allocator, .{});
+        const clip = try p.attach(account.allocator(), .{ .committed_bytes = 4, .publication = publication_limits });
+        var closed = false;
+        defer if (!closed) closeClipboard(clip);
+        const s = try p.top();
+        try p.keymap();
+        try p.focus(s, 1);
+        try p.key(2, true);
+        const trigger = try p.deliveredTrigger(s);
+        const idle = clip.metadataBytes();
+        // 4056 + create_data_source(12) + offer("text/plain")(24)
+        // leaves four bytes: set_selection cannot be queued.
+        for (0..169) |_| try s.surface.damageBuffer(p.display.conn.requests(), 0, 0, 1, 1);
+        try t.expectError(error.CapacityExceeded, clip.publish(trigger, &.{"new"}, &one_representation));
+        try t.expect(p.display.conn.failure() != null);
+        try t.expectEqual(@as(usize, 0), clip.retainedBytes());
+        try t.expectEqual(idle, account.allocated_bytes - account.freed_bytes);
+        try t.expectEqual(@as(usize, 4092), p.display.conn.testSession().pending().bytes.len);
+        try t.expectEqual(clipboard.Retirement.connection_failed, try clip.close());
+        closed = true;
+        try t.expectEqual(account.allocated_bytes, account.freed_bytes);
+    }
+    try t.expectEqual(before, try proof.fdCount());
+}
+
+test "source authorization and send occurrence cannot migrate between displays" {
+    const before = try proof.fdCount();
+    {
+        var a: Peer = .{};
+        try a.init(true, 3);
+        defer a.deinit();
+        var b: Peer = .{};
+        try b.init(true, 3);
+        defer b.deinit();
+        const one = try a.attach(t.allocator, .{ .committed_bytes = 4, .publication = publication_limits });
+        defer closeClipboard(one);
+        const two = try b.attach(t.allocator, .{ .committed_bytes = 4, .publication = publication_limits });
+        defer closeClipboard(two);
+        const sa = try a.top();
+        const sb = try b.top();
+        try a.keymap();
+        try b.keymap();
+        try a.focus(sa, 1);
+        try b.focus(sb, 1);
+        try a.key(2, true);
+        try b.key(2, true);
+        const ta = try a.deliveredTrigger(sa);
+        const tb = try b.deliveredTrigger(sb);
+        try t.expectEqual(ta.ticket, tb.ticket);
+        try t.expect(ta.surface.stamp != tb.surface.stamp);
+        try t.expectError(error.StaleDataTrigger, one.publish(tb, &.{"a"}, &one_representation));
+        try t.expectError(error.StaleDataTrigger, two.publish(ta, &.{"b"}, &one_representation));
+        try one.publish(ta, &.{"a"}, &one_representation);
+        try two.publish(tb, &.{"b"}, &one_representation);
+        const first_source = try a.published(2, &one_representation);
+        const second_source = try b.published(2, &one_representation);
+        const first_fd = try a.sendRequest(first_source, "text/plain");
+        defer proof.close(first_fd);
+        const second_fd = try b.sendRequest(second_source, "text/plain");
+        defer proof.close(second_fd);
+        const first_send = (try one.sendInterest(0)).?.id;
+        defer cancelSend(one, first_send);
+        const second_send = (try two.sendInterest(0)).?.id;
+        defer cancelSend(two, second_send);
+        try t.expectEqual(first_send.serial, second_send.serial);
+        try t.expectError(error.StaleSend, one.cancelSend(second_send));
+        try t.expectError(error.StaleSend, two.stepSend(first_send, try api.wait.nowNs(), true));
+        try drainSend(one, first_send, first_fd, "a");
+        try drainSend(two, second_send, second_fd, "b");
+        try a.cancelSource(first_source);
+        try b.cancelSource(second_source);
+    }
+    try t.expectEqual(before, try proof.fdCount());
+}
+
+test "publication is explicit and constructor allocation refusal leaves no lease" {
+    const before = try proof.fdCount();
+    {
+        var p: Peer = .{};
+        try p.init(true, 3);
+        defer p.deinit();
+        var invalid = publication_limits;
+        invalid.writers = 0;
+        try t.expectError(error.InvalidLimits, Clipboard.open(t.allocator, p.display, .{ .committed_bytes = 4, .publication = invalid }));
+        for (0..2) |index| {
+            var account = t.FailingAllocator.init(t.allocator, .{ .fail_index = index });
+            try t.expectError(error.OutOfMemory, Clipboard.open(account.allocator(), p.display, .{ .committed_bytes = 4, .publication = publication_limits }));
+            try t.expectEqual(account.allocated_bytes, account.freed_bytes);
+            try t.expectEqual(@as(usize, 0), p.display.conn.testSession().pending().bytes.len);
+        }
+        const clip = try p.attach(t.allocator, .{ .committed_bytes = 4 });
+        defer closeClipboard(clip);
+        try t.expectEqual(@as(usize, 0), clip.sendSlots());
+        const s = try p.top();
+        try p.keymap();
+        try p.focus(s, 1);
+        try p.key(2, true);
+        const trigger = try p.deliveredTrigger(s);
+        try t.expectError(error.PublicationDisabled, clip.publish(trigger, &.{"x"}, &one_representation));
+        try t.expectError(error.PublicationDisabled, clip.clear(trigger));
+        try t.expectError(error.PublicationDisabled, clip.sendInterest(0));
+        try t.expectEqual(@as(usize, 0), p.display.conn.testSession().pending().bytes.len);
     }
     try t.expectEqual(before, try proof.fdCount());
 }

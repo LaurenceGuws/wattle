@@ -4,8 +4,8 @@ Caller-driven graphical application integration mechanisms. Linux
 clipboard pipe mechanics are independent of Window, rendering, text
 and foreign libraries. Ordinary focused clipboard receive specializes
 on the caller's exact selected Window API; no package-local connection
-or seat is created. Source publication and other integrations are
-not yet admitted.
+or seat is created. The controlled peer qualifies ordinary receive
+and source publication; real compositor interoperability remains open.
 
 ## Transfer contract
 
@@ -126,9 +126,86 @@ requires explicit old-owner retirement and new admission.
 
 The allocation count and bytes are scoped to Platform metadata, not
 the Window transport or actual paste payloads. `metadataBytes` reports
-that exact retained object extent. Real display and source publication
-qualification are still required; the initial integrated proof is a
-controlled Unix socket peer with actual SCM_RIGHTS pipe transfers.
+that exact retained object extent.
+
+## Source publication
+
+Enable publication explicitly with `Limits.publication`:
+`writers` (1..8), `sources` (1..10), retained payload byte cap,
+total and idle send durations. No sender or source state allocation
+in receive-only configuration. A publication may retain several
+protocol sources until cancellation, including one that the
+compositor ignored or has not yet replaced; the source count and
+aggregate retained payload budget prevent unbounded growth.
+
+The caller chooses consent and the input action. An ordinary delivered
+real key or framed pointer button transition on the keyboard-focused
+surface can carry `Event.dataTrigger()`. Window stores the actual
+compositor serial, verifies the selected lease and exact delivered
+occurrence, then consumes the trigger once. Queue membership, enter
+serials, synthetic repeats and caller-supplied raw serials are not
+authority. A newer eligible delivered transition or a focus/lease
+retirement invalidates the older trigger. Pointer-focus loss and
+keymap retirement conservatively revoke queued/delivered authority.
+Consume the intended gesture during application handling, or retain
+its ticket with the caller's pending operation and accept explicit
+stale refusal; never reuse authority across revoked input.
+
+```zig
+// clip was opened with publication limits.
+const trigger = event.dataTrigger() orelse return error.NoTrigger;
+try clip.publish(trigger, &.{
+    "Wattle",
+    "<b>Wattle</b>",
+}, &.{
+    .{ .mime = "text/plain;charset=utf-8", .blob = 0 },
+    .{ .mime = "UTF8_STRING", .blob = 0 },
+    .{ .mime = "text/html", .blob = 1 },
+});
+```
+
+Each advertised representation refers to a captured blob by index;
+multiple MIME names can alias one blob. All blobs must be referenced.
+Names are exact, unique and subject to the bounded inventory contract.
+Payload bytes are opaque: empty, non-UTF-8, NUL-containing, image,
+styled text and application-defined formats need no conversion.
+Publication validates and copies the bundle into one exact payload
+allocation (plus source metadata and range table). The caller may
+release or mutate its original storage after return. Allocation and
+budget refusal leave preceding sources and the input trigger intact.
+The current capture API deliberately copies once; future consumer
+ownership-move admission may be qualified separately.
+
+A fresh source is created, advertises its exact inventory, then queues
+set_selection with the internally consumed serial. Success is only
+local queue admission, not confirmation by the compositor. Once
+constructor admission consumes the trigger, a fresh gesture is
+required for another attempt. A partial publication prefix poisons
+the connection. `clear` queues null selection with a fresh trigger.
+Neither new publication nor clear is evidence that an older source
+has been cancelled. Only cancellation (or owner retirement) ends
+protocol source authority. Active admitted sends retain the captured
+bytes independently until their exact local retirement.
+
+Every actual source.send event transfers an owned FD. Unsupported
+MIME, writer-capacity or descriptor refusal closes it; no fallback
+to another representation. `sendSlots` and `sendInterest` expose
+the bounded borrowed interests, including exact device/slot/serial
+identities. The caller includes these in its own reactor; `stepSend`
+and `cancelSend` consume terminal jobs. A send starts with the
+monotonic clock at admission; total/idle durations bound it. No
+per-send allocation, hidden worker or duplicate payload. Source
+cancellation destroys the wire object but retains its payload until
+the last admitted job ends. Late FD events on its retired object
+are closed by the transport. Close refuses outstanding read or
+send jobs; retire them first. `retainedBytes` counts captured payload
+bytes independently of read-cap commitments and metadata.
+
+The integrated proof uses a controlled Unix socket peer with actual
+SCM_RIGHTS for receive and source-send, including real key/pointer
+protocol input and exact independent kernel-reader byte comparisons.
+It does not establish actual compositor acceptance or cross-application
+interoperability.
 
 ## Build and consume
 
@@ -147,12 +224,10 @@ Platform and input-enabled Zig-wire Window are selected:
 
 ## Integration boundary
 
-Source publication needs exact compositor-derived triggering input
-authority, not invented serials. Primary selection, drag/drop
-acceptance, attention and libwayland parity remain subsequent work.
-Consent, text validation, paste destination, terminal consequences
-and scheduling remain with the application. Retained source payloads
-must outlive every admitted receiver job without per-recipient copies.
-No clipboard-manager privilege or hidden scheduler is introduced.
+Primary selection, drag/drop acceptance, attention and libwayland
+parity remain subsequent work. Consent, text validation, paste
+destination, payload interpretation, terminal consequences and
+scheduling remain with the application. No clipboard-manager
+privilege or hidden scheduler is introduced.
 
 MIT source; see LICENSE.
