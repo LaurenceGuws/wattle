@@ -100,6 +100,19 @@ seat or opens URI references. See kwin-seat's owner documentation for
 provisioning; the older frozen Snowman clipboard fixture does not admit
 drag start.
 
+For outgoing copy-drag qualification, select the mutually exclusive
+`--drag-mime text/uri-list` or `--drag-mime application/octet-stream`
+Lab option and `--outgoing` on the same private controller. The first
+button becomes an explicitly synthetic drag handle; the real delivered
+left press initiates the source, with no icon or clipboard mutation.
+The independent GTK target reads the selected representation through
+EOF, verifies its own byte/hash oracle, then finishes copy. The source
+must report confirmed finish and completed local sends. A separate
+refusing target region must cancel without receive or finish.
+Both directions use the same exact private-seat owner and capture
+retirement receipts. These fixture policies are not defaults for
+production applications.
+
 For attended testing, the Lab also accepts `--kwin-seat [seconds]`
 when launched inside the explicitly owned private kwin-seat workload.
 The seat owner must provision the isolated runtime and D-Bus, verify

@@ -1,6 +1,6 @@
 //! Focused selection ownership, specialized on the exact
 //! selected Window API. No separate registry, connection, seat or reactor.
-//! Payloads remain opaque bytes; incoming copy drops require explicit consent.
+//! Payloads remain opaque bytes; copy drags require explicit caller consent.
 const std = @import("std");
 const linux = std.os.linux;
 const transfer = @import("transfer.zig");
@@ -72,6 +72,8 @@ pub const Limits = struct {
     publication: ?PublicationLimits = null,
     /// Optional incoming copy-only DnD on the ordinary device.
     accept_drops: bool = false,
+    /// Optional outgoing copy-only pointer drags; requires publication.
+    start_drags: bool = false,
 };
 
 /// Exact offered drag occurrence, not an input serial or clipboard offer.
@@ -96,6 +98,31 @@ pub const DropPhase = enum { awaiting_read, reading, ready, failed };
 
 /// Exact accepted drop remains separate from subsequent hover/selection.
 pub const DropView = struct { id: DragId, phase: DropPhase, x_256: i32, y_256: i32 };
+
+/// Exact outgoing source occurrence, distinct from an incoming DragId.
+pub const DragSourceId = struct { device: u64, source: u64 };
+
+/// A queued request is not compositor acceptance. Finished records the
+/// compositor's successful copy notification, not independent byte evidence.
+pub const DragSourcePhase = enum { queued, dropped, finished, cancelled, aborted, connection_failed };
+
+/// Bounded copyable source feedback, retained until the next drag starts.
+/// The target MIME index refers to the original representations order.
+pub const DragSourceView = struct {
+    id: DragSourceId,
+    origin: u64,
+    phase: DragSourcePhase = .queued,
+    action: DragAction = .none,
+    target_mime_index: ?u16 = null,
+    pending_sends: u8 = 0,
+    completed_sends: u64 = 0,
+    failed_sends: u64 = 0,
+
+    /// Both queued and physically dropped sources await a terminal event.
+    pub fn active(view: DragSourceView) bool {
+        return view.phase == .queued or view.phase == .dropped;
+    }
+};
 
 /// Explicit opt-in publication bounds, including retained cancelled sources.
 pub const PublicationLimits = struct {
@@ -177,6 +204,7 @@ fn SelectionOwner(comptime api: type, comptime channel: api.Window.SelectionChan
         ranges: []Range,
         bytes: []u8,
         jobs: usize = 0,
+        drag_stamp: if (primary) void else u64 = if (primary) {} else 0,
 
         fn capture(allocator: std.mem.Allocator, blobs: []const []const u8, representations: []const Representation, budget: usize) !*Owned {
             if (blobs.len == 0 or blobs.len > Inventory.max_names or representations.len == 0 or representations.len > Inventory.max_names)
@@ -237,6 +265,20 @@ fn SelectionOwner(comptime api: type, comptime channel: api.Window.SelectionChan
         retained: usize = 0,
         next_serial: u64 = 0,
         refused: u64 = 0,
+        drag_enabled: if (primary) void else bool = if (primary) {} else false,
+        drag: if (primary) void else ?DragSourceView = if (primary) {} else null,
+
+        fn dragFor(pub_owner: *P, source: *Source) ?*DragSourceView {
+            if (comptime primary) return null;
+            const view = if (pub_owner.drag) |*value| value else return null;
+            if (source.drag_stamp == 0 or source.drag_stamp != view.id.source) return null;
+            return view;
+        }
+
+        fn refuseSend(pub_owner: *P, source: *Source) void {
+            pub_owner.refused +|= 1;
+            if (pub_owner.dragFor(source)) |view| view.failed_sends +|= 1;
+        }
 
         fn collect(pub_owner: *P, allocator: std.mem.Allocator, source: *Source) void {
             if (source.object != null or source.jobs != 0) return;
@@ -259,8 +301,13 @@ fn SelectionOwner(comptime api: type, comptime channel: api.Window.SelectionChan
             return value;
         }
 
-        fn retireJob(pub_owner: *P, allocator: std.mem.Allocator, id: SendId, value: *SendJob) void {
+        fn retireJob(pub_owner: *P, allocator: std.mem.Allocator, id: SendId, value: *SendJob, complete: bool) void {
             const source = value.source;
+            if (pub_owner.dragFor(source)) |view| {
+                std.debug.assert(view.pending_sends != 0);
+                view.pending_sends -= 1;
+                if (complete) view.completed_sends +|= 1 else view.failed_sends +|= 1;
+            }
             value.sender.cancel();
             std.debug.assert(source.jobs != 0);
             source.jobs -= 1;
@@ -501,6 +548,42 @@ fn SelectionOwner(comptime api: type, comptime channel: api.Window.SelectionChan
             return drop;
         }
 
+        fn sourceSlot(pub_owner: *Publication) !*?*Source {
+            for (pub_owner.sources[0..pub_owner.limits.sources]) |*entry| {
+                if (entry.* == null) return entry;
+            }
+            return error.SourceLimit;
+        }
+
+        fn queueSource(s: *S, conn: *client.Connection, slot: *?*Source, source: *Source, serial: u32, origin: ?wl.Surface) !SourceObject {
+            const pub_owner = s.publication.?;
+            const object = if (primary)
+                try s.lease.manager.createSource(conn.requests())
+            else
+                try s.lease.manager.createDataSource(conn.requests());
+            // No retry of a partial compound source operation. No
+            // callback may run after the prepared bundle is released.
+            errdefer conn.abandon(error.PublicationInterrupted);
+            try conn.setListener(object, s, S.onSource);
+            for (0..source.inventory.count) |i| try object.offer(conn.requests(), source.inventory.name(i).?);
+            if (comptime !primary) {
+                if (origin) |surface| {
+                    // Copy only; no icon or move/delete authority.
+                    try object.setActions(conn.requests(), .{ .copy = true });
+                    try s.device.startDrag(conn.requests(), object, surface, null, serial);
+                    source.drag_stamp = object.stamp;
+                    pub_owner.drag = .{ .id = .{ .device = s.device.stamp, .source = object.stamp }, .origin = surface.stamp };
+                } else try s.device.setSelection(conn.requests(), object, serial);
+            } else {
+                std.debug.assert(origin == null);
+                try s.device.setSelection(conn.requests(), object, serial);
+            }
+            source.object = object;
+            pub_owner.retained += source.bytes.len;
+            slot.* = source;
+            return object;
+        }
+
         fn onSource(s: *S, conn: *client.Connection, object: SourceObject, event: SourceObject.Event) !void {
             // The event's descriptor belongs to this callback even when
             // the MIME, source occurrence or job capacity is refused.
@@ -518,13 +601,13 @@ fn SelectionOwner(comptime api: type, comptime channel: api.Window.SelectionChan
             if (event == .send) {
                 const e = event.send;
                 const bytes = source.payload(e.mime_type) orelse {
-                    pub_owner.refused +|= 1;
+                    pub_owner.refuseSend(source);
                     return;
                 };
                 const slot = for (pub_owner.sends[0..pub_owner.limits.writers], 0..) |entry, i| {
                     if (entry == null) break i;
                 } else {
-                    pub_owner.refused +|= 1;
+                    pub_owner.refuseSend(source);
                     return;
                 };
                 const serial = std.math.add(u64, pub_owner.next_serial, 1) catch return error.IdentityExhausted;
@@ -534,18 +617,60 @@ fn SelectionOwner(comptime api: type, comptime channel: api.Window.SelectionChan
                     .idle_ns = pub_owner.limits.idle_ns,
                     .max_bytes = bytes.len,
                 }) catch {
-                    pub_owner.refused +|= 1;
+                    pub_owner.refuseSend(source);
                     return;
                 };
                 pub_owner.next_serial = serial;
                 source.jobs += 1;
+                if (pub_owner.dragFor(source)) |view| view.pending_sends += 1;
                 pub_owner.sends[slot] = .{ .serial = serial, .source = source, .sender = sender };
             } else if (event == .cancelled) {
                 try object.destroy(conn.requests());
+                if (pub_owner.dragFor(source)) |view| view.phase = .cancelled;
                 source.object = null;
                 pub_owner.collect(s.allocator, source);
             } else if (comptime !primary) {
-                if (event != .target) return error.UnexpectedDragSourceEvent;
+                const view = pub_owner.dragFor(source) orelse {
+                    if (event == .target) return;
+                    return error.UnexpectedDragSourceEvent;
+                };
+                switch (event) {
+                    .target => |e| {
+                        view.target_mime_index = if (e.mime_type) |mime| blk: {
+                            // KWin's observed unaccepted-target feedback
+                            // is an empty string rather than NULL. Both
+                            // explicitly convey no accepted representation.
+                            if (mime.len == 0) break :blk null;
+                            for (0..source.inventory.count) |i| {
+                                if (std.mem.eql(u8, source.inventory.name(i).?, mime)) break :blk @intCast(i);
+                            }
+                            return error.InvalidDragMime;
+                        } else null;
+                    },
+                    .action => |e| {
+                        const mask: u32 = @bitCast(e.dnd_action);
+                        const action: DragAction = switch (mask) {
+                            0 => .none,
+                            1 => .copy,
+                            else => return error.InvalidDragAction,
+                        };
+                        if (view.phase == .dropped and action != view.action) return error.InvalidDragAction;
+                        view.action = action;
+                    },
+                    .dnd_drop_performed => {
+                        if (view.phase != .queued) return error.DragSourceState;
+                        view.phase = .dropped;
+                    },
+                    .dnd_finished => {
+                        if (view.phase != .dropped or view.action != .copy) return error.DragSourceState;
+                        try object.destroy(conn.requests());
+                        view.phase = .finished;
+                        source.object = null;
+                        pub_owner.collect(s.allocator, source);
+                    },
+                    // Already handled before the core-only branch.
+                    .send, .cancelled => return error.DragSourceState,
+                }
             }
         }
 
@@ -580,7 +705,8 @@ fn SelectionOwner(comptime api: type, comptime channel: api.Window.SelectionChan
         /// The Display refuses retirement while this owner is attached.
         pub fn open(allocator: std.mem.Allocator, display: *Display, limits: Limits) !*Self {
             if (limits.readers == 0 or limits.readers > max_readers) return error.InvalidLimits;
-            if (primary and limits.accept_drops) return error.DragDisabled;
+            if (primary and (limits.accept_drops or limits.start_drags)) return error.DragDisabled;
+            if (limits.start_drags and limits.publication == null) return error.PublicationDisabled;
             if (limits.publication) |config| {
                 if (config.writers == 0 or config.writers > max_writers or config.sources == 0 or config.sources > max_sources or
                     config.total_ns == 0 or config.idle_ns == 0) return error.InvalidLimits;
@@ -588,6 +714,7 @@ fn SelectionOwner(comptime api: type, comptime channel: api.Window.SelectionChan
             const pub_owner = if (limits.publication) |config| blk: {
                 const value = try allocator.create(Publication);
                 value.* = .{ .limits = config };
+                if (comptime !primary) value.drag_enabled = limits.start_drags;
                 break :blk value;
             } else null;
             errdefer if (pub_owner) |value| allocator.destroy(value);
@@ -775,25 +902,75 @@ fn SelectionOwner(comptime api: type, comptime channel: api.Window.SelectionChan
             const pub_owner = s.publication orelse return error.PublicationDisabled;
             const conn = try s.display.borrowDataDevice(channel, s.lease);
             try s.display.checkDataDeviceTrigger(channel, s.lease, trigger);
-            const slot = for (pub_owner.sources[0..pub_owner.limits.sources]) |*entry| {
-                if (entry.* == null) break entry;
-            } else return error.SourceLimit;
+            const slot = try State.sourceSlot(pub_owner);
             const source = try Source.capture(s.allocator, blobs, representations, pub_owner.limits.retained_bytes - pub_owner.retained);
             errdefer source.deinit(s.allocator);
             const serial = try s.display.takeDataDeviceSerial(channel, s.lease, trigger);
-            const object = if (primary)
-                try s.lease.manager.createSource(conn.requests())
-            else
-                try s.lease.manager.createDataSource(conn.requests());
-            // A compound publication prefix is never retried as though
-            // nothing happened. No callback may run after this failure.
-            errdefer conn.abandon(error.PublicationInterrupted);
-            try conn.setListener(object, s, State.onSource);
-            for (0..source.inventory.count) |i| try object.offer(conn.requests(), source.inventory.name(i).?);
-            try s.device.setSelection(conn.requests(), object, serial);
-            source.object = object;
-            pub_owner.retained += source.bytes.len;
-            slot.* = source;
+            // zig-audit: acknowledge discard
+            // reason: Selection callers need no source handle; the publication owner retains it.
+            _ = try s.queueSource(conn, slot, source, serial, null);
+        }
+
+        /// Capture and queue an outgoing copy source for the exact active
+        /// delivered first left press. No clipboard selection mutation.
+        /// At most one drag occurrence (including its draining sends).
+        pub fn startDrag(self: *Self, trigger: Window.DragTrigger, blobs: []const []const u8, representations: []const Representation) !DragSourceId {
+            if (comptime primary) return error.DragDisabled;
+            const s = self.state();
+            const pub_owner = s.publication orelse return error.PublicationDisabled;
+            if (!pub_owner.drag_enabled) return error.DragDisabled;
+            const conn = try s.display.borrowDataDevice(channel, s.lease);
+            try s.display.checkDragTrigger(s.lease, trigger);
+            if (pub_owner.drag) |view| {
+                if (view.active() or view.pending_sends != 0) return error.DragSourceBusy;
+            }
+            const slot = try State.sourceSlot(pub_owner);
+            const source = try Source.capture(s.allocator, blobs, representations, pub_owner.limits.retained_bytes - pub_owner.retained);
+            errdefer source.deinit(s.allocator);
+            const serial = try s.display.takeDragSerial(s.lease, trigger);
+            const object = try s.queueSource(conn, slot, source, serial, trigger.surface);
+            return .{ .device = s.device.stamp, .source = object.stamp };
+        }
+
+        /// Snapshot the latest exact source state, including local send
+        /// progress. A terminal transport is not compositor success.
+        pub fn dragSource(self: *Self) !?DragSourceView {
+            if (comptime primary) return error.DragDisabled;
+            const s = self.state();
+            const conn = try s.display.dataDeviceRetirementConnection(channel, s.lease);
+            const pub_owner = s.publication orelse return error.PublicationDisabled;
+            if (!pub_owner.drag_enabled) return error.DragDisabled;
+            var view = pub_owner.drag orelse return null;
+            if (conn.failure() != null and view.active()) view.phase = .connection_failed;
+            return view;
+        }
+
+        /// Explicit local withdrawal of the exact active source. Destroy
+        /// it before retiring only its own jobs. Queue refusal changes
+        /// neither the source nor its local send interests.
+        pub fn cancelDrag(self: *Self, id: DragSourceId) !void {
+            if (comptime primary) return error.DragDisabled;
+            const s = self.state();
+            const conn = try s.display.dataDeviceRetirementConnection(channel, s.lease);
+            const pub_owner = s.publication orelse return error.PublicationDisabled;
+            if (!pub_owner.drag_enabled) return error.DragDisabled;
+            const view = if (pub_owner.drag) |*value| value else return error.StaleDragSource;
+            if (!std.meta.eql(view.id, id) or !view.active()) return error.StaleDragSource;
+            const source = for (pub_owner.sources) |entry| {
+                const candidate = entry orelse continue;
+                if (candidate.drag_stamp == id.source and candidate.object != null) break candidate;
+            } else return error.StaleDragSource;
+            if (conn.failure() == null) try source.object.?.destroy(conn.requests());
+            view.phase = if (conn.failure() == null) .aborted else .connection_failed;
+            // Keep source.object non-null until the last local send
+            // retires so collect cannot free source during this loop.
+            for (&pub_owner.sends, 0..) |*entry, i| {
+                const job = if (entry.*) |*value| value else continue;
+                if (job.source != source) continue;
+                pub_owner.retireJob(s.allocator, .{ .device = id.device, .slot = @intCast(i), .serial = job.serial }, job, false);
+            }
+            source.object = null;
+            pub_owner.collect(s.allocator, source);
         }
 
         /// Explicitly queue a null selection using a fresh input trigger.
@@ -839,14 +1016,14 @@ fn SelectionOwner(comptime api: type, comptime channel: api.Window.SelectionChan
             const pub_owner = s.publication orelse return error.PublicationDisabled;
             const value = try pub_owner.job(s.device.stamp, id);
             if (conn.failure() != null) {
-                pub_owner.retireJob(s.allocator, id, value);
+                pub_owner.retireJob(s.allocator, id, value, false);
                 return error.ConnectionFailed;
             }
             const progress = value.sender.step(now, ready) catch |err| {
-                pub_owner.retireJob(s.allocator, id, value);
+                pub_owner.retireJob(s.allocator, id, value, false);
                 return err;
             };
-            if (progress == .complete) pub_owner.retireJob(s.allocator, id, value);
+            if (progress == .complete) pub_owner.retireJob(s.allocator, id, value, true);
             return progress;
         }
 
@@ -858,7 +1035,7 @@ fn SelectionOwner(comptime api: type, comptime channel: api.Window.SelectionChan
             _ = try s.display.dataDeviceRetirementConnection(channel, s.lease);
             const pub_owner = s.publication orelse return error.PublicationDisabled;
             const value = try pub_owner.job(s.device.stamp, id);
-            pub_owner.retireJob(s.allocator, id, value);
+            pub_owner.retireJob(s.allocator, id, value, false);
         }
 
         /// Sum of admitted byte caps, not actual payload allocation.

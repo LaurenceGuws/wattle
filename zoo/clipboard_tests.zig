@@ -173,6 +173,72 @@ const Peer = struct {
         return error.MissingTrigger;
     }
 
+    fn pointer(p: *Peer) !wire.ObjectId {
+        try p.event(p.seat, &wl.Seat.interface, 0, &.{.{ .uint = 3 }});
+        try p.flushMetadata();
+        const get = try p.next();
+        try t.expectEqual(p.seat, get.header.object);
+        try t.expectEqual(@as(u16, 0), get.header.opcode);
+        try t.expectEqual(p.length, p.offset);
+        return @fromBackingInt(word(get.payload));
+    }
+
+    fn pointerEnter(p: *Peer, pointer_id: wire.ObjectId, surface: *Surface, serial: u32) !void {
+        try p.event(pointer_id, &wl.Pointer.interface, 0, &.{
+            .{ .uint = serial }, .{ .object = p.surface_ids[surface.index] }, .{ .fixed = .fromInt(3) }, .{ .fixed = .fromInt(5) },
+        });
+        try p.event(pointer_id, &wl.Pointer.interface, 5, &.{});
+    }
+
+    fn button(p: *Peer, pointer_id: wire.ObjectId, serial: u32, code: u32, pressed: bool) !void {
+        try p.event(pointer_id, &wl.Pointer.interface, 3, &.{ .{ .uint = serial }, .{ .uint = serial }, .{ .uint = code }, .{ .uint = @intFromBool(pressed) } });
+        try p.event(pointer_id, &wl.Pointer.interface, 5, &.{});
+    }
+
+    fn deliveredDrag(p: *Peer, surface: *Surface) !Window.DragTrigger {
+        while (p.display.input.popFor(surface.surface)) |fact| {
+            if (fact.dragTrigger()) |trigger| return trigger;
+        }
+        return error.MissingDragTrigger;
+    }
+
+    fn startedDrag(p: *Peer, origin: *Surface, serial: u32, representations: []const clipboard.Representation) !wire.ObjectId {
+        try p.flushMetadata();
+        const create = try p.next();
+        try t.expectEqual(p.manager, create.header.object);
+        try t.expectEqual(@as(u16, 0), create.header.opcode);
+        const id: wire.ObjectId = @fromBackingInt(word(create.payload));
+        for (representations) |representation| {
+            const offer = try p.next();
+            try t.expectEqual(id, offer.header.object);
+            try t.expectEqual(@as(u16, 0), offer.header.opcode);
+            try t.expectEqual(representation.mime.len + 1, word(offer.payload));
+            try t.expectEqualSlices(u8, representation.mime, offer.payload[4..][0..representation.mime.len]);
+        }
+        const actions = try p.next();
+        try t.expectEqual(id, actions.header.object);
+        try t.expectEqual(@as(u16, 2), actions.header.opcode);
+        try t.expectEqual(@as(u32, 1), word(actions.payload));
+        const start = try p.next();
+        try t.expectEqual(p.device, start.header.object);
+        try t.expectEqual(@as(u16, 0), start.header.opcode);
+        try t.expectEqual(@as(usize, 16), start.payload.len);
+        try t.expectEqual(@backingInt(id), word(start.payload));
+        try t.expectEqual(@backingInt(p.surface_ids[origin.index]), word(start.payload[4..]));
+        try t.expectEqual(@as(u32, 0), word(start.payload[8..])); // No icon.
+        try t.expectEqual(serial, word(start.payload[12..]));
+        try t.expectEqual(p.length, p.offset);
+        return id;
+    }
+
+    fn sourceDestroy(p: *Peer, source: wire.ObjectId) !void {
+        try p.flushMetadata();
+        const destroy = try p.next();
+        try t.expectEqual(source, destroy.header.object);
+        try t.expectEqual(@as(u16, 1), destroy.header.opcode);
+        try t.expectEqual(p.length, p.offset);
+    }
+
     fn published(p: *Peer, serial: u32, representations: []const clipboard.Representation) !wire.ObjectId {
         try p.flushMetadata();
         const create = try p.next();
@@ -1994,6 +2060,354 @@ test "drop completion refuses a retired target and invalid action bits" {
         // A selected action must be none or one known bit, never a mask.
         try t.expectError(error.InvalidDragAction, p.dragAction(first, 3));
         try t.expect(p.display.conn.failure() != null);
+    }
+    try t.expectEqual(baseline, try proof.fdCount());
+}
+
+test "outgoing copy drag requires exact delivered active first press, independent of selection focus" {
+    const baseline = try proof.fdCount();
+    {
+        var p: Peer = .{};
+        try p.init(true, 3);
+        defer p.deinit();
+        if (comptime is_primary) {
+            try t.expectError(error.DragDisabled, Clipboard.open(t.allocator, p.display, .{ .committed_bytes = 8, .publication = publication_limits, .start_drags = true }));
+        } else {
+            try t.expectError(error.PublicationDisabled, Clipboard.open(t.allocator, p.display, .{ .committed_bytes = 8, .start_drags = true }));
+            var account = t.FailingAllocator.init(t.allocator, .{});
+            var config = publication_limits;
+            config.retained_bytes = 8;
+            const clip = try p.attach(account.allocator(), .{ .committed_bytes = 8, .publication = config, .start_drags = true });
+            defer closeClipboard(clip);
+            const idle = clip.metadataBytes();
+            const origin = try p.top();
+            const sibling = try p.top();
+            const ptr = try p.pointer();
+            try p.pointerEnter(ptr, origin, 1);
+            try t.expectError(error.NotFocused, clip.selection());
+            try p.event(ptr, &wl.Pointer.interface, 3, &.{ .{ .uint = 2 }, .{ .uint = 2 }, .{ .uint = 272 }, .{ .uint = 1 } });
+            const unframed = p.display.input.pending[p.display.input.pending_count - 1].dragTrigger().?;
+            try t.expectError(error.StaleDragTrigger, clip.startDrag(unframed, &.{"drag"}, &one_representation));
+            try p.event(ptr, &wl.Pointer.interface, 5, &.{});
+            try t.expectError(error.StaleDragTrigger, clip.startDrag(unframed, &.{"drag"}, &one_representation));
+            const trigger = try p.deliveredDrag(origin);
+            try t.expectEqual(unframed, trigger);
+            var wrong = trigger;
+            wrong.surface = sibling.surface;
+            try t.expectError(error.StaleDragTrigger, clip.startDrag(wrong, &.{"drag"}, &one_representation));
+            wrong = trigger;
+            wrong.ticket += 1;
+            try t.expectError(error.StaleDragTrigger, clip.startDrag(wrong, &.{"drag"}, &one_representation));
+            try t.expectError(error.SourceBudget, clip.startDrag(trigger, &.{"123456789"}, &one_representation));
+            for (0..3) |i| {
+                account.fail_index = account.alloc_index + i;
+                try t.expectError(error.OutOfMemory, clip.startDrag(trigger, &.{"drag"}, &one_representation));
+                try t.expectEqual(idle, account.allocated_bytes - account.freed_bytes);
+                try t.expectEqual(@as(usize, 0), p.pending().bytes);
+            }
+            account.fail_index = std.math.maxInt(usize);
+            try p.button(ptr, 3, 272, false);
+            try t.expectError(error.StaleDragTrigger, clip.startDrag(trigger, &.{"drag"}, &one_representation));
+            try p.button(ptr, 4, 272, true);
+            const chord = try p.deliveredDrag(origin);
+            try p.button(ptr, 5, 273, true);
+            try t.expectError(error.StaleDragTrigger, clip.startDrag(chord, &.{"drag"}, &one_representation));
+            try p.button(ptr, 6, 273, false);
+            try t.expectError(error.StaleDragTrigger, clip.startDrag(chord, &.{"drag"}, &one_representation));
+            try p.button(ptr, 7, 272, false);
+            try p.button(ptr, 8, 272, true);
+            const left = try p.deliveredDrag(origin);
+            try p.event(ptr, &wl.Pointer.interface, 1, &.{ .{ .uint = 9 }, .{ .object = p.surface_ids[origin.index] } });
+            try p.event(ptr, &wl.Pointer.interface, 5, &.{});
+            try p.pointerEnter(ptr, origin, 10);
+            try t.expectError(error.StaleDragTrigger, clip.startDrag(left, &.{"drag"}, &one_representation));
+            try p.button(ptr, 11, 272, true);
+            const actual = try p.deliveredDrag(origin);
+            const id = try clip.startDrag(actual, &.{"drag"}, &one_representation);
+            const source = try p.startedDrag(origin, 11, &one_representation);
+            try t.expectError(error.StaleDragTrigger, clip.startDrag(actual, &.{"again"}, &one_representation));
+            try t.expectEqual(id, (try clip.dragSource()).?.id);
+            try t.expectEqual(origin.surface.stamp, (try clip.dragSource()).?.origin);
+            try t.expectEqual(clipboard.DragSourcePhase.queued, (try clip.dragSource()).?.phase);
+            try p.cancelSource(source);
+            try t.expectEqual(clipboard.DragSourcePhase.cancelled, (try clip.dragSource()).?.phase);
+            try t.expectEqual(idle, clip.metadataBytes());
+            std.debug.print("Copy-source owner: idle={d}B, input event={d}B\n", .{ idle, @sizeOf(api.input.Event) });
+        }
+    }
+    try t.expectEqual(baseline, try proof.fdCount());
+}
+
+test "outgoing copy source retains immutable representations and exact sends through terminal notification" {
+    if (comptime is_primary) return error.SkipZigTest;
+    const baseline = try proof.fdCount();
+    {
+        var p: Peer = .{};
+        try p.init(true, 3);
+        defer p.deinit();
+        var account = t.FailingAllocator.init(t.allocator, .{});
+        const clip = try p.attach(account.allocator(), .{ .committed_bytes = 8, .publication = publication_limits, .start_drags = true });
+        defer closeClipboard(clip);
+        const origin = try p.top();
+        try p.keymap();
+        try p.focus(origin, 1);
+        try p.key(2, true);
+        try clip.publish(try p.deliveredTrigger(origin), &.{"clipboard"}, &one_representation);
+        const selection = try p.published(2, &one_representation);
+        const ptr = try p.pointer();
+        try p.pointerEnter(ptr, origin, 3);
+        try p.button(ptr, 4, 272, true);
+        var data = [_]u8{ 0, 255, 128, 1 };
+        const representations = [_]clipboard.Representation{
+            .{ .mime = "application/octet-stream", .blob = 0 },
+            .{ .mime = "application/x-wattle-alias", .blob = 0 },
+            .{ .mime = "text/plain", .blob = 1 },
+        };
+        const start_allocs = account.allocations;
+        const id = try clip.startDrag(try p.deliveredDrag(origin), &.{ &data, "drag" }, &representations);
+        try t.expectEqual(start_allocs + 3, account.allocations);
+        const source = try p.startedDrag(origin, 4, &representations);
+        try p.event(source, &wl.DataSource.interface, 0, &.{.{ .string = "" }});
+        try t.expect((try clip.dragSource()).?.target_mime_index == null);
+        @memset(&data, 0);
+        try t.expectEqual(@as(usize, 17), clip.retainedBytes());
+        try p.event(source, &wl.DataSource.interface, 0, &.{.{ .string = "application/x-wattle-alias" }});
+        try p.event(source, &wl.DataSource.interface, 5, &.{.{ .uint = 1 }});
+        var view = (try clip.dragSource()).?;
+        try t.expectEqual(@as(?u16, 1), view.target_mime_index);
+        try t.expectEqual(clipboard.DragAction.copy, view.action);
+        const allocs = account.allocations;
+        const fd = try p.sendRequest(source, "application/x-wattle-alias");
+        defer proof.close(fd);
+        const send = (try clip.sendInterest(0)).?.id;
+        defer cancelSend(clip, send);
+        try t.expectEqual(@as(u8, 1), (try clip.dragSource()).?.pending_sends);
+        try drainSend(clip, send, fd, &.{ 0, 255, 128, 1 });
+        try t.expectEqual(@as(u64, 1), (try clip.dragSource()).?.completed_sends);
+        const missing = try p.sendRequest(source, "application/x-unadvertised");
+        defer proof.close(missing);
+        try verifyEof(missing);
+        try t.expectEqual(@as(u64, 1), (try clip.dragSource()).?.failed_sends);
+        try t.expectEqual(allocs, account.allocations);
+        const remaining = try p.sendRequest(source, "text/plain");
+        defer proof.close(remaining);
+        const second_send = (try clip.sendInterest(0)).?.id;
+        defer cancelSend(clip, second_send);
+        // Physical drop alone is not terminal. Retain captured bytes
+        // even if the compositor confirms completion before local drain.
+        try p.event(source, &wl.DataSource.interface, 3, &.{});
+        try t.expectEqual(clipboard.DragSourcePhase.dropped, (try clip.dragSource()).?.phase);
+        try t.expectEqual(@as(usize, 17), clip.retainedBytes());
+        try p.event(source, &wl.DataSource.interface, 4, &.{});
+        try p.sourceDestroy(source);
+        view = (try clip.dragSource()).?;
+        try t.expectEqual(clipboard.DragSourcePhase.finished, view.phase);
+        try t.expectEqual(@as(u8, 1), view.pending_sends);
+        try t.expectEqual(id, view.id);
+        try p.button(ptr, 5, 272, false);
+        try p.button(ptr, 6, 272, true);
+        const next = try p.deliveredDrag(origin);
+        try t.expectError(error.DragSourceBusy, clip.startDrag(next, &.{"new"}, &one_representation));
+        try drainSend(clip, second_send, remaining, "drag");
+        view = (try clip.dragSource()).?;
+        try t.expectEqual(@as(u8, 0), view.pending_sends);
+        try t.expectEqual(@as(u64, 2), view.completed_sends);
+        try t.expectEqual(@as(u64, 1), view.failed_sends);
+        try t.expectEqual(@as(usize, 9), clip.retainedBytes());
+        const replacement = try clip.startDrag(next, &.{"new"}, &one_representation);
+        const new_source = try p.startedDrag(origin, 6, &one_representation);
+        try t.expect(id.source != replacement.source);
+        try t.expectError(error.StaleDragSource, clip.cancelDrag(id));
+        const a = try p.sendRequest(selection, "text/plain");
+        defer proof.close(a);
+        const core_send = (try clip.sendInterest(0)).?.id;
+        defer cancelSend(clip, core_send);
+        const b = try p.sendRequest(new_source, "text/plain");
+        defer proof.close(b);
+        const drag_send = (try clip.sendInterest(1)).?.id;
+        defer cancelSend(clip, drag_send);
+        try clip.cancelDrag(replacement);
+        try p.sourceDestroy(new_source);
+        try verifyEof(b);
+        try t.expectError(error.StaleSend, clip.cancelSend(drag_send));
+        view = (try clip.dragSource()).?;
+        try t.expectEqual(clipboard.DragSourcePhase.aborted, view.phase);
+        try t.expectEqual(@as(u64, 1), view.failed_sends);
+        try t.expectEqual(@as(u8, 0), view.pending_sends);
+        try t.expectEqual(@as(usize, 9), clip.retainedBytes());
+        try drainSend(clip, core_send, a, "clipboard");
+        try p.cancelSource(selection);
+        try t.expectEqual(@as(usize, 0), clip.retainedBytes());
+    }
+    try t.expectEqual(baseline, try proof.fdCount());
+}
+
+test "outgoing drag rejects invalid source events and a partial start prefix is terminal" {
+    if (comptime is_primary) return error.SkipZigTest;
+    const baseline = try proof.fdCount();
+    for ([_]u8{ 0, 1, 2, 3, 4 }) |mode| {
+        var p: Peer = .{};
+        try p.init(true, 3);
+        defer p.deinit();
+        var account = t.FailingAllocator.init(t.allocator, .{});
+        const clip = try p.attach(account.allocator(), .{ .committed_bytes = 8, .publication = publication_limits, .start_drags = true });
+        var closed = false;
+        defer if (!closed) closeClipboard(clip);
+        const origin = try p.top();
+        const ptr = try p.pointer();
+        try p.pointerEnter(ptr, origin, 1);
+        try p.button(ptr, 2, 272, true);
+        const token = try p.deliveredDrag(origin);
+        const idle = clip.metadataBytes();
+        if (mode == 2) {
+            // 4032 + create(12) + offer(24) + actions(12) = 4080.
+            // start_drag(24) cannot fit; never retry the prefix.
+            for (0..168) |_| try origin.surface.damageBuffer(p.display.conn.requests(), 0, 0, 1, 1);
+            try t.expectError(error.CapacityExceeded, clip.startDrag(token, &.{"drag"}, &one_representation));
+            try t.expectEqual(@as(usize, 4080), p.pending().bytes);
+            try t.expectEqual(idle, account.allocated_bytes - account.freed_bytes);
+            try t.expect((try clip.dragSource()) == null);
+        } else {
+            const id = try clip.startDrag(token, &.{"drag"}, &one_representation);
+            const source = try p.startedDrag(origin, 2, &one_representation);
+            switch (mode) {
+                0 => try t.expectError(error.DragSourceState, p.event(source, &wl.DataSource.interface, 4, &.{})),
+                1 => try t.expectError(error.InvalidDragAction, p.event(source, &wl.DataSource.interface, 5, &.{.{ .uint = 2 }})),
+                3 => try t.expectError(error.InvalidDragMime, p.event(source, &wl.DataSource.interface, 0, &.{.{ .string = "not/offered" }})),
+                4 => {
+                    try p.event(source, &wl.DataSource.interface, 3, &.{});
+                    try t.expectError(error.DragSourceState, p.event(source, &wl.DataSource.interface, 3, &.{}));
+                },
+                else => return error.InvalidFixtureMode,
+            }
+            try t.expectEqual(clipboard.DragSourcePhase.connection_failed, (try clip.dragSource()).?.phase);
+            try clip.cancelDrag(id);
+            try t.expectEqual(@as(usize, 0), clip.retainedBytes());
+        }
+        try t.expect(p.display.conn.failure() != null);
+        try t.expectEqual(clipboard.Retirement.connection_failed, try clip.close());
+        closed = true;
+        try t.expectEqual(account.allocated_bytes, account.freed_bytes);
+    }
+    try t.expectEqual(baseline, try proof.fdCount());
+}
+
+test "outgoing drag authority retires with pointer, manager or exact owner lease" {
+    if (comptime is_primary) return error.SkipZigTest;
+    const baseline = try proof.fdCount();
+    {
+        var p: Peer = .{};
+        try p.init(true, 3);
+        defer p.deinit();
+        const origin = try p.top();
+        const ptr = try p.pointer();
+        try p.pointerEnter(ptr, origin, 1);
+        const disabled = try p.attach(t.allocator, .{ .committed_bytes = 8, .publication = publication_limits });
+        var disabled_closed = false;
+        defer if (!disabled_closed) closeClipboard(disabled);
+        try p.button(ptr, 2, 272, true);
+        const old = try p.deliveredDrag(origin);
+        try t.expectError(error.DragDisabled, disabled.startDrag(old, &.{"drag"}, &one_representation));
+        try t.expectEqual(clipboard.Retirement.retired, try disabled.close());
+        disabled_closed = true;
+        try p.flushMetadata();
+        const release = try p.next();
+        try t.expectEqual(p.device, release.header.object);
+        try t.expectEqual(@as(u16, 2), release.header.opcode);
+        try p.finishRetirement(p.device);
+        const clip = try p.attach(t.allocator, .{ .committed_bytes = 8, .publication = publication_limits, .start_drags = true });
+        defer closeClipboard(clip);
+        try t.expectError(error.StaleDragTrigger, clip.startDrag(old, &.{"drag"}, &one_representation));
+        try p.button(ptr, 3, 272, false);
+        try p.button(ptr, 4, 272, true);
+        const retired_pointer = try p.deliveredDrag(origin);
+        try p.event(p.seat, &wl.Seat.interface, 0, &.{.{ .uint = 2 }});
+        try p.flushMetadata();
+        const retired = try p.next();
+        try t.expectEqual(ptr, retired.header.object);
+        try t.expectEqual(@as(u16, 1), retired.header.opcode);
+        try t.expectEqual(p.length, p.offset);
+        try t.expectError(error.StaleDragTrigger, clip.startDrag(retired_pointer, &.{"drag"}, &one_representation));
+        const fresh_pointer = try p.pointer();
+        try p.pointerEnter(fresh_pointer, origin, 5);
+        try p.button(fresh_pointer, 6, 300, true);
+        try p.button(fresh_pointer, 7, 300, false);
+        try p.button(fresh_pointer, 8, 272, true);
+        while (p.display.input.popFor(origin.surface)) |fact| try t.expect(fact.dragTrigger() == null);
+        try p.button(fresh_pointer, 9, 272, false);
+        try p.event(fresh_pointer, &wl.Pointer.interface, 1, &.{ .{ .uint = 10 }, .{ .object = p.surface_ids[origin.index] } });
+        try p.event(fresh_pointer, &wl.Pointer.interface, 5, &.{});
+        try p.pointerEnter(fresh_pointer, origin, 11);
+        try p.button(fresh_pointer, 12, 272, true);
+        const withdrawn = try p.deliveredDrag(origin);
+        try p.remove(4);
+        try t.expectError(error.StaleDataDevice, clip.startDrag(withdrawn, &.{"drag"}, &one_representation));
+        try t.expect(p.display.conn.failure() == null);
+    }
+    try t.expectEqual(baseline, try proof.fdCount());
+}
+
+test "remote drag cancellation retains admitted sends; local abort queue refusal is atomic" {
+    if (comptime is_primary) return error.SkipZigTest;
+    const baseline = try proof.fdCount();
+    {
+        var p: Peer = .{};
+        try p.init(true, 3);
+        defer p.deinit();
+        const clip = try p.attach(t.allocator, .{ .committed_bytes = 8, .publication = publication_limits, .start_drags = true });
+        defer closeClipboard(clip);
+        const origin = try p.top();
+        const ptr = try p.pointer();
+        try p.pointerEnter(ptr, origin, 1);
+        try p.button(ptr, 2, 272, true);
+        const id = try clip.startDrag(try p.deliveredDrag(origin), &.{"drag"}, &one_representation);
+        const source = try p.startedDrag(origin, 2, &one_representation);
+        const fd = try p.sendRequest(source, "text/plain");
+        defer proof.close(fd);
+        const send = (try clip.sendInterest(0)).?.id;
+        defer cancelSend(clip, send);
+        try p.event(source, &wl.DataSource.interface, 3, &.{});
+        try p.cancelSource(source);
+        // Observed KWin late terminal event after cancellation and
+        // destructor: the retired source must never report success.
+        try p.event(source, &wl.DataSource.interface, 4, &.{});
+        const view = (try clip.dragSource()).?;
+        try t.expectEqual(id, view.id);
+        try t.expectEqual(clipboard.DragSourcePhase.cancelled, view.phase);
+        try t.expectEqual(@as(u8, 1), view.pending_sends);
+        try t.expectEqual(@as(usize, 4), clip.retainedBytes());
+        const late = try p.sendRequest(source, "text/plain");
+        defer proof.close(late);
+        try verifyEof(late);
+        try p.button(ptr, 3, 272, false);
+        try p.button(ptr, 4, 272, true);
+        const next = try p.deliveredDrag(origin);
+        try t.expectError(error.DragSourceBusy, clip.startDrag(next, &.{"new"}, &one_representation));
+        try drainSend(clip, send, fd, "drag");
+        try t.expectEqual(@as(u64, 1), (try clip.dragSource()).?.completed_sends);
+        try t.expectEqual(@as(usize, 0), clip.retainedBytes());
+        const replacement = try clip.startDrag(next, &.{"new"}, &one_representation);
+        const new_source = try p.startedDrag(origin, 4, &one_representation);
+        const new_fd = try p.sendRequest(new_source, "text/plain");
+        defer proof.close(new_fd);
+        const job = (try clip.sendInterest(0)).?;
+        defer cancelSend(clip, job.id);
+        for (0..169) |_| try origin.surface.damageBuffer(p.display.conn.requests(), 0, 0, 1, 1);
+        try origin.surface.offset(p.display.conn.requests(), 0, 0);
+        try origin.surface.offset(p.display.conn.requests(), 0, 0);
+        try origin.surface.commit(p.display.conn.requests());
+        try t.expectEqual(@as(usize, 4096), p.pending().bytes);
+        try t.expectError(error.CapacityExceeded, clip.cancelDrag(replacement));
+        try t.expectEqual(job.id, (try clip.sendInterest(0)).?.id);
+        try t.expectEqual(job.poll.fd, (try clip.sendInterest(0)).?.poll.fd);
+        try t.expectEqual(clipboard.DragSourcePhase.queued, (try clip.dragSource()).?.phase);
+        try t.expectEqual(@as(usize, 3), clip.retainedBytes());
+        try p.flushMetadata();
+        try clip.cancelDrag(replacement);
+        try p.sourceDestroy(new_source);
+        try verifyEof(new_fd);
+        try t.expectEqual(clipboard.DragSourcePhase.aborted, (try clip.dragSource()).?.phase);
+        try t.expectEqual(@as(usize, 0), clip.retainedBytes());
     }
     try t.expectEqual(baseline, try proof.fdCount());
 }

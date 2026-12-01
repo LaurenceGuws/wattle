@@ -183,7 +183,8 @@ partial finish/destroy or accept/action sequence poisons the connection.
 Close refuses outstanding reads and retires any remaining offers
 without a successful finish. No interpretation or opening of URI
 references, paths, styled text, images or application data is implied.
-No outgoing drag source, move/delete policy or ask resolution yet.
+Outgoing copy sources are separately enabled below. No move/delete
+policy or ask resolution.
 
 ## Source publication
 
@@ -267,6 +268,59 @@ protocol input and exact independent kernel-reader byte comparisons.
 The separate Zoo Clipboard Lab verifies actual compositor acceptance
 and independent client interoperability on both transport selections.
 
+## Outgoing copy drags
+
+Enable `Limits.start_drags` on the ordinary owner, with explicit
+publication limits. Primary selection refuses the capability.
+An exact `Event.dragTrigger()` identifies a delivered first left-button
+press on the origin, separate from selection publication authority.
+The initiating button must remain the sole known held button in the
+same pointer-focus occurrence. A subsequent release, chord, pointer
+retirement, surface retirement or ordinary lease change revokes the
+candidate. An untracked button conservatively disables new grab
+admission until fresh pointer focus. Keyboard focus is not required.
+The caller chooses whether the press starts a drag; delayed actions
+must still qualify the exact active grab. No caller-supplied serial.
+
+`startDrag(trigger, blobs, representations)` captures the same immutable
+source bundle as selection publication, consuming the press exactly
+once after preparation. It creates a fresh source, advertises the
+exact MIME inventory, sets copy-only actions and queues start_drag
+with the original surface and internally retained serial. No icon
+surface or selection mutation. At most one outgoing drag occurrence
+is active or draining; it shares the existing source/writer limits,
+retained byte cap and reactor. Preparation failure leaves the trigger
+intact; a partial queued source prefix poisons the connection.
+Success of the call is only local queue admission.
+
+`dragSource` returns bounded feedback for the most recent occurrence:
+exact source/origin identity, current action, target MIME index,
+queued/dropped/finished/cancelled/aborted/connection-failed phase,
+pending sends, completed sends and failed sends. The target index
+refers to the originally advertised representation order. Null
+target feedback means rejection; the observed KWin empty-string
+rejection convention is normalized to the same nonauthorizing state.
+Nonempty unadvertised target feedback or non-copy chosen actions
+fail closed. A physical drop is not success. Only the compositor's
+dnd_finished after performed and copy action records finished.
+That notification does not prove independent byte delivery; send
+counters report local delivery/failure separately.
+
+The explicitly offered immutable bytes may be requested by the
+destination before or after drop. Service exact admitted send jobs
+through the existing APIs. Remote cancellation/finish retires the
+source object but does not invalidate an already admitted pipe.
+The bundle survives until the last admitted send retires, including
+after terminal notification. Local `cancelDrag(id)` destroys the
+exact active source and then cancels only its admitted jobs. Queue
+refusal leaves source and jobs intact. A terminal connection allows
+local retirement without pretending the compositor accepted a
+cancellation. No new drag can replace an active or draining source;
+once terminal with no pending sends, the next admitted drag replaces
+the bounded feedback snapshot. No move, ask, touch, drag icon or
+source-side file-deletion policy. Applications own intent, consent,
+feedback rendering and the interpretation of payloads.
+
 ## Build and consume
 
 Zig 0.17.0, Linux. `zig build check` or
@@ -285,7 +339,7 @@ Select either individual transport to run only its instantiation.
 
 ## Integration boundary
 
-Outgoing drag sources, move/ask actions and attention remain
+Move/ask actions, touch drags, drag icons and attention remain
 subsequent work. Consent, text validation, paste
 destination, payload interpretation, terminal consequences and
 scheduling remain with the application. No clipboard-manager

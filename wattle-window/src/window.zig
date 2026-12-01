@@ -69,6 +69,8 @@ fn model(comptime client: type, comptime Input: type) type {
         pub const DataFocus = struct { surface: wl.Surface, sequence: u64 };
         /// Exact delivered physical key/button occurrence for selection publication.
         pub const DataTrigger = @import("input.zig").DataTrigger;
+        /// Exact delivered physical first left-button press.
+        pub const DragTrigger = @import("input.zig").DragTrigger;
 
         const Layout = geometry.Layout;
         const scale_unit = geometry.scale_unit;
@@ -290,6 +292,7 @@ fn model(comptime client: type, comptime Input: type) type {
                 if (binding.lease != 0) return error.DataDeviceBorrowed;
                 binding.serial = std.math.add(u64, binding.serial, 1) catch return error.IdentityExhausted;
                 binding.revoke(d.input.trigger_sequence);
+                if (channel == .clipboard) d.input.revokeDrag();
                 binding.lease = binding.serial;
                 binding.seat = seat;
                 return .{ .connection = d.conn.requests().display().stamp, .serial = binding.lease, .manager = manager, .seat = seat };
@@ -361,6 +364,23 @@ fn model(comptime client: type, comptime Input: type) type {
                 return d.input.takeDataSerial(channel, trigger);
             }
 
+            /// Check the exact ordinary lease and active delivered grab.
+            pub fn checkDragTrigger(d: *Display, lease: SelectionLease(.clipboard), trigger: DragTrigger) !void {
+                if (comptime Input == void) return error.BackendUnavailable;
+                // zig-audit: acknowledge discard
+                // reason: Exact healthy ordinary lease must remain attached.
+                _ = try d.borrowDataDevice(.clipboard, lease);
+                if (!d.dataTargetLive(trigger.surface)) return error.StaleDragTrigger;
+                try d.input.checkDrag(trigger);
+            }
+
+            /// Consume genuine active press authority before start_drag.
+            pub fn takeDragSerial(d: *Display, lease: SelectionLease(.clipboard), trigger: DragTrigger) !u32 {
+                if (comptime Input == void) return error.BackendUnavailable;
+                try d.checkDragTrigger(lease, trigger);
+                return d.input.takeDragSerial(trigger);
+            }
+
             /// Retire this borrow after the device no longer owns callbacks.
             pub fn releaseDataDevice(d: *Display, comptime channel: SelectionChannel, lease: SelectionLease(channel)) !void {
                 if (comptime Input == void) return error.BackendUnavailable;
@@ -369,6 +389,7 @@ fn model(comptime client: type, comptime Input: type) type {
                 _ = try d.dataDeviceRetirementConnection(channel, lease);
                 const binding = &@field(d.input.selections, @tagName(channel));
                 binding.revoke(d.input.trigger_sequence);
+                if (channel == .clipboard) d.input.revokeDrag();
                 binding.lease = 0;
                 binding.seat = null;
             }

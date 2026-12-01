@@ -77,8 +77,15 @@ delivered real key or framed pointer transition per channel. Window
 retains the actual compositor serial and excludes stale, queued or
 synthetic authority. Manager removal invalidates only the selected
 binding without accumulating rebinds; seat replacement does not
-retarget either lease. Platform owns selection protocol objects and
-transfer policy above this seam. See the
+retarget either lease. Outgoing copy drag authorization is distinct:
+`Event.dragTrigger()` is generated only for an actual first left-button
+press on the current pointer-focused origin, and becomes consumable
+only after ordinary frame delivery. The exact active press, sole held
+button, surface and ordinary lease must remain live. Release, chord,
+untracked button, pointer/target retirement or ordinary lease change
+revokes authority. The underlying serial is retained internally and
+consumed once; keyboard focus is not required. Platform owns selection
+and drag protocol objects and transfer policy above this seam. See the
 [Platform contract](../wattle-platform/README.md).
 
 The libwayland adapter admits the pinned core data-device and

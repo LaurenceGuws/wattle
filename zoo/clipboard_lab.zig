@@ -110,6 +110,8 @@ const Lab = struct {
     inventory_limited: bool = false,
     // Private synthetic fixture policy only. No default drop consent.
     drop_mime: ?[]const u8 = null,
+    drag_mime: ?[:0]const u8 = null,
+    source_seen: ?clipboard.DragSourceView = null,
     drag_seen: ?clipboard.DragId = null,
     drag_accepted: bool = false,
     read: ?Read = null,
@@ -241,6 +243,42 @@ const Lab = struct {
         }
     }
 
+    fn refreshSource(s: *Lab, surface: *Window.Surface) !void {
+        if (comptime primary) return;
+        if (s.drag_mime == null) return;
+        const view = (try s.clip.dragSource()) orelse return;
+        if (std.meta.eql(s.source_seen, @as(?clipboard.DragSourceView, view))) return;
+        s.source_seen = view;
+        s.message(switch (view.phase) {
+            .queued => "Copy source queued; waiting for compositor",
+            .dropped => "Physical drop performed; awaiting finish",
+            .finished => "Compositor confirmed copy finish",
+            .cancelled => "Compositor cancelled drag",
+            .aborted => "Local source cancelled",
+            .connection_failed => "Connection failed; no success inferred",
+        });
+        try harness.record("LAB drag-source {d} {t} {t} {d} {d} {d}\n", .{
+            view.id.source, view.phase, view.action, view.pending_sends, view.completed_sends, view.failed_sends,
+        });
+        surface.invalidate();
+    }
+
+    fn startFixtureDrag(s: *Lab, event: api.input.Event, mime: [:0]const u8) !void {
+        const trigger = event.dragTrigger() orelse return error.NoDragTrigger;
+        const allocated = if (std.mem.eql(u8, mime, "application/octet-stream"))
+            try s.allocator.alloc(u8, payloads.large_size)
+        else
+            null;
+        defer if (allocated) |bytes| s.allocator.free(bytes);
+        if (allocated) |bytes| payloads.fillLarge(bytes);
+        const data = allocated orelse "file:///synthetic/drag-one.txt\r\nfile:///synthetic/drag-two.png\r\n";
+        const id = try s.clip.startDrag(trigger, &.{data}, &.{
+            .{ .mime = mime, .blob = 0 },
+            .{ .mime = "application/x-wattle-drag-alias", .blob = 0 },
+        });
+        try harness.record("LAB drag-start {d} {d}\n", .{ id.source, data.len });
+    }
+
     fn paint(s: *Lab, frame: Window.Frame) !void {
         const target = try render.Target.init(std.mem.sliceAsBytes(frame.pixels), .{
             .width_px = frame.layout.extent.width,
@@ -266,12 +304,19 @@ const Lab = struct {
         if (s.drop_mime) |mime| {
             var label: [140]u8 = undefined;
             try painter.draw(canvas, try std.fmt.bufPrint(&label, "Private copy-drop target: {s}", .{mime}), quiet, 24, 42);
+        } else if (s.drag_mime) |mime| {
+            var label: [140]u8 = undefined;
+            try painter.draw(canvas, try std.fmt.bufPrint(&label, "Private copy-drag source: {s}", .{mime}), quiet, 24, 42);
         } else try painter.draw(canvas, "Synthetic sources | Exact MIME bytes | No automatic reads", quiet, 24, 42);
         try painter.draw(canvas, "PUBLISH", ink, 24, 96);
         try painter.draw(canvas, if (s.focused) "CURRENT SELECTION  /  FOCUSED" else "CURRENT SELECTION  /  NOT FOCUSED", if (s.focused) accent else quiet, 314, 96);
         for (buttons) |button| {
             const enabled = switch (button.action) {
-                .publish, .large, .clear => s.focused,
+                .publish => if (s.drag_mime != null)
+                    s.source_seen == null or (!s.source_seen.?.active() and s.source_seen.?.pending_sends == 0)
+                else
+                    s.focused,
+                .large, .clear => s.focused,
                 .paste => s.read == null and s.selected != null and s.focused,
                 .cancel => s.read != null,
                 .previous => s.page != 0,
@@ -281,7 +326,8 @@ const Lab = struct {
             const child = try canvas.child(button.rect);
             try child.fill(if (enabled) panel else .{ .red = 22, .green = 29, .blue = 39 });
             try child.fillRect(rect(0, 0, 3, button.rect.height), if (enabled) accent else quiet);
-            try painter.draw(child, button.title, if (enabled) ink else quiet, 12, 8);
+            const title = if (button.action == .publish and s.drag_mime != null) "Drag synthetic payload" else button.title;
+            try painter.draw(child, title, if (enabled) ink else quiet, 12, 8);
         }
         for (0..rows) |i| {
             const index = s.page * rows + i;
@@ -394,6 +440,19 @@ const Lab = struct {
                 if (button.code != 272) return;
                 const target = s.hit(surface, button.at);
                 if (button.pressed) {
+                    if (comptime !primary) {
+                        if (s.drag_mime) |mime| {
+                            if (target != null and target.? == .action and target.?.action == .publish) {
+                                s.press = null;
+                                s.startFixtureDrag(event, mime) catch |err| {
+                                    s.message(@errorName(err));
+                                    try harness.record("LAB drag-refused {t}\n", .{err});
+                                };
+                                surface.invalidate();
+                                return;
+                            }
+                        }
+                    }
                     s.press = if (target) |h| .{
                         .hit = h,
                         .offer = s.offer,
@@ -522,7 +581,7 @@ const Lab = struct {
     }
 };
 
-fn run(init: std.process.Init, allocator: std.mem.Allocator, seconds: u64, drop_mime: ?[]const u8) !void {
+fn run(init: std.process.Init, allocator: std.mem.Allocator, seconds: u64, drop_mime: ?[]const u8, drag_mime: ?[:0]const u8) !void {
     var domain = api.Domain.init(1);
     defer domain.deinit() catch |err| std.debug.panic("lab domain retirement: {t}", .{err});
     const d = try Window.Display.open(allocator, &domain, init.environ_map, .{
@@ -553,6 +612,7 @@ fn run(init: std.process.Init, allocator: std.mem.Allocator, seconds: u64, drop_
         .readers = 1,
         .committed_bytes = max_read,
         .accept_drops = drop_mime != null,
+        .start_drags = drag_mime != null,
         .publication = .{ .writers = 8, .sources = 6, .retained_bytes = 64 * 1024 * 1024, .total_ns = 30 * std.time.ns_per_s, .idle_ns = 5 * std.time.ns_per_s },
     });
     defer switch (clip.close() catch |err| std.debug.panic("lab clipboard retirement: {t}", .{err})) {
@@ -562,7 +622,7 @@ fn run(init: std.process.Init, allocator: std.mem.Allocator, seconds: u64, drop_
     defer surface.destroy() catch |err| std.debug.panic("lab surface retirement: {t}", .{err});
     const renderer = try render.Renderer.init(allocator, .{ .limits = .{ .max_textures = ui.glyph_cache_capacity, .max_texture_bytes = 1024 * 1024, .max_total_texture_bytes = 8 * 1024 * 1024 } });
     defer renderer.deinit();
-    var lab: Lab = .{ .allocator = allocator, .clip = clip, .renderer = renderer, .drop_mime = drop_mime };
+    var lab: Lab = .{ .allocator = allocator, .clip = clip, .renderer = renderer, .drop_mime = drop_mime, .drag_mime = drag_mime };
     defer lab.retire();
     lab.message("Choose a synthetic publication or explicitly read one MIME");
     const end = (try api.wait.nowNs()) + seconds * std.time.ns_per_s;
@@ -571,6 +631,7 @@ fn run(init: std.process.Init, allocator: std.mem.Allocator, seconds: u64, drop_
     while (!lab.quit and !surface.closed) {
         try lab.refresh(surface);
         try lab.refreshDrag(surface);
+        try lab.refreshSource(surface);
         while (d.input.popFor(surface.surface)) |fact| try lab.input(surface, fact);
         if (lab.quit) break;
         if (surface.dirty and surface.canDraw()) {
@@ -647,10 +708,18 @@ pub fn main(init: std.process.Init) !void {
         drop_mime = args[1];
         args = args[2..];
     }
+    var drag_mime: ?[:0]const u8 = null;
+    if (args.len >= 2 and std.mem.eql(u8, args[0], "--drag-mime")) {
+        if (primary or drop_mime != null or
+            (!std.mem.eql(u8, args[1], "text/uri-list") and !std.mem.eql(u8, args[1], "application/octet-stream")))
+            return error.InvalidArguments;
+        drag_mime = args[1];
+        args = args[2..];
+    }
     const seconds = if (args.len == 0) 300 else if (args.len == 1) try std.fmt.parseInt(u64, args[0], 10) else return error.InvalidArguments;
     if (seconds == 0 or seconds > 900) return error.InvalidArguments;
     var tracker: harness.Tracker = .{ .backing = init.gpa };
-    try run(init, tracker.allocator(), seconds, drop_mime);
+    try run(init, tracker.allocator(), seconds, drop_mime, drag_mime);
     try harness.record("LAB retired {d} {d} {d} {d}\n", .{ tracker.live, tracker.peak, tracker.allocations, tracker.frees });
     if (tracker.live != 0 or tracker.allocations != tracker.frees) return error.OwnershipLeak;
 }
