@@ -22,7 +22,7 @@ obligation. SDL remains a comparison reference where capabilities overlap.
 | --- | --- | --- |
 | [wattle-render](wattle-render/README.md) | Drawing, geometry and render resources | Zig standard library |
 | [wattle-image](wattle-image/README.md) | Bounded static raster decoding | Pinned private STB |
-| [wattle-unicode](wattle-unicode/README.md) | Unicode 17 grapheme classification and boundaries | Zig standard library |
+| [wattle-unicode](wattle-unicode/README.md) | Unicode 17 grapheme boundaries and optional bidirectional ordering | Zig standard library |
 | [wattle-text](wattle-text/README.md) | Font ownership, shaping, glyph rasterization and bounded segment layout | FreeType/HarfBuzz; Unicode for layout |
 | [wattle-ui](wattle-ui/README.md) | Editing, text presentation, controls and optional icons | Render, Text (editing alone: Zig standard library) |
 | [wattle-window](wattle-window/README.md) | Wayland connections, presentation and input | Pinned protocol inputs; optional XKB and libwayland |
@@ -68,6 +68,8 @@ window's transport capabilities (`-Dwindow-dmabuf`). See the owning
 package contracts for admission. CPU-only Render fetches no external
 packages. Unicode is independent through `-Dpackages=unicode` or its
 standalone child archive, with no font or foreign-library dependency.
+Its optional bidi module is independently selectable with
+`-Dunicode-bidi=false` (grapheme-only) or `true` (with ordering).
 Text may be selected independently with
 `-Dpackages=text`, with `-Dtext-bundled=true` to build its pinned
 dependencies. Text includes the optional bounded segment layout and

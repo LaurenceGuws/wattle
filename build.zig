@@ -24,6 +24,9 @@ pub fn build(b: *std.Build) void {
     const text_selected = selected.contains(.text) or full_ui;
     const line_layout = b.option(bool, "text-line-layout", "Include bounded horizontal text layout") orelse text_selected;
     if (line_layout and !text_selected) render_build.Selection.refuse("text-line-layout requires Text or full UI");
+    const unicode_selected = selected.contains(.unicode) or line_layout;
+    const unicode_bidi = b.option(bool, "unicode-bidi", "Include the independent bidi ordering module") orelse selected.contains(.unicode);
+    if (unicode_bidi and !unicode_selected) render_build.Selection.refuse("unicode-bidi requires Unicode or text layout");
 
     const selection = render_build.Selection.read(b, "renderer-backends");
     const window_dmabuf = b.option(bool, "window-dmabuf", "Include Zig-wire DMA-BUF protocol ownership") orelse false;
@@ -52,7 +55,7 @@ pub fn build(b: *std.Build) void {
         const ui = if (ui_editor_only)
             b.dependency("wattle_ui", .{ .target = target, .optimize = optimize, .@"editor-only" = true })
         else
-            b.dependency("wattle_ui", .{ .target = target, .optimize = optimize, .@"text-bundled" = text_bundled, .@"text-line-layout" = line_layout, .backends = selection.backends, .@"vulkan-tests" = selection.vulkan_tests, .@"vulkan-wsi" = selection.wsi, .@"vulkan-dmabuf" = selection.dmabuf, .@"drawing-bench-workloads" = child_bench.workloads, .@"drawing-bench-out" = child_bench.out, .@"drawing-bench-repeats" = child_bench.repeats, .@"drawing-bench-cpu" = child_bench.cpu, .@"drawing-bench-controller-cpu" = child_bench.controller_cpu, .@"drawing-bench-baseline" = child_bench.baseline, .@"drawing-bench-reference" = child_bench.reference, .@"drawing-bench-cwd" = child_bench.cwd });
+            b.dependency("wattle_ui", .{ .target = target, .optimize = optimize, .@"text-bundled" = text_bundled, .@"text-line-layout" = line_layout, .@"unicode-bidi" = unicode_bidi and line_layout, .backends = selection.backends, .@"vulkan-tests" = selection.vulkan_tests, .@"vulkan-wsi" = selection.wsi, .@"vulkan-dmabuf" = selection.dmabuf, .@"drawing-bench-workloads" = child_bench.workloads, .@"drawing-bench-out" = child_bench.out, .@"drawing-bench-repeats" = child_bench.repeats, .@"drawing-bench-cpu" = child_bench.cpu, .@"drawing-bench-controller-cpu" = child_bench.controller_cpu, .@"drawing-bench-baseline" = child_bench.baseline, .@"drawing-bench-reference" = child_bench.reference, .@"drawing-bench-cwd" = child_bench.cwd });
         compose(b, ui, test_step, audit, check, bench_options.workloads != .ui);
     }
     if (selected.contains(.render) and (!selected.contains(.ui) or ui_editor_only)) {
@@ -61,8 +64,8 @@ pub fn build(b: *std.Build) void {
     }
     // Full UI forwards the one Unicode identity used by its layout.
     // Otherwise select the local authoritative child once for the root.
-    const unicode = if ((selected.contains(.unicode) or line_layout) and !(full_ui and line_layout))
-        b.dependency("wattle_unicode", .{ .target = target, .optimize = optimize })
+    const unicode = if (unicode_selected and !(full_ui and line_layout))
+        b.dependency("wattle_unicode", .{ .target = target, .optimize = optimize, .bidi = unicode_bidi })
     else
         null;
     if (unicode) |child| compose(b, child, test_step, audit, check, false);

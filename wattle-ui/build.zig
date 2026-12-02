@@ -45,10 +45,14 @@ pub fn build(b: *std.Build) void {
     const bundled = b.option(bool, "text-bundled", "Build pinned Text dependencies") orelse false;
     const text = b.dependency("wattle_text", .{ .target = target, .optimize = optimize, .bundled = bundled, .@"line-layout" = false });
     const line_layout = b.option(bool, "text-line-layout", "Include bounded horizontal text layout") orelse true;
+    const unicode_bidi = b.option(bool, "unicode-bidi", "Include the independent bidi ordering module") orelse false;
+    if (unicode_bidi and !line_layout) render_build.Selection.refuse("unicode-bidi requires text layout");
+
     if (line_layout) {
-        const unicode = b.dependency("wattle_unicode", .{ .target = target, .optimize = optimize });
+        const unicode = b.dependency("wattle_unicode", .{ .target = target, .optimize = optimize, .bidi = unicode_bidi });
         const shared = unicode.module("wattle_unicode");
         forward(b, "wattle_unicode", shared);
+        if (unicode_bidi) forward(b, "wattle_unicode_bidi", unicode.module("wattle_unicode_bidi"));
         const line = text_build.addLineModule(b, text.path("."), target, optimize, text.module("wattle_text"), shared);
         test_step.dependOn(text_build.addLineProof(b, text.path("."), target, optimize, line, text.module("wattle_text"), text.module("wattle_text_test_fonts")));
         test_step.dependOn(&unicode.builder.top_level_steps.get("test").?.step);

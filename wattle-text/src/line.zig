@@ -7,9 +7,7 @@ const unicode = @import("wattle_unicode");
 /// A short editable line is bounded explicitly; never truncate text silently.
 pub const max_scalars = 512;
 /// Maximum admitted UTF-8 source bytes.
-/// Maximum admitted UTF-8 source bytes.
 pub const max_bytes = max_scalars * 4;
-/// Maximum admitted glyph occurrences in one segment.
 /// Maximum admitted glyph occurrences in one segment.
 pub const max_glyphs = 1024;
 
