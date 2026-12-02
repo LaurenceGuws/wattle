@@ -36,7 +36,7 @@ minimum one physical pixel, with positive u16 logical size, finite scale
 in [0.125, 8] and checked u16 physical size. The caller recreates the
 painter when changing raster density. Measurement has no frame dependency.
 Drawing validates the exact live managed canvas and owner before uploads;
-empty/clipped text is harmless. Rendering uses the renderer's encoded-domain Alpha8 source-over contract. Logical pen
+empty/clipped text is harmless. Rendering uses the renderer's encoded-domain source-over contract: Alpha8 masks are tinted, intrinsic straight RGBA glyphs retain their own colour. Logical pen
 advances, bearings, widths, fallback and ordinary wrap decisions retain
 Wattle Text shaping. Explicit input limit 16 KiB; each shape
 consumes at most 512 scalars with 1024 glyph storage. Single-line width/draw
@@ -45,8 +45,11 @@ consume unshaped tail text.
 
 The painter retains at most 192 glyph entries, including empty masks.
 Only the renderer owns texture bytes and resource admission budgets.
-Cold glyphs rasterize using the Zig allocator, copy the tight Alpha8 mask
-once into a texture, then release the temporary raster. Cache lookup is
+Cold glyphs rasterize using the Zig allocator, copy the tight Alpha8 or
+straight RGBA raster once into a texture, then release the temporary raster.
+The optional caller-selected primary and ordered fallback font bytes
+are copied by the font owner during Painter.init. The default remains
+the embedded Noto Sans font; no discovery or implicit loading occurs. Cache lookup is
 bounded to initialized entries. Eviction retires a victim before upload;
 failed upload leaves an empty reusable slot and propagates its exact error.
 No hidden budget expansion or fallback; caller budgets must include
@@ -95,6 +98,70 @@ syntax but must neither retain those borrows nor mutate their storage.
 The editor does not choose field syntax or disallow valid UTF-8 controls.
 Focus, IME preedit/commit authority, clipboard consent, draft acceptance,
 undo policy and text presentation remain application decisions.
+
+### Optional grapheme editing and composition
+
+`wattle_ui_grapheme_editor` composes the exact scalar editor with the
+shared Unicode module. `move` navigates logical extended graphemes
+and collapses selection toward the requested direction; an interior
+scalar position snaps in that direction. `erase` deletes a complete
+grapheme or selection via the scalar editor, refusing interior
+grapheme endpoints. Explicit IME byte transactions continue to use
+`Editor.replaceRange`; ordinary deletion does not reinterpret the
+platform's byte counts. The optional graph is available with
+`-Dui-grapheme-editor=true` at the distribution root, including with
+`-Dui-editor-only=true`. It is included by visual UI selection.
+Editor-only with grapheme editing has no font/renderer dependency;
+the default scalar-only editor still requires only the standard library.
+
+`wattle_ui_composition.project` builds a display-only value in caller
+storage by replacing the selected logical range (or inserting at the
+cursor) with the caller's preedit bytes. The source editor and committed
+bytes never change. Preedit cursor ranges are validated UTF-8 scalar
+offsets relative to the preedit; normalize reversed cursor endpoints
+in the caller and retain the desired active end. Null means hidden
+preedit caret. The exact composition source range is returned along
+with an outward-rounded grapheme highlight and cursor geometry.
+If a collapsed cursor joins a neighboring grapheme, it is snapped
+to its logical end for presentation only, reported by the rounded
+flag. The caller decides when a composition is active, cancelled,
+committed or accepted for matching. Invalid input, alias and insufficient
+capacity refuse before output is written.
+
+### Prepared visual fields
+
+Select `-Dtext-visual-layout=true`. The same Painter owner exposes
+`prepareVisual`, `matchesVisual`, `validateVisual` and `drawVisual`
+over the exact retained Text visual-line module. Drawing uses the
+same visual pen positions as the geometry and the same bounded
+glyph cache as ordinary labels; intrinsic colour remains untinted.
+No extra font owner, no prefix measurement or hidden layout cache.
+
+Missing whole-grapheme font coverage can be handled explicitly using
+`Painter.projectMissing`: one missing grapheme becomes one visible
+ASCII question mark, with a checked reversible source/display boundary
+map. It does not mutate the original bytes, select new fonts or
+silently erase unsupported formatting. The projector refuses if the
+displayed grapheme partition changes. Substitution may change bidi
+ordering; the result describes the displayed replacement text, not
+the unavailable source layout. Caller chooses whether to substitute,
+report failure or use another configured font. Partial scratch
+output on refusal is unpublished. Ordinary label behavior remains
+separate from this opt-in visual-field mechanism.
+
+`TextField.drawVisual` (or its exact PainterFor specialization) accepts
+a retained displayed line, explicit anchor affinity, visible/hidden
+caret and optional logical selection and composition ranges in the
+**displayed** byte domain. It paints selection, shaped glyphs and
+composition underline from one geometry, reveals the anchor through
+caller-owned horizontal scroll, and returns its logical candidate
+rectangle in the supplied root's coordinate space. All geometry
+and font identity are validated before painting. Scroll publishes
+on success; the usual renderer partial-frame error contract applies.
+The caller maps source/IME offsets through any projection, owns
+preedit selection/visibility policy (the default field uses an accent
+underline), and sends platform cursor rectangles and surrounding
+committed bytes. No platform call or editor mutation occurs here.
 
 ## Private GPU qualification
 

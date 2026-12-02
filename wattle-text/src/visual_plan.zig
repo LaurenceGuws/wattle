@@ -36,6 +36,18 @@ const Cluster = struct {
     face: u8,
 };
 
+/// Single-line field control admission, shared with explicit display
+/// projection. Grapheme attachment and bidi constraints are checked later.
+pub fn admitsControl(scalar: u21) bool {
+    return !(scalar < 0x20 or (scalar >= 0x7f and scalar <= 0x9f) or scalar == 0x2028 or scalar == 0x2029 or scalar == 0x061c or scalar == 0x200e or scalar == 0x200f or (scalar >= 0x202a and scalar <= 0x202e) or (scalar >= 0x2066 and scalar <= 0x2069));
+}
+
+/// Removed scalar classes which may remain in an attached grapheme's
+/// original shaping context.
+pub fn admitsRemoved(scalar: u21) bool {
+    return scalar == 0x200c or scalar == 0x200d or (scalar >= 0xe0020 and scalar <= 0xe007f);
+}
+
 /// Reusable plan scratch; not a retained public line result.
 pub const Plan = struct {
     scalars: [limit]u32 = undefined,
@@ -94,7 +106,7 @@ pub const Plan = struct {
                 const scalar = std.unicode.utf8Decode(slice) catch return error.InvalidUtf8;
                 // Explicit bidi controls are handled by the Unicode
                 // algorithm, but not yet presented by this field layout.
-                if (scalar < 0x20 or (scalar >= 0x7f and scalar <= 0x9f) or scalar == 0x2028 or scalar == 0x2029 or scalar == 0x061c or scalar == 0x200e or scalar == 0x200f or (scalar >= 0x202a and scalar <= 0x202e) or (scalar >= 0x2066 and scalar <= 0x2069)) return error.UnsupportedFormatting;
+                if (!admitsControl(scalar)) return error.UnsupportedFormatting;
                 self.cp[self.length] = scalar;
                 self.scalars[self.length] = scalar;
                 self.offsets[self.length] = at;
@@ -122,7 +134,7 @@ pub const Plan = struct {
             var emoji = false;
             for (self.cp[first..end], resolved.levels[first..end]) |scalar, embedding| {
                 if (embedding == bidi.removed_level) {
-                    if (scalar != 0x200c and scalar != 0x200d and !(scalar >= 0xe0020 and scalar <= 0xe007f)) return error.UnsupportedFormatting;
+                    if (!admitsRemoved(scalar)) return error.UnsupportedFormatting;
                 } else {
                     if (level) |prior| {
                         if (prior != embedding) return error.SplitGraphemeLevel;

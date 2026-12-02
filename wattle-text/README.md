@@ -140,6 +140,9 @@ ASCII spaces may reuse an adjacent same-script/level face with exact
 coverage. Printable ASCII with full primary coverage has a direct
 identity-order plan. Contextual items retain original surrounding text.
 
+The scalar-level `admitsControl` predicate is shared with callers
+projecting display text; it does not promise full layout admission.
+
 This is a deliberately bounded field-layout admission, not a claim
 of arbitrary paragraph rendering: unresolved/conflicting scripts,
 missing whole-grapheme font coverage, unattached controls, explicit

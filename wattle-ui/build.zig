@@ -29,7 +29,23 @@ pub fn build(b: *std.Build) void {
     check.dependOn(audit);
     check.dependOn(test_step);
     b.default_step = check;
-    if (editor_only) return;
+    const grapheme_editor = b.option(bool, "grapheme-editor", "Include pure grapheme editing and composition") orelse false;
+    if (editor_only) {
+        const bidi = b.option(bool, "unicode-bidi", "Include independent bidi properties") orelse false;
+        const scripts = b.option(bool, "unicode-scripts", "Include independent script properties") orelse false;
+        if ((bidi or scripts) and !grapheme_editor) render_build.Selection.refuse("editor Unicode properties require grapheme-editor");
+        if (grapheme_editor) {
+            const unicode = b.dependency("wattle_unicode", .{ .target = target, .optimize = optimize, .bidi = bidi, .scripts = scripts });
+            forward(b, "wattle_unicode", unicode.module("wattle_unicode"));
+            if (bidi) forward(b, "wattle_unicode_bidi", unicode.module("wattle_unicode_bidi"));
+            if (scripts) forward(b, "wattle_unicode_script", unicode.module("wattle_unicode_script"));
+            addGraphemeEditing(b, target, optimize, editor, unicode.module("wattle_unicode"), test_step);
+            test_step.dependOn(&unicode.builder.top_level_steps.get("test").?.step);
+            audit.dependOn(&unicode.builder.top_level_steps.get("audit").?.step);
+            check.dependOn(&unicode.builder.top_level_steps.get("check").?.step);
+        }
+        return;
+    }
     const selection = render_build.Selection.read(b, "backends");
     selection.validate(target, true);
     const bench_options = render_build.benchmark.Options.read(b);
@@ -50,12 +66,14 @@ pub fn build(b: *std.Build) void {
     if (unicode_bidi and !line_layout) render_build.Selection.refuse("unicode-bidi requires text layout");
     const unicode_scripts = b.option(bool, "unicode-scripts", "Include the independent script property module") orelse visual_layout;
     if (unicode_scripts and !line_layout) render_build.Selection.refuse("unicode-scripts requires text layout");
+    if (grapheme_editor and !line_layout) render_build.Selection.refuse("grapheme-editor requires line-layout or editor-only");
     if (visual_layout and (!line_layout or !unicode_bidi or !unicode_scripts)) render_build.Selection.refuse("text-visual-layout requires segment layout, bidi and scripts");
 
     if (line_layout) {
         const unicode = b.dependency("wattle_unicode", .{ .target = target, .optimize = optimize, .bidi = unicode_bidi, .scripts = unicode_scripts });
         const shared = unicode.module("wattle_unicode");
         forward(b, "wattle_unicode", shared);
+        if (grapheme_editor or visual_layout) addGraphemeEditing(b, target, optimize, editor, shared, test_step);
         if (unicode_bidi) forward(b, "wattle_unicode_bidi", unicode.module("wattle_unicode_bidi"));
         if (unicode_scripts) forward(b, "wattle_unicode_script", unicode.module("wattle_unicode_script"));
         const line = text_build.addLineModule(b, text.path("."), target, optimize, text.module("wattle_text"), shared);
@@ -78,6 +96,20 @@ pub fn build(b: *std.Build) void {
     module.addImport("wattle_render", render.module("wattle_render"));
     module.addImport("wattle_ui_editor", editor);
     module.addImport("wattle_text", text.module("wattle_text"));
+    if (visual_layout) {
+        module.addImport("wattle_text_visual", b.modules.get("wattle_text_visual").?);
+        module.addImport("wattle_unicode", b.modules.get("wattle_unicode").?);
+        const field_proof = b.createModule(.{ .root_source_file = b.path("src/visual_field_test.zig"), .target = target, .optimize = optimize });
+        field_proof.addImport("wattle_ui", module);
+        field_proof.addImport("wattle_render", render.module("wattle_render"));
+        field_proof.addImport("wattle_text", text.module("wattle_text"));
+        field_proof.addImport("wattle_text_visual", b.modules.get("wattle_text_visual").?);
+        field_proof.addImport("wattle_ui_composition", b.modules.get("wattle_ui_composition").?);
+        field_proof.addImport("test_fonts", text.module("wattle_text_test_fonts"));
+        field_proof.addAnonymousImport("caret.ttf", .{ .root_source_file = text.path("testdata/carets.ttf") });
+        field_proof.addAnonymousImport("colour.ttf", .{ .root_source_file = text.path("testdata/colour.ttf") });
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "wattle-ui-visual-field", .root_module = field_proof, .use_llvm = true, .use_lld = false })).step);
+    }
     forward(b, "wattle_text", text.module("wattle_text"));
     forward(b, "wattle_text_test_fonts", text.module("wattle_text_test_fonts"));
     b.addNamedLazyPath("wattle_text_test_font", text.namedLazyPath("wattle_text_test_font"));
@@ -110,6 +142,17 @@ pub fn build(b: *std.Build) void {
     check.dependOn(&text.builder.top_level_steps.get("check").?.step);
     audit.dependOn(&render.builder.top_level_steps.get("audit").?.step);
     check.dependOn(&render.builder.top_level_steps.get("check").?.step);
+}
+
+fn addGraphemeEditing(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, editor: *std.Build.Module, unicode: *std.Build.Module, test_step: *std.Build.Step) void {
+    const grapheme = b.addModule("wattle_ui_grapheme_editor", .{ .root_source_file = b.path("src/grapheme_editor.zig"), .target = target, .optimize = optimize });
+    grapheme.addImport("wattle_ui_editor", editor);
+    grapheme.addImport("wattle_unicode", unicode);
+    const composition = b.addModule("wattle_ui_composition", .{ .root_source_file = b.path("src/composition.zig"), .target = target, .optimize = optimize });
+    composition.addImport("wattle_ui_editor", editor);
+    composition.addImport("wattle_unicode", unicode);
+    for ([_]*std.Build.Module{ grapheme, composition }) |module|
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module, .use_llvm = true, .use_lld = false })).step);
 }
 
 fn forward(b: *std.Build, name: []const u8, module: *std.Build.Module) void {

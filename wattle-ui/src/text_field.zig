@@ -3,6 +3,7 @@
 //! committed text, placeholder/error text and preedit are frame-local borrows.
 const std = @import("std");
 const render = @import("wattle_render");
+const visual = @import("wattle_text_visual");
 const Canvas = render.Canvas;
 const Painter = @import("text.zig").Painter;
 
@@ -39,6 +40,69 @@ pub const TextField = struct {
         return .{
             .x = @min(end, start + try painter.width(committed)),
             .y = @floatFromInt(@as(i64, self.bounds.y) + content.y + text_y),
+            .width = 1,
+            .height = caret_height,
+        };
+    }
+
+    /// Explicit logical caret affinity in the prepared displayed value.
+    pub const Caret = struct { byte: u32, affinity: visual.Affinity = .downstream };
+
+    /// Frame-local visual presentation. The caller supplies already
+    /// projected display offsets, not committed or IME protocol offsets.
+    pub const VisualContent = struct {
+        line: visual.Line,
+        anchor: Caret,
+        show_caret: bool = true,
+        selection: ?[2]u32 = null,
+        composition: ?[2]u32 = null,
+    };
+
+    /// Draw a prepared field and return the exact root-logical candidate
+    /// anchor. Scroll is caller-owned and published only on success.
+    /// Selection and composition use the same shaped visual intervals.
+    pub fn drawVisual(self: TextField, root: Canvas, painter: *Painter, value: VisualContent, scroll: *f32) !render.FractionalRect {
+        return self.drawVisualWith(Painter, root, painter, value, scroll);
+    }
+
+    /// The same retained field composition for an exact painter/canvas pair.
+    pub fn drawVisualWith(self: TextField, comptime PainterType: type, root: PainterType.Canvas, painter: *PainterType, value: VisualContent, scroll: *f32) !render.FractionalRect {
+        const bounds = try self.contentBounds();
+        try painter.validateCanvas(root);
+        try painter.validateVisual(value.line);
+        if (!std.math.isFinite(scroll.*)) return error.InvalidGeometry;
+        const advance = painter.logicalPosition(try value.line.width());
+        const caret_x = painter.logicalPosition((try value.line.caret(value.anchor.byte, value.anchor.affinity)).x);
+        var selection_space: [visual.max_runs]visual.Interval = undefined;
+        var composition_space: [visual.max_runs]visual.Interval = undefined;
+        const selection = if (value.selection) |range| try value.line.selection(range[0], range[1], &selection_space) else selection_space[0..0];
+        const composition = if (value.composition) |range| try value.line.selection(range[0], range[1], &composition_space) else composition_space[0..0];
+        const available: f32 = @floatFromInt(bounds.width - text_x);
+        const max_scroll = @max(0, advance + 1 - available);
+        var next = std.math.clamp(scroll.*, 0, max_scroll);
+        if (caret_x < next) next = caret_x;
+        if (caret_x + 1 > next + available) next = caret_x + 1 - available;
+        next = std.math.clamp(next, 0, max_scroll);
+        const panel = try root.child(self.bounds);
+        try panel.fill(.{ .red = 30, .green = 31, .blue = 39 });
+        const content = try panel.child(bounds);
+        const x = text_x - next;
+        for (selection) |interval| {
+            const left = painter.logicalPosition(interval.left);
+            const right = painter.logicalPosition(interval.right);
+            try content.fillFractionalRect(.{ .x = x + left, .y = text_y, .width = right - left, .height = caret_height }, .{ .red = 64, .green = 92, .blue = 134 });
+        }
+        try painter.drawVisual(content, value.line, .{ .red = 235, .green = 235, .blue = 240 }, x, text_y);
+        for (composition) |interval| {
+            const left = painter.logicalPosition(interval.left);
+            const right = painter.logicalPosition(interval.right);
+            try content.fillFractionalRect(.{ .x = x + left, .y = underline_y, .width = right - left, .height = 1 }, accent);
+        }
+        if (value.show_caret) try content.fillFractionalRect(.{ .x = x + caret_x, .y = text_y, .width = 1, .height = caret_height }, accent);
+        scroll.* = next;
+        return .{
+            .x = @as(f64, @floatFromInt(@as(i64, self.bounds.x) + bounds.x)) + x + caret_x,
+            .y = @floatFromInt(@as(i64, self.bounds.y) + bounds.y + text_y),
             .width = 1,
             .height = caret_height,
         };

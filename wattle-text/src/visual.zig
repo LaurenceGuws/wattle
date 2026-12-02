@@ -20,6 +20,12 @@ pub const max_boundaries = max_runs + 1;
 pub const Unit = segment.Unit;
 /// Explicit base paragraph direction.
 pub const Base = bidi.Base;
+/// Scalar-level field control admission (not full layout admission).
+pub fn admitsControl(scalar: u21) bool {
+    if (!planner.admitsControl(scalar)) return false;
+    const class = bidi.class(scalar) catch return false;
+    return class != .bn or planner.admitsRemoved(scalar);
+}
 /// Provenance of an exact or estimated caret.
 pub const CaretKind = segment.CaretKind;
 /// A half-open visual advance interval.

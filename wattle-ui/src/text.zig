@@ -3,6 +3,8 @@
 const std = @import("std");
 const text = @import("wattle_text");
 const render = @import("wattle_render");
+const visual = @import("wattle_text_visual");
+const display = @import("display.zig");
 
 const font_bytes = @embedFile("NotoSans-Regular.ttf");
 const scalar_capacity = 512;
@@ -14,6 +16,7 @@ pub const glyph_cache_capacity = 192;
 
 const CachedGlyph = struct {
     face: u8,
+    format: text.RasterFormat,
     id: u32,
     width: u16,
     height: u16,
@@ -41,6 +44,10 @@ pub fn PainterFor(comptime Owner: type, comptime DrawingCanvas: type) type {
         pub const Options = struct {
             font_size: u16,
             scale: f32 = 1,
+            /// Optional caller-selected primary font bytes; copied on init.
+            primary: ?[]const u8 = null,
+            /// Ordered optional fallback font bytes; copied on init.
+            fallbacks: []const []const u8 = &.{},
         };
 
         fn state(self: *PainterType) *State {
@@ -58,7 +65,8 @@ pub fn PainterFor(comptime Owner: type, comptime DrawingCanvas: type) type {
             const size = @max(1, @round(@as(f32, @floatFromInt(options.font_size)) * options.scale));
             if (size > std.math.maxInt(u16)) return error.InvalidTextScale;
             const font = try text.FontSet.initMemory(allocator, .{
-                .primary = font_bytes,
+                .primary = options.primary orelse font_bytes,
+                .fallbacks = options.fallbacks,
                 .size = .{ .pixels = @intFromFloat(size) },
             });
             errdefer font.deinit();
@@ -109,6 +117,47 @@ pub fn PainterFor(comptime Owner: type, comptime DrawingCanvas: type) type {
             const impl = self.state();
             try impl.validateCanvas(canvas);
             try impl.draw(canvas, bytes, color, x, y);
+        }
+
+        /// Prepare a retained visual line with this exact font owner.
+        /// Available with the visual-layout build selection.
+        pub fn prepareVisual(self: *PainterType, storage: *visual.Storage, scratch: *visual.Scratch, bytes: []const u8, options: visual.Options) !visual.Line {
+            const impl = self.state();
+            return storage.prepare(impl.font, impl.shape_buffer, scratch, bytes, options);
+        }
+
+        /// Match a retained occurrence without reshaping.
+        pub fn matchesVisual(self: *PainterType, value: visual.Line, bytes: []const u8, options: visual.Options) !bool {
+            return value.matches(self.state().font, bytes, options);
+        }
+
+        /// Explicitly project unsupported graphemes for display only.
+        pub fn projectMissing(self: *PainterType, bytes: []const u8, output: []u8, edges: []display.Edge) !display.Projection {
+            return display.projectMissing(self.state().font, bytes, output, edges);
+        }
+
+        /// Convert a retained physical coordinate through this density.
+        pub fn logicalPosition(self: *PainterType, value: visual.Unit) f32 {
+            return unit(value) / self.state().logical_scale;
+        }
+
+        /// Reject a foreign or retired visual occurrence before drawing.
+        pub fn validateVisual(self: *PainterType, value: visual.Line) !void {
+            // zig-audit: acknowledge discard
+            // reason: The exact drawing borrow is needed only to check identity.
+            _ = try value.drawing(self.state().font);
+        }
+
+        /// Draw the exact retained glyphs and visual pen positions.
+        pub fn drawVisual(self: *PainterType, canvas: DrawingCanvas, value: visual.Line, color: render.Rgb, x: f32, y: f32) !void {
+            const impl = self.state();
+            try impl.validateCanvas(canvas);
+            const drawing = try value.drawing(impl.font);
+            if (canvas.clip == null) return;
+            try validatePosition(x, y);
+            for (drawing.runs) |run| {
+                try impl.drawRun(canvas, .{ .face_index = run.face_index, .glyphs = drawing.glyphs[run.glyph_first..run.glyph_after] }, color, x + self.logicalPosition(run.x), y);
+            }
         }
 
         /// Wrap to caller-owned logical dimensions, preserving ancestor clipping.
@@ -172,6 +221,10 @@ pub fn PainterFor(comptime Owner: type, comptime DrawingCanvas: type) type {
                 if (canvas.clip == null or bytes.len == 0) return;
                 try validatePosition(x, y);
                 const run = try self.shape(bytes);
+                try self.drawRun(canvas, run, color, x, y);
+            }
+
+            fn drawRun(self: *State, canvas: DrawingCanvas, run: text.Run, color: render.Rgb, x: f32, y: f32) !void {
                 var pen_x: i64 = 0;
                 var pen_y: i64 = 0;
                 for (run.glyphs) |glyph| {
@@ -182,7 +235,7 @@ pub fn PainterFor(comptime Owner: type, comptime DrawingCanvas: type) type {
                         const left = x + (unit(pen_x + glyph.x_offset) + @as(f32, @floatFromInt(cached.left))) / self.logical_scale;
                         const top = y + (@as(f32, @floatFromInt(self.metrics.baseline)) -
                             @as(f32, @floatFromInt(cached.top)) - unit(pen_y + glyph.y_offset)) / self.logical_scale;
-                        try canvas.drawTextureMask(texture, .{
+                        const sampling: render.Sample = .{
                             .destination = .{
                                 .x = left,
                                 .y = top,
@@ -190,7 +243,11 @@ pub fn PainterFor(comptime Owner: type, comptime DrawingCanvas: type) type {
                                 .height = @as(f32, @floatFromInt(cached.height)) / self.logical_scale,
                             },
                             .filter = .linear,
-                        }, color);
+                        };
+                        switch (cached.format) {
+                            .alpha8 => try canvas.drawTextureMask(texture, sampling, color),
+                            .rgba8 => try canvas.drawTexture(texture, sampling),
+                        }
                     }
                     pen_x += glyph.x_advance;
                     pen_y += glyph.y_advance;
@@ -286,8 +343,9 @@ pub fn PainterFor(comptime Owner: type, comptime DrawingCanvas: type) type {
                         empty = index;
                     }
                 }
-                var raster = try self.font.rasterize(self.allocator, face, id);
-                defer raster.deinit();
+                var glyph = try self.font.rasterizeGlyph(self.allocator, face, id);
+                defer glyph.deinit();
+                const raster = glyph.raster;
                 const index = empty orelse if (self.cache_len < self.cache.len) self.cache_len else self.next_victim;
                 if (empty == null and self.cache_len == self.cache.len) {
                     // Retire first: a renderer budget of exactly 192 glyph slots
@@ -298,14 +356,15 @@ pub fn PainterFor(comptime Owner: type, comptime DrawingCanvas: type) type {
                 const texture: ?render.Texture = if (raster.width != 0 and raster.height != 0) blk: {
                     const view = try render.PixelView.init(raster.pixels, .{
                         .extent = .{ .width = raster.width, .height = raster.height },
-                        .stride_bytes = raster.width,
+                        .stride_bytes = @as(usize, raster.width) * @as(usize, if (glyph.format == .rgba8) 4 else 1),
                         .max_bytes = raster.pixels.len,
-                        .format = .alpha8,
+                        .format = if (glyph.format == .rgba8) .rgba8 else .alpha8,
                     });
                     break :blk try self.renderer.createTexture(view);
                 } else null;
                 const result: CachedGlyph = .{
                     .face = face,
+                    .format = glyph.format,
                     .id = id,
                     .width = raster.width,
                     .height = raster.height,

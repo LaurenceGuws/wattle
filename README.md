@@ -59,7 +59,9 @@ zig build test -Dpackages=window -Dwindow-backends=native -Dwindow-input=false
 Repeat `-Dpackages=NAME` for multiple selections. UI includes its exact
 Text and renderer unless explicitly selected with `-Dui-editor-only=true`. That
 selection exports the dependency-free `wattle_ui_editor` module without
-configuring the UI font or presentation graph. Rendering and window transport selections are independent.
+configuring the UI font or presentation graph. Optional
+`-Dui-grapheme-editor=true` adds grapheme editing and display-only
+composition without fonts. Rendering and window transport selections are independent.
 Render defaults to `-Drenderer-backends=cpu`; opt into the private
 Vulkan modules with `vulkan_raster` or `all`. Hardware proofs are separately
 selected by `-Dvulkan-tests=true`. The renderer's private WSI and export

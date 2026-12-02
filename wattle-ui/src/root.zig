@@ -14,7 +14,7 @@ pub const Rect = render.Rect;
 pub const FractionalRect = render.FractionalRect;
 /// Opaque colour.
 pub const Rgb = render.Rgb;
-/// Density-specific shaped text and retained Alpha8 glyph owner.
+/// Density-specific shaped text and retained alpha/colour glyph owner.
 pub const Painter = @import("text.zig").Painter;
 /// Compile-time specialization of the same shaping and glyph owner.
 pub const PainterFor = @import("text.zig").PainterFor;
@@ -29,6 +29,8 @@ pub const RowLayout = @import("row_layout.zig").RowLayout;
 pub const Menu = @import("menu.zig").Menu;
 /// Committed and preedit text presentation.
 pub const TextField = @import("text_field.zig").TextField;
+/// Explicit display-only missing-grapheme substitution (visual-layout selection).
+pub const display = @import("display.zig");
 
 test {
     // zig-audit: acknowledge discard
