@@ -1,5 +1,6 @@
 const std = @import("std");
 const render_build = @import("wattle_render");
+const text_build = @import("wattle_text");
 
 /// The exact renderer build-selection vocabulary, not a second selector.
 pub const BackendSet = render_build.BackendSet;
@@ -42,7 +43,18 @@ pub fn build(b: *std.Build) void {
         b.step("vulkan-bench", "Measure matched CPU and Vulkan sampling").dependOn(&render.builder.top_level_steps.get("vulkan-bench").?.step);
     }
     const bundled = b.option(bool, "text-bundled", "Build pinned Text dependencies") orelse false;
-    const text = b.dependency("wattle_text", .{ .target = target, .optimize = optimize, .bundled = bundled });
+    const text = b.dependency("wattle_text", .{ .target = target, .optimize = optimize, .bundled = bundled, .@"line-layout" = false });
+    const line_layout = b.option(bool, "text-line-layout", "Include bounded horizontal text layout") orelse true;
+    if (line_layout) {
+        const unicode = b.dependency("wattle_unicode", .{ .target = target, .optimize = optimize });
+        const shared = unicode.module("wattle_unicode");
+        forward(b, "wattle_unicode", shared);
+        const line = text_build.addLineModule(b, text.path("."), target, optimize, text.module("wattle_text"), shared);
+        test_step.dependOn(text_build.addLineProof(b, text.path("."), target, optimize, line, text.module("wattle_text"), text.module("wattle_text_test_fonts")));
+        test_step.dependOn(&unicode.builder.top_level_steps.get("test").?.step);
+        audit.dependOn(&unicode.builder.top_level_steps.get("audit").?.step);
+        check.dependOn(&unicode.builder.top_level_steps.get("check").?.step);
+    }
     const font = b.path("assets/fonts/NotoSans-Regular.ttf");
 
     const module = b.addModule("wattle_ui", .{

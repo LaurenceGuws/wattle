@@ -153,6 +153,11 @@ pub const FontSet = opaque {
         return fontOwner(self).value.shapeDetailed(&shapeOwner(buffer).value, value, direction, glyph_storage, span_storage);
     }
 
+    /// Nominal configured glyph advance before shaping adjustments.
+    pub fn glyphHorizontalAdvance(self: *FontSet, face_index: u8, glyph_id: u32) CaretError!i32 {
+        return fontOwner(self).value.glyphHorizontalAdvance(face_index, glyph_id);
+    }
+
     /// Borrow the written prefix of original font ligature-caret positions.
     /// Values are unshaped, scaled 26.6 coordinates; an empty slice is an
     /// explicit absence, and failures preserve the caller's storage.

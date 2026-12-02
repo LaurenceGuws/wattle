@@ -81,8 +81,36 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(contract_tests).step);
     test_step.dependOn(&b.addRunArtifact(engine_tests).step);
     test_step.dependOn(&b.addRunArtifact(generated_tests).step);
+    // Independent Text release uses the exact standalone Unicode release.
+    // Distribution and advanced consumers can supply their already-owned
+    // module identity through the same build factory.
+    const line_layout = b.option(bool, "line-layout", "Include bounded horizontal segment layout") orelse true;
+    if (line_layout) {
+        const unicode = b.dependency("wattle_unicode", .{ .target = target, .optimize = optimize });
+        const line = addLineModule(b, b.path("."), target, optimize, module, unicode.module("wattle_unicode"));
+        test_step.dependOn(addLineProof(b, b.path("."), target, optimize, line, module, test_fonts));
+    }
     check.dependOn(test_step);
     b.default_step = check;
+}
+
+/// Compose one layout module over exact caller-selected Text and Unicode
+/// identities, without importing it into the low-level glyph owner.
+pub fn addLineModule(b: *std.Build, package_root: std.Build.LazyPath, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, text: *std.Build.Module, unicode: *std.Build.Module) *std.Build.Module {
+    const line = b.addModule("wattle_text_line", .{ .root_source_file = package_root.path(b, "src/line.zig"), .target = target, .optimize = optimize });
+    line.addImport("wattle_text", text);
+    line.addImport("wattle_unicode", unicode);
+    return line;
+}
+
+/// Qualify the exact line module object selected by the consumer graph.
+pub fn addLineProof(b: *std.Build, package_root: std.Build.LazyPath, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, line: *std.Build.Module, text: *std.Build.Module, fonts: *std.Build.Module) *std.Build.Step {
+    const proof = b.createModule(.{ .root_source_file = package_root.path(b, "src/line_test.zig"), .target = target, .optimize = optimize });
+    proof.addImport("wattle_text_line", line);
+    proof.addImport("wattle_text", text);
+    proof.addImport("test_fonts", fonts);
+    const tests = b.addTest(.{ .name = "wattle-text-line", .root_module = proof, .use_llvm = true, .use_lld = false });
+    return &b.addRunArtifact(tests).step;
 }
 
 /// Exposes the maintained wattle-text module recipe to workspace consumers.
@@ -138,6 +166,9 @@ fn testFontModule(b: *std.Build) *std.Build.Module {
     // zig-audit: acknowledge panic
     // reason: The deterministic test-font path is required by the proof graph.
     fonts.addOption([]const u8, "caret_font", b.root.joinString(b.allocator, "testdata/carets.ttf") catch @panic("OOM"));
+    // zig-audit: acknowledge panic
+    // reason: This deterministic adjusted-ligature proof fixture must be present.
+    fonts.addOption([]const u8, "kerned_caret_font", b.root.joinString(b.allocator, "testdata/carets-kerned.ttf") catch @panic("OOM"));
     return b.addModule("wattle_text_test_fonts", .{
         .root_source_file = fonts.getOutput(),
     });

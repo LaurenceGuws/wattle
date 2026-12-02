@@ -5,6 +5,7 @@
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .wattle_render = .{ .path = "../wattle-render" },
+        .wattle_unicode = .{ .path = "../wattle-unicode" },
         .wattle_text = .{ .path = "../wattle-text" },
     },
     .paths = .{ "build.zig", "build.zig.zon", ".zig-audit.json", "README.md", "LICENSE", "assets", "src" },

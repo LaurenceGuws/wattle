@@ -50,3 +50,23 @@ table GDEF {
 """)
 b.font["head"].created = b.font["head"].modified = 0
 b.save(Path(__file__).with_name("carets.ttf"))
+
+# Independent adjusted-ligature fixture; keep original fixture bytes.
+addOpenTypeFeaturesFromString(b.font, """
+languagesystem DFLT dflt;
+languagesystem latn dflt;
+languagesystem hebr dflt;
+feature ccmp { sub e acute by eacute; } ccmp;
+feature liga {
+    sub f f i by ffi;
+    sub f i by fi;
+    sub alef bet by alefbet;
+} liga;
+table GDEF {
+    LigatureCaretByPos ffi 210 730;
+    LigatureCaretByPos alefbet 320;
+} GDEF;
+feature kern { pos ffi e -150; } kern;
+""")
+b.font["head"].created = b.font["head"].modified = 0
+b.save(Path(__file__).with_name("carets-kerned.ttf"))

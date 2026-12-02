@@ -4,6 +4,7 @@
     .fingerprint = 0xb34d0cd8dc015298,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
+        .wattle_unicode = .{ .url = "https://github.com/LaurenceGuws/wattle/releases/download/wattle-unicode-v0.1.0-dev/wattle-unicode-0.1.0-dev.tar.gz", .hash = "wattle_unicode-0.1.0-dev-VDtiAKQZAQD_yXnAZ-AOEfSXN9H76iicISS8LR554lrt", .lazy = true },
         .freetype = .{
             .url = "git+https://github.com/freetype/freetype.git#25a08f24cfc0da879d1938352d026532f280b77e",
             .hash = "N-V-__8AAK-WqwBmljJHjMty5QG1cB50BWDu3-B33nkqHgFI",

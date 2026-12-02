@@ -4,9 +4,10 @@
 fallback selection, OpenType shaping, source-cluster identity, glyph lookup, natural
 alpha rasterization, and caller-sized generated glyph geometry.
 
-It deliberately stops before presentation. Windows, widgets, text layout, terminal
-cells, line wrapping, clipping, GPU resources, and application layout belong to its
-callers.
+It deliberately stops before presentation. Its optional bounded horizontal
+segment layout supplies glyph/caret geometry, not bidi itemization or
+paragraph layout. Windows, widgets, terminal cells, line wrapping,
+clipping, GPU resources and application layout belong to its callers.
 
 ## Boundary
 
@@ -67,6 +68,69 @@ coordinates are unshaped: placement, kerning, direction and component
 mapping must be resolved by the later layout owner. No evenly spaced
 caret fallback is implied. Drawing, wrapping, hit testing and Unicode
 boundary mechanics are separate from this low-level contract.
+
+### Bounded horizontal segment layout
+
+The optional `wattle_text_line` module prepares one caller-itemized
+horizontal segment with explicit LTR or RTL direction. It does not guess
+mixed-direction/script runs, replace missing glyphs, wrap paragraphs or
+choose application editing policy. Input is strict UTF-8, at most 512
+scalars and 2048 bytes; C0/C1, line/paragraph separators and bidi controls
+requiring itemization refuse. No silent truncation.
+
+A caller provides disjoint retained byte, Glyph and Caret buffers to
+`Storage.init`, and reuses one `Scratch` across preparations. At most
+1024 glyphs and 513 grapheme boundaries are admitted. The retained
+metadata does not allocate; buffer capacity is caller-selected. The
+storage and live font must outlive borrowed line handles and not be
+copied, reinitialized or externally mutated during a borrow. Successful
+preparation copies exact input bytes and binds the font occurrence,
+direction and generation. Aliasing refuses before retirement; every
+other preparation attempt retires the prior generation, even on error.
+Scratch reuse and unrelated shaping do not retire another line.
+
+```zig
+var storage = try line.Storage.init(&source, &glyphs, &carets);
+const value = try storage.prepare(font, shaper, &scratch, draft, .left_to_right);
+const run = try value.run(font);
+const caret = try value.caret(byte_offset);
+const selection = try value.selection(start, end);
+const hit = try value.hitTest(pointer_x_26_6);
+```
+
+Advance and visual positions are physical signed 26.6 integer units
+(with nonnegative bounded horizontal extent). A single shaped glyph
+result supplies both drawing and advance geometry. Unicode 17 default
+grapheme boundaries constrain the admitted caret stops. Shaped cluster
+edges inside one grapheme are not exposed. Interior font carets are
+admitted only for a single-glyph cluster with one grapheme per scalar,
+the exact matching caret count, unchanged nominal glyph advance and
+origin, and strictly ordered positions inside the actual shaped
+advance. `glyphHorizontalAdvance` supplies the unadjusted font advance
+for that check. No synthetic interior positions. Missing/ambiguous
+positions produce an explicitly incomplete result, and requests for
+unavailable boundaries refuse. `complete()` is required before using
+this result as an unrestricted editable segment. Selection intervals
+describe advance geometry, not ink boxes. A complete bidi line can
+need multiple intervals and caret affinity; those are not supplied.
+
+Queries use retained visual-order stops and binary search. Source
+matching includes font identity and direction; callers must invalidate
+on fallback-policy changes. `run` refuses a foreign font or retired
+generation. Borrowed slices expire on storage reuse; no extra shape
+is performed by geometry queries.
+
+Standalone Text includes the line module and proof graph by default,
+using the immutable standalone Unicode release. Select
+`-Dline-layout=false` for only low-level Text, without acquiring
+Unicode. Distribution selection uses the exact local Unicode child
+for line layout, including full UI. At the distribution root,
+`-Dtext-line-layout=false` excludes the optional composition.
+Advanced embedders may call the Text build owner's `addLineModule`
+factory (also exposed as `wattle.text_build` by the distribution build)
+with their exact Text and Unicode module objects, such as the
+Unicode identity already selected by canonical VT. This constructs
+one layout module, not a second font or Unicode owner.
 
 ### Generated geometry
 

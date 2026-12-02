@@ -674,6 +674,15 @@ pub const FontSet = struct {
         return run;
     }
 
+    /// Return the selected glyph's nominal configured horizontal advance
+    /// before shaping adjustments. Used to qualify font-relative carets.
+    pub fn glyphHorizontalAdvance(self: *FontSet, face_index: u8, glyph_id: u32) CaretError!i32 {
+        if (face_index >= self.faces.len) return error.InvalidFace;
+        const face = self.faces[face_index];
+        if (glyph_id == 0 or @as(i64, glyph_id) >= face.ft.*.num_glyphs) return error.InvalidGlyphIdentity;
+        return face.scale.position(c.hb_font_get_glyph_h_advance(face.hb, glyph_id)) catch return error.InvalidShapeResult;
+    }
+
     /// Query the font's original GDEF ligature carets, in the requested
     /// horizontal direction and the configured face's 26.6 scale.
     /// These are unshaped positions, not final line caret coordinates.
