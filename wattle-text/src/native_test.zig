@@ -1004,3 +1004,145 @@ test "single glyph shaping searches configured faces and preserves caller storag
     try std.testing.expectEqual(@as(u8, 1), after.face_index);
     try std.testing.expectEqual(ordinary_count, after.glyphs.len);
 }
+
+test "detailed horizontal shaping preserves ordinary glyphs and exact scalar spans" {
+    const set = try text.FontSet.init(std.testing.allocator, .{
+        .primary = fonts.caret_font,
+        .size = .{ .pixels = 20 },
+    });
+    defer set.deinit();
+    const buffer = try text.ShapeBuffer.init(std.testing.allocator, 32);
+    defer buffer.deinit();
+    var glyphs: [16]text.Glyph = undefined;
+    var ordinary_glyphs: [16]text.Glyph = undefined;
+    var spans: [16]text.ClusterSpan = undefined;
+    // Labels are deliberately repeated and unordered: source intervals
+    // refer to scalar indexes rather than inventing boundaries from labels.
+    const input: text.Text = .{ .codepoints = &.{ 'f', 'f', 'i', ' ', 'e', 0x301 }, .clusters = &.{ 71, 2, 2, 9, 71, 9 } };
+    const ordinary = try set.shape(buffer, input, &ordinary_glyphs);
+    const result = try set.shapeDetailed(buffer, input, null, &glyphs, &spans);
+    try std.testing.expectEqual(.left_to_right, result.direction);
+    try std.testing.expectEqual(ordinary.face_index, result.run.face_index);
+    try std.testing.expectEqualSlices(text.Glyph, ordinary.glyphs, result.run.glyphs);
+    try std.testing.expectEqual(@as(usize, 3), result.run.glyphs.len);
+    try std.testing.expectEqualSlices(text.ClusterSpan, &.{
+        .{ .scalar_start = 0, .scalar_after = 3, .glyph_start = 0, .glyph_after = 1 },
+        .{ .scalar_start = 3, .scalar_after = 4, .glyph_start = 1, .glyph_after = 2 },
+        .{ .scalar_start = 4, .scalar_after = 6, .glyph_start = 2, .glyph_after = 3 },
+    }, result.spans);
+    try std.testing.expectEqual(@as(u32, 71), result.run.glyphs[0].cluster);
+    const rtl_input: text.Text = .{ .codepoints = &.{ 0x5d0, 0x5d1, ' ', 0x5d1 }, .clusters = &.{ 0, 2, 4, 5 } };
+    const rtl = try set.shapeDetailed(buffer, rtl_input, null, &glyphs, &spans);
+    try std.testing.expectEqual(.right_to_left, rtl.direction);
+    try std.testing.expectEqual(@as(usize, 3), rtl.run.glyphs.len);
+    try std.testing.expectEqualSlices(text.ClusterSpan, &.{
+        .{ .scalar_start = 3, .scalar_after = 4, .glyph_start = 0, .glyph_after = 1 },
+        .{ .scalar_start = 2, .scalar_after = 3, .glyph_start = 1, .glyph_after = 2 },
+        .{ .scalar_start = 0, .scalar_after = 2, .glyph_start = 2, .glyph_after = 3 },
+    }, rtl.spans);
+    const forced = try set.shapeDetailed(buffer, .{ .codepoints = &.{'e'}, .clusters = &.{0} }, .right_to_left, &glyphs, &spans);
+    try std.testing.expectEqual(.right_to_left, forced.direction);
+    const single = try set.shapeDetailed(buffer, .{ .codepoints = &.{'e'}, .clusters = &.{0} }, null, &glyphs, &spans);
+    try std.testing.expectEqual(.left_to_right, single.direction);
+    const after = try set.shape(buffer, input, &glyphs);
+    try std.testing.expectEqualSlices(text.Glyph, ordinary.glyphs, after.glyphs);
+}
+
+test "font ligature carets are exact unequal GDEF positions and absence is explicit" {
+    const set = try text.FontSet.init(std.testing.allocator, .{
+        .primary = fonts.caret_font,
+        .size = .{ .pixels = 20 },
+    });
+    defer set.deinit();
+    const buffer = try text.ShapeBuffer.init(std.testing.allocator, 16);
+    defer buffer.deinit();
+    var glyphs: [8]text.Glyph = undefined;
+    var positions: [4]i32 = @splat(-123456);
+    const run = try set.shape(buffer, .{ .codepoints = &.{ 'f', 'f', 'i' }, .clusters = &.{ 0, 1, 2 } }, &glyphs);
+    try std.testing.expectEqual(@as(usize, 1), run.glyphs.len);
+    const ffi = run.glyphs[0].id;
+    const carets = try set.ligatureCarets(0, ffi, .left_to_right, &positions);
+    // At 20px and 1000 units/em: 210*1280/1000 and 730*1280/1000,
+    // rounded by the actual HarfBuzz scale, not evenly spaced advances.
+    try std.testing.expectEqualSlices(i32, &.{ 269, 934 }, carets);
+    try std.testing.expectEqual(@as(i32, -123456), positions[2]);
+    const before = positions;
+    try std.testing.expectError(error.InsufficientCarets, set.ligatureCarets(0, ffi, .left_to_right, positions[0..1]));
+    try std.testing.expectError(error.InvalidFace, set.ligatureCarets(1, ffi, .left_to_right, &positions));
+    try std.testing.expectError(error.InvalidGlyphIdentity, set.ligatureCarets(0, 0, .left_to_right, &positions));
+    try std.testing.expectError(error.InvalidGlyphIdentity, set.ligatureCarets(0, 0xffffffff, .left_to_right, &positions));
+    try std.testing.expectEqual(before, positions);
+    const no_table = try set.shape(buffer, .{ .codepoints = &.{ 'f', 'i' }, .clusters = &.{ 0, 1 } }, &glyphs);
+    try std.testing.expectEqual(@as(usize, 1), no_table.glyphs.len);
+    try std.testing.expectEqual(@as(usize, 0), (try set.ligatureCarets(0, no_table.glyphs[0].id, .left_to_right, &positions)).len);
+    try std.testing.expectEqual(before, positions);
+    const rtl = try set.shape(buffer, .{ .codepoints = &.{ 0x5d0, 0x5d1 }, .clusters = &.{ 0, 2 } }, &glyphs);
+    try std.testing.expectEqual(@as(usize, 1), rtl.glyphs.len);
+    try std.testing.expectEqualSlices(i32, &.{410}, try set.ligatureCarets(0, rtl.glyphs[0].id, .right_to_left, &positions));
+}
+
+test "detailed shape admission preserves both caller arrays on refusal" {
+    const set = try text.FontSet.init(std.testing.allocator, .{
+        .primary = fonts.caret_font,
+        .size = .{ .pixels = 20 },
+    });
+    defer set.deinit();
+    const buffer = try text.ShapeBuffer.init(std.testing.allocator, 8);
+    defer buffer.deinit();
+    const glyph: text.Glyph = .{ .id = 7, .cluster = 8, .x_advance = -9, .y_advance = -10, .x_offset = -11, .y_offset = -12 };
+    const span: text.ClusterSpan = .{ .scalar_start = 80, .scalar_after = 81, .glyph_start = 90, .glyph_after = 91 };
+    var glyphs: [8]text.Glyph = @splat(glyph);
+    var spans: [8]text.ClusterSpan = @splat(span);
+    const input: text.Text = .{ .codepoints = &.{ 'e', ' ', 'f' }, .clusters = &.{ 0, 1, 2 } };
+    try std.testing.expectError(error.InsufficientClusters, set.shapeDetailed(buffer, input, null, &glyphs, spans[0..2]));
+    try std.testing.expectError(error.InsufficientGlyphs, set.shapeDetailed(buffer, input, null, glyphs[0..2], &spans));
+    try std.testing.expectError(error.InvalidText, set.shapeDetailed(buffer, .{ .codepoints = &.{0xd800}, .clusters = &.{0} }, null, &glyphs, &spans));
+    try std.testing.expectError(error.MissingGlyph, set.shapeDetailed(buffer, .{ .codepoints = &.{0x10ffff}, .clusters = &.{0} }, null, &glyphs, &spans));
+    try std.testing.expectEqual(@as([8]text.Glyph, @splat(glyph)), glyphs);
+    try std.testing.expectEqual(@as([8]text.ClusterSpan, @splat(span)), spans);
+    const result = try set.shapeDetailed(buffer, input, null, &glyphs, &spans);
+    try std.testing.expectEqual(@as(usize, 3), result.spans.len);
+    try std.testing.expectEqual(span, spans[3]);
+    try std.testing.expectEqual(glyph, glyphs[3]);
+}
+
+test "detailed shape refuses aliased output before writing either array" {
+    const set = try text.FontSet.init(std.testing.allocator, .{
+        .primary = fonts.caret_font,
+        .size = .{ .pixels = 20 },
+    });
+    defer set.deinit();
+    const buffer = try text.ShapeBuffer.init(std.testing.allocator, 8);
+    defer buffer.deinit();
+    var glyphs: [8]text.Glyph = @splat(.{ .id = 7, .cluster = 8, .x_advance = -9, .y_advance = -10, .x_offset = -11, .y_offset = -12 });
+    const prior = glyphs;
+    const bytes = std.mem.sliceAsBytes(&glyphs);
+    // The struct fields have u32 alignment. Two views intentionally
+    // name the same bytes; the API must reject before using either.
+    const spans = std.mem.bytesAsSlice(text.ClusterSpan, bytes);
+    try std.testing.expectError(error.AliasedStorage, set.shapeDetailed(buffer, .{
+        .codepoints = &.{'e'},
+        .clusters = &.{0},
+    }, null, &glyphs, spans));
+    try std.testing.expectEqual(prior, glyphs);
+}
+
+test "detailed shaping retains ordered fallback and one-glyph selection" {
+    const set = try text.FontSet.init(std.testing.allocator, .{
+        .primary = fonts.primary_font,
+        .fallbacks = &.{ fonts.decomposed_colour_font, fonts.colour_font },
+        .size = .{ .pixels = 20 },
+    });
+    defer set.deinit();
+    const buffer = try text.ShapeBuffer.init(std.testing.allocator, 16);
+    defer buffer.deinit();
+    var glyphs: [16]text.Glyph = undefined;
+    var spans: [16]text.ClusterSpan = undefined;
+    const input: text.Text = .{ .codepoints = &.{ 0x1f469, 0x200d, 0x1f4bb }, .clusters = &.{ 5, 5, 5 }, .single_glyph = true };
+    const result = try set.shapeDetailed(buffer, input, null, &glyphs, &spans);
+    try std.testing.expectEqual(@as(u8, 2), result.run.face_index);
+    try std.testing.expectEqual(@as(usize, 1), result.run.glyphs.len);
+    try std.testing.expectEqualSlices(text.ClusterSpan, &.{
+        .{ .scalar_start = 0, .scalar_after = 3, .glyph_start = 0, .glyph_after = 1 },
+    }, result.spans);
+}

@@ -16,6 +16,11 @@ The public module is `wattle_text`.
 - `ShapeBuffer` owns reusable bounded HarfBuzz shaping storage.
 - `shape` accepts Unicode scalar values plus caller-defined source-cluster IDs
   and returns positioned glyphs borrowing caller storage.
+- `shapeDetailed` uses the same face selection and shaping path, with
+  optional explicit horizontal segment direction and caller-owned cluster
+  span storage. The ordinary `Glyph` and `Run` layouts are unchanged.
+- `ligatureCarets` queries a configured face's actual OpenType GDEF caret
+  positions; it does not calculate a text-field caret.
 - `faceFor` and `glyphForCodepoint` expose low-level face/glyph lookup when a
   caller does not need shaping.
 - `rasterize` returns a tightly packed bounded alpha mask at the configured font
@@ -31,6 +36,38 @@ The public module is `wattle_text`.
 Retained FreeType and HarfBuzz state is opaque to consumers. Allocation
 ownership and shaping/raster ceilings are explicit in the API.
 
+### Detailed shaping facts
+
+For one nonempty horizontal segment, `shapeDetailed` returns its actual
+HarfBuzz direction and contiguous monotone cluster spans in glyph-output
+order. Each span contains half-open scalar indices into the original
+input and glyph indices into the returned run. Caller cluster labels
+remain exactly those returned by ordinary shaping, including repeated
+or unordered labels; they are not interpreted as scalar indices.
+A null direction uses HarfBuzz's existing segment-property guess;
+explicit LTR/RTL sets direction before that guess. Reusing the buffer
+does not carry the request into a subsequent shape call.
+
+The caller provides disjoint glyph/span output storage; both arrays are
+unchanged on admission failure. The detailed path refuses unsupported
+direction, empty or incomplete cluster partition, nonmonotone groups,
+overlapping input/output or insufficient capacity. It does not allocate
+extra retained state or extend ordinary glyph records. These spans
+express native shaping groups, not Unicode grapheme boundaries, script
+itemization, individual ligature-component positions, or bidi line
+ordering. A caller must itemize an actual multi-run line separately.
+
+`FontSet.ligatureCarets(face_index, glyph_id, direction, storage)`
+returns the initialized prefix of actual GDEF caret coordinates in
+configured 26.6 font units, including the face's bitmap-strike scale.
+At most 64 positions are admitted per glyph; missing table entries
+return an empty slice. Invalid face/glyph, excessive count or
+insufficient storage refuse without changing caller bytes. The
+coordinates are unshaped: placement, kerning, direction and component
+mapping must be resolved by the later layout owner. No evenly spaced
+caret fallback is implied. Drawing, wrapping, hit testing and Unicode
+boundary mechanics are separate from this low-level contract.
+
 ### Generated geometry
 
 Generated glyphs are not coupled to a VT or terminal renderer. Their geometry is
@@ -42,8 +79,8 @@ text layout can supply different geometry.
 The generic generated path remains:
 
 ```zig
-const family = howl_text.generated.classify(codepoint);
-try howl_text.generated.rasterize(
+const family = wattle_text.generated.classify(codepoint);
+try wattle_text.generated.rasterize(
     pixels,
     width_px,
     height_px,

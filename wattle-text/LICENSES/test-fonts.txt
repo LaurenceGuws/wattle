@@ -143,3 +143,10 @@ not met.
     OTHER DEALINGS IN THE FONT SOFTWARE.
 
 colour.ttf, colour-decomposed.ttf and generate-colour.py are original Howl geometric test fixtures, dedicated to the public domain under CC0-1.0. They contain no third-party outlines. Regenerate with Python fontTools; the resulting COLRv0 fixture has deterministic timestamps.
+
+carets.ttf and generate-carets.py are original geometric Wattle test
+fixtures dedicated to the public domain under CC0-1.0. They contain no
+third-party outlines or font data. The fixture uses explicit GSUB
+ligatures and unequal GDEF carets for deterministic direction and
+caret-query proofs; regenerate with Python fontTools. SHA-256:
+87ad30a42677d1cf097e5717255056e3bb8990cef322bd7415dc160d641da70a

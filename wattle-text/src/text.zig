@@ -55,6 +55,19 @@ pub const Text = engine.Text;
 pub const Glyph = engine.Glyph;
 /// Borrows caller storage containing one complete bounded shaping result.
 pub const Run = engine.Run;
+/// Horizontal segment direction.
+pub const Direction = engine.Direction;
+/// Native monotone cluster interval over logical scalars and output glyphs.
+pub const ClusterSpan = engine.ClusterSpan;
+/// Complete borrowed single-segment detailed shaping result.
+pub const DetailedRun = engine.DetailedRun;
+/// Atomic detailed-shaping refusal reasons.
+pub const DetailedShapeError = engine.DetailedShapeError;
+/// Font ligature-caret query refusal reasons.
+pub const CaretError = engine.CaretError;
+/// Maximum admitted native caret list per glyph.
+pub const max_ligature_carets = engine.max_ligature_carets;
+
 /// Owns one bounded tightly packed glyph alpha mask and validated baseline placement.
 pub const Raster = engine.Raster;
 /// Names tightly packed glyph pixel formats.
@@ -124,6 +137,27 @@ pub const FontSet = opaque {
             text,
             glyph_storage,
         );
+    }
+
+    /// Shape one horizontal segment with direction and scalar spans, into
+    /// disjoint caller-owned arrays. Null direction uses HarfBuzz's guess.
+    /// This does not perform bidi itemization or Unicode grapheme breaking.
+    pub fn shapeDetailed(
+        self: *FontSet,
+        buffer: *ShapeBuffer,
+        value: Text,
+        direction: ?Direction,
+        glyph_storage: []Glyph,
+        span_storage: []ClusterSpan,
+    ) DetailedShapeError!DetailedRun {
+        return fontOwner(self).value.shapeDetailed(&shapeOwner(buffer).value, value, direction, glyph_storage, span_storage);
+    }
+
+    /// Borrow the written prefix of original font ligature-caret positions.
+    /// Values are unshaped, scaled 26.6 coordinates; an empty slice is an
+    /// explicit absence, and failures preserve the caller's storage.
+    pub fn ligatureCarets(self: *FontSet, face_index: u8, glyph_id: u32, direction: Direction, storage: []i32) CaretError![]const i32 {
+        return fontOwner(self).value.ligatureCarets(face_index, glyph_id, direction, storage);
     }
 
     /// Prefers exact whole-sequence variants, then nominal bases for unsupported selectors.

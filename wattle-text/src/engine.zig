@@ -205,6 +205,65 @@ pub const Run = struct {
     glyphs: []const Glyph,
 };
 
+/// Actual horizontal segment direction, or an explicit shaping request.
+pub const Direction = enum { left_to_right, right_to_left };
+
+/// One HarfBuzz monotone cluster group in output order. Scalar intervals
+/// index the input codepoint slice, independently of caller cluster labels.
+pub const ClusterSpan = struct {
+    scalar_start: u32,
+    scalar_after: u32,
+    glyph_start: u32,
+    glyph_after: u32,
+};
+
+/// Detailed single-segment shaping borrows both caller output arrays.
+pub const DetailedRun = struct {
+    run: Run,
+    direction: Direction,
+    spans: []const ClusterSpan,
+};
+
+/// Detailed output refuses incomplete/nonmonotone horizontal grouping,
+/// aliased input/output and insufficient span storage before publication.
+pub const DetailedShapeError = ShapeError || error{
+    UnsupportedSegment,
+    IncompleteClusters,
+    InsufficientClusters,
+    AliasedStorage,
+};
+
+/// Exact native ligature-caret query failures.
+pub const CaretError = error{
+    InvalidFace,
+    InvalidGlyphIdentity,
+    CaretLimit,
+    InsufficientCarets,
+    InvalidShapeResult,
+};
+
+/// Bound one glyph's queried OpenType GDEF caret list.
+pub const max_ligature_carets = 64;
+
+const DetailRequest = struct {
+    direction: ?Direction,
+    storage: []ClusterSpan,
+};
+
+fn nativeDirection(direction: Direction) c.hb_direction_t {
+    return switch (direction) {
+        .left_to_right => c.HB_DIRECTION_LTR,
+        .right_to_left => c.HB_DIRECTION_RTL,
+    };
+}
+
+fn overlaps(a: []const u8, b: []const u8) bool {
+    if (a.len == 0 or b.len == 0) return false;
+    const x = @intFromPtr(a.ptr);
+    const y = @intFromPtr(b.ptr);
+    return if (x <= y) y - x < a.len else x - y < b.len;
+}
+
 /// Owns one tightly packed alpha mask of at most sixteen MiB and validated
 /// signed placement relative to the baseline.
 pub const Raster = struct {
@@ -432,12 +491,45 @@ pub const FontSet = struct {
         text: Text,
         glyph_storage: []Glyph,
     ) ShapeError!Run {
+        return self.shapeImpl(false, buffer, text, glyph_storage, {});
+    }
+
+    /// Shape a single horizontal segment and return exact native direction
+    /// and monotone cluster intervals. Caller labels need not be unique.
+    /// This is not itemization, grapheme segmentation or bidi layout.
+    pub fn shapeDetailed(
+        self: *FontSet,
+        buffer: *ShapeBuffer,
+        text: Text,
+        direction: ?Direction,
+        glyph_storage: []Glyph,
+        span_storage: []ClusterSpan,
+    ) DetailedShapeError!DetailedRun {
+        return self.shapeImpl(true, buffer, text, glyph_storage, .{ .direction = direction, .storage = span_storage });
+    }
+
+    fn shapeImpl(
+        self: *FontSet,
+        comptime detailed: bool,
+        buffer: *ShapeBuffer,
+        text: Text,
+        glyph_storage: []Glyph,
+        detail: if (detailed) DetailRequest else void,
+    ) (if (detailed) DetailedShapeError!DetailedRun else ShapeError!Run) {
         try validateText(text);
+        if (detailed) {
+            const g = std.mem.sliceAsBytes(glyph_storage);
+            const spans = std.mem.sliceAsBytes(detail.storage);
+            const cp = std.mem.sliceAsBytes(text.codepoints);
+            const labels = std.mem.sliceAsBytes(text.clusters);
+            if (overlaps(g, spans) or overlaps(g, cp) or overlaps(g, labels) or
+                overlaps(spans, cp) or overlaps(spans, labels)) return error.AliasedStorage;
+        }
         if (text.codepoints.len > buffer.capacity)
             return error.InsufficientShapeBuffer;
         if (!text.single_glyph) {
             const face_index = self.selectFace(text.codepoints) orelse return error.MissingGlyph;
-            return self.shapeOnFace(buffer, text, glyph_storage, @intCast(face_index));
+            return self.shapeOnFace(detailed, buffer, text, glyph_storage, @intCast(face_index), detail);
         }
         const preferred = preferredColour(text.codepoints);
         // An exact variation mapping outranks nominal coverage; within
@@ -446,7 +538,7 @@ pub const FontSet = struct {
         for (0..3) |rank| {
             for (self.faces, 0..) |face, index| {
                 if (faceRank(face, text.codepoints, preferred) != @as(u2, @intCast(rank))) continue;
-                return self.shapeOnFace(buffer, text, glyph_storage, @intCast(index)) catch |failure| switch (failure) {
+                return self.shapeOnFace(detailed, buffer, text, glyph_storage, @intCast(index), detail) catch |failure| switch (failure) {
                     error.MissingGlyph, error.InvalidGlyphIdentity => continue,
                     else => return failure,
                 };
@@ -457,11 +549,13 @@ pub const FontSet = struct {
 
     fn shapeOnFace(
         self: *FontSet,
+        comptime detailed: bool,
         buffer: *ShapeBuffer,
         text: Text,
         glyph_storage: []Glyph,
         face_index: u8,
-    ) ShapeError!Run {
+        detail: if (detailed) DetailRequest else void,
+    ) (if (detailed) DetailedShapeError!DetailedRun else ShapeError!Run) {
         try validateText(text);
         if (text.codepoints.len > buffer.capacity)
             return error.InsufficientShapeBuffer;
@@ -481,6 +575,9 @@ pub const FontSet = struct {
             @intCast(text.codepoints.len),
         );
         try requireHbBuffer(buffer.handle);
+        if (detailed) {
+            if (detail.direction) |direction| c.hb_buffer_set_direction(buffer.handle, nativeDirection(direction));
+        }
         c.hb_buffer_guess_segment_properties(buffer.handle);
         try requireHbBuffer(buffer.handle);
         c.hb_shape(face.hb, buffer.handle, null, 0);
@@ -514,6 +611,27 @@ pub const FontSet = struct {
             buffer.capacity,
             glyph_storage,
         );
+        // Preflight all metadata before changing either caller destination.
+        const facts = if (detailed) blk: {
+            const direction: Direction = switch (c.hb_buffer_get_direction(buffer.handle)) {
+                c.HB_DIRECTION_LTR => .left_to_right,
+                c.HB_DIRECTION_RTL => .right_to_left,
+                else => return error.UnsupportedSegment,
+            };
+            const rtl = direction == .right_to_left;
+            if (info_count == 0 or infos[if (rtl) info_count - 1 else 0].cluster != 0)
+                return error.IncompleteClusters;
+            var count: usize = 1;
+            for (1..info_count) |index| {
+                const prior = infos[index - 1].cluster;
+                const current = infos[index].cluster;
+                if (current == prior) continue;
+                if (if (rtl) current > prior else current < prior) return error.IncompleteClusters;
+                count += 1;
+            }
+            if (count > detail.storage.len) return error.InsufficientClusters;
+            break :blk .{ .direction = direction, .count = count };
+        } else {};
         for (glyphs, 0..) |*glyph, i| {
             const cp_index: usize = infos[i].cluster;
             glyph.* = .{
@@ -533,10 +651,50 @@ pub const FontSet = struct {
                 glyph.y_offset = face.scale.position(glyph.y_offset) catch return error.InvalidShapeResult;
             }
         }
-        return .{
-            .face_index = face_index,
-            .glyphs = glyphs,
-        };
+        const run: Run = .{ .face_index = face_index, .glyphs = glyphs };
+        if (detailed) {
+            const spans = detail.storage[0..facts.count];
+            var first: u32 = 0;
+            var logical_after: u32 = @intCast(text.codepoints.len);
+            for (spans) |*span| {
+                const start = infos[first].cluster;
+                var after = first + 1;
+                while (after < info_count and infos[after].cluster == start) : (after += 1) {}
+                span.* = .{
+                    .scalar_start = start,
+                    .scalar_after = if (facts.direction == .right_to_left) logical_after else if (after < info_count) infos[after].cluster else @intCast(text.codepoints.len),
+                    .glyph_start = first,
+                    .glyph_after = after,
+                };
+                logical_after = start;
+                first = after;
+            }
+            return .{ .run = run, .direction = facts.direction, .spans = spans };
+        }
+        return run;
+    }
+
+    /// Query the font's original GDEF ligature carets, in the requested
+    /// horizontal direction and the configured face's 26.6 scale.
+    /// These are unshaped positions, not final line caret coordinates.
+    /// Zero positions means no table entry, never invented subdivisions.
+    pub fn ligatureCarets(self: *FontSet, face_index: u8, glyph_id: u32, direction: Direction, storage: []i32) CaretError![]const i32 {
+        if (face_index >= self.faces.len) return error.InvalidFace;
+        const face = self.faces[face_index];
+        if (glyph_id == 0 or @as(i64, glyph_id) >= face.ft.*.num_glyphs) return error.InvalidGlyphIdentity;
+        const dir = nativeDirection(direction);
+        var count: c_uint = 0;
+        const total = c.hb_ot_layout_get_ligature_carets(face.hb, dir, glyph_id, 0, &count, null);
+        if (total > max_ligature_carets) return error.CaretLimit;
+        if (total > storage.len) return error.InsufficientCarets;
+        if (total == 0) return storage[0..0];
+        var scratch: [max_ligature_carets]i32 = undefined;
+        count = total;
+        const confirmed = c.hb_ot_layout_get_ligature_carets(face.hb, dir, glyph_id, 0, &count, &scratch);
+        if (confirmed != total or count != total) return error.InvalidShapeResult;
+        for (scratch[0..count]) |*value| value.* = face.scale.position(value.*) catch return error.InvalidShapeResult;
+        @memcpy(storage[0..count], scratch[0..count]);
+        return storage[0..count];
     }
 
     /// Prefers exact whole-sequence variants, then nominal bases for unsupported selectors.
