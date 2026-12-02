@@ -8,6 +8,27 @@ pub const BackendSet = render_build.BackendSet;
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = optimizeOption(b);
+    // The editing mechanism has no renderer, font or platform imports.
+    const editor_only = b.option(bool, "editor-only", "Select only the dependency-free UI editor") orelse false;
+    const editor = b.addModule("wattle_ui_editor", .{
+        .root_source_file = b.path("src/editor.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const editor_tests = b.addTest(.{ .name = "wattle-ui-editor", .root_module = editor, .use_llvm = true, .use_lld = false });
+    const test_step = b.step("test", "Run selected UI proofs");
+    test_step.dependOn(&b.addRunArtifact(editor_tests).step);
+    const audit = b.step("audit", "Audit owned UI source");
+    const audit_command = b.addSystemCommand(&.{ "zig-audit", "check" });
+    audit_command.setCwd(b.path("."));
+    audit.dependOn(&audit_command.step);
+    const format = b.addFmt(.{ .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("src") }, .check = true });
+    const check = b.step("check", "Check selected UI mechanisms");
+    check.dependOn(&format.step);
+    check.dependOn(audit);
+    check.dependOn(test_step);
+    b.default_step = check;
+    if (editor_only) return;
     const selection = render_build.Selection.read(b, "backends");
     selection.validate(target, true);
     const bench_options = render_build.benchmark.Options.read(b);
@@ -29,6 +50,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     module.addImport("wattle_render", render.module("wattle_render"));
+    module.addImport("wattle_ui_editor", editor);
     module.addImport("howl_text", text.module("howl_text"));
     module.addAnonymousImport("NotoSans-Regular.ttf", .{ .root_source_file = font });
     forward(b, "wattle_render", render.module("wattle_render"));
@@ -50,24 +72,12 @@ pub fn build(b: *std.Build) void {
     }
     const icon_tests = b.addTest(.{ .root_module = icons, .use_llvm = true, .use_lld = false });
     const tests = b.addTest(.{ .root_module = module, .use_llvm = true, .use_lld = false });
-    const test_step = b.step("test", "Run native UI and renderer proofs");
     test_step.dependOn(&b.addRunArtifact(tests).step);
     test_step.dependOn(&b.addRunArtifact(icon_tests).step);
     test_step.dependOn(&render.builder.top_level_steps.get("test").?.step);
 
-    const audit = b.step("audit", "Audit native UI and renderer owned source");
-    const audit_command = b.addSystemCommand(&.{ "zig-audit", "check" });
-    audit_command.setCwd(b.path("."));
-    audit.dependOn(&audit_command.step);
     audit.dependOn(&render.builder.top_level_steps.get("audit").?.step);
-
-    const format = b.addFmt(.{ .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("src") }, .check = true });
-    const check = b.step("check", "Check native UI and renderer");
-    check.dependOn(&format.step);
-    check.dependOn(audit);
-    check.dependOn(test_step);
     check.dependOn(&render.builder.top_level_steps.get("check").?.step);
-    b.default_step = check;
 }
 
 fn forward(b: *std.Build, name: []const u8, module: *std.Build.Module) void {

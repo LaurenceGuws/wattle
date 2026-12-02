@@ -1,6 +1,10 @@
 //! Concrete native UI composition. Application state and presentation belong
 //! to the caller. The CPU painter uses the renderer's exact Canvas.
 const render = @import("wattle_render");
+/// The exact independent bounded editing module.
+pub const editor = @import("wattle_ui_editor");
+/// Caller-owned logical selection state.
+pub const Editor = editor.Editor;
 
 /// The renderer's borrowed, clipped canvas.
 pub const Canvas = render.Canvas;

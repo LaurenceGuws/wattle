@@ -61,6 +61,41 @@ cache lifetime, budget refusal and allocation failure. The optional
 [Zoo qualification](../zoo/README.md) includes isolated shaped-text UI measurement.
 
 
+## Bounded editing
+
+The independent `wattle_ui_editor` module (also exposed as
+`wattle_ui.editor`) owns bounded UTF-8 mutation and logical selection
+mechanics only. Import it from this child or the distribution. To select
+only editing, use `-Deditor-only=true` in the child or
+`-Dpackages=ui -Dui-editor-only=true` at the distribution root.
+This selection does not configure or link a renderer, font, or window.
+
+An `Editor` is caller-owned cursor and optional anchor state. The caller
+supplies the current text, or mutable buffer and length, at every
+operation. No allocator, retained text pointer, widget lifetime, input
+event, shortcut, scroll state or application authority is acquired.
+Positions are UTF-8 byte offsets at scalar boundaries in logical order;
+grapheme and visual navigation are not implied. Use `Editor.init` to
+bind existing text, and checked `jump`, `selectAll` and `moveScalar`
+for navigation. Plain movement collapses an existing selection in the
+requested direction. `selected(text)` validates both endpoints before
+returning a logical range.
+
+Insertion replaces the active selection or inserts at the cursor;
+erasure deletes a selection or one adjacent scalar. Explicit
+`replaceRange` admits a caller-resolved range independently of the
+current selection (for example an IME delete-and-commit transaction).
+Every mutation validates the current value, endpoints, inserted UTF-8,
+capacity and disjoint storage before changing any bytes or metadata.
+Refusal is atomic. Aliased input is refused; there is no hidden staging.
+The caller owns a reserved terminator, if needed, outside the supplied
+capacity. An optional synchronous pure constraint sees three borrowed
+slices of the proposed value (prefix, inserted, suffix). It may reject
+syntax but must neither retain those borrows nor mutate their storage.
+The editor does not choose field syntax or disallow valid UTF-8 controls.
+Focus, IME preedit/commit authority, clipboard consent, draft acceptance,
+undo policy and text presentation remain application decisions.
+
 ## Private GPU qualification
 
 The existing CPU Painter, Canvas and widget APIs retain their concrete
