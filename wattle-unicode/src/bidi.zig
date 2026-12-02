@@ -39,7 +39,16 @@ fn classAdmitted(cp: u21) Class {
     return @fromBackingInt(properties[at]);
 }
 
-const Bracket = struct { key: u32, open: bool };
+/// Canonical closing-bracket key and opening/closing role from UCD.
+pub const Bracket = struct { key: u32, open: bool };
+
+/// Exact paired-bracket identity, including canonical equivalence.
+/// This is a property lookup, not an independent pairing algorithm.
+pub fn pairedBracket(cp: u21) error{InvalidScalar}!?Bracket {
+    if (cp > 0x10ffff or (cp >= 0xd800 and cp <= 0xdfff)) return error.InvalidScalar;
+    return bracket(cp);
+}
+
 fn bracket(cp: u21) ?Bracket {
     var lo: usize = 0;
     var hi: usize = tables.bracket_count;
@@ -739,4 +748,22 @@ test "mixed logical paragraph and retained X9 source identities" {
     try std.testing.expectEqualSlices(u16, &.{ 0, 1, 2, 3, 9, 10, 8, 7, 6, 5, 4 }, r.visual_to_logical);
     const removed = try resolve(&.{ 'a', 0x202a, 'b', 0x202c, 0x200d, 'c' }, .auto_ltr, &s);
     try std.testing.expectEqualSlices(u16, &.{ 0, removed_index, 1, removed_index, removed_index, 2 }, removed.logical_to_visual);
+}
+
+test "public paired bracket properties preserve exact canonical keys" {
+    var count: usize = 0;
+    for (0..tables.bracket_count) |i| {
+        const entry = brackets[i * 9 ..][0..9];
+        const cp: u21 = @intCast(std.mem.readInt(u32, entry[0..4], .little));
+        const value = (try pairedBracket(cp)).?;
+        try std.testing.expectEqual(std.mem.readInt(u32, entry[4..8], .little), value.key);
+        try std.testing.expectEqual(entry[8] != 0, value.open);
+        count += 1;
+    }
+    try std.testing.expectEqual(tables.bracket_count, count);
+    try std.testing.expectEqual((try pairedBracket(0x2329)).?, (try pairedBracket(0x3008)).?);
+    try std.testing.expectEqual((try pairedBracket(0x232a)).?, (try pairedBracket(0x3009)).?);
+    try std.testing.expectEqual(@as(?Bracket, null), try pairedBracket('a'));
+    try std.testing.expectError(error.InvalidScalar, pairedBracket(0xd800));
+    try std.testing.expectError(error.InvalidScalar, pairedBracket(0x110000));
 }

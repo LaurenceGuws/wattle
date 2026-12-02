@@ -89,6 +89,11 @@ In particular, joiners removed by X9 must still be supplied to a
 subsequent shaping algorithm in their original context. The resolver
 does not erase or mutate the input.
 
+The same module exposes `pairedBracket(scalar)` for the exact
+Unicode paired-bracket property. Its canonical closing key and
+opening/closing role can support a caller's script-context policy
+without duplicating bracket data. This query does not perform pairing.
+
 This is scalar-level ordering, not glyph placement or visual caret
 navigation. L3/L4 combining/mirroring presentation, script itemization,
 font fallback, shaping, selection intervals, caret affinity and IME
