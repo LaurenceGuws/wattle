@@ -92,12 +92,13 @@ pub fn build(b: *std.Build) void {
         gpu.addImport("vulkan_abi", abi.createModule());
         gpu.linkSystemLibrary("vulkan", .{});
         const bench = b.step("vulkan-bench-build", "Build matched CPU and Vulkan sampling benchmarks");
-        for ([_][]const u8{ "sampled.vert", "opaque.frag", "composite.frag", "mapped-opaque.frag", "mapped-composite.frag" }) |name| {
+        for ([_][]const u8{ "sampled.vert", "opaque.frag", "composite.frag", "mapped-opaque.frag", "mapped-composite.frag", "rounded.frag" }) |name| {
             const compile = b.addSystemCommand(&.{ "glslangValidator", "-V", "--target-env", "vulkan1.1" });
             const composite = std.mem.endsWith(u8, name, "composite.frag");
             if (std.mem.startsWith(u8, name, "mapped-")) compile.addArg("-DWATTLE_MAPPED=1");
             if (composite) compile.addArg("-DWATTLE_COMPOSITE=1");
-            compile.addFileArg(b.path(b.fmt("src/shaders/{s}", .{if (std.mem.eql(u8, name, "sampled.vert")) name else "sampled.frag"})));
+            compile.addFileArg(b.path(b.fmt("src/shaders/{s}", .{if (std.mem.eql(u8, name, "sampled.vert") or std.mem.eql(u8, name, "rounded.frag")) name else "sampled.frag"})));
+            if (std.mem.eql(u8, name, "rounded.frag")) compile.addFileInput(b.path("src/shaders/rounded.glsl"));
             compile.addArg("-o");
             const spv = compile.addOutputFileArg(b.fmt("{s}.spv", .{name}));
             const validate = b.addSystemCommand(&.{ "spirv-val", "--target-env", "vulkan1.1" });
@@ -107,15 +108,21 @@ pub fn build(b: *std.Build) void {
             gpu.addAnonymousImport(b.fmt("{s}.spv", .{name}), .{ .root_source_file = admitted.addCopyFile(spv, b.fmt("{s}.spv", .{name})) });
         }
         if (selection.compute()) {
-            const tile_compile = b.addSystemCommand(&.{ "glslangValidator", "-V", "--target-env", "vulkan1.2" });
-            tile_compile.addFileArg(b.path("src/shaders/tile.comp"));
-            tile_compile.addArg("-o");
-            const tile_spv = tile_compile.addOutputFileArg("tile.comp.spv");
-            const tile_validate = b.addSystemCommand(&.{ "spirv-val", "--target-env", "vulkan1.2" });
-            tile_validate.addFileArg(tile_spv);
-            const admitted = b.addWriteFiles();
-            admitted.step.dependOn(&tile_validate.step);
-            gpu.addAnonymousImport("tile.comp.spv", .{ .root_source_file = admitted.addCopyFile(tile_spv, "tile.comp.spv") });
+            for ([_][]const u8{ "tile.comp", "tile-rounded.comp" }) |name| {
+                const tile_compile = b.addSystemCommand(&.{ "glslangValidator", "-V", "--target-env", "vulkan1.2" });
+                if (std.mem.eql(u8, name, "tile-rounded.comp")) {
+                    tile_compile.addArg("-DWATTLE_ROUNDED=1");
+                    tile_compile.addFileInput(b.path("src/shaders/rounded.glsl"));
+                }
+                tile_compile.addFileArg(b.path("src/shaders/tile.comp"));
+                tile_compile.addArg("-o");
+                const spv = tile_compile.addOutputFileArg(b.fmt("{s}.spv", .{name}));
+                const validate = b.addSystemCommand(&.{ "spirv-val", "--target-env", "vulkan1.2" });
+                validate.addFileArg(spv);
+                const admitted = b.addWriteFiles();
+                admitted.step.dependOn(&validate.step);
+                gpu.addAnonymousImport(b.fmt("{s}.spv", .{name}), .{ .root_source_file = admitted.addCopyFile(spv, b.fmt("{s}.spv", .{name})) });
+            }
         }
         const span_tests = b.addTest(.{ .name = "vulkan-texture-span-tests", .root_module = gpu, .use_llvm = true, .use_lld = false });
         test_step.dependOn(&b.addRunArtifact(span_tests).step);
@@ -168,9 +175,9 @@ pub fn build(b: *std.Build) void {
             const proof_selection = b.addOptions();
             proof_selection.addOption(bool, "compute", compute);
             const names: []const []const u8 = if (compute)
-                &.{ "vulkan_tests", "vulkan_fractional_tests", "vulkan_upload_tests", "vulkan_compute_tests", "vulkan_capacity_tests", "vulkan_retained_tests", "vulkan_physical_tests" }
+                &.{ "vulkan_tests", "vulkan_fractional_tests", "vulkan_upload_tests", "vulkan_compute_tests", "vulkan_capacity_tests", "vulkan_retained_tests", "vulkan_physical_tests", "vulkan_rounded_tests" }
             else
-                &.{ "vulkan_tests", "vulkan_fractional_tests", "vulkan_upload_tests", "vulkan_capacity_tests", "vulkan_retained_tests", "vulkan_physical_tests" };
+                &.{ "vulkan_tests", "vulkan_fractional_tests", "vulkan_upload_tests", "vulkan_capacity_tests", "vulkan_retained_tests", "vulkan_physical_tests", "vulkan_rounded_tests" };
             for (names) |name| {
                 const proof = b.createModule(.{
                     .root_source_file = b.path(b.fmt("src/{s}.zig", .{name})),
@@ -179,7 +186,7 @@ pub fn build(b: *std.Build) void {
                 });
                 proof.addImport("wattle_render", module);
                 proof.addImport("vulkan", gpu);
-                if (std.mem.eql(u8, name, "vulkan_retained_tests") or std.mem.eql(u8, name, "vulkan_physical_tests")) proof.addImport("frame", frame);
+                if (std.mem.eql(u8, name, "vulkan_retained_tests") or std.mem.eql(u8, name, "vulkan_physical_tests") or std.mem.eql(u8, name, "vulkan_rounded_tests")) proof.addImport("frame", frame);
                 proof.addOptions("proof_selection", proof_selection);
                 const gpu_tests = b.addTest(.{
                     .name = b.fmt("{s}-{s}", .{ name, if (compute) "compute" else "raster" }),

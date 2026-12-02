@@ -1,6 +1,10 @@
 #version 450
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#ifdef WATTLE_ROUNDED
+#extension GL_GOOGLE_include_directive : require
+#include "rounded.glsl"
+#endif
 layout(local_size_x=8, local_size_y=16) in;
 layout(set=0,binding=0) uniform usampler2D images[512];
 layout(set=0,binding=1,rgba8ui) uniform uimage2D target_image;
@@ -134,6 +138,16 @@ void main() {
             if (right) next_rgb=tint;
             continue;
         }
+#ifdef WATTLE_ROUNDED
+        if(slot==0xfffffffeu) {
+            ivec4 bounds=ivec4(work.words[c+8u],work.words[c+9u],work.words[c+10u],work.words[c+11u]);
+            uvec4 params=uvec4(work.words[c+12u],work.words[c+13u],work.words[c+14u],work.words[c+15u]);
+            uint opacity=work.words[c+5u];
+            if(left) rgb=roundBlend(rgb,tint,roundCoverage(ivec2(p),bounds,params),opacity);
+            if(right) next_rgb=roundBlend(next_rgb,tint,roundCoverage(ivec2(next),bounds,params),opacity);
+            continue;
+        }
+#endif
         uint flags=work.words[c+5u];
         ivec4 crop=ivec4(work.words[c+8u],work.words[c+9u],work.words[c+10u],work.words[c+11u]);
         uvec4 dest=uvec4(work.words[c+12u],work.words[c+13u],work.words[c+14u],work.words[c+15u]);

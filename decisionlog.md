@@ -98,3 +98,15 @@ Recorded in AGENTS.md by commit `5a9f114` on 28 November 2026.
 > facilitate howl own the retained pixels or just an opaque canvas object?
 
 > I mean that sounds good comrade, I'm not the brightest graphics stack bolb so my opinions are far and few, lets give it a shot and let me know where to look and how it goes
+
+## Rounded drawing before shared chrome (2 December 2026)
+
+> yes so we'd probably need to make it a tight rounding design before tackling chrome that's one thing.
+
+> well ok comrade we can do that and start!
+
+The approved order is reusable rounded drawing, then shared bounded
+editing and editable presentation, with Howl tab rename and Wayspot
+search as independent consumers. Applications retain their draft
+storage, focus, shortcuts, consent, actions, style and scheduling.
+Do not make a mandatory widget tree or another text-shaping owner.

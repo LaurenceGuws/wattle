@@ -1,0 +1,203 @@
+//! Rounded physical coverage. Exact 8x8 subpixel grid at odd sixteenth
+//! positions. Straight edges remain pixel-centre-snapped by Geometry.
+//! Coverage is a count, not a separately quantized alpha channel.
+const std = @import("std");
+const render = @import("root.zig");
+const endian = @import("builtin").cpu.arch.endian();
+
+/// Explicit maximum admitted physical corner radius.
+pub const max_radius = 2048;
+/// Explicit maximum original snapped shape side.
+pub const max_side = 8192;
+/// Number of exact subpixel samples in the coverage denominator.
+pub const samples = 64;
+/// Combined coverage and opacity denominator.
+pub const denominator = 255 * samples;
+
+// The shared projection admits these fields before either executor uses
+// them. Outer bounds retain the unclipped physical shape.
+/// Internal admitted physical shape, not a drawing authority.
+pub const Shape = struct {
+    bounds: render.Rect,
+    rx: u32,
+    ry: u32,
+    inset_x: u32,
+    inset_y: u32,
+
+    fn inner(self: Shape) ?Shape {
+        if (self.inset_x == 0 and self.inset_y == 0) return null;
+        if (2 * self.inset_x >= self.bounds.width or 2 * self.inset_y >= self.bounds.height) return null;
+        return .{
+            .bounds = .{
+                .x = self.bounds.x + @as(i32, @intCast(self.inset_x)),
+                .y = self.bounds.y + @as(i32, @intCast(self.inset_y)),
+                .width = self.bounds.width - 2 * self.inset_x,
+                .height = self.bounds.height - 2 * self.inset_y,
+            },
+            .rx = self.rx -| self.inset_x,
+            .ry = self.ry -| self.inset_y,
+            .inset_x = 0,
+            .inset_y = 0,
+        };
+    }
+};
+
+/// Internal original geometry and separately clipped visible pixels.
+pub const Projection = struct {
+    shape: Shape,
+    visible: render.Rect,
+};
+
+// Squared radii <= 2^30, products/sum <= 2^61. No approximate
+// inverse square root or driver-dependent floating point coverage.
+fn inside(x: u32, y: u32, rx2: u64, ry2: u64) bool {
+    return @as(u64, x) * x * ry2 + @as(u64, y) * y * rx2 <= rx2 * ry2;
+}
+
+fn cornerDistance(index: u32, side: u32) u32 {
+    return @min(index, side - 1 - index);
+}
+
+fn fillCoverage(shape: Shape, x: i32, y: i32) u32 {
+    const local_x = @as(i64, x) - shape.bounds.x;
+    const local_y = @as(i64, y) - shape.bounds.y;
+    if (local_x < 0 or local_y < 0 or local_x >= shape.bounds.width or local_y >= shape.bounds.height) return 0;
+    const dx = cornerDistance(@intCast(local_x), shape.bounds.width);
+    const dy = cornerDistance(@intCast(local_y), shape.bounds.height);
+    if (dx >= shape.rx or dy >= shape.ry) return samples;
+    const near_x = (shape.rx - 1 - dx) * 16 + 1;
+    const near_y = (shape.ry - 1 - dy) * 16 + 1;
+    const rx2 = @as(u64, shape.rx * 16) * (shape.rx * 16);
+    const ry2 = @as(u64, shape.ry * 16) * (shape.ry * 16);
+    if (inside(near_x + 14, near_y + 14, rx2, ry2)) return samples;
+    if (!inside(near_x, near_y, rx2, ry2)) return 0;
+    // Monotone rows: at most eight admitted-count decrements total.
+    var n: u32 = 8;
+    var count: u32 = 0;
+    for (0..8) |row| {
+        const sy = near_y + 2 * @as(u32, @intCast(row));
+        while (n != 0 and !inside(near_x + 2 * (n - 1), sy, rx2, ry2)) n -= 1;
+        count += n;
+    }
+    return count;
+}
+
+/// Exact subpixel count for an admitted shape. Used by the proof oracle.
+pub fn coverage(shape: Shape, x: i32, y: i32) u32 {
+    const outer = fillCoverage(shape, x, y);
+    const cut = if (shape.inner()) |inner| fillCoverage(inner, x, y) else 0;
+    std.debug.assert(cut <= outer);
+    return outer - cut;
+}
+
+const Row = struct {
+    first: i32,
+    full_first: i32,
+    full_after: i32,
+    after: i32,
+
+    const Run = struct { count: ?u32, after: i32 };
+
+    fn run(self: Row, x: i32, end: i32) Run {
+        if (x < self.first) return .{ .count = 0, .after = @min(end, self.first) };
+        if (x < self.full_first) return .{ .count = null, .after = @min(end, self.full_first) };
+        if (x < self.full_after) return .{ .count = samples, .after = @min(end, self.full_after) };
+        if (x < self.after) return .{ .count = null, .after = @min(end, self.after) };
+        return .{ .count = 0, .after = end };
+    }
+};
+
+fn edge(shape: Shape, dy: u32, comptime full: bool) u32 {
+    // The first column satisfying the extreme sample test. Corner
+    // coverage is monotone toward the solid centre.
+    const offset: u32 = if (full) 15 else 1;
+    const sy = (shape.ry - 1 - dy) * 16 + offset;
+    const rx2 = @as(u64, shape.rx * 16) * (shape.rx * 16);
+    const ry2 = @as(u64, shape.ry * 16) * (shape.ry * 16);
+    var left: u32 = 0;
+    var right: u32 = shape.rx;
+    while (left < right) {
+        const mid = left + (right - left) / 2;
+        const sx = (shape.rx - 1 - mid) * 16 + offset;
+        if (inside(sx, sy, rx2, ry2)) right = mid else left = mid + 1;
+    }
+    return left;
+}
+
+fn rowBounds(shape: ?Shape, y: i32) Row {
+    const empty: Row = .{ .first = 0, .full_first = 0, .full_after = 0, .after = 0 };
+    const s = shape orelse return empty;
+    const local = @as(i64, y) - s.bounds.y;
+    if (local < 0 or local >= s.bounds.height) return empty;
+    const dy = cornerDistance(@intCast(local), s.bounds.height);
+    const curved = dy < s.ry and s.rx != 0;
+    const nonzero = if (curved) edge(s, dy, false) else 0;
+    const full = if (curved) edge(s, dy, true) else 0;
+    const x = s.bounds.x;
+    const right = x + @as(i32, @intCast(s.bounds.width));
+    return .{
+        .first = x + @as(i32, @intCast(nonzero)),
+        .full_first = x + @as(i32, @intCast(full)),
+        .full_after = right - @as(i32, @intCast(full)),
+        .after = right - @as(i32, @intCast(nonzero)),
+    };
+}
+
+fn blend(pixel: *[4]u8, ink: render.Rgb, amount: u32) void {
+    if (amount == 0) return;
+    if (amount == denominator) {
+        pixel.* = std.mem.toBytes(@as(u32, ink.red) << 16 | @as(u32, ink.green) << 8 | ink.blue);
+        return;
+    }
+    const prior = std.mem.readInt(u32, pixel, endian);
+    const inv = denominator - amount;
+    const red = (@as(u32, ink.red) * amount + ((prior >> 16) & 255) * inv + denominator / 2) / denominator;
+    const green = (@as(u32, ink.green) * amount + ((prior >> 8) & 255) * inv + denominator / 2) / denominator;
+    const blue = (@as(u32, ink.blue) * amount + (prior & 255) * inv + denominator / 2) / denominator;
+    std.mem.writeInt(u32, pixel, red << 16 | green << 8 | blue, endian);
+}
+
+/// Internal span kernel; callers have admitted the target and projection.
+pub fn paint(target: render.Target, p: Projection, ink: render.Rgb, opacity: u8) void {
+    if (opacity == 0) return;
+    const shape = p.shape;
+    const inner = shape.inner();
+    const end = p.visible.x + @as(i32, @intCast(p.visible.width));
+    const end_y = p.visible.y + @as(i32, @intCast(p.visible.height));
+    var y = p.visible.y;
+    while (y < end_y) : (y += 1) {
+        const outer_row = rowBounds(shape, y);
+        const inner_row = rowBounds(inner, y);
+        const row = target.pixels[@as(usize, @intCast(y)) * target.stride_bytes ..];
+        var x = p.visible.x;
+        while (x < end) {
+            const outside = outer_row.run(x, end);
+            const cutout = inner_row.run(x, end);
+            const after = @min(outside.after, cutout.after);
+            std.debug.assert(after > x);
+            if (outside.count != 0 and cutout.count != samples) {
+                const first: usize = @as(usize, @intCast(x)) * 4;
+                const width: usize = @as(usize, @intCast(after - x));
+                const span = row[first..][0 .. width * 4];
+                if (outside.count == samples and cutout.count == 0) {
+                    // Opaque interior has no prior-pixel read or circle work.
+                    if (opacity == 255) {
+                        const pixel = std.mem.toBytes(@as(u32, ink.red) << 16 | @as(u32, ink.green) << 8 | ink.blue);
+                        for (0..width) |i| span[i * 4 ..][0..4].* = pixel;
+                    } else {
+                        for (0..width) |i| blend(span[i * 4 ..][0..4], ink, @as(u32, opacity) * samples);
+                    }
+                } else {
+                    for (0..width) |i| {
+                        const px = x + @as(i32, @intCast(i));
+                        const outer = outside.count orelse fillCoverage(shape, px, y);
+                        const cut = cutout.count orelse fillCoverage(inner.?, px, y);
+                        std.debug.assert(cut <= outer);
+                        blend(span[i * 4 ..][0..4], ink, @as(u32, opacity) * (outer - cut));
+                    }
+                }
+            }
+            x = after;
+        }
+    }
+}

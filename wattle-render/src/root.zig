@@ -2,6 +2,7 @@
 const std = @import("std");
 const sampling = @import("sampling.zig");
 const renderer = @import("renderer.zig");
+const rounded = @import("rounded.zig");
 
 /// Opaque rendering and retained resource renderer.
 pub const Renderer = renderer.Renderer;
@@ -370,9 +371,63 @@ pub const Geometry = struct {
         return .{ .viewport = self.viewport, .absolute = absolute, .visible = visible };
     }
 
+    // Same exact pixel-centre edge as Viewport.edge, extended to signed
+    // unclipped geometry. A visible shape must retain its original corners.
+    fn signedEdge(value: f64, logical: u32, physical: u32) i64 {
+        if (value >= 0 and value <= @as(f64, @floatFromInt(logical)))
+            return Viewport.edge(value, logical, physical);
+        const magnitude = @abs(value);
+        if (magnitude <= 0x1p-32) return 0;
+        const parts = std.math.frexp(magnitude);
+        const significand: u64 = @intFromFloat(parts.significand * 0x1p53);
+        const shift: u7 = @intCast(53 - parts.exponent);
+        const d = @as(i128, logical) << shift;
+        const n = @as(i128, significand) * physical * (if (value < 0) @as(i128, -1) else 1);
+        return @intCast(-@divFloor(d - 2 * n, 2 * d));
+    }
+
+    /// Retain the original snapped outer rectangle, with its separately
+    /// clipped physical coverage. Refuse oversized shapes/radii rather
+    /// than silently approximate them. Radius clamps to half the side.
+    pub fn roundedProjection(self: Geometry, extent: Extent, local: FractionalRect, style: RoundedPaint) Error!?rounded.Projection {
+        try extent.validate();
+        try self.validateBounds(extent.bounds());
+        const absolute = try local.translated(self.bounds);
+        if (!std.math.isFinite(style.radius) or style.radius < 0 or style.radius > std.math.maxInt(i32)) return error.InvalidGeometry;
+        if (style.stroke) |w| if (!std.math.isFinite(w) or w <= 0 or w > std.math.maxInt(i32)) return error.InvalidGeometry;
+        const visible = self.projectAbsolute(absolute) orelse return null;
+        const v = self.viewport;
+        const x = @as(i64, v.physical.x) + signedEdge(absolute.x, v.logical.width, v.physical.width);
+        const y = @as(i64, v.physical.y) + signedEdge(absolute.y, v.logical.height, v.physical.height);
+        const right = @as(i64, v.physical.x) + signedEdge(absolute.x + absolute.width, v.logical.width, v.physical.width);
+        const bottom = @as(i64, v.physical.y) + signedEdge(absolute.y + absolute.height, v.logical.height, v.physical.height);
+        if (x < std.math.minInt(i32) or y < std.math.minInt(i32) or right > std.math.maxInt(i32) or bottom > std.math.maxInt(i32)) return error.InvalidGeometry;
+        if (right - x > rounded.max_side or bottom - y > rounded.max_side) return error.InvalidGeometry;
+        const width: u32 = @intCast(right - x);
+        const height: u32 = @intCast(bottom - y);
+        const sx = @as(f64, @floatFromInt(v.physical.width)) / @as(f64, @floatFromInt(v.logical.width));
+        const sy = @as(f64, @floatFromInt(v.physical.height)) / @as(f64, @floatFromInt(v.logical.height));
+        const rx: u32 = @intFromFloat(@min(@as(f64, @floatFromInt(width / 2)), @round(style.radius * sx)));
+        const ry: u32 = @intFromFloat(@min(@as(f64, @floatFromInt(height / 2)), @round(style.radius * sy)));
+        if (rx > rounded.max_radius or ry > rounded.max_radius) return error.InvalidGeometry;
+        const ix: u32 = if (style.stroke) |w| @intFromFloat(@min(@as(f64, @floatFromInt(width)), @max(1, @round(w * sx)))) else 0;
+        const iy: u32 = if (style.stroke) |w| @intFromFloat(@min(@as(f64, @floatFromInt(height)), @max(1, @round(w * sy)))) else 0;
+        return .{ .shape = .{ .bounds = .{ .x = @intCast(x), .y = @intCast(y), .width = width, .height = height }, .rx = rx, .ry = ry, .inset_x = ix, .inset_y = iy }, .visible = visible };
+    }
+
     fn projectAbsolute(self: Geometry, absolute: FractionalRect) ?Rect {
         return self.viewport.projectClipped(absolute, self.clip orelse return null);
     }
+};
+
+/// Logical rounded paint. Uniform logical radius, optional positive
+/// inset border, explicit encoded RGB and opacity. Physical radii and
+/// border insets are snapped independently on each viewport axis.
+pub const RoundedPaint = struct {
+    radius: f64,
+    stroke: ?f64 = null,
+    color: Rgb,
+    opacity: u8 = 255,
 };
 
 /// Exact geometry for a visible sampled destination.
@@ -651,6 +706,18 @@ pub const Canvas = struct {
         self.paintLogical(target, absolute, color);
     }
 
+    /// Rounded fill or inset border, with one coverage-weighted source-over.
+    /// Geometry is admitted completely before drawing. No temporary mask.
+    pub fn roundedRect(self: Canvas, local: FractionalRect, style: RoundedPaint) Error!void {
+        const target = try self.validatedTarget();
+        const p = (try self.geometry().roundedProjection(.{ .width = target.width_px, .height = target.height_px }, local, style)) orelse return;
+        if (style.opacity == 255 and style.stroke == null and (p.shape.rx == 0 or p.shape.ry == 0)) {
+            target.paint(p.visible, style.color);
+            return;
+        }
+        rounded.paint(target, p, style.color, style.opacity);
+    }
+
     /// Draw alpha8 coverage tinted with encoded RGB, over initialized opaque pixels.
     pub fn drawMask(self: Canvas, source: PixelView, options: Sample, tint: Rgb) Error!void {
         try self.drawSampled(source, options, tint, .alpha8);
@@ -725,6 +792,9 @@ test {
     // zig-audit: acknowledge discard
     // reason: Discover the independent public ownership and lifetime proofs.
     _ = @import("renderer_tests.zig");
+    // zig-audit: acknowledge discard
+    // reason: Discover independent rounded coverage and span proofs.
+    _ = @import("rounded_tests.zig");
 }
 
 test "RGBA resize exact independent rational alpha oracle and padded output" {

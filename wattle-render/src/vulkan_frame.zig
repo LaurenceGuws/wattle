@@ -104,7 +104,7 @@ pub const Renderer = opaque {
 
     /// Reserve command and retirement storage once. No display or CPU target.
     pub fn init(allocator: std.mem.Allocator, options: vulkan.Options) vulkan.Error!*Renderer {
-        if (options.mapping_coordinates == 0 or !options.composite) return error.MappingUnavailable;
+        if (!options.composite or (options.mapping_coordinates == 0 and !options.rounded_geometry)) return error.MappingUnavailable;
         const gpu = try vulkan.Offscreen.init(allocator, options);
         errdefer gpu.deinit() catch |err| std.debug.panic("constructor retirement: {t}", .{err});
         const impl = try allocator.create(State);
@@ -659,6 +659,12 @@ pub const Canvas = struct {
     pub fn fillFractionalRect(self: Canvas, local: render.FractionalRect, color: render.Rgb) vulkan.Error!void {
         const impl = try self.live();
         try impl.active.?.list.?.fillLogical(self.geometry(), local, color);
+    }
+
+    /// Draw one logical rounded fill or inset border in painter order.
+    pub fn roundedRect(self: Canvas, local: render.FractionalRect, style: render.RoundedPaint) vulkan.Error!void {
+        const impl = try self.live();
+        try impl.active.?.list.?.roundedRect(self.geometry(), local, style);
     }
 
     /// Record one retained colour texture.

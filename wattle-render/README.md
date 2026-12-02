@@ -13,7 +13,7 @@ and intersects ancestor clips before projection. Solid coverage is half-open
 at pixel centres: both edges use the same rounding rule, so adjacent fills
 do not introduce gaps or double coverage. Fractional geometry is finite,
 checked binary64; the represented edges are projected exactly rather than
-rounded independently as position and width. There is no antialiasing here.
+rounded independently as position and width. Ordinary rectangular fills use no antialiasing.
 Target clear still covers the whole target, including any viewport bars.
 `Geometry` exposes this mapping and nested clipping without borrowing pixel
 storage. Project to a compact physical rectangle before issuing GPU fills.
@@ -52,6 +52,47 @@ Aligned sampling, bounded row tiles and exact packed-channel reductions are
 implementation optimizations of this same sampling contract. Their admission
 conditions and rounding proofs live in `src/sampling.zig` and its tests.
 The scalar equivalence reference is test-only.
+
+## Rounded geometry
+
+`Canvas.roundedRect(bounds, RoundedPaint)` draws a rounded fill or an
+inset border over the initialized opaque target. The caller supplies a
+finite nonnegative uniform logical radius, optional finite positive
+stroke width, encoded RGB, and explicit opacity (default 255). The
+same exact signed pixel-centre edge mapping snaps the original outer
+rectangle independently of its inherited clip. Radii and stroke insets
+are rounded to physical pixels on each viewport axis; the radius
+clamps to half the snapped side, and a positive border is at least one
+physical pixel on each axis. A visible rounded shape admits at most
+8192 pixels on either original snapped side and 2048 pixels of physical
+corner radius; excess refuses before painting. Empty coverage is a
+no-op after ordinary geometry/style validation.
+
+Straight edges use the ordinary snapped rectangle coverage. Rounded
+corners use exactly 64 point samples at the odd sixteenth positions
+inside a pixel (an 8x8 grid), not a continuous-area or arbitrary-path
+contract. The inset border is outer coverage minus inner coverage;
+a collapsed inner rectangle means a fill. Multiply that count by
+opacity, then apply encoded-domain source-over with denominator
+64*255 and one final round-half-up. No separate alpha quantization,
+double blending, temporary mask or per-operation allocation. Zero
+radius opaque fills use ordinary fill. CPU execution finds disjoint
+row spans and evaluates partial corner coverage only where necessary.
+No rounded child clip, arbitrary path, per-corner radius or transparent
+window-surface guarantee is implied.
+
+The opt-in private Vulkan frame recorder exposes the same method.
+Set `Options.rounded_geometry = true` together with compositing.
+A rounded-only owner may reserve zero textures and zero mapping
+coordinates; logical texture sampling still requires its own mapping
+reservation. A rounded operation consumes one existing command entry,
+no texture or coordinate table. Raster uses a dedicated ordered
+input-attachment shader with exact integer limb arithmetic; compute
+selects a rounded-capable pipeline only for lists containing such
+operations. Ordinary lists retain the existing compute shader.
+Clear/preserve reset list admission; rounded commands use the same
+frame lease, clipping, submission and retained-target ownership.
+No implicit fallback, application style or retained widget is added.
 
 ## Transparent raster preparation
 

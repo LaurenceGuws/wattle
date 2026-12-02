@@ -194,6 +194,9 @@ pub const Options = struct {
     /// Admit exact source-over and input-attachment access. The opaque-only
     /// owner does not acquire the extra descriptor or composite pipeline.
     composite: bool = false,
+    /// Explicit analytic rounded geometry, using the same coverage and
+    /// one-round source-over contract as CPU. No mask texture required.
+    rounded_geometry: bool = false,
     /// Bound total Q16 row/column entries in one mapped submission.
     /// Zero selects only the physical integer path.
     mapping_coordinates: u32 = 0,
@@ -1258,12 +1261,20 @@ const Transfer = struct {
 const Prepared = union(enum) {
     fill: Fill,
     sample: PreparedSample,
+    rounded: PreparedRounded,
+};
+const PreparedRounded = struct {
+    rect: render.Rect,
+    mapping: Sampling.Mapping,
 };
 const PreparedSample = struct {
     rect: render.Rect,
     slot: u32,
     mapping: Sampling.Mapping,
 };
+comptime {
+    std.debug.assert(@sizeOf(Prepared) == 72);
+}
 const MappedAxes = struct {
     mapping: render.sampling_mapping.Mapping,
     x: u32,
@@ -1277,6 +1288,7 @@ const ActiveList = struct {
     used: usize = 0,
     coordinates: u32 = 0,
     axis_count: usize = 0,
+    has_rounding: bool = false,
     overlap: bool = false,
     work: ?Tiles.Work = null,
     upload: ?struct { slot: u32, bytes: usize } = null,
@@ -1308,8 +1320,9 @@ const Sampling = struct {
     pool: vk.VkDescriptorPool = null,
     layout: vk.VkPipelineLayout = null,
     pipeline: vk.VkPipeline = null,
+    rounded_pipeline: vk.VkPipeline = null,
 
-    fn init(device: vk.VkDevice, pass: vk.VkRenderPass, count: u32, composite: bool, mapped: bool) Error!Sampling {
+    fn init(device: vk.VkDevice, pass: vk.VkRenderPass, count: u32, composite: bool, mapped: bool, rounded_geometry: bool) Error!Sampling {
         var self: Sampling = .{};
         errdefer self.deinit(device);
         const sampler_info: vk.VkSamplerCreateInfo = .{
@@ -1365,8 +1378,8 @@ const Sampling = struct {
             .sType = vk.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
             .flags = vk.VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
             .maxSets = count + @as(u32, @intFromBool(shared)),
-            .poolSizeCount = 1 + @as(u32, @intFromBool(composite)) + @as(u32, @intFromBool(mapped)),
-            .pPoolSizes = &sizes,
+            .poolSizeCount = @as(u32, @intFromBool(count != 0)) + @as(u32, @intFromBool(composite)) + @as(u32, @intFromBool(mapped)),
+            .pPoolSizes = if (count != 0) &sizes else &sizes[1],
         };
         var pool: vk.VkDescriptorPool = null;
         try checked(vk.vkCreateDescriptorPool(device, &pool_info, null, &pool));
@@ -1398,7 +1411,8 @@ const Sampling = struct {
         var layout: vk.VkPipelineLayout = null;
         try checked(vk.vkCreatePipelineLayout(device, &layout_info, null, &layout));
         self.layout = layout;
-        self.pipeline = try createPipeline(device, pass, layout, composite, mapped);
+        if (count != 0) self.pipeline = try createPipeline(device, pass, layout, composite, mapped, false);
+        if (rounded_geometry) self.rounded_pipeline = try createPipeline(device, pass, layout, true, false, true);
         return self;
     }
 
@@ -1485,10 +1499,10 @@ const Sampling = struct {
         return module;
     }
 
-    fn createPipeline(device: vk.VkDevice, pass: vk.VkRenderPass, layout: vk.VkPipelineLayout, composite: bool, mapped: bool) Error!vk.VkPipeline {
+    fn createPipeline(device: vk.VkDevice, pass: vk.VkRenderPass, layout: vk.VkPipelineLayout, composite: bool, mapped: bool, rounding: bool) Error!vk.VkPipeline {
         const vertex = try createShader(device, @embedFile("sampled.vert.spv"));
         defer vk.vkDestroyShaderModule(device, vertex, null);
-        const fragment = if (mapped)
+        const fragment = if (rounding) try createShader(device, @embedFile("rounded.frag.spv")) else if (mapped)
             (if (composite) try createShader(device, @embedFile("mapped-composite.frag.spv")) else try createShader(device, @embedFile("mapped-opaque.frag.spv")))
         else
             (if (composite) try createShader(device, @embedFile("composite.frag.spv")) else try createShader(device, @embedFile("opaque.frag.spv")));
@@ -1558,6 +1572,7 @@ const Sampling = struct {
 
     fn deinit(self: *Sampling, device: vk.VkDevice) void {
         if (self.pipeline != null) vk.vkDestroyPipeline(device, self.pipeline, null);
+        if (self.rounded_pipeline != null) vk.vkDestroyPipeline(device, self.rounded_pipeline, null);
         if (self.layout != null) vk.vkDestroyPipelineLayout(device, self.layout, null);
         if (self.pool != null) vk.vkDestroyDescriptorPool(device, self.pool, null);
         if (self.frame_layout != null) vk.vkDestroyDescriptorSetLayout(device, self.frame_layout, null);
@@ -1568,17 +1583,19 @@ const Sampling = struct {
     fn record(self: *const Sampling, command: vk.VkCommandBuffer, options: Options, extent: render.Extent, resources: []const ?Resource, commands: []const Prepared) void {
         var overlap: Overlap = .{};
         var bound_slot: ?u32 = null;
+        var bound: enum { none, sample, rounded } = .none;
         for (commands) |*operation| {
             const rect = switch (operation.*) {
                 .fill => |fill| fill.rect,
                 .sample => |sample| sample.rect,
+                .rounded => |shape| shape.rect,
             };
             // Leading clears/fills need only rasterization order. The first
             // sample must see all those writes. After that, track every
             // attachment access, including fills, across dependency groups.
-            if (options.composite and (operation.* == .sample or bound_slot != null)) {
+            if (options.composite and (operation.* != .fill or bound != .none)) {
                 const overlaps = overlap.include(rect);
-                if (bound_slot == null or overlaps) {
+                if (bound == .none or overlaps) {
                     const barrier: vk.VkMemoryBarrier = .{
                         .sType = vk.VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                         .srcAccessMask = composite_access,
@@ -1600,11 +1617,27 @@ const Sampling = struct {
                 vk.vkCmdClearAttachments(command, 1, &attachment, 1, &area);
                 continue;
             }
-            const sample = &operation.sample;
-            if (bound_slot == null) {
-                vk.vkCmdBindPipeline(command, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, self.pipeline);
+            if (bound == .none) {
                 const viewport: vk.VkViewport = .{ .width = @floatFromInt(extent.width), .height = @floatFromInt(extent.height), .maxDepth = 1 };
                 vk.vkCmdSetViewport(command, 0, 1, &viewport);
+            }
+            const scissor: vk.VkRect2D = .{ .offset = .{ .x = rect.x, .y = rect.y }, .extent = .{ .width = rect.width, .height = rect.height } };
+            vk.vkCmdSetScissor(command, 0, 1, &scissor);
+            if (operation.* == .rounded) {
+                if (bound != .rounded) {
+                    vk.vkCmdBindPipeline(command, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, self.rounded_pipeline);
+                    vk.vkCmdBindDescriptorSets(command, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, self.layout, 1, 1, &self.frame_set, 0, null);
+                    bound = .rounded;
+                    bound_slot = null;
+                }
+                vk.vkCmdPushConstants(command, self.layout, vk.VK_SHADER_STAGE_FRAGMENT_BIT, 0, @sizeOf(Mapping), &operation.rounded.mapping);
+                vk.vkCmdDraw(command, 3, 1, 0, 0);
+                continue;
+            }
+            const sample = &operation.sample;
+            if (bound != .sample) {
+                vk.vkCmdBindPipeline(command, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, self.pipeline);
+                bound = .sample;
             }
             // Admission resolved the same live slot before recording.
             const resource = &resources[sample.slot].?;
@@ -1614,11 +1647,6 @@ const Sampling = struct {
                 vk.vkCmdBindDescriptorSets(command, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, self.layout, 0, count, &sets, 0, null);
                 bound_slot = sample.slot;
             }
-            const scissor: vk.VkRect2D = .{
-                .offset = .{ .x = rect.x, .y = rect.y },
-                .extent = .{ .width = rect.width, .height = rect.height },
-            };
-            vk.vkCmdSetScissor(command, 0, 1, &scissor);
             vk.vkCmdPushConstants(command, self.layout, vk.VK_SHADER_STAGE_FRAGMENT_BIT, 0, if (options.composite) @sizeOf(Mapping) else opaque_mapping_bytes, &sample.mapping);
             vk.vkCmdDraw(command, 3, 1, 0, 0);
         }
@@ -1644,6 +1672,7 @@ const Tiles = struct {
     set: vk.VkDescriptorSet = null,
     layout: vk.VkPipelineLayout = null,
     pipeline: vk.VkPipeline = null,
+    rounded_pipeline: vk.VkPipeline = null,
 
     const Push = extern struct {
         width: u32,
@@ -1678,7 +1707,7 @@ const Tiles = struct {
             count * 3 + @min(max_links, count *| options.max_commands));
     }
 
-    fn init(allocator: std.mem.Allocator, device: *const Device, image: vk.VkImageView, transfer: Transfer, words: usize, upload_bytes: usize) Error!Tiles {
+    fn init(allocator: std.mem.Allocator, device: *const Device, image: vk.VkImageView, transfer: Transfer, words: usize, upload_bytes: usize, rounded_geometry: bool) Error!Tiles {
         const limits = device.properties.limits;
         if (limits.maxPerStageDescriptorSamplers < image_slots or limits.maxPerStageDescriptorSampledImages < image_slots or
             limits.maxDescriptorSetSamplers < image_slots or limits.maxDescriptorSetSampledImages < image_slots or
@@ -1750,17 +1779,22 @@ const Tiles = struct {
             .pPushConstantRanges = &range,
         };
         try checked(vk.vkCreatePipelineLayout(logical, &layout_info, null, &self.layout));
-        const shader = try Sampling.createShader(logical, @embedFile("tile.comp.spv"));
-        defer vk.vkDestroyShaderModule(logical, shader, null);
-        const pipeline_info: vk.VkComputePipelineCreateInfo = .{
-            .sType = vk.VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-            .stage = .{ .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = vk.VK_SHADER_STAGE_COMPUTE_BIT, .module = shader, .pName = "main" },
-            .layout = self.layout,
-            .basePipelineIndex = -1,
-        };
-        try checked(vk.vkCreateComputePipelines(logical, null, 1, &pipeline_info, null, &self.pipeline));
+        self.pipeline = try createPipeline(logical, self.layout, @embedFile("tile.comp.spv"));
+        if (rounded_geometry) self.rounded_pipeline = try createPipeline(logical, self.layout, @embedFile("tile-rounded.comp.spv"));
         self.bindTarget(logical, image, transfer);
         return self;
+    }
+
+    fn createPipeline(device: vk.VkDevice, layout: vk.VkPipelineLayout, comptime bytes: []const u8) Error!vk.VkPipeline {
+        const shader = try Sampling.createShader(device, bytes);
+        defer vk.vkDestroyShaderModule(device, shader, null);
+        const info: vk.VkComputePipelineCreateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .stage = .{ .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = vk.VK_SHADER_STAGE_COMPUTE_BIT, .module = shader, .pName = "main" }, .layout = layout, .basePipelineIndex = -1 };
+        var pipeline: vk.VkPipeline = null;
+        checked(vk.vkCreateComputePipelines(device, null, 1, &info, null, &pipeline)) catch |err| {
+            if (pipeline != null) vk.vkDestroyPipeline(device, pipeline, null);
+            return err;
+        };
+        return pipeline;
     }
 
     fn bindTarget(self: *const Tiles, device: vk.VkDevice, image: vk.VkImageView, transfer: Transfer) void {
@@ -1792,6 +1826,7 @@ const Tiles = struct {
         allocator.free(self.centres);
         allocator.free(self.work);
         if (self.pipeline != null) vk.vkDestroyPipeline(device, self.pipeline, null);
+        if (self.rounded_pipeline != null) vk.vkDestroyPipeline(device, self.rounded_pipeline, null);
         if (self.layout != null) vk.vkDestroyPipelineLayout(device, self.layout, null);
         if (self.pool != null) vk.vkDestroyDescriptorPool(device, self.pool, null);
         if (self.set_layout != null) vk.vkDestroyDescriptorSetLayout(device, self.set_layout, null);
@@ -1834,6 +1869,7 @@ const Tiles = struct {
                 const rect = switch (op.*) {
                     .fill => |fill| fill.rect,
                     .sample => |sample| sample.rect,
+                    .rounded => |shape| shape.rect,
                 };
                 const x: u32 = @intCast(rect.x);
                 const y: u32 = @intCast(rect.y);
@@ -1854,6 +1890,11 @@ const Tiles = struct {
                         @memset(record[4..], 0);
                         record[4] = std.math.maxInt(u32);
                         record[6] = packColor(fill.color);
+                    },
+                    .rounded => |shape| {
+                        record[4..8].* = .{ std.math.maxInt(u32) - 1, shape.mapping.opacity, shape.mapping.tint, 0 };
+                        record[8..12].* = @bitCast(shape.mapping.source);
+                        record[12..16].* = @bitCast(shape.mapping.destination);
                     },
                     .sample => |sample| {
                         const m = sample.mapping;
@@ -1892,6 +1933,7 @@ const Tiles = struct {
                 const rect = switch (op.*) {
                     .fill => |fill| fill.rect,
                     .sample => |sample| sample.rect,
+                    .rounded => |shape| shape.rect,
                 };
                 const x: u32 = @intCast(rect.x);
                 const y: u32 = @intCast(rect.y);
@@ -1970,7 +2012,7 @@ const Tiles = struct {
         vk.vkCmdPipelineBarrier(impl.command, if (preserving) vk.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT else vk.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, null, 0, null, 1, &before);
         const push = prepared.push;
         const cells = grid(.{ .width = push.width, .height = push.height });
-        vk.vkCmdBindPipeline(impl.command, vk.VK_PIPELINE_BIND_POINT_COMPUTE, impl.tiles.pipeline);
+        vk.vkCmdBindPipeline(impl.command, vk.VK_PIPELINE_BIND_POINT_COMPUTE, if (impl.list.?.has_rounding) impl.tiles.rounded_pipeline else impl.tiles.pipeline);
         vk.vkCmdBindDescriptorSets(impl.command, vk.VK_PIPELINE_BIND_POINT_COMPUTE, impl.tiles.layout, 0, 1, &impl.tiles.set, 0, null);
         vk.vkCmdPushConstants(impl.command, impl.tiles.layout, vk.VK_SHADER_STAGE_COMPUTE_BIT, 0, @sizeOf(Push), &push);
         if (!preserving) {
@@ -2581,8 +2623,9 @@ pub const Offscreen = opaque {
         const bytes = std.math.mul(usize, pixels, 4) catch return error.ArithmeticOverflow;
         if (options.max_targets == 0 or options.max_targets > max_targets) return error.TargetLimit;
         if (options.max_textures > max_textures) return error.TextureLimit;
+        if (options.rounded_geometry and !options.composite) return error.CompositeUnavailable;
         if (options.max_textures == 0) {
-            if (options.composite or options.max_texture_bytes != 0 or options.mapping_coordinates != 0) return error.TextureUnavailable;
+            if ((options.composite and !options.rounded_geometry) or options.max_texture_bytes != 0 or options.mapping_coordinates != 0) return error.TextureUnavailable;
         } else {
             if (options.max_texture_bytes == 0 or options.max_texture_bytes > max_sample_side * max_sample_side * 4)
                 return error.TextureBudget;
@@ -2658,9 +2701,9 @@ pub const Offscreen = opaque {
         }
         impl.transfer = try Transfer.init(&impl.device, transfer_bytes, initial_budget - impl.target().image.bytes, mapping_bytes != 0 or options.compute_tiles);
         if (compute_enabled and options.compute_tiles) {
-            impl.tiles = try Tiles.init(allocator, &impl.device, impl.target().image.view, impl.transfer, tile_bytes / 4, options.overlap_upload_bytes);
-        } else if (options.max_textures != 0) {
-            impl.sampling = try Sampling.init(impl.device.logical, impl.pass, options.max_textures, options.composite, mapping_bytes != 0);
+            impl.tiles = try Tiles.init(allocator, &impl.device, impl.target().image.view, impl.transfer, tile_bytes / 4, options.overlap_upload_bytes, options.rounded_geometry);
+        } else if (options.max_textures != 0 or options.rounded_geometry) {
+            impl.sampling = try Sampling.init(impl.device.logical, impl.pass, options.max_textures, options.composite, mapping_bytes != 0, options.rounded_geometry);
             impl.bindTarget(impl.target().image.view, impl.transfer, true);
         }
         const pool_info: vk.VkCommandPoolCreateInfo = .{
@@ -3472,6 +3515,7 @@ pub const Recording = struct {
         impl.list.?.used = 0;
         impl.list.?.coordinates = 0;
         impl.list.?.axis_count = 0;
+        impl.list.?.has_rounding = false;
         impl.list.?.load = .{ .clear = color };
         impl.list.?.upload = null;
     }
@@ -3486,6 +3530,7 @@ pub const Recording = struct {
         impl.list.?.used = 0;
         impl.list.?.coordinates = 0;
         impl.list.?.axis_count = 0;
+        impl.list.?.has_rounding = false;
         impl.list.?.load = .preserve;
         impl.list.?.upload = null;
     }
@@ -3509,6 +3554,22 @@ pub const Recording = struct {
         const impl = try self.writable();
         const rect = (try geometry.project(impl.target().extent, local)) orelse return;
         try impl.append(.{ .fill = .{ .rect = rect, .color = color } }, 0, null);
+    }
+
+    /// Project one rounded fill or inset border and admit exactly one
+    /// ordinary painter-order record. No texture or axis table.
+    pub fn roundedRect(self: Recording, geometry: render.Geometry, local: render.FractionalRect, style: render.RoundedPaint) Error!void {
+        const impl = try self.writable();
+        if (!impl.options.rounded_geometry) return error.BackendUnavailable;
+        const p = (try geometry.roundedProjection(impl.target().extent, local, style)) orelse return;
+        if (style.opacity == 0) return;
+        const shape = p.shape;
+        if (style.opacity == 255 and style.stroke == null and (shape.rx == 0 or shape.ry == 0)) {
+            return impl.append(.{ .fill = .{ .rect = p.visible, .color = style.color } }, 0, null);
+        }
+        const m: Sampling.Mapping = .{ .source = .{ shape.bounds.x, shape.bounds.y, @intCast(shape.bounds.width), @intCast(shape.bounds.height) }, .destination = .{ @intCast(shape.rx), @intCast(shape.ry), @intCast(shape.inset_x), @intCast(shape.inset_y) }, .linear_filter = 0, .source_format = 0, .opacity = style.opacity, .tint = Tiles.packColor(style.color) };
+        try impl.append(.{ .rounded = .{ .rect = p.visible, .mapping = m } }, 0, null);
+        impl.list.?.has_rounding = true;
     }
 
     /// Admit a logical retained draw once. Geometry is validated here;

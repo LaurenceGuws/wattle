@@ -1,0 +1,152 @@
+//! Independent exhaustive subpixel oracle for admitted rounded geometry.
+const std = @import("std");
+const render = @import("root.zig");
+const rounded = @import("rounded.zig");
+const endian = @import("builtin").cpu.arch.endian();
+
+fn pointInside(s: rounded.Shape, x: i32, y: i32, sx: u32, sy: u32) bool {
+    const px = (@as(i64, x) - s.bounds.x) * 16 + @as(i64, sx);
+    const py = (@as(i64, y) - s.bounds.y) * 16 + @as(i64, sy);
+    const w = @as(i64, s.bounds.width) * 16;
+    const h = @as(i64, s.bounds.height) * 16;
+    if (px < 0 or py < 0 or px >= w or py >= h) return false;
+    if (s.rx == 0 or s.ry == 0) return true;
+    const rx = @as(i64, s.rx) * 16;
+    const ry = @as(i64, s.ry) * 16;
+    const dx = if (px < rx) rx - px else @max(0, px - (w - rx));
+    const dy = if (py < ry) ry - py else @max(0, py - (h - ry));
+    return @as(i128, dx) * dx * ry * ry + @as(i128, dy) * dy * rx * rx <= @as(i128, rx) * rx * ry * ry;
+}
+
+fn oracle(s: rounded.Shape, x: i32, y: i32) u32 {
+    var count: u32 = 0;
+    const border = s.inset_x != 0 or s.inset_y != 0;
+    const has_inner = border and s.bounds.width > s.inset_x * 2 and s.bounds.height > s.inset_y * 2;
+    var inner = s;
+    if (has_inner) {
+        inner.bounds.x += @intCast(s.inset_x);
+        inner.bounds.y += @intCast(s.inset_y);
+        inner.bounds.width -= s.inset_x * 2;
+        inner.bounds.height -= s.inset_y * 2;
+        inner.rx = s.rx -| s.inset_x;
+        inner.ry = s.ry -| s.inset_y;
+    }
+    for (0..8) |i| for (0..8) |j| {
+        const sx: u32 = @intCast(2 * i + 1);
+        const sy: u32 = @intCast(2 * j + 1);
+        if (pointInside(s, x, y, sx, sy) and !(has_inner and pointInside(inner, x, y, sx, sy))) count += 1;
+    };
+    return count;
+}
+
+fn checkPaint(projection: rounded.Projection, opacity: u8) !void {
+    const stride = 67 * 4 + 3;
+    var actual: [stride * 49 + 9]u8 = @splat(0x5a);
+    var expected = actual;
+    const target = try render.Target.init(&actual, .{ .width_px = 67, .height_px = 49, .stride_bytes = stride, .max_bytes = stride * 49 });
+    const ink: render.Rgb = .{ .red = 219, .green = 47, .blue = 113 };
+    rounded.paint(target, projection, ink, opacity);
+    const visible = projection.visible;
+    for (0..visible.height) |row| for (0..visible.width) |col| {
+        const x = visible.x + @as(i32, @intCast(col));
+        const y = visible.y + @as(i32, @intCast(row));
+        const n = oracle(projection.shape, x, y);
+        try std.testing.expectEqual(n, rounded.coverage(projection.shape, x, y));
+        const a = n * opacity;
+        if (a == 0) continue;
+        const offset = @as(usize, @intCast(y)) * stride + @as(usize, @intCast(x)) * 4;
+        const pixel = expected[offset..][0..4];
+        const d = 64 * 255;
+        const red = (@as(u32, ink.red) * a + 90 * (d - a) + d / 2) / d;
+        const green = (@as(u32, ink.green) * a + 90 * (d - a) + d / 2) / d;
+        const blue = (@as(u32, ink.blue) * a + 90 * (d - a) + d / 2) / d;
+        std.mem.writeInt(u32, pixel, red << 16 | green << 8 | blue, endian);
+    };
+    try std.testing.expectEqualSlices(u8, &expected, &actual);
+}
+
+test "rounded span paint matches exhaustive independent coverage and single blend" {
+    const extent: render.Extent = .{ .width = 67, .height = 49 };
+    const geometry = try render.Geometry.root(extent, null);
+    var prng = std.Random.DefaultPrng.init(0x726f756e646564);
+    const random = prng.random();
+    for (0..180) |_| {
+        const width: u32 = random.intRangeAtMost(u32, 1, 64);
+        const height: u32 = random.intRangeAtMost(u32, 1, 48);
+        const p: rounded.Shape = .{ .bounds = .{ .x = random.intRangeAtMost(i32, -20, 50), .y = random.intRangeAtMost(i32, -16, 36), .width = width, .height = height }, .rx = random.intRangeAtMost(u32, 0, width / 2), .ry = random.intRangeAtMost(u32, 0, height / 2), .inset_x = random.intRangeAtMost(u32, 0, width), .inset_y = random.intRangeAtMost(u32, 0, height) };
+        if (p.bounds.intersect(extent.bounds())) |visible| {
+            try checkPaint(.{ .shape = p, .visible = visible }, random.int(u8));
+            var fill = p;
+            fill.inset_x = 0;
+            fill.inset_y = 0;
+            try checkPaint(.{ .shape = fill, .visible = visible }, 255);
+        }
+    }
+    const cases = [_]render.RoundedPaint{
+        .{ .radius = 0, .color = .{ .red = 1, .green = 2, .blue = 3 } },
+        .{ .radius = 4, .opacity = 128, .color = .{ .red = 1, .green = 2, .blue = 3 } },
+        .{ .radius = 30, .stroke = 2, .opacity = 173, .color = .{ .red = 1, .green = 2, .blue = 3 } },
+    };
+    for (cases) |style| {
+        const p = (try geometry.roundedProjection(extent, .{ .x = -3.5, .y = 7.25, .width = 44.25, .height = 26.5 }, style)).?;
+        try checkPaint(p, style.opacity);
+    }
+}
+
+test "rounded projection preserves unclipped corners and signed half-open edges at fractional scale" {
+    const extent: render.Extent = .{ .width = 67, .height = 49 };
+    const viewport: render.Viewport = .{ .logical = .{ .width = 40, .height = 32 }, .physical = .{ .x = 5, .y = 4, .width = 50, .height = 40 } };
+    const root = try render.Geometry.root(extent, viewport);
+    const child = try root.child(extent, .{ .x = 2, .y = 3, .width = 18, .height = 16 });
+    const style: render.RoundedPaint = .{ .radius = 4, .stroke = 1, .color = .{ .red = 23, .green = 94, .blue = 233 } };
+    const local: render.FractionalRect = .{ .x = -5.5, .y = -4.25, .width = 22.75, .height = 18.5 };
+    const p = (try child.roundedProjection(extent, local, style)).?;
+    // Independent rational results for these non-tie represented edges.
+    try std.testing.expectEqual(render.Rect{ .x = 1, .y = 2, .width = 28, .height = 24 }, p.shape.bounds);
+    try std.testing.expectEqual(@as(u32, 5), p.shape.rx);
+    try std.testing.expectEqual(@as(u32, 5), p.shape.ry);
+    try std.testing.expectEqual(@as(u32, 1), p.shape.inset_x);
+    try std.testing.expectEqual((try child.project(extent, local)).?, p.visible);
+    try checkPaint(p, style.opacity);
+    // Exact signed half ties: ceil(-.5 - .5) = -1, not zero.
+    const identity = try render.Geometry.root(extent, null);
+    const negative = (try identity.roundedProjection(extent, .{ .x = -0.5, .y = -1.5, .width = 9, .height = 9 }, style)).?;
+    try std.testing.expectEqual(@as(i32, -1), negative.shape.bounds.x);
+    try std.testing.expectEqual(@as(i32, -2), negative.shape.bounds.y);
+    // Invalid invisible input must still be refused.
+    var bad = style;
+    bad.radius = std.math.nan(f64);
+    try std.testing.expectError(error.InvalidGeometry, identity.roundedProjection(extent, .{ .x = -80, .y = -80, .width = 10, .height = 10 }, bad));
+    bad = style;
+    bad.stroke = 0;
+    try std.testing.expectError(error.InvalidGeometry, identity.roundedProjection(extent, local, bad));
+}
+
+test "rounded zero radius opaque fill is exact existing rectangular coverage" {
+    var actual: [67 * 49 * 4]u8 = @splat(0x5a);
+    var expected = actual;
+    const opt: render.Target.Options = .{ .width_px = 67, .height_px = 49, .stride_bytes = 268, .max_bytes = actual.len };
+    const viewport: render.Viewport = .{ .logical = .{ .width = 40, .height = 32 }, .physical = .{ .x = 5, .y = 4, .width = 50, .height = 40 } };
+    const a = try render.Canvas.rootMapped(try render.Target.init(&actual, opt), viewport);
+    const e = try render.Canvas.rootMapped(try render.Target.init(&expected, opt), viewport);
+    const bounds: render.Rect = .{ .x = 3, .y = 4, .width = 21, .height = 19 };
+    const rect: render.FractionalRect = .{ .x = -1.25, .y = -3.125, .width = 18.25, .height = 13.5 };
+    const ink: render.Rgb = .{ .red = 7, .green = 13, .blue = 29 };
+    try (try a.child(bounds)).roundedRect(rect, .{ .radius = 0, .color = ink });
+    try (try e.child(bounds)).fillFractionalRect(rect, ink);
+    try std.testing.expectEqualSlices(u8, &expected, &actual);
+}
+
+test "maximum radius exact coverage across the clipped diagonal and explicit limits" {
+    const extent: render.Extent = .{ .width = 67, .height = 49 };
+    const geometry = try render.Geometry.root(extent, null);
+    const ink: render.Rgb = .{ .red = 219, .green = 47, .blue = 113 };
+    const large: render.FractionalRect = .{ .x = -600, .y = -600, .width = 4096, .height = 4096 };
+    const style: render.RoundedPaint = .{ .radius = 2048, .stroke = 1, .color = ink, .opacity = 177 };
+    const p = (try geometry.roundedProjection(extent, large, style)).?;
+    try std.testing.expectEqual(@as(u32, 2048), p.shape.rx);
+    try checkPaint(p, style.opacity);
+    const oversized: render.FractionalRect = .{ .x = -600, .y = -600, .width = 5000, .height = 5000 };
+    try std.testing.expectError(error.InvalidGeometry, geometry.roundedProjection(extent, oversized, .{ .radius = 2500, .color = ink }));
+    try std.testing.expectError(error.InvalidGeometry, geometry.roundedProjection(extent, .{ .x = -1, .y = -1, .width = 8193, .height = 20 }, .{ .radius = 4, .color = ink }));
+}
