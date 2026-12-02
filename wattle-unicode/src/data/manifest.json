@@ -1,0 +1,71 @@
+{
+  "unicode": "17.0.0",
+  "uax29_revision": 47,
+  "alphabet": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    16,
+    36,
+    37,
+    52,
+    64
+  ],
+  "reachable_states": 24,
+  "minimized_states": 12,
+  "page_choices": [
+    {
+      "bytes": 79616,
+      "shift": 5,
+      "index_width": 2
+    },
+    {
+      "bytes": 32384,
+      "shift": 6,
+      "index_width": 1
+    },
+    {
+      "bytes": 29696,
+      "shift": 7,
+      "index_width": 1
+    },
+    {
+      "bytes": 32768,
+      "shift": 8,
+      "index_width": 1
+    },
+    {
+      "bytes": 40576,
+      "shift": 9,
+      "index_width": 1
+    }
+  ],
+  "property_bytes": 29696,
+  "transition_bytes": 216,
+  "property_inventory_sha256": "621a8732dd0ed162dc783f7f12e116e554ed4463201affaa4f9a6cf1abcd4cf1",
+  "tests": 766,
+  "test_scalars": 1990,
+  "input_sha256": {
+    "DerivedCoreProperties.txt": "24c7fed1195c482faaefd5c1e7eb821c5ee1fb6de07ecdbaa64b56a99da22c08",
+    "GraphemeBreakProperty.txt": "d6b51d1d2ae5c33b451b7ed994b48f1f4dc62b2272a5831e7fd418514a6bae89",
+    "GraphemeBreakTest.txt": "e2d134d2c52919bace503ebb6a551c1855fe1a1faec18478c78fff254a1793ec",
+    "LICENSE.txt": "e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96",
+    "emoji-data.txt": "2cb2bb9455cda83e8481541ecf5b6dfda66a3bb89efa3fa7c5297eccf607b72b"
+  },
+  "output_sha256": {
+    "properties.bin": "e3ce9f91595e33569f4e2e9d8849bc61be7bfef153f4955ab8a8e5ff5c9bcfed",
+    "tables.zig": "f253bb7d780f117d3f8d0db2bcf3314814ff11ac4c8614732b91bc8b2c19e183",
+    "tests.bin": "be96ea3816846cbb2858b64eac639d9e3448904f8ac8a139868042771bf30b8d",
+    "transitions.bin": "33495914fe16c80c5c5c32236d1503c35eccd9a66b567ff8180fff64104af7bf"
+  }
+}

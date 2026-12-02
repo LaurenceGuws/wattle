@@ -126,3 +126,20 @@ text layout and Unicode boundary mechanics may grow in Text; UI owns editable
 field presentation and interaction, not another shaping engine. Applications
 retain storage, policy and scheduling. Remove the old Wattle vendor snapshot;
 migrate Howl to the exact published dependency before retiring its source copy.
+
+## Independent Unicode boundary owner (2 December 2026)
+
+> ok we call it a sibling project, but hmm, then we need to ensure we dont pull in freetype/harfbuzz for a skinny vt build?
+
+> happy with that, do we still have a comp time switch between a semantical and a draw-command output api?
+
+> ok aligned comrade we can continue
+
+Wattle Unicode is a pure Zig sibling of Text. Publish an independently
+acquirable package; canonical VT must not acquire or configure font,
+UI, drawing or window dependencies. Optional draw output is still selected
+through the exact VT-owned module factory. Protect ASCII throughput and
+reuse preclassified grapheme properties in terminal width lookup rather
+than perform a second scalar lookup. One shared rule owner; terminal
+width, presentation flags, retained-cluster eligibility and limits stay
+with VT. Prove the migration before removing the prior machine.

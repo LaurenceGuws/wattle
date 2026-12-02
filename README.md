@@ -9,7 +9,7 @@ Its scope is driven by application requirements, and its implementations
 are qualified against the strongest relevant alternatives in correctness,
 performance and overall efficiency.
 
-Rendering, image, text, UI, windowing and platform capabilities are
+Rendering, image, Unicode, text, UI, windowing and platform capabilities are
 independently selectable packages in one repository. Howl and Wayspot are
 consumers, not scope limits. Applications retain their state, consent,
 editing and scheduling policy; Wattle is not a resident or application
@@ -22,6 +22,7 @@ obligation. SDL remains a comparison reference where capabilities overlap.
 | --- | --- | --- |
 | [wattle-render](wattle-render/README.md) | Drawing, geometry and render resources | Zig standard library |
 | [wattle-image](wattle-image/README.md) | Bounded static raster decoding | Pinned private STB |
+| [wattle-unicode](wattle-unicode/README.md) | Unicode 17 grapheme classification and boundaries | Zig standard library |
 | [wattle-text](wattle-text/README.md) | Font ownership, shaping, glyph rasterization and generated glyphs | FreeType/HarfBuzz, system or pinned bundled |
 | [wattle-ui](wattle-ui/README.md) | Editing, text presentation, controls and optional icons | Render, Text (editing alone: Zig standard library) |
 | [wattle-window](wattle-window/README.md) | Wayland connections, presentation and input | Pinned protocol inputs; optional XKB and libwayland |
@@ -65,7 +66,9 @@ selected by `-Dvulkan-tests=true`. The renderer's private WSI and export
 features (`-Dvulkan-wsi`, `-Dvulkan-dmabuf`) are distinct from the
 window's transport capabilities (`-Dwindow-dmabuf`). See the owning
 package contracts for admission. CPU-only Render fetches no external
-packages. Text may be selected independently with
+packages. Unicode is independent through `-Dpackages=unicode` or its
+standalone child archive, with no font or foreign-library dependency.
+Text may be selected independently with
 `-Dpackages=text`, with `-Dtext-bundled=true` to build its pinned
 dependencies. Neither Text nor plain Render depends on UI or Window. Use `zig build --help` for current options.
 

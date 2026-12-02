@@ -5,7 +5,7 @@ const drawing_bench = render_build.benchmark;
 const zoo = @import("zoo/build_steps.zig");
 
 /// Select independent child roots; UI includes the exact renderer it uses.
-const Package = enum { render, image, text, ui, window, platform };
+const Package = enum { render, image, unicode, text, ui, window, platform };
 
 /// Forward selected child modules and their exact owned qualification graphs.
 pub fn build(b: *std.Build) void {
@@ -45,12 +45,16 @@ pub fn build(b: *std.Build) void {
         const ui = if (ui_editor_only)
             b.dependency("wattle_ui", .{ .target = target, .optimize = optimize, .@"editor-only" = true })
         else
-            b.dependency("wattle_ui", .{ .target = target, .optimize = optimize, .backends = selection.backends, .@"vulkan-tests" = selection.vulkan_tests, .@"vulkan-wsi" = selection.wsi, .@"vulkan-dmabuf" = selection.dmabuf, .@"drawing-bench-workloads" = child_bench.workloads, .@"drawing-bench-out" = child_bench.out, .@"drawing-bench-repeats" = child_bench.repeats, .@"drawing-bench-cpu" = child_bench.cpu, .@"drawing-bench-controller-cpu" = child_bench.controller_cpu, .@"drawing-bench-baseline" = child_bench.baseline, .@"drawing-bench-reference" = child_bench.reference, .@"drawing-bench-cwd" = child_bench.cwd });
+            b.dependency("wattle_ui", .{ .target = target, .optimize = optimize, .@"text-bundled" = text_bundled, .backends = selection.backends, .@"vulkan-tests" = selection.vulkan_tests, .@"vulkan-wsi" = selection.wsi, .@"vulkan-dmabuf" = selection.dmabuf, .@"drawing-bench-workloads" = child_bench.workloads, .@"drawing-bench-out" = child_bench.out, .@"drawing-bench-repeats" = child_bench.repeats, .@"drawing-bench-cpu" = child_bench.cpu, .@"drawing-bench-controller-cpu" = child_bench.controller_cpu, .@"drawing-bench-baseline" = child_bench.baseline, .@"drawing-bench-reference" = child_bench.reference, .@"drawing-bench-cwd" = child_bench.cwd });
         compose(b, ui, test_step, audit, check, bench_options.workloads != .ui);
     }
     if (selected.contains(.render) and (!selected.contains(.ui) or ui_editor_only)) {
         const render = b.dependency("wattle_render", .{ .target = target, .optimize = optimize, .backends = selection.backends, .@"vulkan-tests" = selection.vulkan_tests, .@"vulkan-wsi" = selection.wsi, .@"vulkan-dmabuf" = selection.dmabuf, .@"drawing-bench-workloads" = child_bench.workloads, .@"drawing-bench-out" = child_bench.out, .@"drawing-bench-repeats" = child_bench.repeats, .@"drawing-bench-cpu" = child_bench.cpu, .@"drawing-bench-controller-cpu" = child_bench.controller_cpu, .@"drawing-bench-baseline" = child_bench.baseline, .@"drawing-bench-reference" = child_bench.reference, .@"drawing-bench-cwd" = child_bench.cwd });
         compose(b, render, test_step, audit, check, bench_options.workloads != .ui);
+    }
+    if (selected.contains(.unicode)) {
+        const unicode = b.dependency("wattle_unicode", .{ .target = target, .optimize = optimize });
+        compose(b, unicode, test_step, audit, check, false);
     }
     if (selected.contains(.text) and (!selected.contains(.ui) or ui_editor_only)) {
         const text = b.dependency("wattle_text", .{ .target = target, .optimize = optimize, .bundled = text_bundled });

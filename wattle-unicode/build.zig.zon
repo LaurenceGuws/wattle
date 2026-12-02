@@ -1,0 +1,18 @@
+.{
+    .name = .wattle_unicode,
+    .version = "0.1.0-dev",
+    .fingerprint = 0xfb3f520200623b54,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{},
+    .paths = .{
+        ".gitignore",
+        ".zig-audit.json",
+        "LICENSE",
+        "LICENSES",
+        "README.md",
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "tools",
+    },
+}
