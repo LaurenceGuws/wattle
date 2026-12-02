@@ -20,6 +20,8 @@ The public module is `wattle_text`.
 - `shapeDetailed` uses the same face selection and shaping path, with
   optional explicit horizontal segment direction and caller-owned cluster
   span storage. The ordinary `Glyph` and `Run` layouts are unchanged.
+- `shapeItem` shapes an explicit scalar range, face, ISO 15924 script
+  tag and direction with surrounding paragraph context.
 - `ligatureCarets` queries a configured face's actual OpenType GDEF caret
   positions; it does not calculate a text-field caret.
 - `faceFor` and `glyphForCodepoint` expose low-level face/glyph lookup when a
@@ -68,6 +70,32 @@ coordinates are unshaped: placement, kerning, direction and component
 mapping must be resolved by the later layout owner. No evenly spaced
 caret fallback is implied. Drawing, wrapping, hit testing and Unicode
 boundary mechanics are separate from this low-level contract.
+
+### Contextual item shaping
+
+`FontSet.shapeItem` accepts a complete validated scalar sequence
+and a nonempty half-open item range, an explicit configured face
+index, canonical four-letter script tag and horizontal direction.
+Only the selected range emits glyphs. HarfBuzz receives the supplied
+surrounding context via its item-offset API, and paragraph start/end
+flags reflect the range. The item uses language-neutral `und`;
+language-specific shaping policy is not inferred from the host.
+A syntactically invalid tag or invalid face/range refuses.
+
+Glyph source labels preserve their caller-defined full-input
+identities; returned scalar spans are relative to the item start.
+Input/context and both destination arrays must be disjoint.
+Capacity, missing selected-face coverage and invalid glyph/cluster
+results refuse without publishing either array. As in existing
+coverage selection, explicitly unsupported variation selectors may
+use nominal bases on that selected face. No implicit face retry,
+font substitution or fabricated glyph. This API does not determine
+grapheme-safe or script-safe item ranges; the caller supplies them.
+Contextual joining across adjacent face items is preserved where
+HarfBuzz supports it; cross-item ligatures or full script-specific
+language behavior are not guaranteed. The original shape and
+shapeDetailed paths remain independently specialized, without
+contextual item work or layout dependencies.
 
 ### Bounded horizontal segment layout
 

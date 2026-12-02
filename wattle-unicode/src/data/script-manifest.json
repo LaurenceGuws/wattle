@@ -1,0 +1,21 @@
+{
+  "unicode": "17.0.0",
+  "uax24_revision": 39,
+  "input_sha256": {
+    "PropertyValueAliases.txt": "64e9a5f76f7a1e8b5a47d6a1f9a26522a251208f5276bdfa1559dac7cf2e827a",
+    "ScriptExtensions.txt": "ec2107e58825a1586acee8e0911ce18260394ac8b87e535ca325f1ccbeb06bc6",
+    "Scripts.txt": "9f5e50d3abaee7d6ce09480f325c706f485ae3240912527e651954d2d6b035bf"
+  },
+  "scripts": 176,
+  "extension_sets": 285,
+  "records": 301,
+  "lookup_bytes": 74240,
+  "page_shift": 7,
+  "page_width": 1,
+  "record_width": 2,
+  "inventory_sha256": "756de979eb345a7ef531cbe30356800e65dae843c4562dde92f727d78c4cbd43",
+  "output_sha256": {
+    "script-properties.bin": "f1702d365396f69ceb693199134ade61bdb16e1cea940da792da2253450013ea",
+    "script_tables.zig": "1f1991fab1e5fa145e684bb61197a6ee8b293bb14dd42b9f6b3b679a2504696b"
+  }
+}

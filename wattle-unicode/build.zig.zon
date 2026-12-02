@@ -1,6 +1,6 @@
 .{
     .name = .wattle_unicode,
-    .version = "0.1.1-dev",
+    .version = "0.1.2-dev",
     .fingerprint = 0xfb3f520200623b54,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{},

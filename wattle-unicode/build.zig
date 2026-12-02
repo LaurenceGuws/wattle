@@ -39,6 +39,21 @@ pub fn build(b: *std.Build) void {
         });
         tests.dependOn(&b.addRunArtifact(bidi_proof).step);
     }
+    const scripts = b.option(bool, "scripts", "Include exact Unicode script properties") orelse true;
+    if (scripts) {
+        const module = b.addModule("wattle_unicode_script", .{
+            .root_source_file = b.path("src/script.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        const script_proof = b.addTest(.{
+            .name = "wattle-unicode-script",
+            .root_module = module,
+            .use_llvm = true,
+            .use_lld = false,
+        });
+        tests.dependOn(&b.addRunArtifact(script_proof).step);
+    }
     const audit = b.step("audit", "Audit owned Unicode Zig source");
     const command = b.addSystemCommand(&.{ "zig-audit", "check" });
     command.setCwd(b.path("."));

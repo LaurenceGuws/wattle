@@ -57,6 +57,11 @@ pub const Glyph = engine.Glyph;
 pub const Run = engine.Run;
 /// Horizontal segment direction.
 pub const Direction = engine.Direction;
+/// Explicit contextual shaping item over caller scalar indices.
+pub const Item = engine.Item;
+/// Explicit item shaping failures.
+pub const ItemShapeError = engine.ItemShapeError;
+
 /// Native monotone cluster interval over logical scalars and output glyphs.
 pub const ClusterSpan = engine.ClusterSpan;
 /// Complete borrowed single-segment detailed shaping result.
@@ -151,6 +156,13 @@ pub const FontSet = opaque {
         span_storage: []ClusterSpan,
     ) DetailedShapeError!DetailedRun {
         return fontOwner(self).value.shapeDetailed(&shapeOwner(buffer).value, value, direction, glyph_storage, span_storage);
+    }
+
+    /// Shape the requested face/script/range with surrounding scalar
+    /// context. Returned cluster spans are item-relative, glyph labels
+    /// preserve the full input identities. No automatic face substitution.
+    pub fn shapeItem(self: *FontSet, buffer: *ShapeBuffer, context: Text, item: Item, glyph_storage: []Glyph, span_storage: []ClusterSpan) ItemShapeError!DetailedRun {
+        return fontOwner(self).value.shapeItem(&shapeOwner(buffer).value, context, item, glyph_storage, span_storage);
     }
 
     /// Nominal configured glyph advance before shaping adjustments.

@@ -2,7 +2,8 @@
 
 Pure Zig Unicode 17.0.0 default extended grapheme segmentation (UAX #29
 revision 47) and independently selected bidirectional ordering (UAX #9
-revision 51). No font, libc, renderer, UI, terminal, allocation, or
+revision 51), and exact Script/Script_Extensions properties (UAX #24
+revision 39). No font, libc, renderer, UI, terminal, allocation, or
 foreign-library dependency.
 
 The independent `wattle_unicode` module exports checked scalar
@@ -109,10 +110,47 @@ and `BidiCharacterTest.txt` from the Unicode 17 UCD directory above.
 See `src/data/bidi-manifest.json` and `tools/generate-bidi.py`.
 The same Unicode License V3 applies.
 
-Standalone Unicode includes both proof graphs by default; use
-`-Dbidi=false` to configure only grapheme boundaries. Distribution
-`-Dpackages=unicode` includes both by default, and
-`-Dunicode-bidi=false` selects grapheme-only. Text/UI segment-layout
-selection alone does not configure bidi unless `-Dunicode-bidi=true`
-is requested. Neither grapheme nor low-level Text imports bidi.
+Standalone Unicode includes all three proof graphs by default. Use
+`-Dbidi=false -Dscripts=false` to configure only grapheme boundaries.
+Distribution `-Dpackages=unicode` includes all three by default; use
+`-Dunicode-bidi=false -Dunicode-scripts=false` for grapheme-only.
+Text/UI segment-layout selection alone configures neither optional
+property/ordering module unless explicitly requested. Neither
+grapheme nor low-level Text imports them.
 Historical standalone grapheme-only archives remain immutable.
+
+## Script properties
+
+The independently selectable `wattle_unicode_script` module exposes
+the exact Unicode 17.0.0 primary Script and Script_Extensions set
+for a valid scalar, with canonical four-byte ISO 15924 tags:
+
+```zig
+const p = try script.properties(scalar);
+const primary_tag = script.tag(p.primary);
+const candidates = p.extensions;
+```
+
+The finite Script enum is version-bound; use canonical tags for
+foreign shaping requests. Extension lists are immutable borrowed
+static data. The default extension set is the singleton primary
+Script, not a wildcard; explicit extension sets may differ from
+that primary value. Common, Inherited and Unknown are returned
+as Unicode defines them. Invalid scalars refuse. No normalization,
+script-run resolution or font selection is implied by classification.
+
+The generated lookup is 74,240 bytes, with 176 script identifiers,
+285 deduplicated extension sets and 301 combined property records.
+All code-point slots reconstruct the exact canonical inventory
+digest from the generator. Source files and SHA-256 pins are
+recorded in `src/data/script-manifest.json`:
+`Scripts.txt`, `ScriptExtensions.txt`, `PropertyValueAliases.txt`
+from the Unicode 17 UCD directory. Generate with
+`tools/generate-scripts.py`. The same Unicode License V3 applies.
+
+Standalone `-Dscripts=false` and distribution
+`-Dunicode-scripts=false` omit this module and its proof graph.
+Script classification has no bidi, grapheme, font or foreign
+dependency. Resolving ambiguous/shared scripts into actual shaping
+runs belongs to the later text itemization mechanism, not this
+property API.

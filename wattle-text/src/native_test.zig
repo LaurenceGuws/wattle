@@ -1146,3 +1146,101 @@ test "detailed shaping retains ordered fallback and one-glyph selection" {
         .{ .scalar_start = 0, .scalar_after = 3, .glyph_start = 0, .glyph_after = 1 },
     }, result.spans);
 }
+
+test "contextual shaping preserves item-relative spans and caller source identities" {
+    const font = try text.FontSet.init(std.testing.allocator, .{ .primary = fonts.caret_font, .size = .{ .pixels = 20 } });
+    defer font.deinit();
+    const buffer = try text.ShapeBuffer.init(std.testing.allocator, 16);
+    defer buffer.deinit();
+    const input: text.Text = .{ .codepoints = &.{ 'e', ' ', 'f', 'f', 'i', ' ', 'e' }, .clusters = &.{ 111, 37, 42, 9, 7, 19, 3 } };
+    var glyphs: [16]text.Glyph = undefined;
+    var spans: [16]text.ClusterSpan = undefined;
+    const result = try font.shapeItem(buffer, input, .{ .start = 2, .end = 5, .face_index = 0, .script = "Latn".*, .direction = .left_to_right }, &glyphs, &spans);
+    try std.testing.expectEqual(@as(usize, 1), result.run.glyphs.len);
+    try std.testing.expectEqual(@as(u32, 42), result.run.glyphs[0].cluster);
+    try std.testing.expectEqualSlices(text.ClusterSpan, &.{.{ .scalar_start = 0, .scalar_after = 3, .glyph_start = 0, .glyph_after = 1 }}, result.spans);
+    try std.testing.expectEqual(@as(i32, 1536), result.run.glyphs[0].x_advance);
+    const rtl_input: text.Text = .{ .codepoints = &.{ 'e', ' ', 0x5d0, 0x5d1, ' ', 'e' }, .clusters = &.{ 91, 81, 71, 61, 51, 41 } };
+    const rtl = try font.shapeItem(buffer, rtl_input, .{ .start = 2, .end = 4, .face_index = 0, .script = "Hebr".*, .direction = .right_to_left }, &glyphs, &spans);
+    try std.testing.expectEqual(.right_to_left, rtl.direction);
+    try std.testing.expectEqual(@as(usize, 1), rtl.run.glyphs.len);
+    try std.testing.expectEqual(@as(u32, 71), rtl.run.glyphs[0].cluster);
+    try std.testing.expectEqualSlices(text.ClusterSpan, &.{.{ .scalar_start = 0, .scalar_after = 2, .glyph_start = 0, .glyph_after = 1 }}, rtl.spans);
+    // A following ordinary shape must not inherit explicit script or
+    // direction, paragraph context, language or buffer flags.
+    const ordinary = try font.shape(buffer, .{ .codepoints = &.{ 'f', 'f', 'i' }, .clusters = &.{ 0, 1, 2 } }, &glyphs);
+    try std.testing.expectEqual(@as(usize, 1), ordinary.glyphs.len);
+    try std.testing.expectEqual(@as(i32, 1536), ordinary.glyphs[0].x_advance);
+}
+
+test "explicit item refusal is atomic and never silently changes selected face" {
+    const font = try text.FontSet.init(std.testing.allocator, .{ .primary = fonts.caret_font, .fallbacks = &.{fonts.primary_font}, .size = .{ .pixels = 20 } });
+    defer font.deinit();
+    const buffer = try text.ShapeBuffer.init(std.testing.allocator, 8);
+    defer buffer.deinit();
+    const sentinel: text.Glyph = .{ .id = 1, .cluster = 2, .x_advance = 3, .y_advance = 4, .x_offset = 5, .y_offset = 6 };
+    const marker: text.ClusterSpan = .{ .scalar_start = 7, .scalar_after = 8, .glyph_start = 9, .glyph_after = 10 };
+    var glyphs: [8]text.Glyph = @splat(sentinel);
+    var spans: [8]text.ClusterSpan = @splat(marker);
+    const input: text.Text = .{ .codepoints = &.{ 'e', 0x3bb, 'e' }, .clusters = &.{ 0, 1, 3 } };
+    var item: text.Item = .{ .start = 1, .end = 2, .face_index = 0, .script = "Grek".*, .direction = .left_to_right };
+    try std.testing.expectError(error.MissingGlyph, font.shapeItem(buffer, input, item, &glyphs, &spans));
+    item.face_index = 2;
+    try std.testing.expectError(error.InvalidFace, font.shapeItem(buffer, input, item, &glyphs, &spans));
+    item.face_index = 1;
+    item.script = "1234".*;
+    try std.testing.expectError(error.InvalidScript, font.shapeItem(buffer, input, item, &glyphs, &spans));
+    item.script = "Grek".*;
+    item.end = 4;
+    try std.testing.expectError(error.InvalidItem, font.shapeItem(buffer, input, item, &glyphs, &spans));
+    item.end = 2;
+    try std.testing.expectError(error.InsufficientGlyphs, font.shapeItem(buffer, input, item, glyphs[0..0], &spans));
+    try std.testing.expectError(error.InsufficientClusters, font.shapeItem(buffer, input, item, &glyphs, spans[0..0]));
+    const invalid: text.Text = .{ .codepoints = &.{ 0xd800, 0x3bb, 'e' }, .clusters = input.clusters };
+    try std.testing.expectError(error.InvalidText, font.shapeItem(buffer, invalid, item, &glyphs, &spans));
+    try std.testing.expectEqual(@as([8]text.Glyph, @splat(sentinel)), glyphs);
+    try std.testing.expectEqual(@as([8]text.ClusterSpan, @splat(marker)), spans);
+    const good = try font.shapeItem(buffer, input, item, &glyphs, &spans);
+    try std.testing.expectEqual(@as(u8, 1), good.run.face_index);
+    try std.testing.expectEqual(@as(u32, 1), good.run.glyphs[0].cluster);
+}
+
+test "explicit contextual item shaping preserves Arabic joining across distinct fallback faces" {
+    const full = try text.FontSet.init(std.testing.allocator, .{ .primary = fonts.item_full_font, .size = .{ .pixels = 20 } });
+    defer full.deinit();
+    const split = try text.FontSet.init(std.testing.allocator, .{ .primary = fonts.item_beh_font, .fallbacks = &.{fonts.item_teh_font}, .size = .{ .pixels = 20 } });
+    defer split.deinit();
+    const buffer = try text.ShapeBuffer.init(std.testing.allocator, 16);
+    defer buffer.deinit();
+    const cp = [_]u32{ 0x628, 0x62a, 0x628 };
+    const labels = [_]u32{ 11, 22, 33 };
+    const input: text.Text = .{ .codepoints = &cp, .clusters = &labels };
+    var whole_glyphs: [16]text.Glyph = undefined;
+    var whole_spans: [16]text.ClusterSpan = undefined;
+    const whole = try full.shapeItem(buffer, input, .{ .start = 0, .end = 3, .face_index = 0, .script = "Arab".*, .direction = .right_to_left }, &whole_glyphs, &whole_spans);
+    try std.testing.expectEqual(@as(usize, 3), whole.run.glyphs.len);
+    try std.testing.expectEqual(@as(?u8, null), try split.faceFor(&cp));
+    var glyphs: [8]text.Glyph = undefined;
+    var spans: [8]text.ClusterSpan = undefined;
+    for (0..cp.len) |index| {
+        const face = (try split.faceFor(cp[index..][0..1])).?;
+        try std.testing.expectEqual(@as(u8, @intCast(index % 2)), face);
+        const item: text.Item = .{ .start = @intCast(index), .end = @intCast(index + 1), .face_index = face, .script = "Arab".*, .direction = .right_to_left };
+        const joined = try split.shapeItem(buffer, input, item, &glyphs, &spans);
+        try std.testing.expectEqual(@as(usize, 1), joined.run.glyphs.len);
+        const actual = joined.run.glyphs[0];
+        // All three original fixtures have identical glyph order,
+        // outlines and metrics; only cmap coverage differs.
+        try std.testing.expectEqual(whole.run.glyphs[cp.len - 1 - index], actual);
+        try std.testing.expectEqualSlices(text.ClusterSpan, &.{.{ .scalar_start = 0, .scalar_after = 1, .glyph_start = 0, .glyph_after = 1 }}, joined.spans);
+        const isolated = try split.shapeItem(buffer, .{ .codepoints = cp[index..][0..1], .clusters = labels[index..][0..1] }, .{
+            .start = 0,
+            .end = 1,
+            .face_index = face,
+            .script = "Arab".*,
+            .direction = .right_to_left,
+        }, &glyphs, &spans);
+        try std.testing.expect(actual.id != isolated.run.glyphs[0].id);
+        std.debug.print("ITEM_JOIN logical={d} face={d} joined={d} isolated={d}\n", .{ index, face, actual.id, isolated.run.glyphs[0].id });
+    }
+}

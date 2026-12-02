@@ -169,6 +169,11 @@ fn testFontModule(b: *std.Build) *std.Build.Module {
     // zig-audit: acknowledge panic
     // reason: This deterministic adjusted-ligature proof fixture must be present.
     fonts.addOption([]const u8, "kerned_caret_font", b.root.joinString(b.allocator, "testdata/carets-kerned.ttf") catch @panic("OOM"));
+    for ([_][]const u8{ "full", "beh", "teh" }) |name| {
+        // zig-audit: acknowledge panic
+        // reason: Exact deterministic fixture path is required by the proof graph.
+        fonts.addOption([]const u8, b.fmt("item_{s}_font", .{name}), b.root.joinString(b.allocator, b.fmt("testdata/item-{s}.ttf", .{name})) catch @panic("OOM"));
+    }
     return b.addModule("wattle_text_test_fonts", .{
         .root_source_file = fonts.getOutput(),
     });

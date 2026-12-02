@@ -208,6 +208,19 @@ pub const Run = struct {
 /// Actual horizontal segment direction, or an explicit shaping request.
 pub const Direction = enum { left_to_right, right_to_left };
 
+/// One caller-itemized horizontal shaping range. The surrounding
+/// paragraph remains available as context; only this range emits glyphs.
+pub const Item = struct {
+    start: u32,
+    end: u32,
+    face_index: u8,
+    script: [4]u8,
+    direction: Direction,
+};
+
+/// Failures from explicit item shaping, before publishing either array.
+pub const ItemShapeError = DetailedShapeError || error{ InvalidItem, InvalidFace, InvalidScript };
+
 /// One HarfBuzz monotone cluster group in output order. Scalar intervals
 /// index the input codepoint slice, independently of caller cluster labels.
 pub const ClusterSpan = struct {
@@ -248,6 +261,14 @@ pub const max_ligature_carets = 64;
 const DetailRequest = struct {
     direction: ?Direction,
     storage: []ClusterSpan,
+};
+
+const ItemDetail = struct {
+    direction: ?Direction,
+    storage: []ClusterSpan,
+    context: []const u32,
+    start: u32,
+    script: c.hb_script_t,
 };
 
 fn nativeDirection(direction: Direction) c.hb_direction_t {
@@ -508,6 +529,40 @@ pub const FontSet = struct {
         return self.shapeImpl(true, buffer, text, glyph_storage, .{ .direction = direction, .storage = span_storage });
     }
 
+    /// Shape an explicit face, script and scalar range, with the full
+    /// supplied context. Glyph labels stay caller-defined; span scalar
+    /// indices are relative to the item start. No implicit face retry.
+    pub fn shapeItem(self: *FontSet, buffer: *ShapeBuffer, context: Text, item: Item, glyph_storage: []Glyph, span_storage: []ClusterSpan) ItemShapeError!DetailedRun {
+        try validateText(context);
+        if (context.single_glyph or item.start >= item.end or item.end > context.codepoints.len) return error.InvalidItem;
+        if (item.face_index >= self.faces.len) return error.InvalidFace;
+        if (!std.ascii.isUpper(item.script[0])) return error.InvalidScript;
+        for (item.script[1..]) |ch| if (!std.ascii.isLower(ch)) return error.InvalidScript;
+        const tag = std.mem.readInt(u32, &item.script, .big);
+        const script = c.hb_script_from_iso15924_tag(tag);
+        if (script == c.HB_SCRIPT_INVALID) return error.InvalidScript;
+        const g = std.mem.sliceAsBytes(glyph_storage);
+        const spans = std.mem.sliceAsBytes(span_storage);
+        const cp = std.mem.sliceAsBytes(context.codepoints);
+        const labels = std.mem.sliceAsBytes(context.clusters);
+        if (overlaps(g, spans) or overlaps(g, cp) or overlaps(g, labels) or overlaps(spans, cp) or overlaps(spans, labels)) return error.AliasedStorage;
+        const value: Text = .{
+            .codepoints = context.codepoints[item.start..item.end],
+            .clusters = context.clusters[item.start..item.end],
+        };
+        if (value.codepoints.len > buffer.capacity) return error.InsufficientShapeBuffer;
+        // A caller selects the face. Nominal variants are allowed as in
+        // the existing explicit fallback path; never switch faces here.
+        if (!faceSupportsSequence(self.faces[item.face_index].hb, value.codepoints, true)) return error.MissingGlyph;
+        return self.shapeOnFace(true, true, buffer, value, glyph_storage, item.face_index, .{
+            .direction = item.direction,
+            .storage = span_storage,
+            .context = context.codepoints,
+            .start = item.start,
+            .script = script,
+        });
+    }
+
     fn shapeImpl(
         self: *FontSet,
         comptime detailed: bool,
@@ -529,7 +584,7 @@ pub const FontSet = struct {
             return error.InsufficientShapeBuffer;
         if (!text.single_glyph) {
             const face_index = self.selectFace(text.codepoints) orelse return error.MissingGlyph;
-            return self.shapeOnFace(detailed, buffer, text, glyph_storage, @intCast(face_index), detail);
+            return self.shapeOnFace(detailed, false, buffer, text, glyph_storage, @intCast(face_index), detail);
         }
         const preferred = preferredColour(text.codepoints);
         // An exact variation mapping outranks nominal coverage; within
@@ -538,7 +593,7 @@ pub const FontSet = struct {
         for (0..3) |rank| {
             for (self.faces, 0..) |face, index| {
                 if (faceRank(face, text.codepoints, preferred) != @as(u2, @intCast(rank))) continue;
-                return self.shapeOnFace(detailed, buffer, text, glyph_storage, @intCast(index), detail) catch |failure| switch (failure) {
+                return self.shapeOnFace(detailed, false, buffer, text, glyph_storage, @intCast(index), detail) catch |failure| switch (failure) {
                     error.MissingGlyph, error.InvalidGlyphIdentity => continue,
                     else => return failure,
                 };
@@ -550,11 +605,12 @@ pub const FontSet = struct {
     fn shapeOnFace(
         self: *FontSet,
         comptime detailed: bool,
+        comptime contextual: bool,
         buffer: *ShapeBuffer,
         text: Text,
         glyph_storage: []Glyph,
         face_index: u8,
-        detail: if (detailed) DetailRequest else void,
+        detail: if (contextual) ItemDetail else if (detailed) DetailRequest else void,
     ) (if (detailed) DetailedShapeError!DetailedRun else ShapeError!Run) {
         try validateText(text);
         if (text.codepoints.len > buffer.capacity)
@@ -564,19 +620,29 @@ pub const FontSet = struct {
         c.hb_buffer_clear_contents(buffer.handle);
         // HarfBuzz retains joiners during substitutions, removing
         // default-ignorables only from the final shaped result.
-        c.hb_buffer_set_flags(buffer.handle, if (text.single_glyph) c.HB_BUFFER_FLAG_REMOVE_DEFAULT_IGNORABLES else c.HB_BUFFER_FLAG_DEFAULT);
+        const flags: c.hb_buffer_flags_t = if (contextual) @as(c.hb_buffer_flags_t, (if (detail.start == 0) @as(c_uint, c.HB_BUFFER_FLAG_BOT) else 0) |
+            (if (detail.start + text.codepoints.len == detail.context.len) @as(c_uint, c.HB_BUFFER_FLAG_EOT) else 0)) else if (text.single_glyph) c.HB_BUFFER_FLAG_REMOVE_DEFAULT_IGNORABLES else c.HB_BUFFER_FLAG_DEFAULT;
+        c.hb_buffer_set_flags(buffer.handle, flags);
         defer c.hb_buffer_set_flags(buffer.handle, c.HB_BUFFER_FLAG_DEFAULT);
         try requireHbBuffer(buffer.handle);
+        const context = if (contextual) detail.context else text.codepoints;
+        const item_start: u32 = if (contextual) detail.start else 0;
         c.hb_buffer_add_utf32(
             buffer.handle,
-            text.codepoints.ptr,
-            @intCast(text.codepoints.len),
-            0,
+            context.ptr,
+            @intCast(context.len),
+            item_start,
             @intCast(text.codepoints.len),
         );
         try requireHbBuffer(buffer.handle);
         if (detailed) {
             if (detail.direction) |direction| c.hb_buffer_set_direction(buffer.handle, nativeDirection(direction));
+        }
+        if (contextual) {
+            c.hb_buffer_set_script(buffer.handle, detail.script);
+            // Deterministic language-neutral item lane; language-specific
+            // locl selection is a separate caller policy.
+            c.hb_buffer_set_language(buffer.handle, c.hb_language_from_string("und", 3));
         }
         c.hb_buffer_guess_segment_properties(buffer.handle);
         try requireHbBuffer(buffer.handle);
@@ -594,7 +660,11 @@ pub const FontSet = struct {
         if (info_count > 0 and (infos == null or positions == null))
             return error.HarfBuzzBuffer;
         for (0..info_count) |i| {
-            try validateGlyphInfo(infos[i], text.clusters.len);
+            if (contextual) {
+                if (infos[i].cluster < item_start or infos[i].cluster >= item_start + text.clusters.len)
+                    return error.InvalidShapeResult;
+                if (infos[i].codepoint == 0) return error.InvalidGlyphIdentity;
+            } else try validateGlyphInfo(infos[i], text.clusters.len);
         }
         // Preflight every scaled native position before touching caller storage.
         // Shape errors retain the public all-or-nothing destination contract.
@@ -619,7 +689,7 @@ pub const FontSet = struct {
                 else => return error.UnsupportedSegment,
             };
             const rtl = direction == .right_to_left;
-            if (info_count == 0 or infos[if (rtl) info_count - 1 else 0].cluster != 0)
+            if (info_count == 0 or infos[if (rtl) info_count - 1 else 0].cluster != item_start)
                 return error.IncompleteClusters;
             var count: usize = 1;
             for (1..info_count) |index| {
@@ -633,7 +703,7 @@ pub const FontSet = struct {
             break :blk .{ .direction = direction, .count = count };
         } else {};
         for (glyphs, 0..) |*glyph, i| {
-            const cp_index: usize = infos[i].cluster;
+            const cp_index: usize = infos[i].cluster - item_start;
             glyph.* = .{
                 .id = infos[i].codepoint,
                 .cluster = text.clusters[cp_index],
@@ -657,12 +727,12 @@ pub const FontSet = struct {
             var first: u32 = 0;
             var logical_after: u32 = @intCast(text.codepoints.len);
             for (spans) |*span| {
-                const start = infos[first].cluster;
+                const start = infos[first].cluster - item_start;
                 var after = first + 1;
-                while (after < info_count and infos[after].cluster == start) : (after += 1) {}
+                while (after < info_count and infos[after].cluster == start + item_start) : (after += 1) {}
                 span.* = .{
                     .scalar_start = start,
-                    .scalar_after = if (facts.direction == .right_to_left) logical_after else if (after < info_count) infos[after].cluster else @intCast(text.codepoints.len),
+                    .scalar_after = if (facts.direction == .right_to_left) logical_after else if (after < info_count) infos[after].cluster - item_start else @intCast(text.codepoints.len),
                     .glyph_start = first,
                     .glyph_after = after,
                 };
