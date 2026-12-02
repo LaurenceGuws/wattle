@@ -4,9 +4,9 @@
 fallback selection, OpenType shaping, source-cluster identity, glyph lookup, natural
 alpha rasterization, and caller-sized generated glyph geometry.
 
-It deliberately stops before presentation. Its optional bounded horizontal
-segment layout supplies glyph/caret geometry, not bidi itemization or
-paragraph layout. Windows, widgets, terminal cells, line wrapping,
+It deliberately stops before presentation. Its optional bounded segment and visual line layouts supply retained
+glyph/caret geometry, with independently selected Unicode mechanisms.
+Paragraph wrapping and presentation remain separate. Windows, widgets, terminal cells, line wrapping,
 clipping, GPU resources and application layout belong to its callers.
 
 ## Boundary
@@ -26,6 +26,8 @@ The public module is `wattle_text`.
   positions; it does not calculate a text-field caret.
 - `faceFor` and `glyphForCodepoint` expose low-level face/glyph lookup when a
   caller does not need shaping.
+- `faceCoverage` queries an explicitly chosen face without changing it,
+  distinguishing exact variant coverage, nominal variant fallback and absence.
 - `rasterize` returns a tightly packed bounded alpha mask at the configured font
   size with the glyph's natural bearings. It does not rescale or crop to fit a
   presentation box.
@@ -96,6 +98,84 @@ HarfBuzz supports it; cross-item ligatures or full script-specific
 language behavior are not guaranteed. The original shape and
 shapeDetailed paths remain independently specialized, without
 contextual item work or layout dependencies.
+
+### Retained mixed-direction visual line
+
+The optional `wattle_text_visual` module prepares one bounded, unwrapped
+UTF-8 paragraph using the same Text font owner and Unicode 17 grapheme,
+bidi and script modules. It retains glyphs, visual runs, logical
+grapheme boundaries and visual caret stops in caller-selected arrays.
+No layout heap allocation or retained caller text borrow occurs.
+The caller provides reusable scratch, live fonts and storage.
+
+```zig
+const value = try storage.prepare(font, shaper, &scratch, draft, .{
+    .base = .auto_ltr,
+    .missing_carets = .interpolate,
+});
+const drawing = try value.drawing(font);
+const caret = try value.caret(byte_offset, .downstream);
+const intervals = try value.selection(start, end, interval_storage);
+const hit = try value.hitTest(pointer_x_26_6);
+```
+
+Maximum 512 source scalars and 2048 bytes, 512 items, 1024 glyphs,
+1024 visual stops and 513 logical boundaries. A caller may select
+smaller backing capacities. Visual runs and stops are left-to-right
+visual order, retaining original logical byte ranges, face identity,
+script, level, glyph ranges and physical 26.6 pen positions. The logical
+boundary map identifies both affinities; `unavailable_stop` denotes
+absence. An endpoint with only one admitted stop serves either
+affinity. Equal-x hit testing is deterministic. A selection may yield
+multiple disjoint advance intervals; touching spans coalesce. No
+font discovery, clipping, keyboard policy, IME or rendering is implied.
+
+The planner preserves extended graphemes and shaping context, including
+attached joiners removed from bidi ordering. It intersects concrete
+Script_Extensions constraints across each grapheme and selects compatible
+neighboring script context within an embedding level. Common emoji
+remain Common. Same-level paired Common brackets use the opener's
+script. Each grapheme uses ordered configured face selection; compatible
+ASCII spaces may reuse an adjacent same-script/level face with exact
+coverage. Printable ASCII with full primary coverage has a direct
+identity-order plan. Contextual items retain original surrounding text.
+
+This is a deliberately bounded field-layout admission, not a claim
+of arbitrary paragraph rendering: unresolved/conflicting scripts,
+missing whole-grapheme font coverage, unattached controls, explicit
+bidi formatting controls, split grapheme levels and excessive bracket
+depth refuse. No invisible replacement glyph, arbitrary script choice
+or scalar fallback is supplied. Applications must choose how to admit
+unsupported input and supply appropriate fonts.
+
+Strict caret geometry is the default. The explicit `interpolate`
+policy estimates only missing logical grapheme stops, evenly between
+admitted exact visual anchors, in visual order. Every estimated
+stop is tagged `interpolated`, and `estimatedCount()` reports the
+number. Exact cluster and usable GDEF positions are unchanged.
+`complete()` means every logical boundary has geometry, not that
+all positions are font-provided. The original segment API remains
+strict. Both owners share the same geometry implementation;
+`deriveGeometry` also admits structurally validated detailed item
+results with caller-supplied exact source offsets and boundaries.
+Its destination is unpublished on error and may contain partial
+work.
+
+Borrowed line handles require stable storage and a live font owner.
+Every admitted prepare attempt retires the previous occurrence;
+alias refusal occurs before retirement. Scratch reuse cannot retire
+a different line. Queries do not reshape. Source matching includes
+exact font identity, original bytes and layout options; callers
+invalidate on font fallback-policy changes.
+
+At the distribution root, `-Dtext-visual-layout=true` selects this
+layout and the exact segment/bidi/script dependencies. The full
+default distribution qualifies it. Text/UI-only default selection
+retains segment-only layout; standalone Text may explicitly use
+`-Dvisual-layout=true` (the immutable Unicode 0.1.3-dev dependency).
+The low-level-only and editor-only graphs remain independent.
+Advanced callers use Text's `addVisualModule` and `addVisualProof`
+factories over their already selected module identities.
 
 ### Bounded horizontal segment layout
 

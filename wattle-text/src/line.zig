@@ -15,7 +15,11 @@ pub const max_glyphs = 1024;
 pub const Unit = i32;
 
 /// The provenance of an admitted caret.
-pub const CaretKind = enum { cluster_edge, font_caret };
+pub const CaretKind = enum { cluster_edge, font_caret, interpolated };
+
+/// The caller explicitly chooses how to handle unavailable interior stops.
+/// Interpolated positions are estimates between admitted exact anchors.
+pub const MissingCaretPolicy = enum { strict, interpolate };
 
 /// One exact logical UTF-8 boundary and corresponding visual coordinate.
 pub const Caret = struct {
@@ -146,7 +150,8 @@ pub const Storage = struct {
         self.direction = direction;
         self.font = font;
         if (count == 0) {
-            self.appendCaret(0, 0, .cluster_edge);
+            self.carets[0] = .{ .byte = 0, .x = 0, .kind = .cluster_edge };
+            self.caret_count = 1;
         } else {
             const shaped = try font.shapeDetailed(shaper, .{
                 .codepoints = scratch.codepoints[0..count],
@@ -155,80 +160,168 @@ pub const Storage = struct {
             self.face = shaped.run.face_index;
             self.glyph_count = @intCast(shaped.run.glyphs.len);
             if (shaped.direction != direction) return error.UnsupportedGeometry;
-            const rtl = direction == .right_to_left;
-            var pen: i64 = 0;
-            for (shaped.spans) |span| {
-                const group = shaped.run.glyphs[span.glyph_start..span.glyph_after];
-                var width: i64 = 0;
-                for (group) |glyph| {
-                    if (glyph.y_advance != 0) return error.UnsupportedGeometry;
-                    width += glyph.x_advance;
-                }
-                if (width < 0 or pen + width > std.math.maxInt(Unit)) return error.UnsupportedGeometry;
-                const start = span.scalar_start;
-                const end = span.scalar_after;
-                const left = if (rtl) end else start;
-                const right = if (rtl) start else end;
-                if (scratch.breaks[left]) self.appendCaret(scratch.offsets[left], @intCast(pen), .cluster_edge);
-                // Admit GDEF only for an unambiguous one-glyph cluster
-                // with one grapheme per input scalar. Combining clusters
-                // can have fewer graphemes than components; do not guess
-                // that correspondence. Font coordinates must be ordered
-                // and strictly inside the actual shaped advance interval.
-                if (group.len == 1 and end - start > 1 and scratch.breaks[start] and scratch.breaks[end]) {
-                    const all_components = for (scratch.breaks[start..end]) |br| {
-                        if (!br) break false;
-                    } else true;
-                    const glyph = group[0];
-                    if (all_components and glyph.x_offset == 0 and glyph.x_advance == try font.glyphHorizontalAdvance(self.face, glyph.id)) {
-                        var positions: [text.max_ligature_carets]i32 = undefined;
-                        const carets = font.ligatureCarets(self.face, glyph.id, direction, &positions) catch |err| switch (err) {
-                            error.CaretLimit, error.InsufficientCarets => &.{},
-                            else => return err,
-                        };
-                        if (carets.len == end - start - 1) {
-                            var prior: i64 = 0;
-                            const usable = for (carets) |raw| {
-                                const x = @as(i64, glyph.x_offset) + raw;
-                                if (x <= prior or x >= width) break false;
-                                prior = x;
-                            } else true;
-                            if (usable) {
-                                for (carets, 0..) |raw, index| {
-                                    const logical = if (rtl) end - 1 - @as(u32, @intCast(index)) else start + 1 + @as(u32, @intCast(index));
-                                    self.appendCaret(scratch.offsets[logical], @intCast(pen + glyph.x_offset + raw), .font_caret);
-                                }
-                            }
-                        }
-                    }
-                }
-                pen += width;
-                if (scratch.breaks[right]) self.appendCaret(scratch.offsets[right], @intCast(pen), .cluster_edge);
-            }
-            self.advance = @intCast(pen);
+            const geometry = try deriveAdmitted(font, shaped, scratch.offsets[0 .. count + 1], scratch.breaks[0 .. count + 1], self.carets, boundaries, .strict);
+            self.caret_count = @intCast(geometry.carets.len);
+            self.advance = geometry.advance;
         }
         @memcpy(self.bytes[0..bytes.len], bytes);
         self.byte_len = @intCast(bytes.len);
         self.ready = true;
         return .{ .storage = self, .generation = self.generation };
     }
+};
 
-    fn appendCaret(self: *Storage, byte: u32, x: Unit, kind: CaretKind) void {
-        if (self.caret_count != 0) {
-            const last = self.carets[self.caret_count - 1];
-            // Adjacent shaped groups share the same logical edge.
-            if (last.byte == byte) {
-                std.debug.assert(last.x == x);
-                return;
-            }
-            std.debug.assert(last.x <= x);
-            std.debug.assert(if (self.direction == .left_to_right) last.byte < byte else last.byte > byte);
-        }
-        std.debug.assert(self.caret_count < self.carets.len);
-        self.carets[self.caret_count] = .{ .byte = byte, .x = x, .kind = kind };
-        self.caret_count += 1;
+/// Borrowed advance geometry from the same exact shaped result.
+/// The caller owns the destination; interpolated stops are never exact.
+pub const Geometry = struct {
+    advance: Unit,
+    carets: []const Caret,
+    boundary_count: u32,
+    estimated_count: u32,
+
+    /// Every supplied logical grapheme boundary has a position.
+    pub fn complete(self: Geometry) bool {
+        return self.carets.len == self.boundary_count;
     }
 };
+
+/// Derive geometry for a caller-itemized shaped segment. Offsets and
+/// breaks have one entry per scalar plus the end, and must be the exact
+/// source identities and Unicode grapheme boundaries of that item.
+/// The shaped result must come from the supplied live font. This function
+/// checks the structural partition before interpreting it. The destination
+/// has room for every grapheme boundary; no allocation occurs. On error
+/// its partially written contents are not a published geometry result.
+pub fn deriveGeometry(font: *text.FontSet, shaped: text.DetailedRun, offsets: []const u32, breaks: []const bool, destination: []Caret, policy: MissingCaretPolicy) Error!Geometry {
+    if (offsets.len == 0 or offsets.len != breaks.len or offsets.len > max_scalars + 1 or !breaks[0] or !breaks[breaks.len - 1])
+        return error.UnsupportedGeometry;
+    const n = offsets.len - 1;
+    if (shaped.run.glyphs.len > max_glyphs or shaped.spans.len > n) return error.UnsupportedGeometry;
+    const out = std.mem.sliceAsBytes(destination);
+    if (overlap(out, std.mem.sliceAsBytes(offsets)) or overlap(out, std.mem.sliceAsBytes(breaks)) or
+        overlap(out, std.mem.sliceAsBytes(shaped.spans)) or overlap(out, std.mem.sliceAsBytes(shaped.run.glyphs))) return error.AliasedStorage;
+    for (1..offsets.len) |i| if (offsets[i] <= offsets[i - 1]) return error.UnsupportedGeometry;
+    var boundary_count: usize = 0;
+    for (breaks) |yes| if (yes) {
+        boundary_count += 1;
+    };
+    if (boundary_count > destination.len) return error.InsufficientCarets;
+    const rtl = shaped.direction == .right_to_left;
+    var scalar: usize = if (rtl) n else 0;
+    var glyph: usize = 0;
+    for (shaped.spans) |span| {
+        if (span.scalar_start >= span.scalar_after or span.scalar_after > n or
+            span.glyph_start != glyph or span.glyph_after <= glyph or span.glyph_after > shaped.run.glyphs.len) return error.UnsupportedGeometry;
+        if (if (rtl) span.scalar_after != scalar else span.scalar_start != scalar) return error.UnsupportedGeometry;
+        scalar = if (rtl) span.scalar_start else span.scalar_after;
+        glyph = span.glyph_after;
+    }
+    if (scalar != (if (rtl) @as(usize, 0) else n) or glyph != shaped.run.glyphs.len) return error.UnsupportedGeometry;
+    return switch (policy) {
+        .strict => deriveAdmitted(font, shaped, offsets, breaks, destination, @intCast(boundary_count), .strict),
+        .interpolate => deriveAdmitted(font, shaped, offsets, breaks, destination, @intCast(boundary_count), .interpolate),
+    };
+}
+
+const GeometryBuilder = struct {
+    offsets: []const u32,
+    breaks: []const bool,
+    destination: []Caret,
+    rtl: bool,
+    count: usize = 0,
+    estimates: u32 = 0,
+    previous: usize = 0,
+
+    fn append(self: *GeometryBuilder, index: usize, x: Unit, kind: CaretKind, comptime policy: MissingCaretPolicy) void {
+        if (self.count != 0) {
+            const prior = self.destination[self.count - 1];
+            if (self.previous == index) {
+                std.debug.assert(prior.x == x);
+                return;
+            }
+            std.debug.assert(prior.x <= x);
+            std.debug.assert(if (self.rtl) self.previous > index else self.previous < index);
+            if (policy == .interpolate) {
+                const first = @min(self.previous, index);
+                const after = @max(self.previous, index);
+                var missing: i64 = 0;
+                for (self.breaks[first + 1 .. after]) |br| if (br) {
+                    missing += 1;
+                };
+                var step: i64 = 0;
+                for (first + 1..after) |i| {
+                    const logical = if (self.rtl) after - (i - first) else i;
+                    if (!self.breaks[logical]) continue;
+                    step += 1;
+                    self.destination[self.count] = .{
+                        .byte = self.offsets[logical],
+                        .x = @intCast(@as(i64, prior.x) + @divFloor((@as(i64, x) - prior.x) * step, missing + 1)),
+                        .kind = .interpolated,
+                    };
+                    self.count += 1;
+                    self.estimates += 1;
+                }
+            }
+        }
+        std.debug.assert(self.count < self.destination.len);
+        self.destination[self.count] = .{ .byte = self.offsets[index], .x = x, .kind = kind };
+        self.count += 1;
+        self.previous = index;
+    }
+};
+
+fn deriveAdmitted(font: *text.FontSet, shaped: text.DetailedRun, offsets: []const u32, breaks: []const bool, destination: []Caret, boundary_count: u32, comptime policy: MissingCaretPolicy) Error!Geometry {
+    var builder: GeometryBuilder = .{ .offsets = offsets, .breaks = breaks, .destination = destination, .rtl = shaped.direction == .right_to_left };
+    const rtl = builder.rtl;
+    var pen: i64 = 0;
+    if (offsets.len == 1) builder.append(0, 0, .cluster_edge, policy);
+    for (shaped.spans) |span| {
+        const group = shaped.run.glyphs[span.glyph_start..span.glyph_after];
+        var width: i64 = 0;
+        for (group) |glyph| {
+            if (glyph.y_advance != 0) return error.UnsupportedGeometry;
+            width += glyph.x_advance;
+        }
+        if (width < 0 or pen + width > std.math.maxInt(Unit)) return error.UnsupportedGeometry;
+        const start = span.scalar_start;
+        const end = span.scalar_after;
+        const left = if (rtl) end else start;
+        const right = if (rtl) start else end;
+        if (breaks[left]) builder.append(left, @intCast(pen), .cluster_edge, policy);
+        // Preserve the exact R29 GDEF admission rule. Never claim an
+        // adjusted or ambiguous glyph's interior positions are exact.
+        if (group.len == 1 and end - start > 1 and breaks[start] and breaks[end]) {
+            const all_components = for (breaks[start..end]) |br| {
+                if (!br) break false;
+            } else true;
+            const glyph = group[0];
+            if (all_components and glyph.x_offset == 0 and glyph.x_advance == try font.glyphHorizontalAdvance(shaped.run.face_index, glyph.id)) {
+                var positions: [text.max_ligature_carets]i32 = undefined;
+                const carets = font.ligatureCarets(shaped.run.face_index, glyph.id, shaped.direction, &positions) catch |err| switch (err) {
+                    error.CaretLimit, error.InsufficientCarets => &.{},
+                    else => return err,
+                };
+                if (carets.len == end - start - 1) {
+                    var prior: i64 = 0;
+                    const usable = for (carets) |raw| {
+                        const x = @as(i64, glyph.x_offset) + raw;
+                        if (x <= prior or x >= width) break false;
+                        prior = x;
+                    } else true;
+                    if (usable) {
+                        for (carets, 0..) |raw, index| {
+                            const logical = if (rtl) end - 1 - @as(u32, @intCast(index)) else start + 1 + @as(u32, @intCast(index));
+                            builder.append(logical, @intCast(pen + glyph.x_offset + raw), .font_caret, policy);
+                        }
+                    }
+                }
+            }
+        }
+        pen += width;
+        if (breaks[right]) builder.append(right, @intCast(pen), .cluster_edge, policy);
+    }
+    return .{ .advance = @intCast(pen), .carets = destination[0..builder.count], .boundary_count = boundary_count, .estimated_count = builder.estimates };
+}
 
 fn overlap(a: []const u8, b: []const u8) bool {
     if (a.len == 0 or b.len == 0) return false;

@@ -208,6 +208,9 @@ pub const Run = struct {
 /// Actual horizontal segment direction, or an explicit shaping request.
 pub const Direction = enum { left_to_right, right_to_left };
 
+/// Coverage quality of one explicitly selected configured font face.
+pub const FaceCoverage = enum { absent, nominal_variant, exact };
+
 /// One caller-itemized horizontal shaping range. The surrounding
 /// paragraph remains available as context; only this range emits glyphs.
 pub const Item = struct {
@@ -787,6 +790,17 @@ pub const FontSet = struct {
         try validateCodepoints(codepoints);
         const index = self.selectFace(codepoints) orelse return null;
         return @intCast(index);
+    }
+
+    /// Check one configured face without selecting or changing it.
+    /// Exact variation mappings are distinguished from nominal fallback.
+    pub fn faceCoverage(self: *FontSet, face_index: u8, codepoints: []const u32) error{ InvalidFace, InvalidText, TextTooLong }!FaceCoverage {
+        try validateCodepoints(codepoints);
+        if (face_index >= self.faces.len) return error.InvalidFace;
+        const face = self.faces[face_index];
+        if (faceSupportsSequence(face.hb, codepoints, false)) return .exact;
+        if (faceSupportsSequence(face.hb, codepoints, true)) return .nominal_variant;
+        return .absent;
     }
 
     /// Returns the exact selected-face glyph for one Unicode scalar.

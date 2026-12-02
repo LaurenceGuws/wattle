@@ -1244,3 +1244,20 @@ test "explicit contextual item shaping preserves Arabic joining across distinct 
         std.debug.print("ITEM_JOIN logical={d} face={d} joined={d} isolated={d}\n", .{ index, face, actual.id, isolated.run.glyphs[0].id });
     }
 }
+
+test "explicit face coverage distinguishes exact nominal and absent variants" {
+    const set = try text.FontSet.init(std.testing.allocator, .{
+        .primary = fonts.primary_font,
+        .fallbacks = &.{fonts.symbol_font},
+        .size = .{ .pixels = 16 },
+    });
+    defer set.deinit();
+    try std.testing.expectEqual(.exact, try set.faceCoverage(0, &.{'0'}));
+    try std.testing.expectEqual(.nominal_variant, try set.faceCoverage(0, &.{ '0', 0xfe00 }));
+    try std.testing.expectEqual(.exact, try set.faceCoverage(1, &.{ '0', 0xfe00 }));
+    try std.testing.expectEqual(.absent, try set.faceCoverage(0, &.{0x10ffff}));
+    try std.testing.expectEqual(.absent, try set.faceCoverage(0, &.{0xfe00}));
+    try std.testing.expectError(error.InvalidFace, set.faceCoverage(2, &.{'0'}));
+    try std.testing.expectError(error.InvalidText, set.faceCoverage(0, &.{0xd800}));
+    try std.testing.expectEqual(@as(?u8, 1), try set.faceFor(&.{ '0', 0xfe00 }));
+}

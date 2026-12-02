@@ -85,10 +85,23 @@ pub fn build(b: *std.Build) void {
     // Distribution and advanced consumers can supply their already-owned
     // module identity through the same build factory.
     const line_layout = b.option(bool, "line-layout", "Include bounded horizontal segment layout") orelse true;
+    const visual_layout = b.option(bool, "visual-layout", "Include bounded mixed-direction visual line layout") orelse false;
+    if (visual_layout and !line_layout) {
+        std.log.err("visual-layout requires line-layout", .{});
+        std.process.exit(1);
+    }
     if (line_layout) {
-        const unicode = b.dependency("wattle_unicode", .{ .target = target, .optimize = optimize });
+        const unicode = if (visual_layout)
+            b.dependency("wattle_unicode_visual", .{ .target = target, .optimize = optimize, .bidi = true, .scripts = true })
+        else
+            b.dependency("wattle_unicode", .{ .target = target, .optimize = optimize });
         const line = addLineModule(b, b.path("."), target, optimize, module, unicode.module("wattle_unicode"));
         test_step.dependOn(addLineProof(b, b.path("."), target, optimize, line, module, test_fonts));
+        if (visual_layout) {
+            const visual = addVisualModule(b, b.path("."), target, optimize, line, unicode.module("wattle_unicode_bidi"), unicode.module("wattle_unicode_script"));
+            test_step.dependOn(addVisualProof(b, b.path("."), target, optimize, visual, test_fonts));
+            test_step.dependOn(&unicode.builder.top_level_steps.get("test").?.step);
+        }
     }
     check.dependOn(test_step);
     b.default_step = check;
@@ -110,6 +123,28 @@ pub fn addLineProof(b: *std.Build, package_root: std.Build.LazyPath, target: std
     proof.addImport("wattle_text", text);
     proof.addImport("test_fonts", fonts);
     const tests = b.addTest(.{ .name = "wattle-text-line", .root_module = proof, .use_llvm = true, .use_lld = false });
+    return &b.addRunArtifact(tests).step;
+}
+
+/// Compose visual layout over the exact caller-selected segment,
+/// grapheme, bidi and script modules, without another font owner.
+pub fn addVisualModule(b: *std.Build, package_root: std.Build.LazyPath, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, line: *std.Build.Module, bidi: *std.Build.Module, scripts: *std.Build.Module) *std.Build.Module {
+    const visual = b.addModule("wattle_text_visual", .{ .root_source_file = package_root.path(b, "src/visual.zig"), .target = target, .optimize = optimize });
+    visual.addImport("wattle_text_line", line);
+    visual.addImport("wattle_text", line.import_table.get("wattle_text").?);
+    visual.addImport("wattle_unicode", line.import_table.get("wattle_unicode").?);
+    visual.addImport("wattle_unicode_bidi", bidi);
+    visual.addImport("wattle_unicode_script", scripts);
+    return visual;
+}
+
+/// Qualify the same visual module identity supplied to the consumer.
+pub fn addVisualProof(b: *std.Build, package_root: std.Build.LazyPath, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, visual: *std.Build.Module, fonts: *std.Build.Module) *std.Build.Step {
+    const proof = b.createModule(.{ .root_source_file = package_root.path(b, "src/visual_test.zig"), .target = target, .optimize = optimize });
+    proof.addImport("wattle_text_visual", visual);
+    proof.addImport("wattle_text", visual.import_table.get("wattle_text").?);
+    proof.addImport("test_fonts", fonts);
+    const tests = b.addTest(.{ .name = "wattle-text-visual", .root_module = proof, .use_llvm = true, .use_lld = false });
     return &b.addRunArtifact(tests).step;
 }
 

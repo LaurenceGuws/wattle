@@ -59,6 +59,8 @@ pub const Run = engine.Run;
 pub const Direction = engine.Direction;
 /// Explicit contextual shaping item over caller scalar indices.
 pub const Item = engine.Item;
+/// Coverage quality of one selected face.
+pub const FaceCoverage = engine.FaceCoverage;
 /// Explicit item shaping failures.
 pub const ItemShapeError = engine.ItemShapeError;
 
@@ -183,6 +185,12 @@ pub const FontSet = opaque {
         codepoints: []const u32,
     ) error{ InvalidText, TextTooLong }!?u8 {
         return fontOwner(self).value.faceFor(codepoints);
+    }
+
+    /// Query exact or nominal-variant coverage on a specific face.
+    /// No face selection, allocation or font-owner mutation occurs.
+    pub fn faceCoverage(self: *FontSet, face_index: u8, codepoints: []const u32) error{ InvalidFace, InvalidText, TextTooLong }!FaceCoverage {
+        return fontOwner(self).value.faceCoverage(face_index, codepoints);
     }
 
     /// Returns the selected face's exact glyph identity for one scalar.

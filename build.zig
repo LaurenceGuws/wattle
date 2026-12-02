@@ -25,10 +25,13 @@ pub fn build(b: *std.Build) void {
     const line_layout = b.option(bool, "text-line-layout", "Include bounded horizontal text layout") orelse text_selected;
     if (line_layout and !text_selected) render_build.Selection.refuse("text-line-layout requires Text or full UI");
     const unicode_selected = selected.contains(.unicode) or line_layout;
-    const unicode_bidi = b.option(bool, "unicode-bidi", "Include the independent bidi ordering module") orelse selected.contains(.unicode);
+    const visual_requested = b.option(bool, "text-visual-layout", "Include bounded mixed-direction visual line layout");
+    const unicode_bidi = b.option(bool, "unicode-bidi", "Include the independent bidi ordering module") orelse (selected.contains(.unicode) or (visual_requested orelse false));
     if (unicode_bidi and !unicode_selected) render_build.Selection.refuse("unicode-bidi requires Unicode or text layout");
-    const unicode_scripts = b.option(bool, "unicode-scripts", "Include the independent script property module") orelse selected.contains(.unicode);
+    const unicode_scripts = b.option(bool, "unicode-scripts", "Include the independent script property module") orelse (selected.contains(.unicode) or (visual_requested orelse false));
     if (unicode_scripts and !unicode_selected) render_build.Selection.refuse("unicode-scripts requires Unicode or text layout");
+    const visual_layout = visual_requested orelse (line_layout and unicode_bidi and unicode_scripts);
+    if (visual_layout and (!line_layout or !unicode_bidi or !unicode_scripts)) render_build.Selection.refuse("text-visual-layout requires segment layout, bidi and scripts");
 
     const selection = render_build.Selection.read(b, "renderer-backends");
     const window_dmabuf = b.option(bool, "window-dmabuf", "Include Zig-wire DMA-BUF protocol ownership") orelse false;
@@ -57,7 +60,7 @@ pub fn build(b: *std.Build) void {
         const ui = if (ui_editor_only)
             b.dependency("wattle_ui", .{ .target = target, .optimize = optimize, .@"editor-only" = true })
         else
-            b.dependency("wattle_ui", .{ .target = target, .optimize = optimize, .@"text-bundled" = text_bundled, .@"text-line-layout" = line_layout, .@"unicode-bidi" = unicode_bidi and line_layout, .@"unicode-scripts" = unicode_scripts and line_layout, .backends = selection.backends, .@"vulkan-tests" = selection.vulkan_tests, .@"vulkan-wsi" = selection.wsi, .@"vulkan-dmabuf" = selection.dmabuf, .@"drawing-bench-workloads" = child_bench.workloads, .@"drawing-bench-out" = child_bench.out, .@"drawing-bench-repeats" = child_bench.repeats, .@"drawing-bench-cpu" = child_bench.cpu, .@"drawing-bench-controller-cpu" = child_bench.controller_cpu, .@"drawing-bench-baseline" = child_bench.baseline, .@"drawing-bench-reference" = child_bench.reference, .@"drawing-bench-cwd" = child_bench.cwd });
+            b.dependency("wattle_ui", .{ .target = target, .optimize = optimize, .@"text-bundled" = text_bundled, .@"text-line-layout" = line_layout, .@"text-visual-layout" = visual_layout, .@"unicode-bidi" = unicode_bidi and line_layout, .@"unicode-scripts" = unicode_scripts and line_layout, .backends = selection.backends, .@"vulkan-tests" = selection.vulkan_tests, .@"vulkan-wsi" = selection.wsi, .@"vulkan-dmabuf" = selection.dmabuf, .@"drawing-bench-workloads" = child_bench.workloads, .@"drawing-bench-out" = child_bench.out, .@"drawing-bench-repeats" = child_bench.repeats, .@"drawing-bench-cpu" = child_bench.cpu, .@"drawing-bench-controller-cpu" = child_bench.controller_cpu, .@"drawing-bench-baseline" = child_bench.baseline, .@"drawing-bench-reference" = child_bench.reference, .@"drawing-bench-cwd" = child_bench.cwd });
         compose(b, ui, test_step, audit, check, bench_options.workloads != .ui);
     }
     if (selected.contains(.render) and (!selected.contains(.ui) or ui_editor_only)) {
@@ -77,6 +80,10 @@ pub fn build(b: *std.Build) void {
         if (line_layout) {
             const line = text_build.addLineModule(b, text.path("."), target, optimize, text.module("wattle_text"), unicode.?.module("wattle_unicode"));
             test_step.dependOn(text_build.addLineProof(b, text.path("."), target, optimize, line, text.module("wattle_text"), text.module("wattle_text_test_fonts")));
+            if (visual_layout) {
+                const visual = text_build.addVisualModule(b, text.path("."), target, optimize, line, unicode.?.module("wattle_unicode_bidi"), unicode.?.module("wattle_unicode_script"));
+                test_step.dependOn(text_build.addVisualProof(b, text.path("."), target, optimize, visual, text.module("wattle_text_test_fonts")));
+            }
         }
     }
     if (selected.contains(.image)) {

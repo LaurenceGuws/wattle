@@ -45,10 +45,12 @@ pub fn build(b: *std.Build) void {
     const bundled = b.option(bool, "text-bundled", "Build pinned Text dependencies") orelse false;
     const text = b.dependency("wattle_text", .{ .target = target, .optimize = optimize, .bundled = bundled, .@"line-layout" = false });
     const line_layout = b.option(bool, "text-line-layout", "Include bounded horizontal text layout") orelse true;
-    const unicode_bidi = b.option(bool, "unicode-bidi", "Include the independent bidi ordering module") orelse false;
+    const visual_layout = b.option(bool, "text-visual-layout", "Include bounded mixed-direction visual line layout") orelse false;
+    const unicode_bidi = b.option(bool, "unicode-bidi", "Include the independent bidi ordering module") orelse visual_layout;
     if (unicode_bidi and !line_layout) render_build.Selection.refuse("unicode-bidi requires text layout");
-    const unicode_scripts = b.option(bool, "unicode-scripts", "Include the independent script property module") orelse false;
+    const unicode_scripts = b.option(bool, "unicode-scripts", "Include the independent script property module") orelse visual_layout;
     if (unicode_scripts and !line_layout) render_build.Selection.refuse("unicode-scripts requires text layout");
+    if (visual_layout and (!line_layout or !unicode_bidi or !unicode_scripts)) render_build.Selection.refuse("text-visual-layout requires segment layout, bidi and scripts");
 
     if (line_layout) {
         const unicode = b.dependency("wattle_unicode", .{ .target = target, .optimize = optimize, .bidi = unicode_bidi, .scripts = unicode_scripts });
@@ -58,6 +60,10 @@ pub fn build(b: *std.Build) void {
         if (unicode_scripts) forward(b, "wattle_unicode_script", unicode.module("wattle_unicode_script"));
         const line = text_build.addLineModule(b, text.path("."), target, optimize, text.module("wattle_text"), shared);
         test_step.dependOn(text_build.addLineProof(b, text.path("."), target, optimize, line, text.module("wattle_text"), text.module("wattle_text_test_fonts")));
+        if (visual_layout) {
+            const visual = text_build.addVisualModule(b, text.path("."), target, optimize, line, unicode.module("wattle_unicode_bidi"), unicode.module("wattle_unicode_script"));
+            test_step.dependOn(text_build.addVisualProof(b, text.path("."), target, optimize, visual, text.module("wattle_text_test_fonts")));
+        }
         test_step.dependOn(&unicode.builder.top_level_steps.get("test").?.step);
         audit.dependOn(&unicode.builder.top_level_steps.get("audit").?.step);
         check.dependOn(&unicode.builder.top_level_steps.get("check").?.step);

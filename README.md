@@ -23,7 +23,7 @@ obligation. SDL remains a comparison reference where capabilities overlap.
 | [wattle-render](wattle-render/README.md) | Drawing, geometry and render resources | Zig standard library |
 | [wattle-image](wattle-image/README.md) | Bounded static raster decoding | Pinned private STB |
 | [wattle-unicode](wattle-unicode/README.md) | Unicode 17 grapheme boundaries, bidi and script properties | Zig standard library |
-| [wattle-text](wattle-text/README.md) | Font ownership, shaping, glyph rasterization and bounded segment layout | FreeType/HarfBuzz; Unicode for layout |
+| [wattle-text](wattle-text/README.md) | Font ownership, shaping, glyph rasterization and bounded visual line layout | FreeType/HarfBuzz; Unicode for layout |
 | [wattle-ui](wattle-ui/README.md) | Editing, text presentation, controls and optional icons | Render, Text (editing alone: Zig standard library) |
 | [wattle-window](wattle-window/README.md) | Wayland connections, presentation and input | Pinned protocol inputs; optional XKB and libwayland |
 | [wattle-platform](wattle-platform/README.md) | Clipboard transfers and focused selection ownership | Zig standard library; caller-selected Window API for clipboard |
@@ -74,7 +74,9 @@ Text may be selected independently with
 `-Dpackages=text`, with `-Dtext-bundled=true` to build its pinned
 dependencies. Text includes the optional bounded segment layout and
 its exact Unicode module; use `-Dtext-line-layout=false` for only the
-low-level font engine. Neither Text nor plain Render depends on UI or Window. Use `zig build --help` for current options.
+low-level font engine. Select full visual-line layout with
+`-Dtext-visual-layout=true`; this also selects bidi and script properties.
+The default full distribution qualifies visual layout. Neither Text nor plain Render depends on UI or Window. Use `zig build --help` for current options.
 
 ## Consume
 
