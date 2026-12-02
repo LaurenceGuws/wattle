@@ -4,7 +4,7 @@ const render_build = @import("wattle_render");
 /// The exact renderer build-selection vocabulary, not a second selector.
 pub const BackendSet = render_build.BackendSet;
 
-/// Export native UI, the exact renderer module and the pinned text engine.
+/// Export native UI, the exact renderer module and the exact Text module.
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = optimizeOption(b);
@@ -41,7 +41,8 @@ pub fn build(b: *std.Build) void {
         b.step("vulkan-bench-build", "Build renderer sampling benchmarks").dependOn(&render.builder.top_level_steps.get("vulkan-bench-build").?.step);
         b.step("vulkan-bench", "Measure matched CPU and Vulkan sampling").dependOn(&render.builder.top_level_steps.get("vulkan-bench").?.step);
     }
-    const text = b.dependency("howl_text", .{ .target = target, .optimize = optimize });
+    const bundled = b.option(bool, "text-bundled", "Build pinned Text dependencies") orelse false;
+    const text = b.dependency("wattle_text", .{ .target = target, .optimize = optimize, .bundled = bundled });
     const font = b.path("assets/fonts/NotoSans-Regular.ttf");
 
     const module = b.addModule("wattle_ui", .{
@@ -51,7 +52,10 @@ pub fn build(b: *std.Build) void {
     });
     module.addImport("wattle_render", render.module("wattle_render"));
     module.addImport("wattle_ui_editor", editor);
-    module.addImport("howl_text", text.module("howl_text"));
+    module.addImport("wattle_text", text.module("wattle_text"));
+    forward(b, "wattle_text", text.module("wattle_text"));
+    forward(b, "wattle_text_test_fonts", text.module("wattle_text_test_fonts"));
+    b.addNamedLazyPath("wattle_text_test_font", text.namedLazyPath("wattle_text_test_font"));
     module.addAnonymousImport("NotoSans-Regular.ttf", .{ .root_source_file = font });
     forward(b, "wattle_render", render.module("wattle_render"));
     if (selection.gpu()) forward(b, "wattle_render_vulkan_frame", render.module("wattle_render_vulkan_frame"));
@@ -76,6 +80,9 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(icon_tests).step);
     test_step.dependOn(&render.builder.top_level_steps.get("test").?.step);
 
+    test_step.dependOn(&text.builder.top_level_steps.get("test").?.step);
+    audit.dependOn(&text.builder.top_level_steps.get("audit").?.step);
+    check.dependOn(&text.builder.top_level_steps.get("check").?.step);
     audit.dependOn(&render.builder.top_level_steps.get("audit").?.step);
     check.dependOn(&render.builder.top_level_steps.get("check").?.step);
 }

@@ -41,6 +41,10 @@ pub const PointSize = engine.PointSize;
 pub const Size = engine.Size;
 /// Borrows bounded font paths and one exact native size during construction.
 pub const Config = engine.Config;
+/// One borrowed on-demand font file and collection face index.
+pub const FallbackFile = engine.FallbackFile;
+/// Names optional native face admission failures.
+pub const AppendError = engine.AppendError;
 /// Borrows font bytes only during construction; successful owners retain independent copies.
 pub const MemoryConfig = engine.MemoryConfig;
 /// Describes validated nonzero font-derived text geometry.
@@ -53,6 +57,10 @@ pub const Glyph = engine.Glyph;
 pub const Run = engine.Run;
 /// Owns one bounded tightly packed glyph alpha mask and validated baseline placement.
 pub const Raster = engine.Raster;
+/// Names tightly packed glyph pixel formats.
+pub const RasterFormat = engine.RasterFormat;
+/// Owns either an alpha mask or straight RGBA intrinsic-colour glyph.
+pub const GlyphRaster = engine.GlyphRaster;
 
 const FontOwner = struct {
     value: engine.FontSet,
@@ -98,6 +106,12 @@ pub const FontSet = opaque {
         return fontOwnerConst(self).value.metrics;
     }
 
+    /// Adds a supporting native fallback without relocating existing face indices.
+    /// Unsupported, repeated, or over-limit candidates do not change this owner.
+    pub fn appendFallback(self: *FontSet, source: FallbackFile, codepoints: []const u32) AppendError!bool {
+        return fontOwner(self).value.appendFallback(source, codepoints);
+    }
+
     /// Shapes one validated sequence into caller-owned glyph storage.
     pub fn shape(
         self: *FontSet,
@@ -112,7 +126,7 @@ pub const FontSet = opaque {
         );
     }
 
-    /// Returns the first configured face covering one complete valid sequence.
+    /// Prefers exact whole-sequence variants, then nominal bases for unsupported selectors.
     pub fn faceFor(
         self: *FontSet,
         codepoints: []const u32,
@@ -141,6 +155,27 @@ pub const FontSet = opaque {
             face_index,
             glyph_id,
         );
+    }
+    /// Preserves intrinsic font colour when available; ordinary glyphs remain alpha.
+    pub fn rasterizeGlyph(
+        self: *FontSet,
+        allocator: std.mem.Allocator,
+        face_index: u8,
+        glyph_id: u32,
+    ) RasterError!GlyphRaster {
+        return fontOwner(self).value.rasterizeGlyph(allocator, face_index, glyph_id);
+    }
+    /// Re-rasterizes substantial outline overflow to a caller-owned ink width.
+    /// Natural alpha rasterization and the FontSet's configured size stay intact.
+    pub fn rasterizeGlyphFitted(
+        self: *FontSet,
+        allocator: std.mem.Allocator,
+        face_index: u8,
+        glyph_id: u32,
+        maximum_width: u16,
+        tolerated_overflow: u16,
+    ) RasterError!GlyphRaster {
+        return fontOwner(self).value.rasterizeGlyphFitted(allocator, face_index, glyph_id, maximum_width, tolerated_overflow);
     }
 };
 

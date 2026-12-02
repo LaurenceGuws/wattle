@@ -5,7 +5,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const test_fonts = testFontModule(b);
     // Foreign proof callers receive an asset through its owning package.
-    b.addNamedLazyPath("howl_text_test_font", b.path("testdata/primary.ttf"));
+    b.addNamedLazyPath("wattle_text_test_font", b.path("testdata/primary.ttf"));
     const bundled = b.option(bool, "bundled", "Build pinned FreeType/HarfBuzz for this target") orelse false;
     const module = addModule(b, b.path("."), target, optimize, bundled);
     // Tests exercise the same module recipe exported to external consumers.
@@ -13,9 +13,9 @@ pub fn build(b: *std.Build) void {
     const tested = module;
 
     const tests = b.addTest(.{
-        .name = "howl-text",
+        .name = "wattle-text",
         .root_module = tested,
-        .use_llvm = false,
+        .use_llvm = true,
         .use_lld = false,
     });
 
@@ -24,12 +24,31 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    contract.addImport("howl_text", tested);
+    contract.addImport("wattle_text", tested);
     contract.addImport("test_fonts", test_fonts);
     const contract_tests = b.addTest(.{
-        .name = "howl-text-contract",
+        .name = "wattle-text-contract",
         .root_module = contract,
-        .use_llvm = false,
+        .use_llvm = true,
+        .use_lld = false,
+    });
+
+    const engine_contract = b.createModule(.{
+        .root_source_file = b.path("src/engine.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    // Both test roots borrow the same immutable native link recipe. All build
+    // allocations live in the Build arena; neither root mutates this list.
+    engine_contract.link_objects = module.link_objects;
+    engine_contract.link_libc = module.link_libc;
+    engine_contract.link_libcpp = module.link_libcpp;
+    engine_contract.addImport("native_c", module.import_table.get("native_c").?);
+    engine_contract.addImport("test_fonts", test_fonts);
+    const engine_tests = b.addTest(.{
+        .name = "wattle-text-engine",
+        .root_module = engine_contract,
+        .use_llvm = true,
         .use_lld = false,
     });
 
@@ -38,11 +57,11 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    generated_contract.addImport("howl_text", tested);
+    generated_contract.addImport("wattle_text", tested);
     const generated_tests = b.addTest(.{
-        .name = "howl-text-generated",
+        .name = "wattle-text-generated",
         .root_module = generated_contract,
-        .use_llvm = false,
+        .use_llvm = true,
         .use_lld = false,
     });
 
@@ -54,16 +73,19 @@ pub fn build(b: *std.Build) void {
     check.dependOn(audit);
     check.dependOn(&tests.step);
     check.dependOn(&contract_tests.step);
+    check.dependOn(&engine_tests.step);
     check.dependOn(&generated_tests.step);
 
     const test_step = b.step("test", "Run native text shaping and rasterization proofs");
     test_step.dependOn(&b.addRunArtifact(tests).step);
     test_step.dependOn(&b.addRunArtifact(contract_tests).step);
+    test_step.dependOn(&b.addRunArtifact(engine_tests).step);
     test_step.dependOn(&b.addRunArtifact(generated_tests).step);
+    check.dependOn(test_step);
     b.default_step = check;
 }
 
-/// Exposes the maintained howl-text module recipe to workspace consumers.
+/// Exposes the maintained wattle-text module recipe to workspace consumers.
 pub fn addModule(
     b: *std.Build,
     package_root: std.Build.LazyPath,
@@ -81,7 +103,7 @@ pub fn addModule(
     }
 
     const native_c = nativeCModule(b, target, optimize);
-    const module = b.addModule("howl_text", .{
+    const module = b.addModule("wattle_text", .{
         .root_source_file = package_root.path(b, "src/text.zig"),
         .target = target,
         .optimize = optimize,
@@ -106,8 +128,14 @@ fn testFontModule(b: *std.Build) *std.Build.Module {
     fonts.addOption([]const u8, "normal_ligature_font", b.root.joinString(b.allocator, "testdata/fira-code-medium.otf") catch @panic("OOM"));
     // zig-audit: acknowledge panic
     // reason: Build graph construction has no recoverable allocator/configuration path here; aborting preserves the build-owner contract.
+    fonts.addOption([]const u8, "colour_font", b.root.joinString(b.allocator, "testdata/colour.ttf") catch @panic("OOM"));
+    // zig-audit: acknowledge panic
+    // reason: Build graph construction cannot proceed without the deterministic negative font fixture path.
+    fonts.addOption([]const u8, "decomposed_colour_font", b.root.joinString(b.allocator, "testdata/colour-decomposed.ttf") catch @panic("OOM"));
+    // zig-audit: acknowledge panic
+    // reason: Build graph construction cannot proceed without its bounded test-font path; allocator exhaustion is fatal to this build process.
     fonts.addOption([]const u8, "mono_font", b.root.joinString(b.allocator, "testdata/mono.bdf") catch @panic("OOM"));
-    return b.addModule("howl_text_test_fonts", .{
+    return b.addModule("wattle_text_test_fonts", .{
         .root_source_file = fonts.getOutput(),
     });
 }
@@ -121,6 +149,7 @@ fn nativeCModule(
     const header = headers.add("howl-text-native.h",
         \\#include <ft2build.h>
         \\#include <freetype/freetype.h>
+        \\#include <freetype/ftsizes.h>
         \\#include <freetype/tttables.h>
         \\#include <harfbuzz/hb.h>
         \\#include <harfbuzz/hb-ft.h>

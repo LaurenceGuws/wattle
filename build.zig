@@ -5,7 +5,7 @@ const drawing_bench = render_build.benchmark;
 const zoo = @import("zoo/build_steps.zig");
 
 /// Select independent child roots; UI includes the exact renderer it uses.
-const Package = enum { render, image, ui, window, platform };
+const Package = enum { render, image, text, ui, window, platform };
 
 /// Forward selected child modules and their exact owned qualification graphs.
 pub fn build(b: *std.Build) void {
@@ -17,6 +17,7 @@ pub fn build(b: *std.Build) void {
         .full;
     const ui_editor_only = b.option(bool, "ui-editor-only", "Select UI editing without presentation or font dependencies") orelse false;
     if (ui_editor_only and !selected.contains(.ui)) render_build.Selection.refuse("ui-editor-only requires the UI package");
+    const text_bundled = b.option(bool, "text-bundled", "Build pinned FreeType/HarfBuzz for selected Text") orelse false;
     const selection = render_build.Selection.read(b, "renderer-backends");
     const window_dmabuf = b.option(bool, "window-dmabuf", "Include Zig-wire DMA-BUF protocol ownership") orelse false;
     selection.validate(target, selected.contains(.render) or (selected.contains(.ui) and !ui_editor_only));
@@ -50,6 +51,10 @@ pub fn build(b: *std.Build) void {
     if (selected.contains(.render) and (!selected.contains(.ui) or ui_editor_only)) {
         const render = b.dependency("wattle_render", .{ .target = target, .optimize = optimize, .backends = selection.backends, .@"vulkan-tests" = selection.vulkan_tests, .@"vulkan-wsi" = selection.wsi, .@"vulkan-dmabuf" = selection.dmabuf, .@"drawing-bench-workloads" = child_bench.workloads, .@"drawing-bench-out" = child_bench.out, .@"drawing-bench-repeats" = child_bench.repeats, .@"drawing-bench-cpu" = child_bench.cpu, .@"drawing-bench-controller-cpu" = child_bench.controller_cpu, .@"drawing-bench-baseline" = child_bench.baseline, .@"drawing-bench-reference" = child_bench.reference, .@"drawing-bench-cwd" = child_bench.cwd });
         compose(b, render, test_step, audit, check, bench_options.workloads != .ui);
+    }
+    if (selected.contains(.text) and (!selected.contains(.ui) or ui_editor_only)) {
+        const text = b.dependency("wattle_text", .{ .target = target, .optimize = optimize, .bundled = text_bundled });
+        compose(b, text, test_step, audit, check, false);
     }
     if (selected.contains(.image)) {
         const image = b.dependency("wattle_image", .{ .target = target, .optimize = optimize });
@@ -114,6 +119,9 @@ fn compose(b: *std.Build, child: *std.Build.Dependency, test_step: *std.Build.St
         // zig-audit: acknowledge panic
         // reason: Build configuration cannot recover from allocation failure.
         b.modules.put(b.allocator, entry.key_ptr.*, entry.value_ptr.*) catch @panic("OOM");
+    }
+    for (child.builder.named_lazy_paths.keys(), child.builder.named_lazy_paths.values()) |name, path| {
+        b.addNamedLazyPath(name, path);
     }
     if (forward_drawing) {
         for ([_][]const u8{ "drawing-bench-build", "drawing-bench" }) |name| {

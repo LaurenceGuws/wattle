@@ -1,7 +1,7 @@
 # wattle-ui
 
 Native immediate-mode UI composition over the exact wattle-render module.
-Uses the pinned Howl Text font engine (FreeType/HarfBuzz) and embedded Noto
+Uses Wattle Text (FreeType/HarfBuzz) and embedded Noto
 Sans. No SDL or window dependency. Build from this package root in the
 complete Wattle distribution, or import wattle_ui from Wattle's root.
 The original UI source and Noto Sans asset derive from Wayspot `7b16355`;
@@ -38,7 +38,7 @@ painter when changing raster density. Measurement has no frame dependency.
 Drawing validates the exact live managed canvas and owner before uploads;
 empty/clipped text is harmless. Rendering uses the renderer's encoded-domain Alpha8 source-over contract. Logical pen
 advances, bearings, widths, fallback and ordinary wrap decisions retain
-Howl Text shaping. Explicit input limit 16 KiB; each shape
+Wattle Text shaping. Explicit input limit 16 KiB; each shape
 consumes at most 512 scalars with 1024 glyph storage. Single-line width/draw
 use that prefix, and wrapped lines split at the scalar cap rather than
 consume unshaped tail text.

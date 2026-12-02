@@ -9,7 +9,7 @@ Its scope is driven by application requirements, and its implementations
 are qualified against the strongest relevant alternatives in correctness,
 performance and overall efficiency.
 
-Rendering, image, UI, windowing and platform capabilities are
+Rendering, image, text, UI, windowing and platform capabilities are
 independently selectable packages in one repository. Howl and Wayspot are
 consumers, not scope limits. Applications retain their state, consent,
 editing and scheduling policy; Wattle is not a resident or application
@@ -22,7 +22,8 @@ obligation. SDL remains a comparison reference where capabilities overlap.
 | --- | --- | --- |
 | [wattle-render](wattle-render/README.md) | Drawing, geometry and render resources | Zig standard library |
 | [wattle-image](wattle-image/README.md) | Bounded static raster decoding | Pinned private STB |
-| [wattle-ui](wattle-ui/README.md) | Text, widgets and optional icons | Render, pinned Howl Text |
+| [wattle-text](wattle-text/README.md) | Font ownership, shaping, glyph rasterization and generated glyphs | FreeType/HarfBuzz, system or pinned bundled |
+| [wattle-ui](wattle-ui/README.md) | Editing, text presentation, controls and optional icons | Render, Text (editing alone: Zig standard library) |
 | [wattle-window](wattle-window/README.md) | Wayland connections, presentation and input | Pinned protocol inputs; optional XKB and libwayland |
 | [wattle-platform](wattle-platform/README.md) | Clipboard transfers and focused selection ownership | Zig standard library; caller-selected Window API for clipboard |
 
@@ -55,7 +56,7 @@ zig build test -Dpackages=window -Dwindow-backends=native -Dwindow-input=false
 ```
 
 Repeat `-Dpackages=NAME` for multiple selections. UI includes its exact
-renderer unless explicitly selected with `-Dui-editor-only=true`. That
+Text and renderer unless explicitly selected with `-Dui-editor-only=true`. That
 selection exports the dependency-free `wattle_ui_editor` module without
 configuring the UI font or presentation graph. Rendering and window transport selections are independent.
 Render defaults to `-Drenderer-backends=cpu`; opt into the private
@@ -64,7 +65,9 @@ selected by `-Dvulkan-tests=true`. The renderer's private WSI and export
 features (`-Dvulkan-wsi`, `-Dvulkan-dmabuf`) are distinct from the
 window's transport capabilities (`-Dwindow-dmabuf`). See the owning
 package contracts for admission. CPU-only Render fetches no external
-packages. Use `zig build --help` for current options.
+packages. Text may be selected independently with
+`-Dpackages=text`, with `-Dtext-bundled=true` to build its pinned
+dependencies. Neither Text nor plain Render depends on UI or Window. Use `zig build --help` for current options.
 
 ## Consume
 

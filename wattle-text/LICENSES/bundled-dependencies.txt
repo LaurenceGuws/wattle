@@ -3,7 +3,7 @@ Bundled Howl text dependency notices
 
 The bundled builds use these upstream sources without changing their
 shaping or rasterization implementations. Source package hashes are recorded
-in mods/howl-text/build.zig.zon. Preserve these notices with distributed artifacts.
+in howl-text/build.zig.zon. Preserve these notices with distributed artifacts.
 The ordinary native build continues to use the platform's system libraries.
 
 FreeType: https://github.com/freetype/freetype

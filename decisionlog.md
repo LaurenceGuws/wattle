@@ -110,3 +110,19 @@ editing and editable presentation, with Howl tab rename and Wayspot
 search as independent consumers. Applications retain their draft
 storage, focus, shortcuts, consent, actions, style and scheduling.
 Do not make a mandatory widget tree or another text-shaping owner.
+
+## Text ownership transfer (2 December 2026)
+
+> comrade, I propose lifting text from howl, into wattle.
+> but its a bit terminal shaped atm not general text boxy type api? I have no idea what these should look like optimally?
+
+> ok aligned comrade lets do it!
+
+Wattle Text succeeds Howl Text as the independent owner of font loading,
+metrics, fallback, shaping, glyph rasterization and generated glyph production.
+Move the existing engine first, preserve the low-level path and all proof/asset
+provenance. Text and Render remain independent; UI composes them. General
+text layout and Unicode boundary mechanics may grow in Text; UI owns editable
+field presentation and interaction, not another shaping engine. Applications
+retain storage, policy and scheduling. Remove the old Wattle vendor snapshot;
+migrate Howl to the exact published dependency before retiring its source copy.

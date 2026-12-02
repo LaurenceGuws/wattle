@@ -1,6 +1,6 @@
-# howl-text
+# wattle-text
 
-`howl-text` is a bounded reusable Zig text-production module: font loading, metrics,
+`wattle-text` is a bounded reusable Zig text-production module: font loading, metrics,
 fallback selection, OpenType shaping, source-cluster identity, glyph lookup, natural
 alpha rasterization, and caller-sized generated glyph geometry.
 
@@ -10,7 +10,7 @@ callers.
 
 ## Boundary
 
-The public module is `howl_text`.
+The public module is `wattle_text`.
 
 - `FontSet` owns one primary font plus an ordered bounded fallback list.
 - `ShapeBuffer` owns reusable bounded HarfBuzz shaping storage.
@@ -59,8 +59,13 @@ requirement of generated glyph production.
 
 The library currently uses the system FreeType and HarfBuzz libraries and libc.
 Fallback selection is intentionally simple: one complete input sequence is
-shaped with the first configured face that covers every scalar in that
-sequence. Rich script-itemization and per-span fallback are not hidden behind a
+shaped with the first configured face that covers the complete sequence,
+including explicit variation mappings. If no face covers all requested variants,
+a second ordered pass accepts nominal base glyphs for unsupported selectors.
+The original input and source clusters still reach HarfBuzz; selectors do not
+turn a supported base into a missing glyph. Missing bases remain errors.
+This follows [Unicode's unsupported-variation guidance](https://www.unicode.org/faq/vs.html).
+Rich script-itemization and per-span fallback are not hidden behind a
 pretend-generic abstraction; they can be added when a real consumer earns that
 requirement.
 
@@ -82,6 +87,21 @@ Deterministic redistributed font assets and proof fixtures are documented in
 `LICENSES/test-fonts.txt`. `primary.ttf` and `symbols.ttf` are also canonical shared
 assets consumed by maintained hosts; downstream product copies must remain byte-identical.
 Generated-glyph provenance is documented in `LICENSES/generated-glyphs.txt`.
+
+## Intrinsic colour glyphs
+
+The alpha-only rasterize API keeps its byte contract. rasterizeGlyph returns an
+explicit alpha8 or straight-RGBA raster. Native premultiplied BGRA is filtered
+before conversion, so translucent edges keep their colour. Both source bitmap
+extents and output byte counts are validated before copying.
+
+Non-scalable bitmap fonts select the nearest available strike when the requested
+size is unavailable. Shaping positions, raster dimensions and bearings share the
+same scale. Terminal allocation and clipping remain caller/output policy. rasterizeGlyphFitted can
+re-rasterize scalable outlines to a caller-supplied width and overflow allowance;
+a temporary native size restores the exact original shaping size on every exit. Colour format
+availability follows the configured FreeType build: COLRv0 needs no image codec;
+CBDT/PNG fonts additionally require FreeType PNG support.
 
 ## Owned font bytes
 

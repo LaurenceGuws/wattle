@@ -1,7 +1,7 @@
 //! Bounded shaping and renderer-local Alpha8 glyph resources. Font shaping
-//! and natural rasterization remain exclusively in pinned Howl Text.
+//! and natural rasterization remain exclusively in Wattle Text.
 const std = @import("std");
-const text = @import("howl_text");
+const text = @import("wattle_text");
 const render = @import("wattle_render");
 
 const font_bytes = @embedFile("NotoSans-Regular.ttf");

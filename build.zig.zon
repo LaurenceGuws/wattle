@@ -6,6 +6,7 @@
     .dependencies = .{
         .wattle_render = .{ .path = "wattle-render" },
         .wattle_image = .{ .path = "wattle-image" },
+        .wattle_text = .{ .path = "wattle-text" },
         .wattle_ui = .{ .path = "wattle-ui" },
         .wattle_window = .{ .path = "wattle-window" },
         .wattle_platform = .{ .path = "wattle-platform" },
@@ -28,6 +29,6 @@
         "wattle-image",
         "wattle-window",
         "wattle-platform",
-        "vendor/howl-text",
+        "wattle-text",
     },
 }

@@ -72,7 +72,7 @@ pub fn addModule(
     if (wasm) translated.defineCMacro("__wasm_exception_handling__", "1");
     translated.addIncludePath(ft_include);
     translated.addIncludePath(hb_include);
-    const module = b.addModule("howl_text", .{
+    const module = b.addModule("wattle_text", .{
         .root_source_file = package_root.path(b, "src/text.zig"),
         .target = target,
         .optimize = optimize,

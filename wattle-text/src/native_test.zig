@@ -1,7 +1,7 @@
 //! Proves selected native text capability with deterministic licensed fonts.
 
 const std = @import("std");
-const text = @import("howl_text");
+const text = @import("wattle_text");
 const fonts = @import("test_fonts");
 
 test "public font operations retain exact error sets" {
@@ -75,6 +75,48 @@ test "font set shapes primary and ordered whole-sequence fallback" {
     try std.testing.expectEqual(@as(u8, 1), variation_fallback.face_index);
     try std.testing.expect(variation_fallback.glyphs.len > 0);
     for (variation_fallback.glyphs) |glyph| try std.testing.expect(glyph.id != 0);
+}
+
+test "on-demand fallback preserves selected face indices and releases rejected candidates" {
+    const set = try text.FontSet.init(std.testing.allocator, .{
+        .primary = fonts.primary_font,
+        .size = .{ .pixels = 18 },
+    });
+    defer set.deinit();
+
+    const symbol = [_]u32{0xe0b0};
+    try std.testing.expectEqual(@as(?u8, 0), try set.faceFor(&.{'a'}));
+    try std.testing.expectEqual(@as(?u8, null), try set.faceFor(&symbol));
+    try std.testing.expectError(error.InvalidConfig, set.appendFallback(.{ .path = "" }, &symbol));
+    try std.testing.expectError(error.InvalidText, set.appendFallback(.{ .path = fonts.symbol_font }, &.{0xd800}));
+    try std.testing.expectError(error.FontOpen, set.appendFallback(.{ .path = "/font-does-not-exist-for-howl-u29" }, &symbol));
+    try std.testing.expect(!try set.appendFallback(.{ .path = fonts.symbol_font }, &.{0x10ffff}));
+    try std.testing.expectEqual(@as(?u8, null), try set.faceFor(&symbol));
+
+    try std.testing.expect(try set.appendFallback(.{ .path = fonts.symbol_font }, &symbol));
+    try std.testing.expect(!try set.appendFallback(.{ .path = fonts.symbol_font }, &symbol));
+    try std.testing.expectEqual(@as(?u8, 0), try set.faceFor(&.{'a'}));
+    try std.testing.expectEqual(@as(?u8, 1), try set.faceFor(&symbol));
+    var run = try shapeOwned(set, std.testing.allocator, .{
+        .codepoints = &symbol,
+        .clusters = &.{0},
+    });
+    defer run.deinit();
+    try std.testing.expectEqual(@as(u8, 1), run.face_index);
+    try std.testing.expectError(error.FontOpen, set.appendFallback(.{ .path = fonts.symbol_font, .collection_index = 123456 }, &symbol));
+    try std.testing.expectEqual(@as(?u8, 1), try set.faceFor(&symbol));
+}
+
+test "on-demand fallback respects the same finite configured face bound" {
+    const fallbacks: [text.max_fallbacks][]const u8 = @splat(fonts.symbol_font);
+    const set = try text.FontSet.init(std.testing.allocator, .{
+        .primary = fonts.primary_font,
+        .fallbacks = &fallbacks,
+        .size = .{ .pixels = 18 },
+    });
+    defer set.deinit();
+    try std.testing.expect(!try set.appendFallback(.{ .path = fonts.symbol_font }, &.{0xe0b0}));
+    try std.testing.expectEqual(@as(?u8, 1), try set.faceFor(&.{0xe0b0}));
 }
 
 test "OpenType shaping preserves caller clusters and applies substitutions" {
@@ -238,7 +280,7 @@ test "font set reports missing glyph and remains reusable" {
         .clusters = &cluster,
     }));
 
-    const missing_variation = [_]u32{ '0', 0xfe0f };
+    const missing_variation = [_]u32{ 0x10ffff, 0xfe0f };
     const variation_clusters = [_]u32{ 1, 1 };
     try std.testing.expectError(error.MissingGlyph, shapeOwned(set, std.testing.allocator, .{
         .codepoints = &missing_variation,
@@ -779,4 +821,186 @@ test "memory fallback owns its bytes and preserves variation glyphs and masks" {
         try std.testing.expectEqual(lhs.top, rhs.top);
         try std.testing.expectEqualSlices(u8, lhs.pixels, rhs.pixels);
     }
+}
+
+test "intrinsic colour is straight RGBA while the alpha API keeps its contract" {
+    const set = try text.FontSet.init(std.testing.allocator, .{
+        .primary = fonts.primary_font,
+        .fallbacks = &.{fonts.colour_font},
+        .size = .{ .pixels = 20 },
+    });
+    defer set.deinit();
+    const face = (try set.faceFor(&.{0x1f600})).?;
+    try std.testing.expectEqual(@as(u8, 1), face);
+    // ZWJ is a shaping instruction, not a requirement for a visible cmap glyph.
+    try std.testing.expectEqual(@as(?u8, 1), try set.faceFor(&.{ 0x1f600, 0x200d, 0x1f600 }));
+    try std.testing.expectEqual(@as(?u8, null), try set.faceFor(&.{0x200d}));
+    const id = try set.glyphForCodepoint(face, 0x1f600);
+    var color = try set.rasterizeGlyph(std.testing.allocator, face, id);
+    defer color.deinit();
+    try std.testing.expectEqual(text.RasterFormat.rgba8, color.format);
+    const raster = color.raster;
+    try std.testing.expectEqual(@as(usize, raster.width) * raster.height * 4, raster.pixels.len);
+    var red = false;
+    var translucent_blue = false;
+    for (0..@as(usize, raster.width) * raster.height) |pixel| {
+        const rgba = raster.pixels[pixel * 4 ..][0..4];
+        red = red or (rgba[0] > 240 and rgba[1] == 0 and rgba[2] == 0 and rgba[3] > 240);
+        translucent_blue = translucent_blue or (rgba[0] == 0 and rgba[1] == 0 and rgba[2] > 240 and rgba[3] >= 120 and rgba[3] <= 136);
+    }
+    try std.testing.expect(red and translucent_blue);
+    var alpha = try set.rasterize(std.testing.allocator, face, id);
+    defer alpha.deinit();
+    try std.testing.expectEqual(@as(usize, alpha.width) * alpha.height, alpha.pixels.len);
+    const ordinary = try set.glyphForCodepoint(0, 'M');
+    var produced = try set.rasterizeGlyph(std.testing.allocator, 0, ordinary);
+    defer produced.deinit();
+    var original = try set.rasterize(std.testing.allocator, 0, ordinary);
+    defer original.deinit();
+    try std.testing.expectEqual(text.RasterFormat.alpha8, produced.format);
+    try std.testing.expectEqualSlices(u8, original.pixels, produced.raster.pixels);
+}
+
+test "fixed bitmap fallback scales shaping and raster to requested pixels" {
+    const native = try text.FontSet.init(std.testing.allocator, .{
+        .primary = fonts.primary_font,
+        .fallbacks = &.{fonts.mono_font},
+        .size = .{ .pixels = 8 },
+    });
+    defer native.deinit();
+    const small = try text.FontSet.init(std.testing.allocator, .{
+        .primary = fonts.primary_font,
+        .fallbacks = &.{fonts.mono_font},
+        .size = .{ .pixels = 4 },
+    });
+    defer small.deinit();
+    const cp: u21 = 0x41;
+    const id = try native.glyphForCodepoint(1, cp);
+    var before = try native.rasterize(std.testing.allocator, 1, id);
+    defer before.deinit();
+    var after = try small.rasterize(std.testing.allocator, 1, id);
+    defer after.deinit();
+    try std.testing.expect(after.width < before.width and after.height < before.height);
+    try std.testing.expectEqual((@as(u32, before.width) + 1) / 2, after.width);
+}
+
+test "outline fitting preserves complete symbol and restores shaping size on success and allocation failure" {
+    const set = try text.FontSet.init(std.testing.allocator, .{
+        .primary = fonts.primary_font,
+        .fallbacks = &.{fonts.colour_font},
+        .size = .{ .pixels = 20 },
+    });
+    defer set.deinit();
+    const id = try set.glyphForCodepoint(1, 0x25b2);
+    var natural = try set.rasterize(std.testing.allocator, 1, id);
+    defer natural.deinit();
+    const width: u16 = 9;
+    try std.testing.expect(natural.width > width + 2);
+    const metrics = set.metrics();
+    var before = try shapeOwned(set, std.testing.allocator, .{ .codepoints = &.{0x25b2}, .clusters = &.{0} });
+    defer before.deinit();
+    var fitted = try set.rasterizeGlyphFitted(std.testing.allocator, 1, id, width, 2);
+    defer fitted.deinit();
+    try std.testing.expectEqual(text.RasterFormat.alpha8, fitted.format);
+    try std.testing.expect(fitted.raster.width <= width);
+    try std.testing.expect(fitted.raster.height < natural.height);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, fitAllocation, .{ set, id });
+    var after = try shapeOwned(set, std.testing.allocator, .{ .codepoints = &.{0x25b2}, .clusters = &.{0} });
+    defer after.deinit();
+    try std.testing.expectEqual(metrics, set.metrics());
+    try std.testing.expectEqualSlices(text.Glyph, before.glyphs, after.glyphs);
+    var restored = try set.rasterize(std.testing.allocator, 1, id);
+    defer restored.deinit();
+    try std.testing.expectEqual(natural.width, restored.width);
+    try std.testing.expectEqual(natural.height, restored.height);
+    try std.testing.expectEqual(natural.left, restored.left);
+    try std.testing.expectEqual(natural.top, restored.top);
+    try std.testing.expectEqualSlices(u8, natural.pixels, restored.pixels);
+}
+
+fn fitAllocation(allocator: std.mem.Allocator, set: *text.FontSet, id: u32) !void {
+    var raster = try set.rasterizeGlyphFitted(allocator, 1, id, 9, 2);
+    defer raster.deinit();
+}
+
+test "unsupported variants retain a supported base after exact fallback selection" {
+    const set = try text.FontSet.init(std.testing.allocator, .{
+        .primary = fonts.primary_font,
+        .fallbacks = &.{fonts.symbol_font},
+        .size = .{ .pixels = 16 },
+    });
+    defer set.deinit();
+    // An explicit variation in a later face outranks nominal primary coverage.
+    try std.testing.expectEqual(@as(?u8, 1), try set.faceFor(&.{ '0', 0xfe00 }));
+    for ([_]u32{ 0xfe0e, 0xfe0f, 0xe0100, 0xe01ef }) |selector| {
+        const sequence = [_]u32{ '0', selector };
+        try std.testing.expectEqual(@as(?u8, 0), try set.faceFor(&sequence));
+        var nominal = try shapeOwned(set, std.testing.allocator, .{
+            .codepoints = &.{'0'},
+            .clusters = &.{71},
+        });
+        defer nominal.deinit();
+        var variant = try shapeOwned(set, std.testing.allocator, .{
+            .codepoints = &sequence,
+            .clusters = &.{ 71, 71 },
+        });
+        defer variant.deinit();
+        try std.testing.expectEqual(@as(u8, 0), variant.face_index);
+        try std.testing.expect(variant.glyphs.len != 0);
+        try std.testing.expectEqual(nominal.glyphs[0].id, variant.glyphs[0].id);
+        var nominal_advance: i64 = 0;
+        for (nominal.glyphs) |glyph| nominal_advance += glyph.x_advance;
+        var variant_advance: i64 = 0;
+        for (variant.glyphs) |glyph| {
+            try std.testing.expectEqual(@as(u32, 71), glyph.cluster);
+            variant_advance += glyph.x_advance;
+        }
+        try std.testing.expectEqual(nominal_advance, variant_advance);
+    }
+    try std.testing.expectEqual(@as(?u8, null), try set.faceFor(&.{ 0x10ffff, 0xfe0f }));
+}
+
+test "single glyph shaping searches configured faces and preserves caller storage on absence" {
+    const set = try text.FontSet.init(std.testing.allocator, .{
+        .primary = fonts.primary_font,
+        .fallbacks = &.{ fonts.decomposed_colour_font, fonts.colour_font },
+        .size = .{ .pixels = 20 },
+    });
+    defer set.deinit();
+    const buffer = try text.ShapeBuffer.init(std.testing.allocator, 24);
+    defer buffer.deinit();
+    const sequence = [_]u32{ 0x1f469, 0x200d, 0x1f4bb };
+    const clusters = [_]u32{ 71, 71, 71 };
+    var storage: [24]text.Glyph = undefined;
+    const ordinary = try set.shape(buffer, .{ .codepoints = &sequence, .clusters = &clusters }, &storage);
+    try std.testing.expectEqual(@as(u8, 1), ordinary.face_index);
+    try std.testing.expect(ordinary.glyphs.len > 1);
+    const ordinary_count = ordinary.glyphs.len;
+    const joined = try set.shape(buffer, .{ .codepoints = &sequence, .clusters = &clusters, .single_glyph = true }, &storage);
+    try std.testing.expectEqual(@as(u8, 2), joined.face_index);
+    try std.testing.expectEqual(@as(usize, 1), joined.glyphs.len);
+    try std.testing.expectEqual(@as(u32, 71), joined.glyphs[0].cluster);
+    const joined_id = joined.glyphs[0].id;
+    var raster = try set.rasterizeGlyph(std.testing.allocator, joined.face_index, joined_id);
+    defer raster.deinit();
+    try std.testing.expectEqual(text.RasterFormat.rgba8, raster.format);
+
+    const sentinel: text.Glyph = .{ .id = 0xaabbccdd, .cluster = 9, .x_advance = -1, .y_advance = -2, .x_offset = -3, .y_offset = -4 };
+    @memset(&storage, sentinel);
+    try std.testing.expectError(error.MissingGlyph, set.shape(buffer, .{
+        .codepoints = &.{ 0x1f469, 0x200d, 0x1f527 },
+        .clusters = &clusters,
+        .single_glyph = true,
+    }, &storage));
+    for (storage) |glyph| try std.testing.expectEqualDeep(sentinel, glyph);
+    try std.testing.expectError(error.InsufficientGlyphs, set.shape(buffer, .{
+        .codepoints = &sequence,
+        .clusters = &clusters,
+        .single_glyph = true,
+    }, storage[0..0]));
+    for (storage) |glyph| try std.testing.expectEqualDeep(sentinel, glyph);
+    // The single-glyph search must not leak buffer flags to ordinary shaping.
+    const after = try set.shape(buffer, .{ .codepoints = &sequence, .clusters = &clusters }, &storage);
+    try std.testing.expectEqual(@as(u8, 1), after.face_index);
+    try std.testing.expectEqual(ordinary_count, after.glyphs.len);
 }
