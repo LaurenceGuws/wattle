@@ -274,7 +274,21 @@ capacity are admitted at construction. The frame recorder uses the
 underlying list's exact serial; it does not retain a second raw command
 list or logical destination storage. Frame admission uses the owned GPU extent,
 not a host Target; Viewport.fitExtent supplies the shared aspect-fit
-mapping. A live frame requires an explicit `Frame.clear(color)` or
+mapping. Applications that already own projected integer rectangles may
+instead use `Frame.drawPhysical(command)`, using the existing Vulkan
+fill/sample vocabulary. These commands address the whole physical target,
+independent of the frame's logical viewport or any canvas clip. Sampled
+operations supply the original physical destination and optional physical
+clip; source coordinates are not reconstructed from the visible area.
+Logical destinations are refused by this entrypoint. It uses the same
+physical integer sampling, resource admission, painter order, command
+budget and retirement as the existing executor. A mixed frame may record
+both logical canvas operations and explicit physical commands. Neither
+introduces another list, shader or implicit fallback. Callers must select
+the appropriate mapping semantics: a scaled physical rational mapping is
+not a substitute for the qualified fractional logical mapping.
+
+A live frame requires an explicit `Frame.clear(color)` or
 `Frame.preserve()`. Clear/preserve reset the queued operations; preserve
 requires an already completed image, not merely a submitted or presented
 frame. Abort discards unsubmitted operations, and end submits once and

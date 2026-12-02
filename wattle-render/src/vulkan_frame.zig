@@ -482,6 +482,22 @@ pub const Frame = struct {
         try impl.active.?.list.?.preserve();
     }
 
+    /// Explicit physical target coordinates, independent of the logical
+    /// viewport. Painter order, source crop, clipping, format, bounds and
+    /// exact texture/lease admission remain owned by the renderer.
+    pub const PhysicalCommand = vulkan.Command;
+
+    /// Record one explicit physical operation through the exact live lease.
+    pub fn drawPhysical(self: Frame, operation: PhysicalCommand) vulkan.Error!void {
+        const impl = try self.recording();
+        if (operation == .sample) {
+            const texture = operation.sample.texture;
+            if (texture.owner_identity == impl.gpu.identity() and texture.slot < impl.retired.len and
+                impl.retired[texture.slot] != null) return error.StaleTexture;
+        }
+        try impl.active.?.list.?.drawPhysical(operation);
+    }
+
     /// Stage one whole-image update for this frame, copied immediately.
     pub fn stageTexture(self: Frame, texture: render.Texture, source: render.PixelView) vulkan.Error!void {
         const impl = try self.recording();

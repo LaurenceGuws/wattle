@@ -3490,6 +3490,20 @@ pub const Recording = struct {
         impl.list.?.upload = null;
     }
 
+    /// Admit a command already expressed in physical target coordinates.
+    /// This is the same physical vocabulary as submitDraw; a logical
+    /// destination must instead enter through the geometry API.
+    pub fn drawPhysical(self: Recording, operation: Command) Error!void {
+        const impl = try self.writable();
+        switch (operation) {
+            .fill => |fill| try impl.admitFill(fill),
+            .sample => |value| {
+                if (value.destination != .physical) return error.InvalidGeometry;
+                try impl.admitSample(value, null);
+            },
+        }
+    }
+
     /// Project and admit a logical fill without a second validation pass.
     pub fn fillLogical(self: Recording, geometry: render.Geometry, local: render.FractionalRect, color: render.Rgb) Error!void {
         const impl = try self.writable();
