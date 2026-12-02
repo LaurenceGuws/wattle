@@ -168,9 +168,9 @@ pub fn build(b: *std.Build) void {
             const proof_selection = b.addOptions();
             proof_selection.addOption(bool, "compute", compute);
             const names: []const []const u8 = if (compute)
-                &.{ "vulkan_tests", "vulkan_fractional_tests", "vulkan_upload_tests", "vulkan_compute_tests", "vulkan_capacity_tests" }
+                &.{ "vulkan_tests", "vulkan_fractional_tests", "vulkan_upload_tests", "vulkan_compute_tests", "vulkan_capacity_tests", "vulkan_retained_tests" }
             else
-                &.{ "vulkan_tests", "vulkan_fractional_tests", "vulkan_upload_tests", "vulkan_capacity_tests" };
+                &.{ "vulkan_tests", "vulkan_fractional_tests", "vulkan_upload_tests", "vulkan_capacity_tests", "vulkan_retained_tests" };
             for (names) |name| {
                 const proof = b.createModule(.{
                     .root_source_file = b.path(b.fmt("src/{s}.zig", .{name})),
@@ -179,6 +179,7 @@ pub fn build(b: *std.Build) void {
                 });
                 proof.addImport("wattle_render", module);
                 proof.addImport("vulkan", gpu);
+                if (std.mem.eql(u8, name, "vulkan_retained_tests")) proof.addImport("frame", frame);
                 proof.addOptions("proof_selection", proof_selection);
                 const gpu_tests = b.addTest(.{
                     .name = b.fmt("{s}-{s}", .{ name, if (compute) "compute" else "raster" }),

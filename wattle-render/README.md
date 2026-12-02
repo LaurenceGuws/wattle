@@ -173,8 +173,11 @@ count visible operations. Logical fills use the shared Geometry
 projection. Capture is a separate diagnostic transfer.
 
 An exact owner/serial recording lease controls the prepared list. Clear
-discards earlier commands and coordinate counts; abort abandons the list
-without changing the completed image. Submission checks the aggregate
+selects a complete replacement image; preserve selects the initialized
+contents of the exact current target. Both discard earlier queued drawing
+and coordinate counts. Abort abandons the list without changing the
+completed image. Preserve refuses an uninitialized or replaced target
+and an overlap recording. It allocates no second target. Submission checks the aggregate
 coordinate capacity before touching the target. Existing resident images
 cannot be updated or destroyed while a list is live. Newly allocated
 images may receive their first complete upload during admission, or an
@@ -245,7 +248,12 @@ viewport-centre tables. Targets are bounded to 4096 per side, resident
 textures to 512; sampled source extents retain the 8192-side bound.
 Pairs of adjacent output pixels share list traversal and exact sampling
 neighbourhoods, preserving independent prior colour and one-round
-source-over. No raster pass/framebuffer is used.
+source-over. No raster pass/framebuffer is used. A preserve list builds a compact
+index of exactly the tiles intersected by admitted commands, in the same
+bounded work allocation (one additional index per possible tile). Those
+tiles load their prior integer pixels and replay the ordered commands;
+other tiles are not dispatched. Empty preservation dispatches no compute
+work. Clear retains its whole-target dispatch.
 
 The hardware proof suites have independent process lifetimes. On the
 qualified NVIDIA driver a minimal instance-only create/destroy probe
@@ -254,6 +262,11 @@ owner recreation is not qualified. Successive and independently retained target 
 device, as described below. Public Renderer integration remains outside this slice. Offscreen execution
 does not acquire a window connection or implicitly fall back to CPU.
 
+The raster executor uses compatible clear and load render passes over
+the same target framebuffer. The load pass preserves completed attachment
+contents and applies the ordered operations, including alpha composition.
+Both executors restore the completed transfer-source layout.
+
 The opt-in qualification graph also exports a private retained-only
 frame recorder, `wattle_render_vulkan_frame`. Its initial physical
 target, owner-private prepared command capacity and deferred retirement
@@ -261,9 +274,14 @@ capacity are admitted at construction. The frame recorder uses the
 underlying list's exact serial; it does not retain a second raw command
 list or logical destination storage. Frame admission uses the owned GPU extent,
 not a host Target; Viewport.fitExtent supplies the shared aspect-fit
-mapping. A live frame requires an explicit clear. Clear discards queued
-operations, abort discards unsubmitted operations, and end submits once
-and waits for the exact fence. Capture is explicit and separate.
+mapping. A live frame requires an explicit `Frame.clear(color)` or
+`Frame.preserve()`. Clear/preserve reset the queued operations; preserve
+requires an already completed image, not merely a submitted or presented
+frame. Abort discards unsubmitted operations, and end submits once and
+waits for the exact fence. Capture is explicit and separate. The caller
+owns semantic damage, background restoration, intersecting-content
+replay, and the validity of its retained-content witness. The renderer
+does not infer application changes or choose a damage-density threshold.
 
 Alternatively, Frame.submit consumes the recording lease and returns
 one Submission identified by its owner occurrence and frame serial.
@@ -287,7 +305,7 @@ admitted texture. Creation copies tight source rows and aligns each
 payload to four bytes. New handles are usable in ordered lists, with
 all queued initializations recorded before drawing. They are not
 reported physically ready until the exact submission completes.
-Clear and abort discard drawing, not the retained texture's owned
+Clear, preserve and abort discard drawing, not the retained texture's owned
 initial bytes; idle destruction cancels the exact unsubmitted entry
 and recovers its capacity. An explicit idle `flushUploads` initializes
 remaining textures without modifying the last target. Updating a

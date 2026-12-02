@@ -90,3 +90,11 @@ Recorded in AGENTS.md by commit `5a9f114` on 28 November 2026.
 
 > ok I am aligned comrade.
 > whats next for us?
+
+## Recorded 2026-12-02
+
+> ah yes we definately dont want to be immidiate mode ONLY
+> what's your thoughts? how do we make this api pragmatic?
+> facilitate howl own the retained pixels or just an opaque canvas object?
+
+> I mean that sounds good comrade, I'm not the brightest graphics stack bolb so my opinions are far and few, lets give it a shot and let me know where to look and how it goes

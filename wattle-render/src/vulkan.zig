@@ -1110,15 +1110,15 @@ const Image = struct {
         return self;
     }
 
-    fn createPass(device: vk.VkDevice, composite: bool) Error!vk.VkRenderPass {
+    fn createPass(device: vk.VkDevice, composite: bool, preserve: bool) Error!vk.VkRenderPass {
         const attachment: vk.VkAttachmentDescription = .{
             .format = format,
             .samples = vk.VK_SAMPLE_COUNT_1_BIT,
-            .loadOp = vk.VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .loadOp = if (preserve) vk.VK_ATTACHMENT_LOAD_OP_LOAD else vk.VK_ATTACHMENT_LOAD_OP_CLEAR,
             .storeOp = vk.VK_ATTACHMENT_STORE_OP_STORE,
             .stencilLoadOp = vk.VK_ATTACHMENT_LOAD_OP_DONT_CARE,
             .stencilStoreOp = vk.VK_ATTACHMENT_STORE_OP_DONT_CARE,
-            .initialLayout = vk.VK_IMAGE_LAYOUT_UNDEFINED,
+            .initialLayout = if (preserve) vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL else vk.VK_IMAGE_LAYOUT_UNDEFINED,
             .finalLayout = vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
         };
         const reference: vk.VkAttachmentReference = .{ .attachment = 0, .layout = if (composite) vk.VK_IMAGE_LAYOUT_GENERAL else vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
@@ -1133,9 +1133,12 @@ const Image = struct {
             .{
                 .srcSubpass = vk.VK_SUBPASS_EXTERNAL,
                 .dstSubpass = 0,
-                .srcStageMask = vk.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                // The compatible clear and load passes share dependencies.
+                // LOAD requires availability of the previous completed image.
+                .srcStageMask = vk.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                .srcAccessMask = vk.VK_ACCESS_MEMORY_READ_BIT | vk.VK_ACCESS_MEMORY_WRITE_BIT,
                 .dstStageMask = if (composite) composite_stages else vk.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                .dstAccessMask = if (composite) composite_access else vk.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                .dstAccessMask = (if (composite) composite_access else @as(vk.VkAccessFlags, vk.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT)) | vk.VK_ACCESS_COLOR_ATTACHMENT_READ_BIT,
             },
             .{
                 .srcSubpass = 0,
@@ -1266,9 +1269,11 @@ const MappedAxes = struct {
     x: u32,
     y: u32,
 };
+// A recording chooses how the existing target contents enter its operation.
+const Load = union(enum) { clear: render.Rgb, preserve };
 const ActiveList = struct {
     serial: u64,
-    background: ?render.Rgb = null,
+    load: ?Load = null,
     used: usize = 0,
     coordinates: u32 = 0,
     axis_count: usize = 0,
@@ -1648,6 +1653,9 @@ const Tiles = struct {
         headers: u32,
         links: u32,
         background: u32,
+        preserve: u32,
+        active_tiles: u32,
+        active_count: u32,
     };
 
     const Work = struct { push: Push, used_words: usize };
@@ -1667,7 +1675,7 @@ const Tiles = struct {
         const reserved = grid(options.reserve_tile_extent orelse size);
         const count = @max(@as(usize, cells.width) * cells.height, @as(usize, reserved.width) * reserved.height);
         return 4 * (@as(usize, options.mapping_coordinates) + options.max_commands * record_words +
-            count * 2 + @min(max_links, count *| options.max_commands));
+            count * 3 + @min(max_links, count *| options.max_commands));
     }
 
     fn init(allocator: std.mem.Allocator, device: *const Device, image: vk.VkImageView, transfer: Transfer, words: usize, upload_bytes: usize) Error!Tiles {
@@ -1806,7 +1814,7 @@ const Tiles = struct {
         axis.writeCoordinatesFromCentres(centres[start..][0..output.len], output);
     }
 
-    fn prepare(impl: *State, commands: []const Prepared, coordinate_count: u32, background: render.Rgb) Error!Work {
+    fn prepare(impl: *State, commands: []const Prepared, coordinate_count: u32, load: Load) Error!Work {
         const size = impl.target().extent;
         const cells = grid(size);
         const count: usize = @as(usize, cells.width) * cells.height;
@@ -1834,7 +1842,7 @@ const Tiles = struct {
                 const top = y / side;
                 const bottom = (y + rect.height - 1) / side;
                 const entries = @as(usize, right - left + 1) * (bottom - top + 1);
-                if (entries > max_links - total or entries > capacity - link_start - total) return error.CommandBudget;
+                if (entries > max_links - total or entries > capacity - link_start - count - total) return error.CommandBudget;
                 total += entries;
                 for (top..bottom + 1) |row| {
                     for (left..right + 1) |col| headers[(row * cells.width + col) * 2 + 1] += 1;
@@ -1863,8 +1871,17 @@ const Tiles = struct {
                 }
             }
             std.debug.assert(axis_index == impl.list.?.axis_count);
+            // In preserve mode the CSR headers also identify exactly the
+            // tiles needing execution. Build a compact ordered dispatch
+            // list in the same bounded host/GPU work allocation.
+            const tile_start = link_start + total;
+            var tile_count: u32 = 0;
             var offset: u32 = 0;
             for (0..count) |tile| {
+                if (load == .preserve and headers[tile * 2 + 1] != 0) {
+                    words[tile_start + tile_count] = @intCast(tile);
+                    tile_count += 1;
+                }
                 headers[tile * 2] = offset;
                 offset += headers[tile * 2 + 1];
                 headers[tile * 2 + 1] = 0;
@@ -1894,9 +1911,15 @@ const Tiles = struct {
                     .commands = @intCast(command_start),
                     .headers = @intCast(header_start),
                     .links = @intCast(link_start),
-                    .background = packColor(background),
+                    .background = switch (load) {
+                        .clear => |background| packColor(background),
+                        .preserve => 0,
+                    },
+                    .preserve = @intFromBool(load == .preserve),
+                    .active_tiles = @intCast(tile_start),
+                    .active_count = tile_count,
                 },
-                .used_words = link_start + total,
+                .used_words = tile_start + tile_count,
             };
         }
     }
@@ -1932,25 +1955,34 @@ const Tiles = struct {
             const resource = &impl.resources.slots[u.slot].?;
             impl.recordUpload(resource, .{ .x = 0, .y = 0 }, resource.extent, cold_end);
         }
+        const preserving = prepared.push.preserve != 0;
         const before: vk.VkImageMemoryBarrier = .{
             .sType = vk.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-            .dstAccessMask = vk.VK_ACCESS_SHADER_WRITE_BIT,
-            .oldLayout = vk.VK_IMAGE_LAYOUT_UNDEFINED,
+            .srcAccessMask = if (preserving) vk.VK_ACCESS_MEMORY_READ_BIT | vk.VK_ACCESS_MEMORY_WRITE_BIT else 0,
+            .dstAccessMask = @as(vk.VkAccessFlags, vk.VK_ACCESS_SHADER_WRITE_BIT) | (if (preserving) @as(vk.VkAccessFlags, vk.VK_ACCESS_SHADER_READ_BIT) else 0),
+            .oldLayout = if (preserving) vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL else vk.VK_IMAGE_LAYOUT_UNDEFINED,
             .newLayout = vk.VK_IMAGE_LAYOUT_GENERAL,
             .srcQueueFamilyIndex = vk.VK_QUEUE_FAMILY_IGNORED,
             .dstQueueFamilyIndex = vk.VK_QUEUE_FAMILY_IGNORED,
             .image = impl.target().image.handle,
             .subresourceRange = .{ .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1 },
         };
-        vk.vkCmdPipelineBarrier(impl.command, vk.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, null, 0, null, 1, &before);
+        vk.vkCmdPipelineBarrier(impl.command, if (preserving) vk.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT else vk.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, null, 0, null, 1, &before);
         const push = prepared.push;
         const cells = grid(.{ .width = push.width, .height = push.height });
         vk.vkCmdBindPipeline(impl.command, vk.VK_PIPELINE_BIND_POINT_COMPUTE, impl.tiles.pipeline);
         vk.vkCmdBindDescriptorSets(impl.command, vk.VK_PIPELINE_BIND_POINT_COMPUTE, impl.tiles.layout, 0, 1, &impl.tiles.set, 0, null);
         vk.vkCmdPushConstants(impl.command, impl.tiles.layout, vk.VK_SHADER_STAGE_COMPUTE_BIT, 0, @sizeOf(Push), &push);
-        vk.vkCmdDispatch(impl.command, cells.width, cells.height, 1);
+        if (!preserving) {
+            vk.vkCmdDispatch(impl.command, cells.width, cells.height, 1);
+        } else if (push.active_count != 0) {
+            // Even the maximum 4096-square target fits the already
+            // admitted two-dimensional workgroup limits.
+            const columns = @min(cells.width, push.active_count);
+            vk.vkCmdDispatch(impl.command, columns, (push.active_count + columns - 1) / columns, 1);
+        }
         var after = before;
-        after.srcAccessMask = vk.VK_ACCESS_SHADER_WRITE_BIT;
+        after.srcAccessMask = @as(vk.VkAccessFlags, vk.VK_ACCESS_SHADER_WRITE_BIT) | (if (preserving) @as(vk.VkAccessFlags, vk.VK_ACCESS_SHADER_READ_BIT) else 0);
         after.dstAccessMask = vk.VK_ACCESS_TRANSFER_READ_BIT;
         after.oldLayout = vk.VK_IMAGE_LAYOUT_GENERAL;
         after.newLayout = vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -2066,6 +2098,7 @@ const State = struct {
     target_bytes: u64 = 0,
     target_count: u32 = 0,
     pass: vk.VkRenderPass = null,
+    preserve_pass: vk.VkRenderPass = null,
     transfer: Transfer = .{},
     resources: Registry,
     prepared: []Prepared = &.{},
@@ -2282,6 +2315,7 @@ const State = struct {
             if (slot.*) |*entry| entry.image.deinit(device);
         }
         self.allocator.free(self.extra_targets);
+        if (self.preserve_pass != null) vk.vkDestroyRenderPass(device, self.preserve_pass, null);
         if (self.pass != null) vk.vkDestroyRenderPass(device, self.pass, null);
         self.device.deinit();
         self.allocator.destroy(self);
@@ -2298,7 +2332,7 @@ const State = struct {
 
     fn append(self: *State, operation: Prepared, coordinates: u32, axes: ?MappedAxes) Error!void {
         const active = &self.list.?;
-        if (active.background == null) return error.ImageUnavailable;
+        if (active.load == null) return error.ImageUnavailable;
         if (active.used == self.prepared.len) return error.CommandBudget;
         // Every mapped draw consumes at least one coordinate per axis.
         // Preserve late aggregate MappingBudget refusal: once over budget,
@@ -2618,7 +2652,8 @@ pub const Offscreen = opaque {
         impl.target_count = 1;
         impl.target_bytes = impl.target().image.bytes;
         if (!options.compute_tiles) {
-            impl.pass = try Image.createPass(impl.device.logical, options.composite);
+            impl.pass = try Image.createPass(impl.device.logical, options.composite, false);
+            impl.preserve_pass = try Image.createPass(impl.device.logical, options.composite, true);
             try impl.target().image.createFramebuffer(impl.device.logical, extent, impl.pass);
         }
         impl.transfer = try Transfer.init(&impl.device, transfer_bytes, initial_budget - impl.target().image.bytes, mapping_bytes != 0 or options.compute_tiles);
@@ -3437,7 +3472,21 @@ pub const Recording = struct {
         impl.list.?.used = 0;
         impl.list.?.coordinates = 0;
         impl.list.?.axis_count = 0;
-        impl.list.?.background = color;
+        impl.list.?.load = .{ .clear = color };
+        impl.list.?.upload = null;
+    }
+
+    /// Retain the selected completed image and discard earlier unsubmitted
+    /// operations. Both GPU executors admit idle preservation.
+    /// Overlapping preserve recordings are not yet admitted.
+    pub fn preserve(self: Recording) Error!void {
+        const impl = try self.writable();
+        if (impl.list.?.overlap) return error.BackendUnavailable;
+        if (!impl.target().ready) return error.ImageUnavailable;
+        impl.list.?.used = 0;
+        impl.list.?.coordinates = 0;
+        impl.list.?.axis_count = 0;
+        impl.list.?.load = .preserve;
         impl.list.?.upload = null;
     }
 
@@ -3468,7 +3517,7 @@ pub const Recording = struct {
     pub fn stageTexture(self: Recording, texture: render.Texture, source: render.PixelView) Error!void {
         const impl = try self.writable();
         if (!impl.list.?.overlap) return error.BackendUnavailable;
-        if (impl.list.?.background == null) return error.ImageUnavailable;
+        if (impl.list.?.load == null) return error.ImageUnavailable;
         if (impl.list.?.upload != null) return error.CommandBudget;
         const resource = try impl.resources.lookup(texture);
         if (!resource.ready) return error.TextureUnavailable;
@@ -3489,9 +3538,9 @@ pub const Recording = struct {
         const impl = try self.writable();
         if (!impl.list.?.overlap) return error.BackendUnavailable;
         const active = impl.list.?;
-        const background = active.background orelse return error.ImageUnavailable;
+        const load = active.load orelse return error.ImageUnavailable;
         if (active.coordinates > impl.options.mapping_coordinates) return error.MappingBudget;
-        impl.list.?.work = try Tiles.prepare(impl, impl.prepared[0..active.used], active.coordinates, background);
+        impl.list.?.work = try Tiles.prepare(impl, impl.prepared[0..active.used], active.coordinates, load);
     }
 
     /// Abandon the list even after a failed or pending cold upload.
@@ -3508,12 +3557,13 @@ pub const Recording = struct {
         const impl = try self.live();
         try self.owner.requireIdle();
         const active = impl.list.?;
-        const background = active.background orelse return error.ImageUnavailable;
+        const load = active.load orelse return error.ImageUnavailable;
+        if (load == .preserve and !impl.target().ready) return error.ImageUnavailable;
         const coordinate_count = active.coordinates;
         if (coordinate_count > impl.options.mapping_coordinates) return error.MappingBudget;
         const commands = impl.prepared[0..active.used];
         if (compute_enabled and impl.options.compute_tiles) {
-            const work = active.work orelse try Tiles.prepare(impl, commands, coordinate_count, background);
+            const work = active.work orelse try Tiles.prepare(impl, commands, coordinate_count, load);
             return Tiles.submit(impl, work);
         }
         const coordinate_bytes = @as(usize, coordinate_count) * 4;
@@ -3555,14 +3605,14 @@ pub const Recording = struct {
         impl.target().ready = false;
         impl.recordCold(coordinate_bytes);
         const extent = impl.target().extent;
-        const clear_value = clearColor(background);
+        const clear_value = if (load == .clear) clearColor(load.clear) else std.mem.zeroes(vk.VkClearValue);
         const begin: vk.VkRenderPassBeginInfo = .{
             .sType = vk.VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-            .renderPass = impl.pass,
+            .renderPass = if (load == .preserve) impl.preserve_pass else impl.pass,
             .framebuffer = impl.target().image.framebuffer,
             .renderArea = .{ .extent = .{ .width = extent.width, .height = extent.height } },
-            .clearValueCount = 1,
-            .pClearValues = &clear_value,
+            .clearValueCount = @intFromBool(load == .clear),
+            .pClearValues = if (load == .clear) &clear_value else null,
         };
         vk.vkCmdBeginRenderPass(impl.command, &begin, vk.VK_SUBPASS_CONTENTS_INLINE);
         impl.sampling.record(impl.command, impl.options, extent, impl.resources.slots, commands);

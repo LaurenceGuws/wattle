@@ -3,7 +3,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 layout(local_size_x=8, local_size_y=16) in;
 layout(set=0,binding=0) uniform usampler2D images[512];
-layout(set=0,binding=1,rgba8ui) uniform writeonly uimage2D target_image;
+layout(set=0,binding=1,rgba8ui) uniform uimage2D target_image;
 layout(std430,set=0,binding=2) readonly buffer Work {
     uint words[];
 } work;
@@ -14,6 +14,9 @@ layout(push_constant) uniform Frame {
     uint headers;
     uint links;
     uint background;
+    uint preserve;
+    uint active_tiles;
+    uint active_count;
 } frame;
 
 // Record: 0..3 clipped rectangle, 4 texture slot (UINT_MAX fill),
@@ -96,15 +99,26 @@ void applyPair(inout uvec3 rgb,inout uvec3 next_rgb,uvec2 p,bool left,bool right
 }
 
 void main() {
-    uvec2 p=gl_WorkGroupID.xy*16u+gl_LocalInvocationID.xy*uvec2(2u,1u);
+    uvec2 group=gl_WorkGroupID.xy;
+    if (frame.preserve!=0u) {
+        uint index=group.y*gl_NumWorkGroups.x+group.x;
+        if (index>=frame.active_count) return;
+        uint tile_id=work.words[frame.active_tiles+index];
+        group=uvec2(tile_id%frame.columns,tile_id/frame.columns);
+    }
+    uvec2 p=group*16u+gl_LocalInvocationID.xy*uvec2(2u,1u);
     if (any(greaterThanEqual(p,frame.extent))) return;
     uvec2 next=p+uvec2(1u,0u);
     bool valid_next=next.x<frame.extent.x;
-    uint tile=gl_WorkGroupID.y*frame.columns+gl_WorkGroupID.x;
+    uint tile=group.y*frame.columns+group.x;
     uint begin=work.words[frame.headers+tile*2u];
     uint count=work.words[frame.headers+tile*2u+1u];
     uvec3 rgb=unpackColor(frame.background);
     uvec3 next_rgb=rgb;
+    if (frame.preserve!=0u) {
+        rgb=imageLoad(target_image,ivec2(p)).bgr;
+        if (valid_next) next_rgb=imageLoad(target_image,ivec2(next)).bgr;
+    }
     for (uint i=0u;i<count;++i) {
         uint c=frame.commands+work.words[frame.links+begin+i]*16u;
         uvec2 origin=uvec2(work.words[c],work.words[c+1u]);

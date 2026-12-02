@@ -1,4 +1,4 @@
-//! Private cleared-frame recorder. UI composes through the exact geometry
+//! Private target-frame recorder. UI composes through the exact geometry
 //! and retained identities; the owner submits once and captures separately.
 const std = @import("std");
 const render = @import("wattle_render");
@@ -259,7 +259,7 @@ pub const Renderer = opaque {
         impl.revoke(texture);
     }
 
-    /// Admit a cleared-frame lease on the owner's current GPU extent.
+    /// Admit a frame lease on the owner's current GPU extent.
     /// No host pixel target or implicit readback is required.
     pub fn begin(self: *Renderer, viewport: ?render.Viewport) vulkan.Error!Frame {
         const impl = self.state();
@@ -472,6 +472,14 @@ pub const Frame = struct {
     pub fn clear(self: Frame, color: render.Rgb) vulkan.Error!void {
         const impl = try self.recording();
         try impl.active.?.list.?.clear(color);
+    }
+
+    /// Start from the exact completed target image. Like clear, this
+    /// discards earlier unsubmitted draws. No additional target is created.
+    /// Requires initialized contents and an ordinary idle recording.
+    pub fn preserve(self: Frame) vulkan.Error!void {
+        const impl = try self.recording();
+        try impl.active.?.list.?.preserve();
     }
 
     /// Stage one whole-image update for this frame, copied immediately.
