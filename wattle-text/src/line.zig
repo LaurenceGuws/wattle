@@ -5,11 +5,11 @@ const text = @import("wattle_text");
 const unicode = @import("wattle_unicode");
 
 /// A short editable line is bounded explicitly; never truncate text silently.
-pub const max_scalars = 512;
+pub const max_scalars: comptime_int = @import("line-capacity").line_max_scalars;
 /// Maximum admitted UTF-8 source bytes.
 pub const max_bytes = max_scalars * 4;
 /// Maximum admitted glyph occurrences in one segment.
-pub const max_glyphs = 1024;
+pub const max_glyphs = 2 * max_scalars;
 
 /// Physical 26.6 coordinates from the shaped pen, not logical UI pixels.
 pub const Unit = i32;

@@ -110,9 +110,26 @@ pub fn build(b: *std.Build) void {
 /// Compose one layout module over exact caller-selected Text and Unicode
 /// identities, without importing it into the low-level glyph owner.
 pub fn addLineModule(b: *std.Build, package_root: std.Build.LazyPath, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, text: *std.Build.Module, unicode: *std.Build.Module) *std.Build.Module {
-    const line = b.addModule("wattle_text_line", .{ .root_source_file = package_root.path(b, "src/line.zig"), .target = target, .optimize = optimize });
+    const line = addLineModuleCapacity(b, package_root, target, optimize, text, unicode, 512);
+    // zig-audit: acknowledge panic
+    // reason: Build module export cannot recover from allocation failure.
+    b.modules.put(b.allocator, "wattle_text_line", line) catch @panic("OOM");
+    return line;
+}
+
+/// Advanced caller-selected compile-time line bound. The ordinary
+/// factory retains its 512-scalar limit. No font owner is reconstructed.
+pub fn addLineModuleCapacity(b: *std.Build, package_root: std.Build.LazyPath, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, text: *std.Build.Module, unicode: *std.Build.Module, capacity: u16) *std.Build.Module {
+    if (capacity < 512 or capacity > 8192) {
+        std.log.err("line capacity must be within 512..8192", .{});
+        std.process.exit(1);
+    }
+    const line = b.createModule(.{ .root_source_file = package_root.path(b, "src/line.zig"), .target = target, .optimize = optimize });
     line.addImport("wattle_text", text);
     line.addImport("wattle_unicode", unicode);
+    const options = b.addOptions();
+    options.addOption(u16, "line_max_scalars", capacity);
+    line.addOptions("line-capacity", options);
     return line;
 }
 

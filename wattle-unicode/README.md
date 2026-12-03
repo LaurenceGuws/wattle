@@ -67,7 +67,11 @@ unwrapped line through UAX #9 revision 51, rules P2/P3, X1-X10, W1-W7,
 N0-N2, I1/I2 and L1/L2. It admits at most 512 Unicode scalars, optionally
 ending in one paragraph separator. It does not split paragraphs or
 apply per-wrapped-line reordering. No heap allocation or foreign
-runtime dependency occurs in the resolver.
+runtime dependency occurs in the resolver. Advanced consumers may
+use the distribution's `unicode_build.addBidiModule` with a
+compile-time scalar capacity in 512..8192 and `addBidiProof` to qualify
+that exact module. The default remains 512 and runtime rule/data
+ownership is unchanged; only caller-owned scratch bounds differ.
 
 ```zig
 var scratch: bidi.Scratch = undefined;

@@ -16,6 +16,10 @@ pub const max_glyphs = segment.max_glyphs;
 pub const max_stops = max_runs * 2;
 /// Maximum logical grapheme boundary entries.
 pub const max_boundaries = max_runs + 1;
+comptime {
+    if (bidi.max_scalars != max_runs) @compileError("visual layout requires matching bidi and segment scalar capacities");
+}
+
 /// Physical 26.6 pen coordinate.
 pub const Unit = segment.Unit;
 /// Explicit base paragraph direction.

@@ -105,6 +105,9 @@ pub fn build(b: *std.Build) void {
     if (visual_layout) {
         module.addImport("wattle_text_visual", b.modules.get("wattle_text_visual").?);
         module.addImport("wattle_unicode", b.modules.get("wattle_unicode").?);
+        const display = addDisplayModule(b, b.path("."), target, optimize, b.modules.get("wattle_text_visual").?);
+        module.addImport("wattle_ui_display", display);
+        forward(b, "wattle_ui_display", display);
         const field_proof = b.createModule(.{ .root_source_file = b.path("src/visual_field_test.zig"), .target = target, .optimize = optimize });
         field_proof.addImport("wattle_ui", module);
         field_proof.addImport("wattle_render", render.module("wattle_render"));
@@ -169,6 +172,16 @@ pub fn addGraphemeEditing(b: *std.Build, package_root: std.Build.LazyPath, targe
     for ([_]*std.Build.Module{ grapheme, composition }) |module|
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module, .use_llvm = true, .use_lld = false })).step);
     return .{ .grapheme = grapheme, .composition = composition };
+}
+
+/// Compose display-only projection over the exact selected Text
+/// visual module, without a renderer or another Unicode identity.
+pub fn addDisplayModule(b: *std.Build, package_root: std.Build.LazyPath, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, visual: *std.Build.Module) *std.Build.Module {
+    const display = b.createModule(.{ .root_source_file = package_root.path(b, "src/display.zig"), .target = target, .optimize = optimize });
+    display.addImport("wattle_text_visual", visual);
+    display.addImport("wattle_text", visual.import_table.get("wattle_text").?);
+    display.addImport("wattle_unicode", visual.import_table.get("wattle_unicode").?);
+    return display;
 }
 
 fn forward(b: *std.Build, name: []const u8, module: *std.Build.Module) void {

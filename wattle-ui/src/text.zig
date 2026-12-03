@@ -4,7 +4,7 @@ const std = @import("std");
 const text = @import("wattle_text");
 const render = @import("wattle_render");
 const visual = @import("wattle_text_visual");
-const display = @import("display.zig");
+const display = @import("wattle_ui_display");
 
 const font_bytes = @embedFile("NotoSans-Regular.ttf");
 const scalar_capacity = 512;

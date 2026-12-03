@@ -4,6 +4,8 @@ const render_build = @import("wattle_render");
 pub const text_build = @import("wattle_text");
 /// Exact UI-owned pure editing composition factory for advanced consumers.
 pub const ui_build = @import("wattle_ui");
+/// Exact Unicode-owned bidi build factory for advanced bounded consumers.
+pub const unicode_build = @import("wattle_unicode");
 const window_build = @import("wattle_window");
 const drawing_bench = render_build.benchmark;
 const zoo = @import("zoo/build_steps.zig");

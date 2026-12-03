@@ -140,7 +140,9 @@ Select `-Dtext-visual-layout=true`. The same Painter owner exposes
 over the exact retained Text visual-line module. Drawing uses the
 same visual pen positions as the geometry and the same bounded
 glyph cache as ordinary labels; intrinsic colour remains untinted.
-No extra font owner, no prefix measurement or hidden layout cache.
+No extra font owner, no prefix measurement or hidden layout cache. The display
+projection is independently composable via `ui_build.addDisplayModule`
+over the caller's exact visual module, without a Wattle renderer.
 
 Missing whole-grapheme font coverage can be handled explicitly using
 `Painter.projectMissing`: one missing grapheme becomes one visible

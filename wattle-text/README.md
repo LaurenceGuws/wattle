@@ -178,7 +178,13 @@ retains segment-only layout; standalone Text may explicitly use
 `-Dvisual-layout=true` (the immutable Unicode 0.1.3-dev dependency).
 The low-level-only and editor-only graphs remain independent.
 Advanced callers use Text's `addVisualModule` and `addVisualProof`
-factories over their already selected module identities.
+factories over their already selected module identities. The advanced
+`addLineModuleCapacity` factory accepts a compile-time scalar bound
+from 512 through 8192, returning a module without global export.
+Compose it with `unicode_build.addBidiModule` at the same capacity.
+Glyph/stop bounds scale at two per scalar; byte capacity at four.
+The default stays 512, and the caller owns the larger scratch and
+retention storage. Proof factories qualify the exact chosen variant.
 
 ### Bounded horizontal segment layout
 

@@ -11,7 +11,7 @@ pub const Class = tables.Class;
 /// Caller-selected paragraph embedding direction.
 pub const Base = enum { auto_ltr, left_to_right, right_to_left };
 /// Maximum scalar count for one bounded resolution.
-pub const max_scalars = 512;
+pub const max_scalars: comptime_int = @import("bidi-capacity").bidi_max_scalars;
 /// Marks characters removed from ordering by X9, not a resolved level.
 pub const removed_level: u8 = 255;
 /// Refusal reasons before directional resolution.

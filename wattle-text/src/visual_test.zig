@@ -22,7 +22,7 @@ const Fixture = struct {
 test "strict and estimated ligature carets share exact retained glyphs" {
     const font = try text.FontSet.init(testing.allocator, .{ .primary = fonts.caret_font, .size = .{ .pixels = 20 } });
     defer font.deinit();
-    const shaper = try text.ShapeBuffer.init(testing.allocator, 1024);
+    const shaper = try text.ShapeBuffer.init(testing.allocator, visual.max_glyphs);
     defer shaper.deinit();
     var f: Fixture = .{};
     try f.init();
@@ -52,7 +52,7 @@ test "strict and estimated ligature carets share exact retained glyphs" {
 test "mixed line preserves dual affinity and disjoint logical selection" {
     const font = try text.FontSet.init(testing.allocator, .{ .primary = fonts.primary_font, .fallbacks = &.{fonts.caret_font}, .size = .{ .pixels = 20 } });
     defer font.deinit();
-    const shaper = try text.ShapeBuffer.init(testing.allocator, 1024);
+    const shaper = try text.ShapeBuffer.init(testing.allocator, visual.max_glyphs);
     defer shaper.deinit();
     var f: Fixture = .{};
     try f.init();
@@ -87,7 +87,7 @@ test "mixed line preserves dual affinity and disjoint logical selection" {
 test "whole grapheme fallback and contextual Arabic items retain original glyphs" {
     const font = try text.FontSet.init(testing.allocator, .{ .primary = fonts.item_beh_font, .fallbacks = &.{fonts.item_teh_font}, .size = .{ .pixels = 20 } });
     defer font.deinit();
-    const shaper = try text.ShapeBuffer.init(testing.allocator, 1024);
+    const shaper = try text.ShapeBuffer.init(testing.allocator, visual.max_glyphs);
     defer shaper.deinit();
     var f: Fixture = .{};
     try f.init();
@@ -108,7 +108,7 @@ test "grapheme integrity source identity and refusal lifetime" {
     defer font.deinit();
     const other = try text.FontSet.init(testing.allocator, .{ .primary = fonts.caret_font, .size = .{ .pixels = 20 } });
     defer other.deinit();
-    const shaper = try text.ShapeBuffer.init(testing.allocator, 1024);
+    const shaper = try text.ShapeBuffer.init(testing.allocator, visual.max_glyphs);
     defer shaper.deinit();
     var f: Fixture = .{};
     try f.init();
@@ -138,7 +138,7 @@ test "grapheme integrity source identity and refusal lifetime" {
 test "paired punctuation uses opener script and compatible spaces avoid face fragmentation" {
     const font = try text.FontSet.init(testing.allocator, .{ .primary = fonts.primary_font, .fallbacks = &.{fonts.caret_font}, .size = .{ .pixels = 20 } });
     defer font.deinit();
-    const shaper = try text.ShapeBuffer.init(testing.allocator, 1024);
+    const shaper = try text.ShapeBuffer.init(testing.allocator, visual.max_glyphs);
     defer shaper.deinit();
     var f: Fixture = .{};
     try f.init();
@@ -154,7 +154,7 @@ test "paired punctuation uses opener script and compatible spaces avoid face fra
 test "estimated geometry preserves adjusted glyphs and rejects incomplete strict selection" {
     const font = try text.FontSet.init(testing.allocator, .{ .primary = fonts.kerned_caret_font, .size = .{ .pixels = 20 } });
     defer font.deinit();
-    const shaper = try text.ShapeBuffer.init(testing.allocator, 1024);
+    const shaper = try text.ShapeBuffer.init(testing.allocator, visual.max_glyphs);
     defer shaper.deinit();
     var f: Fixture = .{};
     try f.init();
@@ -179,7 +179,7 @@ test "estimated geometry preserves adjusted glyphs and rejects incomplete strict
 test "caller capacities and source aliases refuse without publishing partial line" {
     const font = try text.FontSet.init(testing.allocator, .{ .primary = fonts.caret_font, .size = .{ .pixels = 20 } });
     defer font.deinit();
-    const shaper = try text.ShapeBuffer.init(testing.allocator, 1024);
+    const shaper = try text.ShapeBuffer.init(testing.allocator, visual.max_glyphs);
     defer shaper.deinit();
     var f: Fixture = .{};
     var storage = try visual.Storage.init(f.bytes[0..8], f.glyphs[0..2], f.runs[0..1], f.stops[0..4], f.boundaries[0..4]);
@@ -202,7 +202,7 @@ test "caller capacities and source aliases refuse without publishing partial lin
 test "independent retained visual lines survive scratch reuse and never wrap generations" {
     const font = try text.FontSet.init(testing.allocator, .{ .primary = fonts.caret_font, .size = .{ .pixels = 20 } });
     defer font.deinit();
-    const shaper = try text.ShapeBuffer.init(testing.allocator, 1024);
+    const shaper = try text.ShapeBuffer.init(testing.allocator, visual.max_glyphs);
     defer shaper.deinit();
     var f: Fixture = .{};
     try f.init();
@@ -225,7 +225,7 @@ test "independent retained visual lines survive scratch reuse and never wrap gen
 test "maximum admitted scalar and visual run inventory remains bounded" {
     const font = try text.FontSet.init(testing.allocator, .{ .primary = fonts.item_beh_font, .fallbacks = &.{fonts.item_teh_font}, .size = .{ .pixels = 20 } });
     defer font.deinit();
-    const shaper = try text.ShapeBuffer.init(testing.allocator, 1024);
+    const shaper = try text.ShapeBuffer.init(testing.allocator, visual.max_glyphs);
     defer shaper.deinit();
     var bytes: [visual.max_bytes]u8 = undefined;
     var glyphs: [visual.max_glyphs]text.Glyph = undefined;

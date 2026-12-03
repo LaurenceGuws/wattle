@@ -26,18 +26,11 @@ pub fn build(b: *std.Build) void {
     tests.dependOn(&b.addRunArtifact(proof).step);
     const bidi = b.option(bool, "bidi", "Include one-paragraph bidirectional ordering") orelse true;
     if (bidi) {
-        const module = b.addModule("wattle_unicode_bidi", .{
-            .root_source_file = b.path("src/bidi.zig"),
-            .target = target,
-            .optimize = optimize,
-        });
-        const bidi_proof = b.addTest(.{
-            .name = "wattle-unicode-bidi",
-            .root_module = module,
-            .use_llvm = true,
-            .use_lld = false,
-        });
-        tests.dependOn(&b.addRunArtifact(bidi_proof).step);
+        const module = addBidiModule(b, b.path("."), target, optimize, 512);
+        // zig-audit: acknowledge panic
+        // reason: Build module export cannot recover from allocation failure.
+        b.modules.put(b.allocator, "wattle_unicode_bidi", module) catch @panic("OOM");
+        tests.dependOn(addBidiProof(b, module));
     }
     const scripts = b.option(bool, "scripts", "Include exact Unicode script properties") orelse true;
     if (scripts) {
@@ -64,4 +57,25 @@ pub fn build(b: *std.Build) void {
     check.dependOn(audit);
     check.dependOn(tests);
     b.default_step = check;
+}
+
+/// Construct one bounded bidi module over the exact Unicode owner source.
+/// Capacity is a compile-time storage bound, not a different algorithm.
+/// Default remains 512; advanced callers may choose up to 8192 scalars.
+pub fn addBidiModule(b: *std.Build, package_root: std.Build.LazyPath, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, capacity: u16) *std.Build.Module {
+    if (capacity < 512 or capacity > 8192) {
+        std.log.err("bidi capacity must be within 512..8192", .{});
+        std.process.exit(1);
+    }
+    const module = b.createModule(.{ .root_source_file = package_root.path(b, "src/bidi.zig"), .target = target, .optimize = optimize });
+    const options = b.addOptions();
+    options.addOption(u16, "bidi_max_scalars", capacity);
+    module.addOptions("bidi-capacity", options);
+    return module;
+}
+
+/// Run the complete owned conformance suite on the selected capacity.
+pub fn addBidiProof(b: *std.Build, module: *std.Build.Module) *std.Build.Step {
+    const proof = b.addTest(.{ .name = "wattle-unicode-bidi", .root_module = module, .use_llvm = true, .use_lld = false });
+    return &b.addRunArtifact(proof).step;
 }

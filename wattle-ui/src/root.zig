@@ -30,7 +30,7 @@ pub const Menu = @import("menu.zig").Menu;
 /// Committed and preedit text presentation.
 pub const TextField = @import("text_field.zig").TextField;
 /// Explicit display-only missing-grapheme substitution (visual-layout selection).
-pub const display = @import("display.zig");
+pub const display = @import("wattle_ui_display");
 
 test {
     // zig-audit: acknowledge discard
