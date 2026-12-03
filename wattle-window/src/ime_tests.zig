@@ -1553,7 +1553,7 @@ test "optional extended XKB identities preserve active group level selectors and
         try p.masks(0, 0, 0, 0);
         if (enabled) {
             const mask = (try takeInput(d, top.surface.surface, .modifiers)).value.modifiers;
-            try testing.expectEqual(input.Modifiers{}, mask);
+            try testing.expectEqual(input.Modifiers{ .sources = .{} }, mask);
         }
         try p.keyEvent(30, true);
         const plain = (try takeInput(d, top.surface.surface, .key)).value.key;
@@ -1597,7 +1597,7 @@ test "optional extended XKB identities preserve active group level selectors and
             try expectIdentity(release, case.current, case.primary, case.shifted, "");
         }
         try p.masks(0, 0, 16, 0);
-        try testing.expectEqual(input.Modifiers{ .num_lock = true }, (try takeInput(d, top.surface.surface, .modifiers)).value.modifiers);
+        try testing.expectEqual(input.Modifiers{ .num_lock = true, .sources = .{} }, (try takeInput(d, top.surface.surface, .modifiers)).value.modifiers);
         try p.keyEvent(79, true);
         const kp = (try takeInput(d, top.surface.surface, .key)).value.key;
         try testing.expectEqual(@as(u32, 0xffb1), kp.symbol); // KP_1, not ordinary '1'
@@ -1606,7 +1606,7 @@ test "optional extended XKB identities preserve active group level selectors and
         try p.keyEvent(79, false);
         try testing.expect(!(try takeInput(d, top.surface.surface, .key)).value.key.pressed);
         try p.masks(0, 0, 0, 0);
-        try testing.expectEqual(input.Modifiers{}, (try takeInput(d, top.surface.surface, .modifiers)).value.modifiers);
+        try testing.expectEqual(input.Modifiers{ .sources = .{} }, (try takeInput(d, top.surface.surface, .modifiers)).value.modifiers);
         try p.keyEvent(79, true);
         const nav = (try takeInput(d, top.surface.surface, .key)).value.key;
         try testing.expectEqual(@as(u32, 0xff9c), nav.symbol); // KP_End
@@ -1689,7 +1689,7 @@ test "extended modifier events preserve wire order and framed pointer facts reta
     try testing.expect(try d.armRepeat(press, 100, 100));
     const deadline = d.repeatDeadline().?;
     try p.masks(1, 0, 0, 1);
-    try testing.expectEqual(input.Modifiers{ .shift = true }, (try takeInput(d, top.surface.surface, .modifiers)).value.modifiers);
+    try testing.expectEqual(input.Modifiers{ .shift = true, .sources = .{ .depressed = .{ .shift = true } } }, (try takeInput(d, top.surface.surface, .modifiers)).value.modifiers);
     const Allow = struct {
         fn yes(_: input.Key) bool {
             return true;
@@ -1702,4 +1702,94 @@ test "extended modifier events preserve wire order and framed pointer facts reta
     try p.keyEvent(30, false);
     try testing.expect(!(try takeInput(d, top.surface.surface, .key)).value.key.pressed);
     try testing.expect(d.repeatDeadline() == null);
+}
+
+test "extended input preserves component masks and publishes inherited release without a fabricated key" {
+    var p: Peer = .{ .extended_keyboard = true, .pointer_requested = true };
+    try p.initDisplay(false, false);
+    defer p.deinit();
+    const d = p.display.?;
+    const top = try p.top();
+    try p.addSeat(20, "seat0");
+    try p.loadKeymap(identity_keymap);
+    try p.event(p.keyboard_id, &wl.Keyboard.interface, 1, &.{ .{ .uint = 2 }, .{ .object = top.wire_id }, .{ .array = std.mem.sliceAsBytes(&[_]u32{42}) } });
+    try testing.expectEqual(@as(u32, 2), (try takeInput(d, top.surface.surface, .keyboard_enter)).value.keyboard_enter);
+    try p.masks(1, 1 | 4, 1 | 2 | 64, 0);
+    const first = (try takeInput(d, top.surface.surface, .modifiers)).value.modifiers;
+    try testing.expect(first.shift and first.control and first.logo and first.caps_lock);
+    try testing.expectEqual(input.ModifierSources{
+        .depressed = .{ .shift = true },
+        .latched = .{ .shift = true, .control = true },
+        .locked = .{ .shift = true, .logo = true },
+        .inherited_down = 1,
+    }, first.sources.?);
+    try p.keyEvent(54, true);
+    const right = (try takeInput(d, top.surface.surface, .key)).value.key;
+    try testing.expectEqual(first, right.modifiers);
+    // Same aggregate and depressed bits after inherited left release:
+    // no key/serial/activation is fabricated, but provenance changes.
+    try p.keyEvent(42, false);
+    const retired = try takeInput(d, top.surface.surface, .inherited_release);
+    try testing.expect(retired.dataTrigger() == null and retired.activationTrigger() == null and retired.toplevelTrigger() == null);
+    var now = first;
+    now.sources.?.inherited_down = 0;
+    try testing.expectEqual(now, retired.value.inherited_release);
+    try p.masks(1, 0, 0, 0);
+    const new = (try takeInput(d, top.surface.surface, .modifiers)).value.modifiers;
+    try testing.expectEqual(input.ModifierSources{ .depressed = .{ .shift = true } }, new.sources.?);
+    try p.keyEvent(54, false);
+    try testing.expect(!(try takeInput(d, top.surface.surface, .key)).value.key.pressed);
+    try p.masks(0, 0, 0, 0);
+    try testing.expectEqual(input.Modifiers{ .sources = .{} }, (try takeInput(d, top.surface.surface, .modifiers)).value.modifiers);
+    try testing.expect(d.input.popFor(top.surface.surface) == null);
+}
+
+test "focused keymap replacement orders a retirement boundary and never replays old held keys" {
+    const before = try proof.fdCount();
+    {
+        var p: Peer = .{ .extended_keyboard = true };
+        try p.initDisplay(false, false);
+        defer p.deinit();
+        const d = p.display.?;
+        const a = try p.top();
+        const b = try p.top();
+        try p.addSeat(20, "seat0");
+        try p.loadKeymap(identity_keymap);
+        try p.keyEnter(a.wire_id);
+        try testing.expectEqual(@as(u32, 2), (try takeInput(d, a.surface.surface, .keyboard_enter)).value.keyboard_enter);
+        try p.masks(0, 0, 0, 0);
+        try testing.expectEqual(input.Modifiers{ .sources = .{} }, (try takeInput(d, a.surface.surface, .modifiers)).value.modifiers);
+        try p.keyEvent(30, true);
+        const delivered = try takeInput(d, a.surface.surface, .key);
+        try testing.expect(try d.armRepeat(delivered, 100, 100));
+        try p.keyEvent(42, true);
+        try p.masks(1, 0, 0, 0);
+        // All earlier old-map events remain ordered ahead of the boundary.
+        try p.keymap();
+        try testing.expectEqual(@as(u32, 0xffe1), (try takeInput(d, a.surface.surface, .key)).value.key.symbol);
+        try testing.expect((try takeInput(d, a.surface.surface, .modifiers)).value.modifiers.shift);
+        const boundary = try takeInput(d, a.surface.surface, .keyboard_map);
+        try testing.expectEqual(@as(u64, 2), boundary.value.keyboard_map.generation);
+        try testing.expectEqual(@as(u16, 2), boundary.value.keyboard_map.modifiers.sources.?.inherited_down);
+        try testing.expect(boundary.activationTrigger() == null and boundary.dataTrigger() == null);
+        try testing.expect(d.repeatDeadline() == null);
+        try testing.expect(!try d.armRepeat(delivered, 101, 100));
+        try p.keyEvent(30, false);
+        try testing.expectEqual(@as(u16, 1), (try takeInput(d, a.surface.surface, .inherited_release)).value.inherited_release.sources.?.inherited_down);
+        try p.keyEvent(42, false);
+        try testing.expectEqual(@as(u16, 0), (try takeInput(d, a.surface.surface, .inherited_release)).value.inherited_release.sources.?.inherited_down);
+        try p.masks(0, 0, 0, 0);
+        try testing.expectEqual(input.Modifiers{ .sources = .{} }, (try takeInput(d, a.surface.surface, .modifiers)).value.modifiers);
+        try p.keyEvent(30, true);
+        try testing.expect((try takeInput(d, a.surface.surface, .key)).value.key.pressed);
+        try p.keyEnter(b.wire_id);
+        try testing.expect((try takeInput(d, a.surface.surface, .keyboard_leave)).dataTrigger() == null);
+        try testing.expect((try takeInput(d, b.surface.surface, .keyboard_enter)).dataTrigger() == null);
+        try p.masks(0, 0, 0, 0);
+        try testing.expectEqual(input.Modifiers{ .sources = .{} }, (try takeInput(d, b.surface.surface, .modifiers)).value.modifiers);
+        try p.event(p.seat_id, &wl.Seat.interface, 0, &.{.{ .uint = 0 }});
+        try testing.expect((try takeInput(d, b.surface.surface, .keyboard_leave)).dataTrigger() == null);
+        try testing.expect(d.input.identity_state == null and d.input.state == null);
+    }
+    try testing.expectEqual(before, try proof.fdCount());
 }

@@ -18,6 +18,26 @@ const max_buttons = 16;
 
 /// Surface-local logical coordinates in Wayland fixed-point units.
 pub const Point = struct { x: wire.Fixed, y: wire.Fixed };
+/// Conventional shortcut modifier bits, independent of lock keys.
+pub const CoreModifiers = packed struct(u8) {
+    shift: bool = false,
+    control: bool = false,
+    alt: bool = false,
+    logo: bool = false,
+    reserved: u4 = 0,
+};
+
+/// Extended XKB component facts and exact count of logically down keys
+/// within the admitted physical domain for which this focus/keymap
+/// occurrence emitted no ordinary press.
+/// The count is not a claim that any particular key causes a mask bit.
+pub const ModifierSources = struct {
+    depressed: CoreModifiers = .{},
+    latched: CoreModifiers = .{},
+    locked: CoreModifiers = .{},
+    inherited_down: u16 = 0,
+};
+
 /// Effective conventional XKB Shift/Control/Mod1/Mod4 and locked
 /// Lock/Mod2 facts from the latest received compositor masks.
 /// A physical transition may precede its following modifier update.
@@ -28,6 +48,7 @@ pub const Modifiers = struct {
     logo: bool = false,
     caps_lock: bool = false,
     num_lock: bool = false,
+    sources: ?ModifierSources = null,
 };
 
 /// Optional printable scalar identities from the same admitted keymap.
@@ -123,6 +144,10 @@ pub const Event = struct {
         // Opt-in ordered compositor modifier updates. These are not
         // key presses, repeat tickets or selection/activation authority.
         modifiers: Modifiers,
+        // Extended-only lifecycle facts, never key transitions. Old
+        // holds become inherited on map replacement; retire app routes.
+        keyboard_map: struct { generation: u64, modifiers: Modifiers },
+        inherited_release: Modifiers,
         key: Key,
         pointer_enter: struct { serial: u32, at: Point },
         pointer_leave,
@@ -795,6 +820,9 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
             errdefer xkb.xkb_keymap_unref(map);
             const state = xkb.xkb_state_new(map) orelse return error.XkbState;
             errdefer xkb.xkb_state_unref(state);
+            const replaces_focused = p.extended_keyboard and p.map != null and p.keyboard_focus != null;
+            if (replaces_focused and p.count == p.queue.len) return error.InputOverflow;
+            const generation = std.math.add(u64, p.map_count, 1) catch return error.KeymapGenerationExhausted;
             const identity = if (p.extended_keyboard) xkb.xkb_state_new(map) orelse return error.XkbState else null;
             p.clearMap();
             p.map = map;
@@ -805,13 +833,34 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
                 for ([_][*:0]const u8{ "Shift", "Lock", "Control", "Mod1", "Mod2", "Mod4" }) |name| p.identity_strip |= modBit(map, name);
             }
             p.map_bytes = size;
-            p.map_count += 1;
+            p.map_count = generation;
+            if (replaces_focused) p.emitted = .empty;
             p.applyMasks();
+            if (replaces_focused) {
+                // Capacity was admitted before ownership transfer.
+                p.queue[p.count] = .{ .surface = p.keyboard_focus.?, .value = .{ .keyboard_map = .{ .generation = generation, .modifiers = p.modifiers } } };
+                p.count += 1;
+            }
         }
 
         fn modBit(map: *xkb.struct_xkb_keymap, name: [*:0]const u8) u32 {
             const index = xkb.xkb_keymap_mod_get_index(map, name);
             return if (index < 32) @as(u32, 1) << @intCast(index) else 0;
+        }
+
+        fn coreModifiers(map: *xkb.struct_xkb_keymap, mask: u32) CoreModifiers {
+            return .{
+                .shift = mask & modBit(map, "Shift") != 0,
+                .control = mask & modBit(map, "Control") != 0,
+                .alt = mask & modBit(map, "Mod1") != 0,
+                .logo = mask & modBit(map, "Mod4") != 0,
+            };
+        }
+
+        fn refreshInherited(p: *Self) void {
+            if (p.modifiers.sources) |*sources| {
+                sources.inherited_down = @intCast(p.keys.count() - p.emitted.count());
+            }
         }
 
         fn applyMasks(p: *Self) void {
@@ -823,14 +872,21 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
                 const effective = xkb.xkb_state_serialize_mods(state, xkb.XKB_STATE_MODS_EFFECTIVE);
                 const locked = xkb.xkb_state_serialize_mods(state, xkb.XKB_STATE_MODS_LOCKED);
                 const map = p.map.?;
+                const core = coreModifiers(map, effective);
                 p.modifiers = .{
-                    .shift = effective & modBit(map, "Shift") != 0,
-                    .control = effective & modBit(map, "Control") != 0,
-                    .alt = effective & modBit(map, "Mod1") != 0,
-                    .logo = effective & modBit(map, "Mod4") != 0,
+                    .shift = core.shift,
+                    .control = core.control,
+                    .alt = core.alt,
+                    .logo = core.logo,
                     .caps_lock = locked & modBit(map, "Lock") != 0,
                     .num_lock = locked & modBit(map, "Mod2") != 0,
+                    .sources = if (p.extended_keyboard) .{
+                        .depressed = coreModifiers(map, xkb.xkb_state_serialize_mods(state, xkb.XKB_STATE_MODS_DEPRESSED)),
+                        .latched = coreModifiers(map, xkb.xkb_state_serialize_mods(state, xkb.XKB_STATE_MODS_LATCHED)),
+                        .locked = coreModifiers(map, locked),
+                    } else null,
                 };
+                p.refreshInherited();
             }
         }
 
@@ -1019,6 +1075,7 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
                         const code = std.mem.readInt(u32, e.keys[i..][0..4], @import("builtin").cpu.arch.endian());
                         if (code < max_keys) p.keys.set(code);
                     }
+                    p.refreshInherited();
                     try p.push(.{ .surface = e.surface, .value = .{ .keyboard_enter = e.serial } });
                 },
                 .leave => |e| if (p.keyboard_focus) |surface| {
@@ -1056,7 +1113,13 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
                             if (p.repeat) |held| if (held.press.code == e.key) {
                                 p.repeat = null;
                             };
-                            if (!p.emitted.isSet(e.key)) return;
+                            if (!p.emitted.isSet(e.key)) {
+                                // Inherited release changes provenance even
+                                // when another key retains the aggregate mask.
+                                p.refreshInherited();
+                                if (p.extended_keyboard) try p.push(.{ .surface = surface, .value = .{ .inherited_release = p.modifiers } });
+                                return;
+                            }
                             p.emitted.unset(e.key);
                         },
                         else => return,

@@ -112,6 +112,17 @@ keys retain their actual XKB keysym, including keypad identity.
 No US-position alternate, normalized application shortcut, terminal
 key or synthetic commit is invented by Window.
 
+Extended snapshots also carry conventional depressed, latched and
+locked components independently, plus the exact count of admitted
+logically down keys without an ordinary press in the current focus/
+keymap occurrence. These are component and provenance facts, not
+an assertion that a particular physical key caused a depressed bit.
+A consumer may preserve an independent latch/lock contribution when
+retiring a physical key, and distinguish inherited holds without
+inventing their presses. Arbitrary key actions and overlapping
+external depressed sources cannot be causally attributed from the
+aggregate Wayland masks.
+
 The opt-in selection also delivers ordinary ordered
 `Event.value.modifiers` facts on the focused keyboard target. A
 physical transition can precede its following compositor mask event;
@@ -119,8 +130,26 @@ the earlier key keeps its earlier reception snapshot. The consumer
 must explicitly account for that order when it needs post-transition
 modifier semantics. Mask events carry no repeat, selection, activation
 or grab ticket. They participate in the existing bounded ordinary
-queue and real-input-before-repeat rule. The default selection does
-not create the extra XKB state or emit mask events. CPU-only rejects
+queue and real-input-before-repeat rule. An inherited key release publishes `inherited_release`, with the
+updated count and reception-time mask snapshot. It is not a physical
+key event, a new mask update or input authority; a subsequent
+compositor mask update remains separate.
+
+An admitted keymap replacement on the focused target publishes one
+ordered `keyboard_map` boundary after earlier key/mask facts. The
+generation advances, old delivered holds become inherited, old repeat
+and data/activation authority retire, and their later releases cannot
+reappear as ordinary keys. The consumer retires old application
+routes before adopting the new map. The snapshot uses the last
+received mask values as interpreted by the newly admitted XKB map,
+as in the existing translation contract; a subsequent actual mask
+event supplies updated facts. Arbitrary incompatible custom virtual
+modifier mappings across keymaps are not a proven attribution
+contract. Ordinary focus/capability leave continues to delimit the
+old occurrence; enter never fabricates inherited presses.
+
+The default selection does not create the extra XKB state or emit
+extended mask/lifecycle events. CPU-only rejects
 the extended selection before socket acquisition.
 
 Pointer facts carry `Event.pointer_modifiers` from reception, on
