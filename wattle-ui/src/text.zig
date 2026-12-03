@@ -58,17 +58,45 @@ pub fn PainterFor(comptime Owner: type, comptime DrawingCanvas: type) type {
             return @ptrCast(@alignCast(self));
         }
 
-        /// Open the embedded font at a checked density; no glyph uploads yet.
-        pub fn init(allocator: std.mem.Allocator, renderer: *Owner, options: Options) !*PainterType {
-            if (options.font_size == 0 or !std.math.isFinite(options.scale) or
-                options.scale < 0.125 or options.scale > 8) return error.InvalidTextScale;
-            const size = @max(1, @round(@as(f32, @floatFromInt(options.font_size)) * options.scale));
+        /// File-based recipe, with the same bounded size/scale policy.
+        /// The Text owner opens the supplied paths; no memory-font copy
+        /// or implicit discovery is performed by the painter.
+        pub const PathOptions = struct {
+            font_size: u16,
+            scale: f32 = 1,
+            primary: []const u8,
+            fallbacks: []const []const u8 = &.{},
+        };
+
+        fn pixelSize(font_size: u16, scale: f32) !u16 {
+            if (font_size == 0 or !std.math.isFinite(scale) or scale < 0.125 or scale > 8) return error.InvalidTextScale;
+            const size = @max(1, @round(@as(f32, @floatFromInt(font_size)) * scale));
             if (size > std.math.maxInt(u16)) return error.InvalidTextScale;
+            return @intFromFloat(size);
+        }
+
+        /// Open the embedded or selected memory font; no glyph uploads yet.
+        pub fn init(allocator: std.mem.Allocator, renderer: *Owner, options: Options) !*PainterType {
             const font = try text.FontSet.initMemory(allocator, .{
                 .primary = options.primary orelse font_bytes,
                 .fallbacks = options.fallbacks,
-                .size = .{ .pixels = @intFromFloat(size) },
+                .size = .{ .pixels = try pixelSize(options.font_size, options.scale) },
             });
+            return finishInit(allocator, renderer, font, options.scale);
+        }
+
+        /// Open the caller-selected paths through Wattle Text. Paths
+        /// need only survive construction; renderer lifetime is unchanged.
+        pub fn initPath(allocator: std.mem.Allocator, renderer: *Owner, options: PathOptions) !*PainterType {
+            const font = try text.FontSet.init(allocator, .{
+                .primary = options.primary,
+                .fallbacks = options.fallbacks,
+                .size = .{ .pixels = try pixelSize(options.font_size, options.scale) },
+            });
+            return finishInit(allocator, renderer, font, options.scale);
+        }
+
+        fn finishInit(allocator: std.mem.Allocator, renderer: *Owner, font: *text.FontSet, scale: f32) !*PainterType {
             errdefer font.deinit();
             const shape_buffer = try text.ShapeBuffer.init(allocator, glyph_capacity);
             errdefer shape_buffer.deinit();
@@ -79,7 +107,7 @@ pub fn PainterFor(comptime Owner: type, comptime DrawingCanvas: type) type {
                 .font = font,
                 .shape_buffer = shape_buffer,
                 .metrics = font.metrics(),
-                .logical_scale = options.scale,
+                .logical_scale = scale,
             };
             // zig-audit: acknowledge ptr_cast
             // reason: Hide the unique live State and its resource ownership.
@@ -90,6 +118,7 @@ pub fn PainterFor(comptime Owner: type, comptime DrawingCanvas: type) type {
         pub fn deinit(self: *PainterType) void {
             const impl = self.state();
             impl.reset();
+            if (impl.visual_shape_buffer) |buffer| buffer.deinit();
             impl.shape_buffer.deinit();
             impl.font.deinit();
             const allocator = impl.allocator;
@@ -123,7 +152,24 @@ pub fn PainterFor(comptime Owner: type, comptime DrawingCanvas: type) type {
         /// Available with the visual-layout build selection.
         pub fn prepareVisual(self: *PainterType, storage: *visual.Storage, scratch: *visual.Scratch, bytes: []const u8, options: visual.Options) !visual.Line {
             const impl = self.state();
-            return storage.prepare(impl.font, impl.shape_buffer, scratch, bytes, options);
+            // Preserve the small ordinary painter working set. A selected
+            // larger visual line acquires its own bounded shaping buffer
+            // only on first visual preparation, not on every label draw.
+            const buffer = if (comptime visual.max_glyphs > glyph_capacity) blk: {
+                if (impl.visual_shape_buffer == null)
+                    impl.visual_shape_buffer = try text.ShapeBuffer.init(impl.allocator, visual.max_glyphs);
+                break :blk impl.visual_shape_buffer.?;
+            } else impl.shape_buffer;
+            return storage.prepare(impl.font, buffer, scratch, bytes, options);
+        }
+
+        /// Retire optional large visual shaping scratch. Prepared line
+        /// storage and cached glyph resources do not borrow this buffer.
+        /// The next large preparation may admit a new one.
+        pub fn releaseVisualScratch(self: *PainterType) void {
+            const impl = self.state();
+            if (impl.visual_shape_buffer) |buffer| buffer.deinit();
+            impl.visual_shape_buffer = null;
         }
 
         /// Match a retained occurrence without reshaping.
@@ -186,6 +232,7 @@ pub fn PainterFor(comptime Owner: type, comptime DrawingCanvas: type) type {
             renderer: *Owner,
             font: *text.FontSet,
             shape_buffer: *text.ShapeBuffer,
+            visual_shape_buffer: ?*text.ShapeBuffer = null,
             metrics: text.Metrics,
             logical_scale: f32,
             scalars: [scalar_capacity]u32 = undefined,

@@ -192,3 +192,39 @@ test "intrinsic colour uses the same retained cache and is never tinted as alpha
     try ref.end();
     try testing.expectEqualSlices(u8, &a, &b);
 }
+
+test "path painter matches copied font pixels and owns its lifetime" {
+    const a = testing.allocator;
+    const r = try render.Renderer.init(a, .{ .limits = .{
+        .max_textures = 384,
+        .max_texture_bytes = 65536,
+        .max_total_texture_bytes = 2 * 1024 * 1024,
+    } });
+    defer r.deinit();
+    const path = @import("test_fonts").primary_font;
+    const data = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, a, .limited(text.max_font_bytes));
+    defer a.free(data);
+    const paths = try a.dupe(u8, path);
+    const p = ui.Painter.initPath(a, r, .{ .font_size = 15, .scale = 1.5, .primary = paths }) catch |err| {
+        a.free(paths);
+        return err;
+    };
+    a.free(paths);
+    defer p.deinit();
+    const m = try ui.Painter.init(a, r, .{ .font_size = 15, .scale = 1.5, .primary = data });
+    defer m.deinit();
+    const phrase = "e\xcc\x81 Wattle";
+    var first: [240 * 48 * 4]u8 = undefined;
+    var second: [240 * 48 * 4]u8 = undefined;
+    for ([_]*ui.Painter{ p, m }, [_][]u8{ &first, &second }) |painter, pixels| {
+        const target = try render.Target.init(pixels, .{ .width_px = 240, .height_px = 48, .stride_bytes = 960, .max_bytes = pixels.len });
+        const frame = try r.begin(target, null);
+        try frame.clear(.{ .red = 15, .green = 16, .blue = 17 });
+        try painter.draw(try frame.canvas(), phrase, .{ .red = 235, .green = 225, .blue = 215 }, 4, 4);
+        try frame.end();
+    }
+    try testing.expectEqual(try p.width(phrase), try m.width(phrase));
+    try testing.expectEqualSlices(u8, &first, &second);
+    try testing.expectError(error.InvalidTextScale, ui.Painter.initPath(a, r, .{ .font_size = 0, .primary = path }));
+    try testing.expectError(error.FontOpen, ui.Painter.initPath(a, r, .{ .font_size = 15, .primary = "/wattle/nonexistent/font.ttf" }));
+}

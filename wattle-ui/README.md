@@ -49,7 +49,16 @@ Cold glyphs rasterize using the Zig allocator, copy the tight Alpha8 or
 straight RGBA raster once into a texture, then release the temporary raster.
 The optional caller-selected primary and ordered fallback font bytes
 are copied by the font owner during Painter.init. The default remains
-the embedded Noto Sans font; no discovery or implicit loading occurs. Cache lookup is
+the embedded Noto Sans font; no discovery or implicit loading occurs.
+Painter.initPath instead opens an explicit borrowed primary/fallback path
+recipe through Text, with the same checked density and ownership.
+Advanced consumers may use the UI-owned addPresentationModule build
+factory over their exact selected Render, Editor, Text and optional
+visual module; the normal UI build uses this same factory. A visual
+capacity beyond ordinary glyph storage lazily admits a separate bounded
+shaping buffer on first preparation, retaining the ordinary label bound.
+Call releaseVisualScratch when the larger workspace retires; prepared
+lines and cached glyphs do not borrow that scratch. Cache lookup is
 bounded to initialized entries. Eviction retires a victim before upload;
 failed upload leaves an empty reusable slot and propagates its exact error.
 No hidden budget expansion or fallback; caller budgets must include

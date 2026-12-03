@@ -92,22 +92,10 @@ pub fn build(b: *std.Build) void {
         audit.dependOn(&unicode.builder.top_level_steps.get("audit").?.step);
         check.dependOn(&unicode.builder.top_level_steps.get("check").?.step);
     }
-    const font = b.path("assets/fonts/NotoSans-Regular.ttf");
-
-    const module = b.addModule("wattle_ui", .{
-        .root_source_file = b.path("src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    module.addImport("wattle_render", render.module("wattle_render"));
-    module.addImport("wattle_ui_editor", editor);
-    module.addImport("wattle_text", text.module("wattle_text"));
+    const module = addPresentationModule(b, b.path("."), target, optimize, render.module("wattle_render"), editor, text.module("wattle_text"), if (visual_layout) b.modules.get("wattle_text_visual").? else null);
+    forward(b, "wattle_ui", module);
     if (visual_layout) {
-        module.addImport("wattle_text_visual", b.modules.get("wattle_text_visual").?);
-        module.addImport("wattle_unicode", b.modules.get("wattle_unicode").?);
-        const display = addDisplayModule(b, b.path("."), target, optimize, b.modules.get("wattle_text_visual").?);
-        module.addImport("wattle_ui_display", display);
-        forward(b, "wattle_ui_display", display);
+        forward(b, "wattle_ui_display", module.import_table.get("wattle_ui_display").?);
         const field_proof = b.createModule(.{ .root_source_file = b.path("src/visual_field_test.zig"), .target = target, .optimize = optimize });
         field_proof.addImport("wattle_ui", module);
         field_proof.addImport("wattle_render", render.module("wattle_render"));
@@ -122,7 +110,6 @@ pub fn build(b: *std.Build) void {
     forward(b, "wattle_text", text.module("wattle_text"));
     forward(b, "wattle_text_test_fonts", text.module("wattle_text_test_fonts"));
     b.addNamedLazyPath("wattle_text_test_font", text.namedLazyPath("wattle_text_test_font"));
-    module.addAnonymousImport("NotoSans-Regular.ttf", .{ .root_source_file = font });
     forward(b, "wattle_render", render.module("wattle_render"));
     if (selection.gpu()) forward(b, "wattle_render_vulkan_frame", render.module("wattle_render_vulkan_frame"));
 
@@ -182,6 +169,26 @@ pub fn addDisplayModule(b: *std.Build, package_root: std.Build.LazyPath, target:
     display.addImport("wattle_text", visual.import_table.get("wattle_text").?);
     display.addImport("wattle_unicode", visual.import_table.get("wattle_unicode").?);
     return display;
+}
+
+/// Compose the exact UI painter and components over already selected
+/// renderer, editor and Text identities. An optional retained visual
+/// module must borrow the same Text; its Unicode and display projection
+/// are forwarded without selecting a second dependency graph. No exports
+/// or dependency gates are registered by this factory.
+pub fn addPresentationModule(b: *std.Build, package_root: std.Build.LazyPath, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, renderer: *std.Build.Module, editor: *std.Build.Module, text: *std.Build.Module, visual: ?*std.Build.Module) *std.Build.Module {
+    const module = b.createModule(.{ .root_source_file = package_root.path(b, "src/root.zig"), .target = target, .optimize = optimize });
+    module.addImport("wattle_render", renderer);
+    module.addImport("wattle_ui_editor", editor);
+    module.addImport("wattle_text", text);
+    module.addAnonymousImport("NotoSans-Regular.ttf", .{ .root_source_file = package_root.path(b, "assets/fonts/NotoSans-Regular.ttf") });
+    if (visual) |value| {
+        std.debug.assert(value.import_table.get("wattle_text").? == text);
+        module.addImport("wattle_text_visual", value);
+        module.addImport("wattle_unicode", value.import_table.get("wattle_unicode").?);
+        module.addImport("wattle_ui_display", addDisplayModule(b, package_root, target, optimize, value));
+    }
+    return module;
 }
 
 fn forward(b: *std.Build, name: []const u8, module: *std.Build.Module) void {
