@@ -112,7 +112,12 @@ platform's byte counts. The optional graph is available with
 `-Dui-grapheme-editor=true` at the distribution root, including with
 `-Dui-editor-only=true`. It is included by visual UI selection.
 Editor-only with grapheme editing has no font/renderer dependency;
-the default scalar-only editor still requires only the standard library.
+the default scalar-only editor still requires only the standard library. Advanced consumers may
+select the scalar-only editor and compose `ui_build.addGraphemeEditing`
+from the distribution build with their already-owned Unicode module.
+It returns exact grapheme-editor and composition modules and adds
+their proofs to the supplied test step; the caller forwards or
+imports them explicitly. No second Unicode graph is required.
 
 `wattle_ui_composition.project` builds a display-only value in caller
 storage by replacing the selected logical range (or inserting at the

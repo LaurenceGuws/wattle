@@ -39,7 +39,9 @@ pub fn build(b: *std.Build) void {
             forward(b, "wattle_unicode", unicode.module("wattle_unicode"));
             if (bidi) forward(b, "wattle_unicode_bidi", unicode.module("wattle_unicode_bidi"));
             if (scripts) forward(b, "wattle_unicode_script", unicode.module("wattle_unicode_script"));
-            addGraphemeEditing(b, target, optimize, editor, unicode.module("wattle_unicode"), test_step);
+            const editing = addGraphemeEditing(b, b.path("."), target, optimize, editor, unicode.module("wattle_unicode"), test_step);
+            forward(b, "wattle_ui_grapheme_editor", editing.grapheme);
+            forward(b, "wattle_ui_composition", editing.composition);
             test_step.dependOn(&unicode.builder.top_level_steps.get("test").?.step);
             audit.dependOn(&unicode.builder.top_level_steps.get("audit").?.step);
             check.dependOn(&unicode.builder.top_level_steps.get("check").?.step);
@@ -73,7 +75,11 @@ pub fn build(b: *std.Build) void {
         const unicode = b.dependency("wattle_unicode", .{ .target = target, .optimize = optimize, .bidi = unicode_bidi, .scripts = unicode_scripts });
         const shared = unicode.module("wattle_unicode");
         forward(b, "wattle_unicode", shared);
-        if (grapheme_editor or visual_layout) addGraphemeEditing(b, target, optimize, editor, shared, test_step);
+        if (grapheme_editor or visual_layout) {
+            const editing = addGraphemeEditing(b, b.path("."), target, optimize, editor, shared, test_step);
+            forward(b, "wattle_ui_grapheme_editor", editing.grapheme);
+            forward(b, "wattle_ui_composition", editing.composition);
+        }
         if (unicode_bidi) forward(b, "wattle_unicode_bidi", unicode.module("wattle_unicode_bidi"));
         if (unicode_scripts) forward(b, "wattle_unicode_script", unicode.module("wattle_unicode_script"));
         const line = text_build.addLineModule(b, text.path("."), target, optimize, text.module("wattle_text"), shared);
@@ -144,15 +150,25 @@ pub fn build(b: *std.Build) void {
     check.dependOn(&render.builder.top_level_steps.get("check").?.step);
 }
 
-fn addGraphemeEditing(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, editor: *std.Build.Module, unicode: *std.Build.Module, test_step: *std.Build.Step) void {
-    const grapheme = b.addModule("wattle_ui_grapheme_editor", .{ .root_source_file = b.path("src/grapheme_editor.zig"), .target = target, .optimize = optimize });
+/// Exact pure grapheme editing and composition module identities.
+pub const EditingModules = struct {
+    grapheme: *std.Build.Module,
+    composition: *std.Build.Module,
+};
+
+/// Compose pure editing over caller-selected scalar Editor and Unicode
+/// modules. The caller supplies the package path and owns its test graph.
+/// This factory registers no global module exports or foreign dependencies.
+pub fn addGraphemeEditing(b: *std.Build, package_root: std.Build.LazyPath, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, editor: *std.Build.Module, unicode: *std.Build.Module, test_step: *std.Build.Step) EditingModules {
+    const grapheme = b.createModule(.{ .root_source_file = package_root.path(b, "src/grapheme_editor.zig"), .target = target, .optimize = optimize });
     grapheme.addImport("wattle_ui_editor", editor);
     grapheme.addImport("wattle_unicode", unicode);
-    const composition = b.addModule("wattle_ui_composition", .{ .root_source_file = b.path("src/composition.zig"), .target = target, .optimize = optimize });
+    const composition = b.createModule(.{ .root_source_file = package_root.path(b, "src/composition.zig"), .target = target, .optimize = optimize });
     composition.addImport("wattle_ui_editor", editor);
     composition.addImport("wattle_unicode", unicode);
     for ([_]*std.Build.Module{ grapheme, composition }) |module|
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module, .use_llvm = true, .use_lld = false })).step);
+    return .{ .grapheme = grapheme, .composition = composition };
 }
 
 fn forward(b: *std.Build, name: []const u8, module: *std.Build.Module) void {

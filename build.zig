@@ -2,6 +2,8 @@ const std = @import("std");
 const render_build = @import("wattle_render");
 /// Exact Text-owned layout build factory for advanced composition.
 pub const text_build = @import("wattle_text");
+/// Exact UI-owned pure editing composition factory for advanced consumers.
+pub const ui_build = @import("wattle_ui");
 const window_build = @import("wattle_window");
 const drawing_bench = render_build.benchmark;
 const zoo = @import("zoo/build_steps.zig");
