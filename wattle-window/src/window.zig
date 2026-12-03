@@ -132,6 +132,8 @@ fn model(comptime client: type, comptime Input: type) type {
             primary_selection: bool = false,
             // Optional XDG activation protocol; no implicit requests.
             activation: bool = false,
+            // Additional XKB layout identities and ordered mask updates.
+            extended_keyboard: bool = false,
             // Explicit bounds forwarded to the owning transport.
             transport: protocol.Session.Limits = .{},
             seat_name: if (Input == void) void else ?[]const u8 = if (Input == void) {} else null,
@@ -141,7 +143,7 @@ fn model(comptime client: type, comptime Input: type) type {
 
             fn validate(l: Limits) !void {
                 if (l.dmabuf != null and !has_dmabuf) return error.BackendUnavailable;
-                if ((l.clipboard or l.primary_selection or l.activation) and Input == void) return error.BackendUnavailable;
+                if ((l.clipboard or l.primary_selection or l.activation or l.extended_keyboard) and Input == void) return error.BackendUnavailable;
                 if (l.surfaces == 0 or l.surfaces > max_surfaces or
                     l.buffers_per_surface == 0 or l.buffers_per_surface > max_buffers or
                     l.max_side == 0 or l.max_side > 16384 or
@@ -219,6 +221,7 @@ fn model(comptime client: type, comptime Input: type) type {
                     d.limits.compose_locale = null;
                     d.input.cursor.mode = limits.cursor_mode;
                     d.input.ime_requested = limits.ime;
+                    d.input.extended_keyboard = limits.extended_keyboard;
                     d.input.selections.clipboard.requested = limits.clipboard;
                     d.input.selections.primary.requested = limits.primary_selection;
                 }
@@ -248,6 +251,7 @@ fn model(comptime client: type, comptime Input: type) type {
                     d.limits.compose_locale = null;
                     d.input.cursor.mode = limits.cursor_mode;
                     d.input.ime_requested = limits.ime;
+                    d.input.extended_keyboard = limits.extended_keyboard;
                     d.input.selections.clipboard.requested = limits.clipboard;
                     d.input.selections.primary.requested = limits.primary_selection;
                 }

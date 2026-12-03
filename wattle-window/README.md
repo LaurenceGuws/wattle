@@ -86,6 +86,51 @@ independent of selection publication. Platform owns selection and
 drag protocol objects and transfer policy above this seam. See the
 [Platform contract](../wattle-platform/README.md).
 
+### Extended keyboard and ordered input facts
+
+The selected-seat owner translates the compositor's admitted XKB
+keymap and mask updates. Ordinary key events carry the current keysym,
+exact translated text (including local compose), real physical code
+and optional serial; repeat carries neither a new serial nor a
+timestamp. Effective conventional Shift, Control, Mod1 and Mod4 and
+locked Lock and Mod2 states are copied with each key. These are
+XKB mask facts, not inferred physical modifier transitions.
+
+Select `Display.Limits.extended_keyboard = true` when the consumer
+needs printable identities separately from text. One additional XKB
+query state is created per admitted keymap, retired on replacement
+or keyboard loss, and never mutates the live state or compose machine.
+`Key.layout` carries the current printable scalar, primary scalar
+and shifted scalar. The latter two query the active group with the
+conventional Shift, Lock, Control, Mod1, Mod2 and Mod4 mask bits
+removed, preserving the remaining depressed/latched/locked level
+selectors; the shifted query additionally sets Shift. This is the
+conventional core-modifier convention already used by this input
+owner, not a general mapping of arbitrary custom virtual modifiers.
+Absent/nonprintable or multi-symbol identities remain null. Named
+keys retain their actual XKB keysym, including keypad identity.
+No US-position alternate, normalized application shortcut, terminal
+key or synthetic commit is invented by Window.
+
+The opt-in selection also delivers ordinary ordered
+`Event.value.modifiers` facts on the focused keyboard target. A
+physical transition can precede its following compositor mask event;
+the earlier key keeps its earlier reception snapshot. The consumer
+must explicitly account for that order when it needs post-transition
+modifier semantics. Mask events carry no repeat, selection, activation
+or grab ticket. They participate in the existing bounded ordinary
+queue and real-input-before-repeat rule. The default selection does
+not create the extra XKB state or emit mask events. CPU-only rejects
+the extended selection before socket acquisition.
+
+Pointer facts carry `Event.pointer_modifiers` from reception, on
+both input selections. Adjacent motion coalescing requires identical
+modifier snapshots; a later key or mask update cannot reinterpret an
+already staged click, motion or axis event. Pointer frame terminators
+do not themselves authorize input or carry a new modifier snapshot.
+The bounded event record is larger even in the default selection;
+there is no new timer or background worker.
+
 ### Toplevel lifecycle and pointer grabs
 
 A live XDG toplevel supports `Surface.setTitle`, `setMaximized(bool)`,

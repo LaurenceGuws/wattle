@@ -18,8 +18,27 @@ const max_buttons = 16;
 
 /// Surface-local logical coordinates in Wayland fixed-point units.
 pub const Point = struct { x: wire.Fixed, y: wire.Fixed };
-/// Current compositor-derived XKB modifier facts.
-pub const Modifiers = struct { shift: bool, control: bool, alt: bool, logo: bool };
+/// Effective conventional XKB Shift/Control/Mod1/Mod4 and locked
+/// Lock/Mod2 facts from the latest received compositor masks.
+/// A physical transition may precede its following modifier update.
+pub const Modifiers = struct {
+    shift: bool = false,
+    control: bool = false,
+    alt: bool = false,
+    logo: bool = false,
+    caps_lock: bool = false,
+    num_lock: bool = false,
+};
+
+/// Optional printable scalar identities from the same admitted keymap.
+/// Primary and shifted remove conventional shortcut and lock masks,
+/// retain the active group and remaining level selectors. Null means
+/// that XKB did not supply one printable scalar for that identity.
+pub const LayoutIdentity = struct {
+    current: ?u21,
+    primary: ?u21,
+    shifted: ?u21,
+};
 /// One real key transition or caller-admitted repeat, with exact field fact.
 pub const Key = struct {
     code: u32,
@@ -33,6 +52,7 @@ pub const Key = struct {
     ime_field: u64 = 0, // Active field at translation, not proof of provider grab.
     repeatable: bool,
     modifiers: Modifiers,
+    layout: ?LayoutIdentity = null,
     text: [64]u8 = @splat(0),
     text_len: u8 = 0,
 
@@ -95,9 +115,14 @@ const Grab = struct { id: ToplevelTrigger, serial: u32, delivered: bool = false,
 pub const Event = struct {
     surface: wl.Surface,
     data_ticket: u64 = 0,
+    /// Reception-time modifiers for pointer facts, not a lookup at delivery.
+    pointer_modifiers: Modifiers = .{},
     value: union(enum) {
         keyboard_enter: u32,
         keyboard_leave,
+        // Opt-in ordered compositor modifier updates. These are not
+        // key presses, repeat tickets or selection/activation authority.
+        modifiers: Modifiers,
         key: Key,
         pointer_enter: struct { serial: u32, at: Point },
         pointer_leave,
@@ -200,6 +225,13 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
         emitted: std.StaticBitSet(max_keys) = .empty,
         buttons: std.StaticBitSet(max_buttons) = .empty,
         masks: Masks = .{},
+        modifiers: Modifiers = .{},
+        extended_keyboard: bool = false,
+        // One private normalized query state per admitted keymap; never
+        // mutate live keyboard or compose state for identity queries.
+        identity_state: ?*xkb.struct_xkb_state = null,
+        identity_strip: u32 = 0,
+        identity_shift: u32 = 0,
         map: ?*xkb.struct_xkb_keymap = null,
         state: ?*xkb.struct_xkb_state = null,
         map_bytes: u32 = 0,
@@ -471,11 +503,14 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
             p.count += 1;
         }
 
-        fn stagePointer(p: *Self, event: Event) !void {
-            // Coalesce only adjacent motion inside one pointer frame.
+        fn stagePointer(p: *Self, received: Event) !void {
+            var event = received;
+            event.pointer_modifiers = p.modifiers;
+            // Coalesce only adjacent motion with the same captured
+            // modifier facts inside one pointer frame.
             if (event.value == .motion and p.pending_count > 0) {
                 const last = &p.pending[p.pending_count - 1];
-                if (last.value == .motion and same(last.surface, event.surface)) {
+                if (last.value == .motion and same(last.surface, event.surface) and std.meta.eql(last.pointer_modifiers, event.pointer_modifiers)) {
                     last.* = event;
                     return;
                 }
@@ -724,9 +759,14 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
             p.revokeDataTrigger();
             p.cancelRepeat();
             p.resetCompose();
+            if (p.identity_state) |state| xkb.xkb_state_unref(state);
             if (p.state) |state| xkb.xkb_state_unref(state);
             if (p.map) |map| xkb.xkb_keymap_unref(map);
             p.state = null;
+            p.identity_state = null;
+            p.identity_strip = 0;
+            p.identity_shift = 0;
+            p.modifiers = .{};
             p.map = null;
             p.map_bytes = 0;
         }
@@ -754,20 +794,64 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
             const map = xkb.xkb_keymap_new_from_buffer(context, bytes.ptr, bytes.len - 1, xkb.XKB_KEYMAP_FORMAT_TEXT_V1, xkb.XKB_KEYMAP_COMPILE_NO_FLAGS) orelse return error.KeymapParse;
             errdefer xkb.xkb_keymap_unref(map);
             const state = xkb.xkb_state_new(map) orelse return error.XkbState;
+            errdefer xkb.xkb_state_unref(state);
+            const identity = if (p.extended_keyboard) xkb.xkb_state_new(map) orelse return error.XkbState else null;
             p.clearMap();
             p.map = map;
             p.state = state;
+            p.identity_state = identity;
+            if (identity != null) {
+                p.identity_shift = modBit(map, "Shift");
+                for ([_][*:0]const u8{ "Shift", "Lock", "Control", "Mod1", "Mod2", "Mod4" }) |name| p.identity_strip |= modBit(map, name);
+            }
             p.map_bytes = size;
             p.map_count += 1;
             p.applyMasks();
         }
 
+        fn modBit(map: *xkb.struct_xkb_keymap, name: [*:0]const u8) u32 {
+            const index = xkb.xkb_keymap_mod_get_index(map, name);
+            return if (index < 32) @as(u32, 1) << @intCast(index) else 0;
+        }
+
         fn applyMasks(p: *Self) void {
+            p.modifiers = .{};
             if (p.state) |state| {
                 // zig-audit: acknowledge discard
-                // reason: XKB returns changed-component bits, not failure; subsequent key translation uses the updated state.
+                // reason: XKB returns changed-component bits, not failure; subsequent translation uses the updated state.
                 _ = xkb.xkb_state_update_mask(state, p.masks.depressed, p.masks.latched, p.masks.locked, 0, 0, p.masks.group);
+                const effective = xkb.xkb_state_serialize_mods(state, xkb.XKB_STATE_MODS_EFFECTIVE);
+                const locked = xkb.xkb_state_serialize_mods(state, xkb.XKB_STATE_MODS_LOCKED);
+                const map = p.map.?;
+                p.modifiers = .{
+                    .shift = effective & modBit(map, "Shift") != 0,
+                    .control = effective & modBit(map, "Control") != 0,
+                    .alt = effective & modBit(map, "Mod1") != 0,
+                    .logo = effective & modBit(map, "Mod4") != 0,
+                    .caps_lock = locked & modBit(map, "Lock") != 0,
+                    .num_lock = locked & modBit(map, "Mod2") != 0,
+                };
             }
+        }
+
+        fn printable(symbol: u32) ?u21 {
+            const scalar = xkb.xkb_keysym_to_utf32(symbol);
+            if (scalar < 32 or (scalar >= 127 and scalar <= 159) or scalar > 0x10ffff) return null;
+            const value: u21 = @intCast(scalar);
+            return if (std.unicode.utf8ValidCodepoint(value)) value else null;
+        }
+
+        fn layoutIdentity(p: *Self, code: u32, symbol: u32) ?LayoutIdentity {
+            const state = p.identity_state orelse return null;
+            const keep = ~p.identity_strip;
+            // zig-audit: acknowledge discard
+            // reason: The separate query state deliberately removes conventional shortcut/lock masks while preserving group and other selectors.
+            _ = xkb.xkb_state_update_mask(state, p.masks.depressed & keep, p.masks.latched & keep, p.masks.locked & keep, 0, 0, p.masks.group);
+            const primary = printable(xkb.xkb_state_key_get_one_sym(state, code + 8));
+            // zig-audit: acknowledge discard
+            // reason: Query the same level selection with only the conventional Shift bit additionally depressed.
+            _ = xkb.xkb_state_update_mask(state, (p.masks.depressed & keep) | p.identity_shift, p.masks.latched & keep, p.masks.locked & keep, 0, 0, p.masks.group);
+            return .{ .current = printable(symbol), .primary = primary, .shifted = printable(xkb.xkb_state_key_get_one_sym(state, code + 8)) };
         }
 
         fn resetKeyboard(p: *Self) void {
@@ -811,11 +895,6 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
 
         fn translate(p: *Self, code: u32, serial: ?u32, time: ?u32, pressed: bool, repeated: bool) !Key {
             const state = p.state orelse return error.NoKeymap;
-            const mod = struct {
-                fn active(s: *xkb.struct_xkb_state, name: [*:0]const u8) bool {
-                    return xkb.xkb_state_mod_name_is_active(s, name, xkb.XKB_STATE_MODS_EFFECTIVE) == 1;
-                }
-            }.active;
             var key: Key = .{
                 .code = code,
                 .serial = serial,
@@ -824,8 +903,9 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
                 .repeated = repeated,
                 .symbol = xkb.xkb_state_key_get_one_sym(state, code + 8),
                 .repeatable = xkb.xkb_keymap_key_repeats(p.map.?, code + 8) != 0,
-                .modifiers = .{ .shift = mod(state, "Shift"), .control = mod(state, "Control"), .alt = mod(state, "Mod1"), .logo = mod(state, "Mod4") },
+                .modifiers = p.modifiers,
             };
+            key.layout = p.layoutIdentity(code, key.symbol);
             if (p.text_input) |owner| if (owner.field) |field| {
                 if (p.keyboard_focus) |focus| if (same(focus, field.focus.surface)) {
                     key.ime_field = field.occurrence;
@@ -947,6 +1027,9 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
                 .modifiers => |e| {
                     p.masks = .{ .depressed = e.mods_depressed, .latched = e.mods_latched, .locked = e.mods_locked, .group = e.group };
                     p.applyMasks();
+                    if (p.extended_keyboard) if (p.keyboard_focus) |surface| {
+                        try p.push(.{ .surface = surface, .value = .{ .modifiers = p.modifiers } });
+                    };
                 },
                 .repeat_info => |e| {
                     if (e.rate < 0 or e.delay < 0) return error.InvalidRepeatInfo;

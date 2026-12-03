@@ -28,6 +28,7 @@ const Peer = struct {
     wm_id: wire.ObjectId = .null,
     clipboard: bool = false,
     pointer_requested: bool = false,
+    extended_keyboard: bool = false,
     pointer_id: wire.ObjectId = .null,
     activation_requested: bool = false,
     activation_advertised: bool = false,
@@ -104,6 +105,7 @@ const Peer = struct {
             .ime = requested,
             .activation = p.activation_requested,
             .clipboard = p.clipboard,
+            .extended_keyboard = p.extended_keyboard,
             .transport = p.transport_limits,
         });
         p.display = d;
@@ -347,15 +349,23 @@ const Peer = struct {
     }
 
     fn keymap(p: *Peer) !void {
+        try p.loadKeymap(input_keymap);
+    }
+
+    fn loadKeymap(p: *Peer, bytes: []const u8) !void {
         const rc = linux.memfd_create("ime-keymap-test", linux.MFD.CLOEXEC);
         try testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
         const fd: wire.Fd = @intCast(rc);
         defer proof.close(fd);
-        try testing.expectEqual(input_keymap.len, linux.write(fd, input_keymap.ptr, input_keymap.len));
-        const words = [_]u32{ @backingInt(p.keyboard_id), 16 << 16, 1, input_keymap.len };
+        try testing.expectEqual(bytes.len, linux.write(fd, bytes.ptr, bytes.len));
+        const words = [_]u32{ @backingInt(p.keyboard_id), 16 << 16, 1, @intCast(bytes.len) };
         try proof.sendFragment(p.fd, std.mem.asBytes(&words), &.{fd});
         try p.advance();
         try p.event(p.keyboard_id, &wl.Keyboard.interface, 5, &.{ .{ .int = 25 }, .{ .int = 400 } });
+    }
+
+    fn masks(p: *Peer, depressed: u32, latched: u32, locked: u32, group: u32) !void {
+        try p.event(p.keyboard_id, &wl.Keyboard.interface, 4, &.{ .{ .uint = 5 }, .{ .uint = depressed }, .{ .uint = latched }, .{ .uint = locked }, .{ .uint = group } });
     }
 
     fn deinit(p: *Peer) void {
@@ -1491,4 +1501,205 @@ test "bounded outgoing request refusal preserves the exact unconsumed toplevel g
     try p.flush();
     try p.topRequest(a, 5, &.{ @backingInt(p.seat_id), 21 });
     try testing.expectEqual(p.bytes, p.offset);
+}
+
+// Small self-contained XKB fixture, no installed ruleset or locale
+// assumptions beyond the existing explicit C.UTF-8 compose test.
+const identity_keymap =
+    \\xkb_keymap {
+    \\ xkb_keycodes { minimum=8; maximum=255; <AC01>=38; <AC02>=39; <AE01>=10; <LFSH>=50; <RTSH>=62; <LCTL>=37; <RALT>=108; <CAPS>=66; <NMLK>=77; <KP1>=87; <FK13>=191; };
+    \\ xkb_types {
+    \\   type "ONE_LEVEL" { modifiers=None; level_name[Level1]="Any"; };
+    \\   type "TWO_LEVEL" { modifiers=Shift; map[Shift]=Level2; level_name[Level1]="Base"; level_name[Level2]="Shift"; };
+    \\   type "FOUR" { modifiers=Shift+Lock+Mod5; map[Shift]=Level2; map[Lock]=Level2; map[Shift+Lock]=Level1; map[Mod5]=Level3; map[Shift+Mod5]=Level4; map[Lock+Mod5]=Level4; map[Shift+Lock+Mod5]=Level3; level_name[Level1]="Base"; level_name[Level2]="Shift"; level_name[Level3]="Third"; level_name[Level4]="Fourth"; };
+    \\   type "KEYPAD" { modifiers=Mod2; map[Mod2]=Level2; level_name[Level1]="Base"; level_name[Level2]="Numeric"; };
+    \\ };
+    \\ xkb_compatibility {};
+    \\ xkb_symbols {
+    \\   key <AC01> { type[Group1]="FOUR", symbols[Group1]=[ a,A,adiaeresis,Adiaeresis ], type[Group2]="FOUR", symbols[Group2]=[ Cyrillic_ef,Cyrillic_EF,Cyrillic_ya,Cyrillic_YA ] };
+    \\   key <AC02> { type="ONE_LEVEL", [ dead_acute ] };
+    \\   key <AE01> { type[Group1]="TWO_LEVEL", symbols[Group1]=[ ampersand,1 ], type[Group2]="TWO_LEVEL", symbols[Group2]=[ 1,exclam ] };
+    \\   key <LFSH> { type="ONE_LEVEL", [ Shift_L ] };
+    \\   key <RTSH> { type="ONE_LEVEL", [ Shift_R ] };
+    \\   key <LCTL> { type="ONE_LEVEL", [ Control_L ] };
+    \\   key <RALT> { type="ONE_LEVEL", [ ISO_Level3_Shift ] };
+    \\   key <CAPS> { type="ONE_LEVEL", [ Caps_Lock ] };
+    \\   key <NMLK> { type="ONE_LEVEL", [ Num_Lock ] };
+    \\   key <KP1> { type="KEYPAD", [ KP_End,KP_1 ] };
+    \\   key <FK13> { type="ONE_LEVEL", [ F13 ] };
+    \\   modifier_map Shift { <LFSH>,<RTSH> }; modifier_map Control { <LCTL> }; modifier_map Mod5 { <RALT> }; modifier_map Lock { <CAPS> }; modifier_map Mod2 { <NMLK> };
+    \\ };
+    \\};
+++ "\x00";
+
+fn expectIdentity(key: input.Key, current: ?u21, primary: ?u21, shifted: ?u21, bytes: []const u8) !void {
+    try testing.expectEqual(input.LayoutIdentity{ .current = current, .primary = primary, .shifted = shifted }, key.layout.?);
+    try testing.expectEqualStrings(bytes, key.utf8());
+}
+
+test "optional extended XKB identities preserve active group level selectors and exact text independently" {
+    const before = try proof.fdCount();
+    for ([_]bool{ false, true }) |enabled| {
+        var p: Peer = .{ .extended_keyboard = enabled };
+        try p.initDisplay(false, false);
+        defer p.deinit();
+        const d = p.display.?;
+        const top = try p.top();
+        try p.addSeat(20, "seat0");
+        try p.loadKeymap(identity_keymap);
+        try testing.expect((d.input.identity_state != null) == enabled);
+        try p.keyEnter(top.wire_id);
+        try testing.expectEqual(@as(u32, 2), (try takeInput(d, top.surface.surface, .keyboard_enter)).value.keyboard_enter);
+        try p.masks(0, 0, 0, 0);
+        if (enabled) {
+            const mask = (try takeInput(d, top.surface.surface, .modifiers)).value.modifiers;
+            try testing.expectEqual(input.Modifiers{}, mask);
+        }
+        try p.keyEvent(30, true);
+        const plain = (try takeInput(d, top.surface.surface, .key)).value.key;
+        try testing.expectEqualStrings("a", plain.utf8());
+        if (!enabled) {
+            try testing.expect(plain.layout == null);
+            try p.keyEvent(30, false);
+            try testing.expect(!(try takeInput(d, top.surface.surface, .key)).value.key.pressed);
+            try p.masks(1, 0, 0, 0);
+            try testing.expect(d.input.popFor(top.surface.surface) == null);
+            continue;
+        }
+        try expectIdentity(plain, 'a', 'a', 'A', "a");
+        try p.keyEvent(30, false);
+        try testing.expect(!(try takeInput(d, top.surface.surface, .key)).value.key.pressed);
+        const cases = [_]struct { depressed: u32, latched: u32 = 0, locked: u32 = 0, group: u32 = 0, code: u32 = 30, current: ?u21, primary: ?u21, shifted: ?u21, text: []const u8 }{
+            .{ .depressed = 1, .current = 'A', .primary = 'a', .shifted = 'A', .text = "A" },
+            .{ .depressed = 0, .locked = 2, .current = 'A', .primary = 'a', .shifted = 'A', .text = "A" },
+            .{ .depressed = 5, .locked = 16, .current = 'A', .primary = 'a', .shifted = 'A', .text = "" },
+            .{ .depressed = 128, .current = 0xe4, .primary = 0xe4, .shifted = 0xc4, .text = "ä" },
+            .{ .depressed = 129, .current = 0xc4, .primary = 0xe4, .shifted = 0xc4, .text = "Ä" },
+            .{ .depressed = 0, .latched = 128, .current = 0xe4, .primary = 0xe4, .shifted = 0xc4, .text = "ä" },
+            .{ .depressed = 0, .locked = 128, .group = 1, .current = 0x44f, .primary = 0x44f, .shifted = 0x42f, .text = "я" },
+            .{ .depressed = 1, .group = 1, .current = 0x424, .primary = 0x444, .shifted = 0x424, .text = "Ф" },
+            .{ .depressed = 0, .code = 2, .current = '&', .primary = '&', .shifted = '1', .text = "&" },
+        };
+        for (cases) |case| {
+            try p.masks(case.depressed, case.latched, case.locked, case.group);
+            const mask = (try takeInput(d, top.surface.surface, .modifiers)).value.modifiers;
+            try testing.expectEqual(case.depressed & 1 != 0, mask.shift);
+            try testing.expectEqual(case.depressed & 4 != 0, mask.control);
+            try testing.expectEqual(case.locked & 2 != 0, mask.caps_lock);
+            try testing.expectEqual(case.locked & 16 != 0, mask.num_lock);
+            try p.keyEvent(case.code, true);
+            const key = (try takeInput(d, top.surface.surface, .key)).value.key;
+            try testing.expectEqual(mask, key.modifiers);
+            try expectIdentity(key, case.current, case.primary, case.shifted, case.text);
+            try p.keyEvent(case.code, false);
+            const release = (try takeInput(d, top.surface.surface, .key)).value.key;
+            try testing.expect(!release.pressed);
+            try expectIdentity(release, case.current, case.primary, case.shifted, "");
+        }
+        try p.masks(0, 0, 16, 0);
+        try testing.expectEqual(input.Modifiers{ .num_lock = true }, (try takeInput(d, top.surface.surface, .modifiers)).value.modifiers);
+        try p.keyEvent(79, true);
+        const kp = (try takeInput(d, top.surface.surface, .key)).value.key;
+        try testing.expectEqual(@as(u32, 0xffb1), kp.symbol); // KP_1, not ordinary '1'
+        try expectIdentity(kp, '1', null, null, "1");
+        try testing.expect(kp.modifiers.num_lock);
+        try p.keyEvent(79, false);
+        try testing.expect(!(try takeInput(d, top.surface.surface, .key)).value.key.pressed);
+        try p.masks(0, 0, 0, 0);
+        try testing.expectEqual(input.Modifiers{}, (try takeInput(d, top.surface.surface, .modifiers)).value.modifiers);
+        try p.keyEvent(79, true);
+        const nav = (try takeInput(d, top.surface.surface, .key)).value.key;
+        try testing.expectEqual(@as(u32, 0xff9c), nav.symbol); // KP_End
+        try expectIdentity(nav, null, null, null, "");
+        try p.keyEvent(79, false);
+        try testing.expect(!(try takeInput(d, top.surface.surface, .key)).value.key.pressed);
+        try p.keyEvent(183, true);
+        const function = (try takeInput(d, top.surface.surface, .key)).value.key;
+        try testing.expectEqual(@as(u32, 0xffca), function.symbol); // F13
+        try expectIdentity(function, null, null, null, "");
+        try p.keyEvent(183, false);
+        try testing.expect(!(try takeInput(d, top.surface.surface, .key)).value.key.pressed);
+        // Compose text is a separate fact from the physical identity.
+        try p.keyEvent(31, true);
+        const dead = (try takeInput(d, top.surface.surface, .key)).value.key;
+        try testing.expect(dead.compose_consumed);
+        try expectIdentity(dead, null, null, null, "");
+        try p.keyEvent(31, false);
+        try testing.expect(!(try takeInput(d, top.surface.surface, .key)).value.key.pressed);
+        try p.keyEvent(30, true);
+        const composed = (try takeInput(d, top.surface.surface, .key)).value.key;
+        try testing.expect(composed.compose_consumed);
+        try expectIdentity(composed, 'a', 'a', 'A', "á");
+        try p.keyEvent(30, false);
+        try testing.expect(!(try takeInput(d, top.surface.surface, .key)).value.key.pressed);
+        // Replace the map while preserving exact previous delivered facts.
+        const previous_count = d.input.map_count;
+        try p.keymap();
+        try testing.expectEqual(previous_count + 1, d.input.map_count);
+        try testing.expect(d.input.identity_state != null);
+        try p.event(p.seat_id, &wl.Seat.interface, 0, &.{.{ .uint = 0 }});
+        try testing.expect(d.input.identity_state == null and d.input.state == null);
+    }
+    try testing.expectEqual(before, try proof.fdCount());
+}
+
+test "extended modifier events preserve wire order and framed pointer facts retain reception masks" {
+    var p: Peer = .{ .extended_keyboard = true, .pointer_requested = true };
+    try p.initDisplay(false, false);
+    defer p.deinit();
+    const d = p.display.?;
+    const top = try p.top();
+    try p.addSeat(20, "seat0");
+    try p.loadKeymap(identity_keymap);
+    try p.keyEnter(top.wire_id);
+    try testing.expectEqual(@as(u32, 2), (try takeInput(d, top.surface.surface, .keyboard_enter)).value.keyboard_enter);
+    try p.pointerEnter(top, 20);
+    p.drainInput(top);
+    try p.keyEvent(42, true);
+    try p.masks(1, 0, 2, 0);
+    // Both events were received before delivery; the physical key
+    // keeps the earlier state, followed by the real updated masks.
+    const shift = (try takeInput(d, top.surface.surface, .key)).value.key;
+    try testing.expectEqual(@as(u32, 0xffe1), shift.symbol);
+    try testing.expect(!shift.modifiers.shift and !shift.modifiers.caps_lock);
+    const changed = try takeInput(d, top.surface.surface, .modifiers);
+    try testing.expect(changed.value.modifiers.shift and changed.value.modifiers.caps_lock);
+    try testing.expect(changed.activationTrigger() == null and changed.dataTrigger() == null and changed.toplevelTrigger() == null);
+    try p.event(p.pointer_id, &wl.Pointer.interface, 2, &.{ .{ .uint = 1 }, .{ .fixed = .fromInt(2) }, .{ .fixed = .fromInt(2) } });
+    try p.masks(0, 0, 16, 0);
+    try p.event(p.pointer_id, &wl.Pointer.interface, 2, &.{ .{ .uint = 2 }, .{ .fixed = .fromInt(3) }, .{ .fixed = .fromInt(3) } });
+    try p.pointerButton(22, 272, true);
+    try p.pointerFrame();
+    try p.masks(4, 0, 0, 0);
+    const first = (try takeInput(d, top.surface.surface, .modifiers)).value.modifiers;
+    try testing.expect(first.num_lock and !first.shift);
+    const old_motion = try takeInput(d, top.surface.surface, .motion);
+    try testing.expect(old_motion.pointer_modifiers.shift and old_motion.pointer_modifiers.caps_lock);
+    const next_motion = try takeInput(d, top.surface.surface, .motion);
+    try testing.expect(next_motion.pointer_modifiers.num_lock and !next_motion.pointer_modifiers.control);
+    const button = try takeInput(d, top.surface.surface, .button);
+    try testing.expectEqual(next_motion.pointer_modifiers, button.pointer_modifiers);
+    try testing.expect((try takeInput(d, top.surface.surface, .pointer_frame)).toplevelTrigger() == null);
+    const latest = (try takeInput(d, top.surface.surface, .modifiers)).value.modifiers;
+    try testing.expect(latest.control and !latest.num_lock);
+    try testing.expect(d.input.popFor(top.surface.surface) == null);
+    // A caller-armed repeat uses current XKB masks but no new wire serial.
+    try p.keyEvent(30, true);
+    const press = try takeInput(d, top.surface.surface, .key);
+    try testing.expect(try d.armRepeat(press, 100, 100));
+    const deadline = d.repeatDeadline().?;
+    try p.masks(1, 0, 0, 1);
+    try testing.expectEqual(input.Modifiers{ .shift = true }, (try takeInput(d, top.surface.surface, .modifiers)).value.modifiers);
+    const Allow = struct {
+        fn yes(_: input.Key) bool {
+            return true;
+        }
+    };
+    try testing.expect(try d.advanceRepeat(deadline, Allow.yes));
+    const repeated = (try takeInput(d, top.surface.surface, .key)).value.key;
+    try testing.expect(repeated.repeated and repeated.serial == null and repeated.modifiers.shift);
+    try expectIdentity(repeated, 0x424, 0x444, 0x424, "Ф");
+    try p.keyEvent(30, false);
+    try testing.expect(!(try takeInput(d, top.surface.surface, .key)).value.key.pressed);
+    try testing.expect(d.repeatDeadline() == null);
 }
