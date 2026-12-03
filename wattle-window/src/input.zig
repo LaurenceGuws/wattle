@@ -86,7 +86,10 @@ pub const ActivationPress = struct { id: ActivationTrigger, serial: u32, receive
 /// Exact delivered first left-button press, not selection authority.
 pub const DragTrigger = struct { surface: wl.Surface, ticket: u64 };
 
-const DragGrab = struct { id: DragTrigger, serial: u32, delivered: bool = false };
+/// Exact first pointer press that may initiate a toplevel move or resize.
+pub const ToplevelTrigger = struct { surface: wl.Surface, ticket: u64 };
+
+const Grab = struct { id: ToplevelTrigger, serial: u32, delivered: bool = false, drag_eligible: bool };
 
 /// One ordinary input fact or IME marker for an exact surface occurrence.
 pub const Event = struct {
@@ -99,7 +102,7 @@ pub const Event = struct {
         pointer_enter: struct { serial: u32, at: Point },
         pointer_leave,
         motion: struct { time: u32, at: Point },
-        button: struct { serial: u32, time: u32, code: u32, pressed: bool, at: Point, grab_ticket: u64 = 0 },
+        button: struct { serial: u32, time: u32, code: u32, pressed: bool, at: Point, grab_ticket: u64 = 0, drag_eligible: bool = false },
         axis: struct { time: u32, axis: wl.Pointer.Axis, value: wire.Fixed },
         axis_source: wl.Pointer.AxisSource,
         axis_stop: struct { time: u32, axis: wl.Pointer.Axis },
@@ -109,10 +112,19 @@ pub const Event = struct {
         ime, // Marker for a separately bounded payload; use popDeliveryFor.
     },
 
-    /// Candidate drag authority exists only for a real first press.
-    pub fn dragTrigger(event: Event) ?DragTrigger {
+    /// Candidate toplevel grab authority exists only for a real first
+    /// left press. It is checked against the still-active delivered grab.
+    pub fn toplevelTrigger(event: Event) ?ToplevelTrigger {
         if (event.value != .button or !event.value.button.pressed or event.value.button.grab_ticket == 0) return null;
         return .{ .surface = event.surface, .ticket = event.value.button.grab_ticket };
+    }
+
+    /// Candidate drag authority additionally requires the ordinary
+    /// selection lease at reception, and shares the same one-use grab.
+    pub fn dragTrigger(event: Event) ?DragTrigger {
+        const id = event.toplevelTrigger() orelse return null;
+        if (!event.value.button.drag_eligible) return null;
+        return .{ .surface = id.surface, .ticket = id.ticket };
     }
 
     /// Activation candidates are real presses, never releases or repeats.
@@ -174,10 +186,10 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
         pointer_focus: ?wl.Surface = null,
         pointer_serial: ?u32 = null,
         pointer_sequence: u64 = 0,
-        drag_grab: ?DragGrab = null,
+        grab: ?Grab = null,
         // An untracked button makes the first-press guarantee uncertain
         // until a fresh pointer-focus occurrence.
-        drag_blocked: bool = false,
+        grab_blocked: bool = false,
         cursor: cursor.Owner(client) = .{},
         ime_requested: bool = false,
         ime_global: ?u32 = null,
@@ -275,8 +287,8 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
                     if (std.meta.eql(press.id, id)) p.activation_delivered = true;
                 }
             }
-            if (event.dragTrigger()) |id| {
-                if (p.drag_grab) |*grab| {
+            if (event.toplevelTrigger()) |id| {
+                if (p.grab) |*grab| {
                     if (std.meta.eql(grab.id, id)) grab.delivered = true;
                 }
             }
@@ -368,26 +380,44 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
             return serial;
         }
 
-        /// Revoke outstanding drag authority when the core lease changes.
+        /// Revoke only drag eligibility when the ordinary lease changes.
+        /// A live pointer press can still authorize its toplevel chrome.
         pub fn revokeDrag(p: *Self) void {
-            p.drag_grab = null;
+            if (p.grab) |*grab| grab.drag_eligible = false;
         }
 
-        /// Only a delivered press with the exact still-active sole left
-        /// button and origin focus can authorize an implicit-grab request.
-        pub fn checkDrag(p: *const Self, id: DragTrigger) !void {
-            const grab = p.drag_grab orelse return error.StaleDragTrigger;
-            if (!grab.delivered or !std.meta.eql(grab.id, id) or p.drag_blocked or
+        /// Exact active delivered first left press. The serial never
+        /// comes from caller fields, and keyboard focus is not required.
+        pub fn checkToplevelGrab(p: *const Self, id: ToplevelTrigger) !u32 {
+            const grab = p.grab orelse return error.StaleToplevelTrigger;
+            if (!grab.delivered or !std.meta.eql(grab.id, id) or p.grab_blocked or
                 p.pointer_focus == null or !same(p.pointer_focus.?, id.surface) or
-                p.pointer == null or !p.buttons.isSet(0) or p.buttons.count() != 1)
-                return error.StaleDragTrigger;
+                p.selected == null or p.pointer == null or !p.buttons.isSet(0) or p.buttons.count() != 1)
+                return error.StaleToplevelTrigger;
+            return grab.serial;
         }
 
-        /// Consume the internally retained press serial exactly once.
+        /// Consume one exact admitted grab after the window request
+        /// was queued. Drag, move and resize cannot reuse that press.
+        pub fn consumeGrab(p: *Self, id: ToplevelTrigger) void {
+            std.debug.assert(p.grab != null and std.meta.eql(p.grab.?.id, id));
+            p.grab = null;
+        }
+
+        /// A drag additionally requires the original ordinary lease.
+        pub fn checkDrag(p: *const Self, id: DragTrigger) !void {
+            const grab = p.grab orelse return error.StaleDragTrigger;
+            if (!grab.drag_eligible) return error.StaleDragTrigger;
+            // zig-audit: acknowledge discard
+            // reason: Check the shared active press without yet consuming its serial.
+            _ = p.checkToplevelGrab(.{ .surface = id.surface, .ticket = id.ticket }) catch return error.StaleDragTrigger;
+        }
+
+        /// Consume the internally retained drag serial exactly once.
         pub fn takeDragSerial(p: *Self, id: DragTrigger) !u32 {
             try p.checkDrag(id);
-            const serial = p.drag_grab.?.serial;
-            p.revokeDrag();
+            const serial = p.grab.?.serial;
+            p.consumeGrab(.{ .surface = id.surface, .ticket = id.ticket });
             return serial;
         }
 
@@ -982,8 +1012,8 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
             p.pointer_focus = null;
             p.pointer_serial = null;
             p.buttons = .empty;
-            p.revokeDrag();
-            p.drag_blocked = false;
+            p.grab = null;
+            p.grab_blocked = false;
         }
 
         fn leavePointer(p: *Self) !void {
@@ -1014,36 +1044,36 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
                 },
                 .button => |e| if (p.pointer_focus) |surface| {
                     if (e.button < 272 or e.button >= 272 + max_buttons) {
-                        p.revokeDrag();
+                        p.grab = null;
                         p.revokeActivation();
-                        p.drag_blocked = true;
+                        p.grab_blocked = true;
                         return;
                     }
                     const index = e.button - 272;
                     var grab_ticket: u64 = 0;
+                    var drag_eligible = false;
                     switch (e.state) {
                         .pressed => {
                             if (p.buttons.isSet(index)) return;
-                            p.revokeDrag();
+                            p.grab = null;
                             const binding = &p.selections.clipboard;
-                            if (index == 0 and p.buttons.count() == 0 and !p.drag_blocked and
-                                binding.lease != 0 and !binding.removed)
-                            {
+                            if (index == 0 and p.buttons.count() == 0 and !p.grab_blocked) {
                                 p.trigger_sequence = std.math.add(u64, p.trigger_sequence, 1) catch return error.IdentityExhausted;
                                 grab_ticket = p.trigger_sequence;
-                                p.drag_grab = .{ .id = .{ .surface = surface, .ticket = grab_ticket }, .serial = e.serial };
+                                drag_eligible = binding.lease != 0 and !binding.removed;
+                                p.grab = .{ .id = .{ .surface = surface, .ticket = grab_ticket }, .serial = e.serial, .drag_eligible = drag_eligible };
                             }
                             p.buttons.set(index);
                         },
                         .released => {
                             if (!p.buttons.isSet(index)) return;
-                            p.revokeDrag();
+                            p.grab = null;
                             p.buttons.unset(index);
                         },
                         else => return,
                     }
                     const ticket = try p.issueDataTicket(surface);
-                    const fact: Event = .{ .surface = surface, .data_ticket = ticket, .value = .{ .button = .{ .serial = e.serial, .time = e.time, .code = e.button, .pressed = e.state == .pressed, .at = p.point, .grab_ticket = grab_ticket } } };
+                    const fact: Event = .{ .surface = surface, .data_ticket = ticket, .value = .{ .button = .{ .serial = e.serial, .time = e.time, .code = e.button, .pressed = e.state == .pressed, .at = p.point, .grab_ticket = grab_ticket, .drag_eligible = drag_eligible } } };
                     try p.recordActivation(fact);
                     try p.stagePointer(fact);
                 },

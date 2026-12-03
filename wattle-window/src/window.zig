@@ -71,6 +71,13 @@ fn model(comptime client: type, comptime Input: type) type {
         pub const DataTrigger = @import("input.zig").DataTrigger;
         /// Exact delivered physical first left-button press.
         pub const DragTrigger = @import("input.zig").DragTrigger;
+        /// Exact delivered pointer press for one interactive chrome action.
+        pub const ToplevelTrigger = @import("input.zig").ToplevelTrigger;
+        /// XDG interactive resize edge; none is not an admitted action.
+        pub const ResizeEdge = xdg.Toplevel.ResizeEdge;
+        /// Largest title payload that fits the common transport message.
+        pub const max_title_bytes = protocol.wire.max_message_size - 13;
+
         /// Independently consumable, exact delivered physical press.
         pub const ActivationTrigger = @import("input.zig").ActivationTrigger;
         /// Attention deliberately has no input serial or requesting surface.
@@ -1019,7 +1026,10 @@ fn model(comptime client: type, comptime Input: type) type {
                 // reason: Validate the requested logical extent before allocating a surface; final physical layout is determined by configure/scale.
                 _ = try requested.layout(d.limits.max_side, d.limits.max_buffer_bytes);
                 switch (role) {
-                    .toplevel => if (d.wm == null) return error.RoleUnavailable,
+                    .toplevel => |t| {
+                        if (d.wm == null) return error.RoleUnavailable;
+                        try validateTitle(t.title);
+                    },
                     .layer => |l| {
                         if (d.layers == null) return error.RoleUnavailable;
                         if (l.output) |target| if (d.outputIndex(target) == null) return error.InvalidOutput;
@@ -1055,6 +1065,83 @@ fn model(comptime client: type, comptime Input: type) type {
                     .layer => |l| l.keyboard != .none,
                 });
                 return s;
+            }
+
+            fn validateTitle(title: [:0]const u8) !void {
+                if (title.len > max_title_bytes) return error.TitleLimit;
+                if (!std.unicode.utf8ValidateSlice(title) or std.mem.indexOfScalar(u8, title, 0) != null) return error.InvalidTitle;
+            }
+
+            fn liveToplevel(s: *Surface) !xdg.Toplevel {
+                const d = s.display;
+                try d.available();
+                if (s.closed) return error.SurfaceClosed;
+                if (s.index >= d.surfaces.len or d.surfaces[s.index] != s) return error.InvalidSurface;
+                return s.toplevel orelse error.RoleUnavailable;
+            }
+
+            /// Queue a bounded UTF-8 title update on this exact live role.
+            /// No retained title allocation or compositor roundtrip.
+            pub fn setTitle(s: *Surface, title: [:0]const u8) !void {
+                const top = try s.liveToplevel();
+                try validateTitle(title);
+                try top.setTitle(s.display.conn.requests(), title);
+            }
+
+            /// Request maximize or unmaximize. Observed state changes
+            /// only at the matching xdg_surface.configure fence.
+            pub fn setMaximized(s: *Surface, enabled: bool) !void {
+                const top = try s.liveToplevel();
+                const req = s.display.conn.requests();
+                if (enabled) try top.setMaximized(req) else try top.unsetMaximized(req);
+            }
+
+            /// Request fullscreen on a compositor-selected output, or
+            /// leave fullscreen. Do not change observed state locally.
+            pub fn setFullscreen(s: *Surface, enabled: bool) !void {
+                const top = try s.liveToplevel();
+                const req = s.display.conn.requests();
+                if (enabled) try top.setFullscreen(req, null) else try top.unsetFullscreen(req);
+            }
+
+            /// Best-effort minimize request. XDG v1 exposes neither
+            /// observed minimization nor an inverse request.
+            pub fn minimize(s: *Surface) !void {
+                const top = try s.liveToplevel();
+                try top.setMinimized(s.display.conn.requests());
+            }
+
+            /// Start a compositor-owned interactive move using the exact
+            /// delivered active pointer press on this configured surface.
+            /// Successful queue admission consumes the shared grab;
+            /// compositor policy may still decline the request.
+            pub fn requestMove(s: *Surface, trigger: ToplevelTrigger) !void {
+                try s.requestGrab(trigger, null);
+            }
+
+            /// Start one interactive resize on a concrete edge/corner.
+            /// No caller-supplied raw serial, position or geometry mutation.
+            pub fn requestResize(s: *Surface, trigger: ToplevelTrigger, edge: ResizeEdge) !void {
+                switch (edge) {
+                    .top, .bottom, .left, .top_left, .bottom_left, .right, .top_right, .bottom_right => {},
+                    else => return error.InvalidResizeEdge,
+                }
+                try s.requestGrab(trigger, edge);
+            }
+
+            fn requestGrab(s: *Surface, trigger: ToplevelTrigger, edge: ?ResizeEdge) !void {
+                if (comptime Input == void) return error.BackendUnavailable;
+                const top = try s.liveToplevel();
+                if (s.logical == null) return error.NotConfigured;
+                if (!std.meta.eql(trigger.surface, s.surface)) return error.StaleToplevelTrigger;
+                const d = s.display;
+                const serial = try d.input.checkToplevelGrab(trigger);
+                const seat = d.input.selected orelse return error.StaleToplevelTrigger;
+                const req = d.conn.requests();
+                // One checked non-constructor request. Refusal must not
+                // consume the press, including bounded queue exhaustion.
+                if (edge) |e| try top.resize(req, seat, serial, e) else try top.move(req, seat, serial);
+                d.input.consumeGrab(trigger);
             }
 
             fn createWire(s: *Surface, role: Role) !void {

@@ -25,6 +25,10 @@ const Peer = struct {
     registry_id: wire.ObjectId = .null,
     compositor_id: wire.ObjectId = .null,
     manager_id: wire.ObjectId = .null,
+    wm_id: wire.ObjectId = .null,
+    clipboard: bool = false,
+    pointer_requested: bool = false,
+    pointer_id: wire.ObjectId = .null,
     activation_requested: bool = false,
     activation_advertised: bool = false,
     activation_id: wire.ObjectId = .null,
@@ -99,6 +103,7 @@ const Peer = struct {
             .compose_locale = "C.UTF-8",
             .ime = requested,
             .activation = p.activation_requested,
+            .clipboard = p.clipboard,
             .transport = p.transport_limits,
         });
         p.display = d;
@@ -117,6 +122,7 @@ const Peer = struct {
         try p.global(2, "wl_shm", 1);
         try p.global(3, "xdg_wm_base", 1);
         try p.global(4, "zwlr_layer_shell_v1", 1);
+        if (p.clipboard) try p.global(9, "wl_data_device_manager", 3);
         if (advertised) try p.global(5, "zwp_text_input_manager_v3", 2);
         if (p.activation_advertised) try p.global(8, "xdg_activation_v1", 1);
         try p.fence(first);
@@ -130,6 +136,7 @@ const Peer = struct {
                 switch (word(r.payload)) {
                     1 => p.compositor_id = id,
                     2 => shm_id = id,
+                    3 => p.wm_id = id,
                     5 => {
                         try testing.expectEqual(@as(u32, 1), word(r.payload[r.payload.len - 8 ..]));
                         p.manager_id = id;
@@ -169,7 +176,7 @@ const Peer = struct {
         try testing.expectEqual(p.registry_id, bind.header.object);
         try testing.expectEqual(global_name, word(bind.payload));
         const id: wire.ObjectId = @fromBackingInt(word(bind.payload[bind.payload.len - 4 ..]));
-        try p.event(id, &wl.Seat.interface, 0, &.{.{ .uint = 2 }});
+        try p.event(id, &wl.Seat.interface, 0, &.{.{ .uint = if (p.pointer_requested) 3 else 2 }});
         try p.event(id, &wl.Seat.interface, 1, &.{.{ .string = name }});
         try p.flush();
         if (std.mem.eql(u8, name, "seat0")) {
@@ -182,7 +189,9 @@ const Peer = struct {
     fn readDevices(p: *Peer) !void {
         while (p.offset < p.bytes) {
             const r = try p.next();
-            if (r.header.object == p.seat_id and r.header.opcode == 1) {
+            if (r.header.object == p.seat_id and r.header.opcode == 0) {
+                p.pointer_id = @fromBackingInt(word(r.payload));
+            } else if (r.header.object == p.seat_id and r.header.opcode == 1) {
                 p.keyboard_id = @fromBackingInt(word(r.payload));
             } else if (r.header.object == p.manager_id and r.header.opcode == 1) {
                 p.text_id = @fromBackingInt(word(r.payload));
@@ -202,7 +211,7 @@ const Peer = struct {
         try p.readDevices();
     }
 
-    const TestSurface = struct { surface: *Surface, wire_id: wire.ObjectId };
+    const TestSurface = struct { surface: *Surface, wire_id: wire.ObjectId, xdg_id: wire.ObjectId, top_id: wire.ObjectId };
 
     fn top(p: *Peer) !TestSurface {
         return p.makeSurface(.{ .toplevel = .{ .title = "ime", .app_id = "ime-test" } });
@@ -212,12 +221,62 @@ const Peer = struct {
         const s = try Surface.create(p.display.?, .{ .width = 16, .height = 16 }, role);
         try p.flush();
         var id: wire.ObjectId = .null;
+        var xs: wire.ObjectId = .null;
+        var top_id: wire.ObjectId = .null;
         while (p.offset < p.bytes) {
             const r = try p.next();
             if (r.header.object == p.compositor_id and r.header.opcode == 0) id = @fromBackingInt(word(r.payload));
+            if (r.header.object == p.wm_id and r.header.opcode == 2) xs = @fromBackingInt(word(r.payload));
+            if (xs != .null and r.header.object == xs and r.header.opcode == 1) top_id = @fromBackingInt(word(r.payload));
         }
         try testing.expect(id != .null);
-        return .{ .surface = s, .wire_id = id };
+        if (role == .toplevel) try testing.expect(xs != .null and top_id != .null);
+        return .{ .surface = s, .wire_id = id, .xdg_id = xs, .top_id = top_id };
+    }
+
+    fn configureTop(p: *Peer, role: TestSurface, states: []const u32) !void {
+        try p.event(role.top_id, &xdg.Toplevel.interface, 0, &.{ .{ .int = 16 }, .{ .int = 16 }, .{ .array = std.mem.sliceAsBytes(states) } });
+    }
+
+    fn ackTop(p: *Peer, role: TestSurface, serial: u32) !void {
+        try p.event(role.xdg_id, &xdg.Surface.interface, 0, &.{.{ .uint = serial }});
+        try p.flush();
+        const ack = try p.next();
+        try testing.expectEqual(role.xdg_id, ack.header.object);
+        try testing.expectEqual(@as(u16, 4), ack.header.opcode);
+        try testing.expectEqual(serial, word(ack.payload));
+        try testing.expectEqual(p.bytes, p.offset);
+    }
+
+    fn pointerEnter(p: *Peer, surface: TestSurface, serial: u32) !void {
+        try p.event(p.pointer_id, &wl.Pointer.interface, 0, &.{ .{ .uint = serial }, .{ .object = surface.wire_id }, .{ .fixed = @fromBackingInt(@intCast(256)) }, .{ .fixed = @fromBackingInt(@intCast(256)) } });
+        try p.pointerFrame();
+    }
+
+    fn pointerButton(p: *Peer, serial: u32, button: u32, pressed: bool) !void {
+        try p.event(p.pointer_id, &wl.Pointer.interface, 3, &.{ .{ .uint = serial }, .{ .uint = 1 }, .{ .uint = button }, .{ .uint = @intFromBool(pressed) } });
+    }
+
+    fn pointerFrame(p: *Peer) !void {
+        try p.event(p.pointer_id, &wl.Pointer.interface, 5, &.{});
+    }
+
+    fn drainInput(p: *Peer, surface: TestSurface) void {
+        while (p.display.?.input.popFor(surface.surface.surface)) |_| {}
+    }
+
+    fn deliveredPress(p: *Peer, surface: TestSurface) !input.Event {
+        while (p.display.?.input.popFor(surface.surface.surface)) |fact| {
+            if (fact.toplevelTrigger() != null) return fact;
+        }
+        return error.MissingPress;
+    }
+
+    fn topRequest(p: *Peer, surface: TestSurface, opcode: u16, words: []const u32) !void {
+        const req = try p.next();
+        try testing.expectEqual(surface.top_id, req.header.object);
+        try testing.expectEqual(opcode, req.header.opcode);
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(words), req.payload);
     }
 
     fn consumeRequests(p: *Peer) !void {
@@ -1186,4 +1245,250 @@ test "attention queue refusal preserves preflight and partial requests poison" {
         try testing.expect(d.conn.failure() != null);
     }
     try testing.expectEqual(before, try proof.fdCount());
+}
+
+test "toplevel lifecycle emits exact XDG v1 requests and observed state stays configure-owned" {
+    const before = try proof.fdCount();
+    {
+        var p: Peer = .{};
+        try p.initDisplay(false, false);
+        defer p.deinit();
+        const d = p.display.?;
+        const large: [window.max_title_bytes + 1:0]u8 = @splat('x');
+        const initial = d.conn.failure();
+        try testing.expectError(error.TitleLimit, Surface.create(d, .{ .width = 16, .height = 16 }, .{ .toplevel = .{ .title = &large, .app_id = "invalid" } }));
+        try testing.expectError(error.InvalidTitle, Surface.create(d, .{ .width = 16, .height = 16 }, .{ .toplevel = .{ .title = "bad\x00title", .app_id = "invalid" } }));
+        try testing.expectEqual(initial, d.conn.failure());
+        try p.flush();
+        try testing.expectEqual(@as(usize, 0), p.bytes);
+        const top = try p.top();
+        const s = top.surface;
+        try testing.expectError(error.InvalidTitle, s.setTitle("\xff"));
+        try testing.expectError(error.InvalidTitle, s.setTitle("bad\x00title"));
+        try testing.expectError(error.TitleLimit, s.setTitle(&large));
+        try p.flush();
+        try testing.expectEqual(@as(usize, 0), p.bytes);
+        try s.setTitle("Howl λ");
+        try s.setMaximized(true);
+        try s.setFullscreen(true);
+        try s.minimize();
+        try testing.expectEqual(window.ToplevelState{}, s.toplevel_state);
+        try p.flush();
+        const title = try p.next();
+        try testing.expectEqual(top.top_id, title.header.object);
+        try testing.expectEqual(@as(u16, 2), title.header.opcode);
+        try testing.expectEqual(@as(u32, "Howl λ".len + 1), word(title.payload));
+        try testing.expectEqualStrings("Howl λ\x00", title.payload[4..][0.."Howl λ\x00".len]);
+        try p.topRequest(top, 9, &.{});
+        try p.topRequest(top, 11, &.{0});
+        try p.topRequest(top, 13, &.{});
+        try testing.expectEqual(p.bytes, p.offset);
+        try p.configureTop(top, &.{ 1, 2, 4 });
+        try testing.expectEqual(window.ToplevelState{}, s.toplevel_state);
+        try p.ackTop(top, 20);
+        try testing.expect(s.toplevel_state.maximized and s.toplevel_state.fullscreen and s.toplevel_state.activated);
+        try s.setFullscreen(false);
+        try s.setMaximized(false);
+        try testing.expect(s.toplevel_state.maximized and s.toplevel_state.fullscreen);
+        try p.flush();
+        try p.topRequest(top, 12, &.{});
+        try p.topRequest(top, 10, &.{});
+        try testing.expectEqual(p.bytes, p.offset);
+        try p.configureTop(top, &.{3});
+        try testing.expect(!s.toplevel_state.resizing);
+        try p.ackTop(top, 21);
+        try testing.expect(!s.toplevel_state.maximized and !s.toplevel_state.fullscreen and s.toplevel_state.resizing);
+        const layer = try p.makeSurface(.{ .layer = .{ .namespace = "test", .level = .overlay, .anchor = .{}, .exclusive_zone = 0, .keyboard = .none, .margin = @splat(0) } });
+        try testing.expectError(error.RoleUnavailable, layer.surface.setTitle("not a top"));
+        try testing.expectError(error.RoleUnavailable, layer.surface.setMaximized(true));
+        try testing.expectError(error.RoleUnavailable, layer.surface.setFullscreen(true));
+        try testing.expectError(error.RoleUnavailable, layer.surface.minimize());
+        try p.event(top.top_id, &xdg.Toplevel.interface, 1, &.{});
+        try testing.expect(s.closed);
+        try testing.expectError(error.SurfaceClosed, s.setTitle("closed"));
+        try testing.expectError(error.SurfaceClosed, s.setMaximized(true));
+        try p.flush();
+        try testing.expectEqual(@as(usize, 0), p.bytes);
+    }
+    try testing.expectEqual(before, try proof.fdCount());
+}
+
+test "toplevel move and resize consume one delivered active pointer grab, without clipboard or keyboard focus" {
+    const before = try proof.fdCount();
+    {
+        var p: Peer = .{ .pointer_requested = true };
+        try p.initDisplay(false, false);
+        defer p.deinit();
+        const d = p.display.?;
+        try p.addSeat(20, "seat0");
+        const a = try p.top();
+        const b = try p.top();
+        try testing.expectError(error.NotConfigured, a.surface.requestMove(.{ .surface = a.surface.surface, .ticket = 1 }));
+        try p.configureTop(a, &.{});
+        try p.ackTop(a, 10);
+        try p.configureTop(b, &.{});
+        try p.ackTop(b, 11);
+        try testing.expect(d.input.keyboard_focus == null);
+        try p.pointerEnter(a, 20);
+        p.drainInput(a);
+        try p.pointerButton(21, 272, true);
+        const staged = d.input.pending[d.input.pending_count - 1].toplevelTrigger().?;
+        try testing.expectError(error.StaleToplevelTrigger, a.surface.requestMove(staged));
+        try p.pointerFrame();
+        try testing.expectError(error.StaleToplevelTrigger, a.surface.requestMove(staged));
+        const fact = try p.deliveredPress(a);
+        const trigger = fact.toplevelTrigger().?;
+        try testing.expectEqual(staged, trigger);
+        try testing.expect(fact.dragTrigger() == null);
+        try testing.expectError(error.StaleToplevelTrigger, b.surface.requestMove(trigger));
+        try testing.expectError(error.StaleToplevelTrigger, a.surface.requestMove(.{ .surface = a.surface.surface, .ticket = trigger.ticket + 1 }));
+        try testing.expectError(error.InvalidResizeEdge, a.surface.requestResize(trigger, .none));
+        try testing.expectError(error.InvalidResizeEdge, a.surface.requestResize(trigger, @fromBackingInt(@intCast(3))));
+        try p.flush();
+        try testing.expectEqual(@as(usize, 0), p.bytes);
+        try a.surface.requestMove(trigger);
+        try testing.expectError(error.StaleToplevelTrigger, a.surface.requestResize(trigger, .right));
+        try p.flush();
+        try p.topRequest(a, 5, &.{ @backingInt(p.seat_id), 21 });
+        try testing.expectEqual(p.bytes, p.offset);
+        try p.pointerButton(22, 272, false);
+        try p.pointerFrame();
+        p.drainInput(a);
+        for ([_]window.ResizeEdge{ .top, .bottom, .left, .top_left, .bottom_left, .right, .top_right, .bottom_right }, 0..) |edge, i| {
+            const serial: u32 = @intCast(30 + i * 2);
+            try p.pointerButton(serial, 272, true);
+            try p.pointerFrame();
+            const next = (try p.deliveredPress(a)).toplevelTrigger().?;
+            try a.surface.requestResize(next, edge);
+            try p.flush();
+            try p.topRequest(a, 6, &.{ @backingInt(p.seat_id), serial, @backingInt(edge) });
+            try testing.expectEqual(p.bytes, p.offset);
+            try p.pointerButton(serial + 1, 272, false);
+            try p.pointerFrame();
+            p.drainInput(a);
+        }
+        // Release before delivery revokes the queued candidate.
+        try p.pointerButton(50, 272, true);
+        try p.pointerFrame();
+        try p.pointerButton(51, 272, false);
+        try p.pointerFrame();
+        const released = (try p.deliveredPress(a)).toplevelTrigger().?;
+        try testing.expectError(error.StaleToplevelTrigger, a.surface.requestMove(released));
+        p.drainInput(a);
+        try p.pointerButton(52, 272, true);
+        try p.pointerFrame();
+        const chord = (try p.deliveredPress(a)).toplevelTrigger().?;
+        try p.pointerButton(53, 273, true);
+        try p.pointerFrame();
+        try p.pointerButton(54, 273, false);
+        try p.pointerFrame();
+        try testing.expectError(error.StaleToplevelTrigger, a.surface.requestMove(chord));
+        try p.pointerButton(55, 272, false);
+        try p.pointerFrame();
+        p.drainInput(a);
+        try p.pointerButton(56, 272, true);
+        try p.pointerFrame();
+        const stale = (try p.deliveredPress(a)).toplevelTrigger().?;
+        try p.pointerEnter(b, 57);
+        try testing.expectError(error.StaleToplevelTrigger, a.surface.requestMove(stale));
+        try testing.expectError(error.StaleToplevelTrigger, b.surface.requestMove(stale));
+        p.drainInput(b);
+        try p.pointerButton(58, 300, true);
+        try p.pointerButton(59, 300, false);
+        try p.pointerButton(60, 272, true);
+        try p.pointerFrame();
+        while (d.input.popFor(b.surface.surface)) |event| try testing.expect(event.toplevelTrigger() == null);
+        try p.pointerEnter(b, 61);
+        p.drainInput(b);
+        try p.pointerButton(62, 272, true);
+        try p.pointerFrame();
+        const retired = (try p.deliveredPress(b)).toplevelTrigger().?;
+        const old_pointer = p.pointer_id;
+        try p.event(p.seat_id, &wl.Seat.interface, 0, &.{.{ .uint = 2 }});
+        try testing.expectError(error.StaleToplevelTrigger, b.surface.requestMove(retired));
+        try p.flush();
+        const release = try p.next();
+        try testing.expectEqual(old_pointer, release.header.object);
+        try testing.expectEqual(@as(u16, 1), release.header.opcode);
+        try p.consumeRemaining();
+        // The pointer's ordered destruction fence may be pending on
+        // the C transport; the old grab is invalid immediately.
+        try p.event(b.top_id, &xdg.Toplevel.interface, 1, &.{});
+        try testing.expectError(error.SurfaceClosed, b.surface.requestMove(retired));
+        try p.flush();
+        try testing.expectEqual(@as(usize, 0), p.bytes);
+    }
+    try testing.expectEqual(before, try proof.fdCount());
+}
+
+test "toplevel and drag share grab consumption but clipboard lease changes do not revoke chrome" {
+    var p: Peer = .{ .clipboard = true, .pointer_requested = true };
+    try p.initDisplay(false, false);
+    defer p.deinit();
+    const d = p.display.?;
+    try p.addSeat(20, "seat0");
+    const a = try p.top();
+    try p.configureTop(a, &.{});
+    try p.ackTop(a, 10);
+    const lease = try d.claimDataDevice(.clipboard);
+    try p.pointerEnter(a, 20);
+    p.drainInput(a);
+    try p.pointerButton(21, 272, true);
+    try p.pointerFrame();
+    const first = try p.deliveredPress(a);
+    try a.surface.requestMove(first.toplevelTrigger().?);
+    try testing.expectError(error.StaleDragTrigger, d.checkDragTrigger(lease, first.dragTrigger().?));
+    try p.flush();
+    try p.topRequest(a, 5, &.{ @backingInt(p.seat_id), 21 });
+    try testing.expectEqual(p.bytes, p.offset);
+    try p.pointerButton(22, 272, false);
+    try p.pointerFrame();
+    p.drainInput(a);
+    try p.pointerButton(23, 272, true);
+    try p.pointerFrame();
+    const second = try p.deliveredPress(a);
+    try testing.expectEqual(@as(u32, 23), try d.takeDragSerial(lease, second.dragTrigger().?));
+    try testing.expectError(error.StaleToplevelTrigger, a.surface.requestMove(second.toplevelTrigger().?));
+    try p.pointerButton(24, 272, false);
+    try p.pointerFrame();
+    p.drainInput(a);
+    try p.pointerButton(25, 272, true);
+    try p.pointerFrame();
+    const third = try p.deliveredPress(a);
+    try d.releaseDataDevice(.clipboard, lease);
+    const replacement = try d.claimDataDevice(.clipboard);
+    try testing.expectError(error.StaleDragTrigger, d.checkDragTrigger(replacement, third.dragTrigger().?));
+    try a.surface.requestMove(third.toplevelTrigger().?);
+    try p.flush();
+    try p.topRequest(a, 5, &.{ @backingInt(p.seat_id), 25 });
+    try testing.expectEqual(p.bytes, p.offset);
+    try d.releaseDataDevice(.clipboard, replacement);
+}
+
+test "bounded outgoing request refusal preserves the exact unconsumed toplevel grab" {
+    var p: Peer = .{ .pointer_requested = true, .transport_limits = .{ .incoming_bytes = 4096, .outgoing_bytes = 4096 } };
+    try p.initDisplay(false, false);
+    defer p.deinit();
+    const a = try p.top();
+    try p.configureTop(a, &.{});
+    try p.ackTop(a, 10);
+    try p.addSeat(20, "seat0");
+    try p.pointerEnter(a, 20);
+    p.drainInput(a);
+    try p.pointerButton(21, 272, true);
+    try p.pointerFrame();
+    const trigger = (try p.deliveredPress(a)).toplevelTrigger().?;
+    // Maximum admitted title occupies the complete 4096-byte queue.
+    const title: [window.max_title_bytes:0]u8 = @splat('x');
+    try a.surface.setTitle(&title);
+    try testing.expectError(error.CapacityExceeded, a.surface.requestMove(trigger));
+    try p.flush();
+    const request = try p.next();
+    try testing.expectEqual(@as(u16, 2), request.header.opcode);
+    try testing.expectEqual(@as(u16, 4096), request.header.size);
+    try testing.expectEqual(p.bytes, p.offset);
+    try a.surface.requestMove(trigger);
+    try p.flush();
+    try p.topRequest(a, 5, &.{ @backingInt(p.seat_id), 21 });
+    try testing.expectEqual(p.bytes, p.offset);
 }

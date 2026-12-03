@@ -11,7 +11,9 @@ fallback or live transport switch.
   requests; a separate C adapter with exact prepared-read retirement.
 - XDG toplevel and layer-shell roles, scale and viewport geometry, release-
   fenced mutable XRGB8888 CPU buffers and independent immutable background
-  publication. Caller owns rendering and application policy.
+  publication. Typed title, maximize, fullscreen, minimize and pointer-
+  authorized interactive move/resize requests. Caller owns rendering and
+  application policy.
 - Optional selected-seat pointer/keyboard, XKB compose/repeat, cursor and
   text-input-v3 transactions, and optional XDG activation v1 requests.
   No application editor or hidden worker.
@@ -78,16 +80,54 @@ delivered real key or framed pointer transition per channel. Window
 retains the actual compositor serial and excludes stale, queued or
 synthetic authority. Manager removal invalidates only the selected
 binding without accumulating rebinds; seat replacement does not
-retarget either lease. Outgoing copy drag authorization is distinct:
-`Event.dragTrigger()` is generated only for an actual first left-button
-press on the current pointer-focused origin, and becomes consumable
-only after ordinary frame delivery. The exact active press, sole held
-button, surface and ordinary lease must remain live. Release, chord,
-untracked button, pointer/target retirement or ordinary lease change
-revokes authority. The underlying serial is retained internally and
-consumed once; keyboard focus is not required. Platform owns selection
-and drag protocol objects and transfer policy above this seam. See the
+retarget either lease. Outgoing copy drag and interactive toplevel
+move/resize share the active pointer-grab authority described below,
+independent of selection publication. Platform owns selection and
+drag protocol objects and transfer policy above this seam. See the
 [Platform contract](../wattle-platform/README.md).
+
+### Toplevel lifecycle and pointer grabs
+
+A live XDG toplevel supports `Surface.setTitle`, `setMaximized(bool)`,
+`setFullscreen(bool)` and `minimize()` on either transport, including
+CPU-only selection. Titles are UTF-8, sentinel-terminated, contain no
+embedded NUL, and are bounded by `Window.max_title_bytes` (4083 bytes
+under the current 4096-byte common message limit). The same admission
+applies to the initial title. Requests borrow title bytes only during
+admission; no retained title copy, implicit roundtrip or frame commit.
+Layer roles, closed roles and unavailable/reentrant connections refuse.
+
+Maximize and fullscreen requests do not mutate observed state or
+geometry. Those facts become current only at the existing acknowledged
+`xdg_surface.configure` fence. Fullscreen requests let the compositor
+choose the output. Minimize is best-effort: XDG v1 exposes neither a
+minimized-state event nor an inverse unminimize request. Observe actual
+focus/configure and use frame callbacks for pacing, rather than inventing
+a minimized flag or assuming a requested state is accepted.
+
+On input-enabled selections, `Event.toplevelTrigger()` supplies a
+candidate for `Surface.requestMove` or `requestResize(trigger, edge)`
+from a real first left-button press. The exact configured live toplevel,
+selected seat, current pointer focus and sole held button must match the
+retained active press. The candidate becomes usable only after ordinary
+pointer-frame publication and event delivery. Release, chord, untracked
+button, pointer/target/seat retirement revoke the press. Keyboard focus
+and a clipboard lease are not required. CPU-only interactive requests
+refuse. Eight concrete resize edges/corners are admitted; none and
+unknown enum values refuse before emission.
+
+A single checked request is queued with the internally retained serial.
+On successful queue admission the shared press is consumed. Invalid
+requests or capacity refusal leave an otherwise valid press available.
+No raw caller serial, position mutation, synthetic drag, or second grab
+owner. The compositor may still decline the request or end the grab.
+
+`Event.dragTrigger()` additionally requires a live ordinary selection
+lease at reception and at use. Ordinary lease retirement revokes only
+drag eligibility, not toplevel chrome. A drag, move or resize consumes
+the same press, so the caller cannot start competing implicit-grab
+operations from one gesture. Activation and selection publication retain
+their separate existing authority. No new compositor policy is implied.
 
 ### Attention and activation
 

@@ -983,3 +983,25 @@ test "terminal wire loss cannot invent a compositor release" {
     }
     try testing.expectEqual(before, try proof.fdCount());
 }
+
+test "CPU-only toplevel owns title and state requests without pointer authority" {
+    var f: TestPeer = .{};
+    try f.init(test_limits);
+    defer f.deinit();
+    try f.discover(false);
+    const s = try f.top();
+    const trigger: window.ToplevelTrigger = .{ .surface = s.surface, .ticket = 1 };
+    try testing.expectError(error.BackendUnavailable, s.requestMove(trigger));
+    try testing.expectError(error.BackendUnavailable, s.requestResize(trigger, .bottom_right));
+    try testing.expectEqual(@as(usize, 0), requestCount(f.display, s.toplevel.?.id, 5));
+    try testing.expectEqual(@as(usize, 0), requestCount(f.display, s.toplevel.?.id, 6));
+    try s.setTitle("CPU-only");
+    try s.setMaximized(true);
+    try s.setFullscreen(true);
+    try s.minimize();
+    try testing.expectEqual(@as(usize, 2), requestCount(f.display, s.toplevel.?.id, 2));
+    try testing.expectEqual(@as(usize, 1), requestCount(f.display, s.toplevel.?.id, 9));
+    try testing.expectEqual(@as(usize, 1), requestCount(f.display, s.toplevel.?.id, 11));
+    try testing.expectEqual(@as(usize, 1), requestCount(f.display, s.toplevel.?.id, 13));
+    try testing.expectEqual(window.ToplevelState{}, s.toplevel_state);
+}
