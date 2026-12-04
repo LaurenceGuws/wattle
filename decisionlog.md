@@ -143,3 +143,19 @@ reuse preclassified grapheme properties in terminal width lookup rather
 than perform a second scalar lookup. One shared rule owner; terminal
 width, presentation flags, retained-cluster eligibility and limits stay
 with VT. Prove the migration before removing the prior machine.
+
+
+## Vulkan dogfood and future renderer selection (4 December 2026)
+
+> we can keep squeezing vulkan as hard as we can, but we can also add egl/gles/opengl idk which is relevant or the same thing. we can support metal(much later) and directxX(later but sooner than metal) etc etc. vulkan might be the best backend for howl on linux/x64? but it does not have to be our final destination, we can keep improving and adding backends
+
+> ok happy comrade we can squeeze it.
+> I'd also like to retire sdl from howl soon, so lets get a happy wattle path on vulkan so it can become the dogfood driver
+
+Prioritize a qualified Vulkan path for Howl dogfood before adding a
+competing renderer. Keep the reusable drawing contract independent of
+backend algorithm and window transport. Window owns fractional density
+and exact logical/physical geometry; Vulkan owns only its buffer
+commit and execution. No implicit fallback or permanent Vulkan-only
+scope. Future GLES/EGL, Direct3D and Metal remain separate qualification
+choices, not prerequisites to the current cutover.

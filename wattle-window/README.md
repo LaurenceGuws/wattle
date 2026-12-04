@@ -287,7 +287,12 @@ refusal/retirement cases, not equivalent arbitrary hostile wire
 decoding, private parser OOM or every fatal pre-dispatch C failure.
 
 For the private WSI seam, an explicit external-presentation XDG role
-admits no CPU attachment or Wattle-owned viewport. Its actual C proxy
+admits no CPU attachment. When both viewporter and fractional-scale are
+available, Window owns the same logical-to-physical layout as CPU. WSI
+uses the exact checked `wsiLayout` extent; `prepareWsi` refuses a different
+physical extent before queueing a viewport destination, geometry and
+callback. Without that viewport the external role admits scale-one only.
+Its actual C proxy
 table pins the exact surface stamp and lease serial; direct proxy
 destruction and connection close refuse live pins. Foreign turns exclude
 prepared reads, dispatch and adapter requests. Ordinary turns flush
@@ -300,7 +305,9 @@ to either window transport.
 
 An exact prepared-frame token identifies one callback under its surface
 pin. Retry a refused GPU admission with that token; consume it only
-after an accepted enqueue. Abandon after GPU obligations retire is
+after an accepted enqueue. The owner retains the admitted geometry
+until settlement; a later configure or scale change remains dirty.
+Abandon after GPU obligations retire is
 terminal for the role, preventing unbounded uncommitted callbacks.
 Recreate the role rather than silently reuse it. Native Zig transport
 refuses the WSI role; it does not fabricate libwayland objects. The

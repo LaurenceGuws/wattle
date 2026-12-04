@@ -67,9 +67,8 @@ fn refuseCpu(_: void, _: Window.Frame) !void {
 }
 
 fn currentExtent(surface: *const Window.Surface) !render.Extent {
-    const logical = surface.logical orelse return error.NotReady;
-    if (surface.closed or surface.scale != 120) return error.UnsupportedSurface;
-    return .{ .width = logical.width, .height = logical.height };
+    const physical = (try surface.wsiLayout()).extent;
+    return .{ .width = physical.width, .height = physical.height };
 }
 
 fn presentWithFault(scene: *Scene, fault: Fault) !gpu.PresentOutcome {
@@ -179,7 +178,7 @@ fn execute(init: std.process.Init, display: *Window.Display, surface: *Window.Su
         try scene.draw({}, seed, @intCast(index), workload_dose);
         try scene.finish();
         const drawn = if (measuring) try harness.clock(.MONOTONIC) else 0;
-        const frame = try surface.prepareWsi(lease);
+        const frame = try surface.prepareWsi(lease, .{ .width = extent.width, .height = extent.height });
         if (previous_frame) |stale| {
             if (surface.presentedWsi(lease, stale)) |_| return error.StaleFrameAccepted else |err| if (err != error.StaleWsiFrame) return err;
             if (surface.abandonWsi(lease, stale)) |_| return error.StaleFrameAccepted else |err| if (err != error.StaleWsiFrame) return err;
@@ -274,14 +273,17 @@ fn execute(init: std.process.Init, display: *Window.Display, surface: *Window.Su
 
     const frames = surface.frames;
     const presents = surface.presents;
-    const abandoned = try surface.prepareWsi(lease);
+    const final_extent = try currentExtent(surface);
+    if (surface.prepareWsi(lease, .{ .width = final_extent.width + 1, .height = final_extent.height })) |_| return error.WrongExtentAdmitted else |err| if (err != error.InvalidExtent) return err;
+    if (surface.callback != null) return error.RefusedExtentMutated;
+    const abandoned = try surface.prepareWsi(lease, .{ .width = final_extent.width, .height = final_extent.height });
     const publication = try surface.beginWsiTurn(lease);
     switch (try surface.endWsiTurn(lease, publication)) {
         .idle, .transferred, .blocked, .interrupted => {},
     }
     try surface.abandonWsi(lease, abandoned);
     if (surface.abandonWsi(lease, abandoned)) |_| return error.DuplicateAbandon else |err| if (err != error.StaleWsiFrame) return err;
-    if (surface.prepareWsi(lease)) |_| return error.AbandonedRoleAdmitted else |err| if (err != error.InvalidFrame) return err;
+    if (surface.prepareWsi(lease, .{ .width = final_extent.width, .height = final_extent.height })) |_| return error.AbandonedRoleAdmitted else |err| if (err != error.InvalidFrame) return err;
     if (surface.beginWsiTurn(lease)) |_| return error.AbandonedRoleAdmitted else |err| if (err != error.RoleUnavailable) return err;
     if (surface.callback != null or surface.frames != frames or surface.presents != presents) return error.AbandonAccounting;
     try harness.record("ABANDON {{\"frames\":{d},\"presents\":{d}}}\n", .{ frames, presents });

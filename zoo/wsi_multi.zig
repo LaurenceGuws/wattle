@@ -53,8 +53,7 @@ fn hold(display: *Window.Display) !void {
 }
 
 fn extent(surface: *const Window.Surface) !render.Extent {
-    const value = surface.logical orelse return error.NotReady;
-    if (surface.closed or surface.scale != 120) return error.UnsupportedSurface;
+    const value = (try surface.wsiLayout()).extent;
     return .{ .width = value.width, .height = value.height };
 }
 
@@ -242,7 +241,7 @@ const Role = struct {
         if (!std.meta.eql(owner.extent(), size)) try owner.resize(size);
         try self.scene.draw({}, self.seed, iteration, dose);
         try self.scene.finish();
-        const frame = try self.surface.prepareWsi(self.lease);
+        const frame = try self.surface.prepareWsi(self.lease, .{ .width = size.width, .height = size.height });
         const foreign = try self.surface.beginWsiTurn(self.lease);
         const presented = self.presentExact(neighbour);
         switch (try self.surface.endWsiTurn(self.lease, foreign)) {
@@ -327,7 +326,8 @@ const Role = struct {
         try owner.selectTarget(self.target);
         try self.scene.draw({}, self.seed, 1, dose);
         try self.scene.finish();
-        const frame = try self.surface.prepareWsi(self.lease);
+        const size = try extent(self.surface);
+        const frame = try self.surface.prepareWsi(self.lease, .{ .width = size.width, .height = size.height });
         const foreign = try self.surface.beginWsiTurn(self.lease);
         const presented = owner.presentSurface(self.presentation);
         const progress = self.surface.endWsiTurn(self.lease, foreign);

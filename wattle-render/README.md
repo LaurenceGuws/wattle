@@ -425,14 +425,17 @@ capacity for their extents and scenes.
 ### Private Wayland WSI qualification
 
 The explicitly selected Linux graph `-Dbackends=all -Dvulkan-wsi=true`
-admits independent opaque scale-one XDG surfaces on one GPU owner. It requires
+admits independent opaque XDG surfaces on one GPU owner, with caller-owned
+physical extents and presentation geometry. It requires
 Vulkan KHR Wayland surface, surface maintenance1, swapchain and swapchain
 maintenance1 support, including present fences. The caller supplies actual
 libwayland ABI objects with a lifetime pin and exclusive foreign-call
 turns; the renderer neither owns the connection nor depends on the window
 package. The selected ready retained image is copied on-GPU into an
 admitted BGRA FIFO swapchain image. No CPU image upload, implicit
-fallback, alpha presentation or fractional WSI are implied. Without
+fallback or alpha presentation are implied. Window's opt-in fractional
+WSI role negotiates density and supplies the physical image extent; the
+renderer owns no viewport or scale policy. Without
 this build selection the offscreen graph includes no Wayland WSI imports
 or per-surface presentation storage.
 

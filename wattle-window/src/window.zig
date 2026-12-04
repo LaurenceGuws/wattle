@@ -1000,7 +1000,7 @@ fn model(comptime client: type, comptime Input: type) type {
             // Exactly one publication owner; no SHM/WSI mixing.
             mode: enum { cpu, wsi, dmabuf } = .cpu,
             dma: if (has_dmabuf) ?*Dma.Role else void = if (has_dmabuf) null else {},
-            wsi_frame_prepared: bool = false,
+            wsi_frame_prepared: ?struct { layout: Layout, configures: u64, scale: u32 } = null,
             wsi_abandoned: bool = false,
             last_layout: ?Layout = null,
 
@@ -1009,7 +1009,7 @@ fn model(comptime client: type, comptime Input: type) type {
                 return createMode(d, requested, role, .cpu);
             }
 
-            /// Diagnostic libwayland role without CPU attach or viewport ownership.
+            /// Diagnostic libwayland role without CPU attach; Window owns its viewport.
             pub fn createWsi(d: *Display, requested: Extent, role: Role) !*Surface {
                 if (comptime !@hasDecl(client.Connection, "WsiHandles")) return error.BackendUnavailable;
                 if (role != .toplevel) return error.RoleUnavailable;
@@ -1154,7 +1154,7 @@ fn model(comptime client: type, comptime Input: type) type {
                 const req = d.conn.requests();
                 s.surface = try d.compositor.?.createSurface(req);
                 try d.conn.setListener(s.surface, s, onSurface);
-                if (s.mode == .cpu and d.viewporter != null and d.fractional_manager != null) {
+                if ((s.mode == .cpu or s.mode == .wsi) and d.viewporter != null and d.fractional_manager != null) {
                     s.viewport = try d.viewporter.?.getViewport(req, s.surface);
                     s.fractional = try d.fractional_manager.?.getFractionalScale(req, s.surface);
                     try d.conn.setListener(s.fractional.?, s, onFractional);
@@ -1296,7 +1296,7 @@ fn model(comptime client: type, comptime Input: type) type {
             }
 
             fn onFrame(s: *Surface, _: *client.Connection, object: wl.Callback, _: wl.Callback.Event) !void {
-                if (s.callback == null or s.callback.?.stamp != object.stamp or s.wsi_frame_prepared) return error.InvalidFrame;
+                if (s.callback == null or s.callback.?.stamp != object.stamp or s.wsi_frame_prepared != null) return error.InvalidFrame;
                 s.callback = null;
                 s.frames += 1;
             }
@@ -1339,7 +1339,7 @@ fn model(comptime client: type, comptime Input: type) type {
                     try s.display.conn.retireCallback(cb);
                     s.callback = null;
                     s.wsi_abandoned = true;
-                    s.wsi_frame_prepared = false;
+                    s.wsi_frame_prepared = null;
                 }
                 try s.display.conn.unpinWsi(s.surface, lease);
             }
@@ -1369,29 +1369,41 @@ fn model(comptime client: type, comptime Input: type) type {
                 return s.display.conn.endForeign(turn);
             }
 
-            /// Queue geometry and one callback; WSI alone commits the buffer.
+            /// Current checked physical layout for the exact external role.
+            /// Window owns the viewport; WSI must use this physical extent.
+            /// Without a viewport the external role remains scale-one only.
+            pub fn wsiLayout(s: *const Surface) !Layout {
+                if (s.mode != .wsi or s.closed or s.wsi_abandoned) return error.RoleUnavailable;
+                const logical = s.logical orelse return error.NotReady;
+                if (s.viewport == null and s.scale != scale_unit) return error.UnsupportedScale;
+                return s.admit(logical, s.scale);
+            }
+
+            /// Queue exact geometry and one callback; WSI alone commits the buffer.
+            /// The caller supplies the completed image extent, not a scale guess.
             /// Retrying a refused present retains this token, not a new callback.
-            pub fn prepareWsi(s: *Surface, lease: WsiLease) !WsiFrame {
+            pub fn prepareWsi(s: *Surface, lease: WsiLease, physical: Extent) !WsiFrame {
                 if (comptime !@hasDecl(client.Connection, "WsiLease")) return error.BackendUnavailable;
                 try s.checkWsi(lease);
                 try s.display.available();
-                if (s.closed or s.wsi_abandoned or s.callback != null or s.wsi_frame_prepared) return error.InvalidFrame;
-                const logical = s.logical orelse return error.NotReady;
-                if (s.scale != scale_unit) return error.UnsupportedScale;
-                s.prepareWsiWire(logical) catch |err| {
+                if (s.closed or s.wsi_abandoned or s.callback != null or s.wsi_frame_prepared != null) return error.InvalidFrame;
+                const layout = try s.wsiLayout();
+                if (!std.meta.eql(layout.extent, physical)) return error.InvalidExtent;
+                s.prepareWsiWire(s.logical.?) catch |err| {
                     s.display.conn.abandon(err);
                     return err;
                 };
+                s.wsi_frame_prepared = .{ .layout = layout, .configures = s.configures, .scale = s.scale };
                 return .{ .surface_stamp = s.surface.stamp, .lease_serial = lease.serial, .callback_stamp = s.callback.?.stamp };
             }
 
             fn prepareWsiWire(s: *Surface, logical: Extent) !void {
                 const d = s.display;
                 const req = d.conn.requests();
+                if (s.viewport) |vp| try vp.setDestination(req, @intCast(logical.width), @intCast(logical.height));
                 if (s.xdg_surface) |xs| try xs.setWindowGeometry(req, 0, 0, @intCast(logical.width), @intCast(logical.height));
                 const cb = try s.surface.frame(req);
                 s.callback = cb;
-                s.wsi_frame_prepared = true;
                 try d.conn.setListener(cb, s, onFrame);
             }
 
@@ -1407,10 +1419,12 @@ fn model(comptime client: type, comptime Input: type) type {
             pub fn presentedWsi(s: *Surface, lease: WsiLease, frame: WsiFrame) !void {
                 try s.checkWsiFrame(lease, frame);
                 try s.display.available();
-                if (!s.wsi_frame_prepared) return error.InvalidFrame;
-                s.wsi_frame_prepared = false;
+                const prepared = s.wsi_frame_prepared orelse return error.InvalidFrame;
+                // A configure arriving after preparation must not be lost.
+                s.wsi_frame_prepared = null;
                 s.presents += 1;
-                s.dirty = false;
+                s.last_layout = prepared.layout;
+                s.dirty = s.configures != prepared.configures or s.scale != prepared.scale;
             }
 
             /// Abandon an exact unresolved callback after GPU retirement.
@@ -1421,7 +1435,7 @@ fn model(comptime client: type, comptime Input: type) type {
                 if (s.display.driving or s.display.painting) return error.Reentrant;
                 try s.display.conn.retireCallback(s.callback.?);
                 s.callback = null;
-                s.wsi_frame_prepared = false;
+                s.wsi_frame_prepared = null;
                 s.wsi_abandoned = true;
             }
 
