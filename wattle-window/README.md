@@ -157,6 +157,15 @@ both input selections. Adjacent motion coalescing requires identical
 modifier snapshots; a later key or mask update cannot reinterpret an
 already staged click, motion or axis event. Pointer frame terminators
 do not themselves authorize input or carry a new modifier snapshot.
+Button presses carry a consecutive `clicks` count (saturating at 255);
+releases carry zero. The selected seat's reception owner counts real
+sole-button presses on the same pointer focus occurrence, button and
+modifier snapshot, less than 500 ms apart in the wrapping Wayland
+clock, within four logical pixels on each axis. Motion beyond the
+tolerance (even when coalesced), a chord, scroll, unsupported button
+or focus retirement breaks the sequence. Duplicate presses and stray
+releases do not create clicks. Counts do not grant new serial or
+grab authority. Applications decide what multi-click gestures mean.
 The bounded event record is larger even in the default selection;
 there is no new timer or background worker.
 

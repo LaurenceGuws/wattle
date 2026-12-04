@@ -132,6 +132,36 @@ pub const ToplevelTrigger = struct { surface: wl.Surface, ticket: u64 };
 
 const Grab = struct { id: ToplevelTrigger, serial: u32, delivered: bool = false, drag_eligible: bool };
 
+// One seat-local sequence, reset with the exact pointer occurrence.
+const Clicks = struct {
+    count: u8 = 0,
+    code: u32 = 0,
+    time: u32 = 0,
+    at: Point = .{ .x = .fromInt(0), .y = .fromInt(0) },
+    modifiers: Modifiers = .{},
+    const interval_ms = 500;
+    const radius = 4;
+
+    fn near(a: Point, b: Point) bool {
+        return @abs(a.x.toDouble() - b.x.toDouble()) <= radius and
+            @abs(a.y.toDouble() - b.y.toDouble()) <= radius;
+    }
+
+    fn motion(self: *Clicks, at: Point) void {
+        if (self.count != 0 and !near(self.at, at)) self.count = 0;
+    }
+
+    fn press(self: *Clicks, code: u32, time: u32, at: Point, mods: Modifiers, sole: bool) u8 {
+        // Wayland millisecond time wraps at 32 bits. A backwards
+        // non-wrap event has a large elapsed value and starts anew.
+        const consecutive = sole and self.count != 0 and self.code == code and
+            time -% self.time < interval_ms and near(self.at, at) and std.meta.eql(self.modifiers, mods);
+        const count: u8 = if (consecutive) self.count +| 1 else 1;
+        self.* = .{ .count = if (sole) count else 0, .code = code, .time = time, .at = at, .modifiers = mods };
+        return count;
+    }
+};
+
 /// One ordinary input fact or IME marker for an exact surface occurrence.
 pub const Event = struct {
     surface: wl.Surface,
@@ -152,7 +182,17 @@ pub const Event = struct {
         pointer_enter: struct { serial: u32, at: Point },
         pointer_leave,
         motion: struct { time: u32, at: Point },
-        button: struct { serial: u32, time: u32, code: u32, pressed: bool, at: Point, grab_ticket: u64 = 0, drag_eligible: bool = false },
+        button: struct {
+            serial: u32,
+            time: u32,
+            code: u32,
+            pressed: bool,
+            at: Point,
+            /// Consecutive click count for a real press; zero on release.
+            clicks: u8 = 0,
+            grab_ticket: u64 = 0,
+            drag_eligible: bool = false,
+        },
         axis: struct { time: u32, axis: wl.Pointer.Axis, value: wire.Fixed },
         axis_source: wl.Pointer.AxisSource,
         axis_stop: struct { time: u32, axis: wl.Pointer.Axis },
@@ -249,6 +289,7 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
         keys: std.StaticBitSet(max_keys) = .empty,
         emitted: std.StaticBitSet(max_keys) = .empty,
         buttons: std.StaticBitSet(max_buttons) = .empty,
+        clicks: Clicks = .{},
         masks: Masks = .{},
         modifiers: Modifiers = .{},
         extended_keyboard: bool = false,
@@ -1158,6 +1199,7 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
             p.pointer_focus = null;
             p.pointer_serial = null;
             p.buttons = .empty;
+            p.clicks = .{};
             p.grab = null;
             p.grab_blocked = false;
         }
@@ -1186,11 +1228,13 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
                 },
                 .motion => |e| if (p.pointer_focus) |surface| {
                     p.point = .{ .x = e.surface_x, .y = e.surface_y };
+                    p.clicks.motion(p.point);
                     try p.stagePointer(.{ .surface = surface, .value = .{ .motion = .{ .time = e.time, .at = p.point } } });
                 },
                 .button => |e| if (p.pointer_focus) |surface| {
                     if (e.button < 272 or e.button >= 272 + max_buttons) {
                         p.grab = null;
+                        p.clicks = .{};
                         p.revokeActivation();
                         p.grab_blocked = true;
                         return;
@@ -1198,6 +1242,7 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
                     const index = e.button - 272;
                     var grab_ticket: u64 = 0;
                     var drag_eligible = false;
+                    var clicks: u8 = 0;
                     switch (e.state) {
                         .pressed => {
                             if (p.buttons.isSet(index)) return;
@@ -1209,6 +1254,7 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
                                 drag_eligible = binding.lease != 0 and !binding.removed;
                                 p.grab = .{ .id = .{ .surface = surface, .ticket = grab_ticket }, .serial = e.serial, .drag_eligible = drag_eligible };
                             }
+                            clicks = p.clicks.press(e.button, e.time, p.point, p.modifiers, p.buttons.count() == 0 and !p.grab_blocked);
                             p.buttons.set(index);
                         },
                         .released => {
@@ -1219,11 +1265,14 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
                         else => return,
                     }
                     const ticket = try p.issueDataTicket(surface);
-                    const fact: Event = .{ .surface = surface, .data_ticket = ticket, .value = .{ .button = .{ .serial = e.serial, .time = e.time, .code = e.button, .pressed = e.state == .pressed, .at = p.point, .grab_ticket = grab_ticket, .drag_eligible = drag_eligible } } };
+                    const fact: Event = .{ .surface = surface, .data_ticket = ticket, .value = .{ .button = .{ .serial = e.serial, .time = e.time, .code = e.button, .pressed = e.state == .pressed, .at = p.point, .clicks = clicks, .grab_ticket = grab_ticket, .drag_eligible = drag_eligible } } };
                     try p.recordActivation(fact);
                     try p.stagePointer(fact);
                 },
-                .axis => |e| if (p.pointer_focus) |surface| try p.stagePointer(.{ .surface = surface, .value = .{ .axis = .{ .time = e.time, .axis = e.axis, .value = e.value } } }),
+                .axis => |e| if (p.pointer_focus) |surface| {
+                    p.clicks = .{};
+                    try p.stagePointer(.{ .surface = surface, .value = .{ .axis = .{ .time = e.time, .axis = e.axis, .value = e.value } } });
+                },
                 .axis_source => |e| if (p.pointer_focus) |surface| try p.stagePointer(.{ .surface = surface, .value = .{ .axis_source = e.axis_source } }),
                 .axis_stop => |e| if (p.pointer_focus) |surface| try p.stagePointer(.{ .surface = surface, .value = .{ .axis_stop = .{ .time = e.time, .axis = e.axis } } }),
                 .axis_discrete => |e| if (p.pointer_focus) |surface| try p.stagePointer(.{ .surface = surface, .value = .{ .axis_discrete = .{ .axis = e.axis, .steps = e.discrete } } }),

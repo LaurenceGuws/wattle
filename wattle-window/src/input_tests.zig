@@ -943,3 +943,76 @@ test "exact Hyprland seat selection and duplicate global preserve existing devic
     try testing.expectEqual(keyboard, p.keyboard.?);
     try testing.expectEqual(pointer, p.pointer.?);
 }
+
+test "click sequences follow real reception time motion modifiers and pointer occurrence" {
+    var f: TestPeer = .{};
+    try f.init(test_limits);
+    defer f.deinit();
+    try f.discover(true);
+    const seat = try addSeat(&f, 20, "seat0");
+    const p = &f.display.input;
+    const s = try f.top();
+    const other = try f.layer();
+    try keymap(&f, p.keyboard.?, input_keymap.len);
+    try enterKey(&f, s, &.{});
+    try expectNext(&f, s, .keyboard_enter);
+    try pointerEnter(&f, s, 10, 10);
+    try pointerFrame(&f);
+    try expectNext(&f, s, .pointer_enter);
+    try expectNext(&f, s, .pointer_frame);
+    const Step = struct { time: u32, code: u32 = 272, press: bool, count: u8 };
+    const Sequence = struct {
+        fn send(peer: *TestPeer, target: *Surface, step: Step) !void {
+            try peer.event(peer.display.input.pointer.?.id, &wl.Pointer.interface, 3, &.{ .{ .uint = 12 }, .{ .uint = step.time }, .{ .uint = step.code }, .{ .uint = @intFromBool(step.press) } });
+            try pointerFrame(peer);
+            const event = try next(peer, target, .button);
+            try testing.expectEqual(step.count, event.value.button.clicks);
+            try testing.expectEqual(step.press, event.value.button.pressed);
+            try expectNext(peer, target, .pointer_frame);
+        }
+    };
+    for ([_]Step{
+        .{ .time = 0xffffff00, .press = true, .count = 1 },
+        .{ .time = 0xffffff01, .press = false, .count = 0 },
+        .{ .time = 0xffffff80, .press = true, .count = 2 },
+        .{ .time = 0xffffff81, .press = false, .count = 0 },
+        .{ .time = 20, .press = true, .count = 3 },
+        .{ .time = 21, .press = false, .count = 0 },
+        .{ .time = 520, .press = true, .count = 1 },
+        .{ .time = 521, .press = false, .count = 0 },
+    }) |step| try Sequence.send(&f, s, step);
+    // Motion away and back, even coalesced in one frame, cancels sequence.
+    for ([_]f64{ 15, 10 }) |x| try f.event(p.pointer.?.id, &wl.Pointer.interface, 2, &.{ .{ .uint = 530 }, .{ .fixed = .fromDouble(x) }, .{ .fixed = .fromInt(10) } });
+    try pointerFrame(&f);
+    try testing.expectEqual(@as(f64, 10), (try next(&f, s, .motion)).value.motion.at.x.toDouble());
+    try expectNext(&f, s, .pointer_frame);
+    try Sequence.send(&f, s, .{ .time = 540, .press = true, .count = 1 });
+    // Duplicate press is ignored, and a chord cannot extend a sequence.
+    try button(&f, true);
+    try testing.expectEqual(@as(usize, 0), p.pending_count);
+    try Sequence.send(&f, s, .{ .time = 550, .code = 273, .press = true, .count = 1 });
+    try Sequence.send(&f, s, .{ .time = 560, .press = false, .count = 0 });
+    try Sequence.send(&f, s, .{ .time = 570, .code = 273, .press = false, .count = 0 });
+    try Sequence.send(&f, s, .{ .time = 580, .press = true, .count = 1 });
+    try Sequence.send(&f, s, .{ .time = 590, .press = false, .count = 0 });
+    try modifiers(&f, 1);
+    try Sequence.send(&f, s, .{ .time = 600, .press = true, .count = 1 });
+    try Sequence.send(&f, s, .{ .time = 610, .press = false, .count = 0 });
+    try pointerEnter(&f, other, 10, 10);
+    try pointerFrame(&f);
+    try expectNext(&f, s, .pointer_leave);
+    try expectNext(&f, s, .pointer_frame);
+    try expectNext(&f, other, .pointer_enter);
+    try expectNext(&f, other, .pointer_frame);
+    try Sequence.send(&f, other, .{ .time = 620, .press = true, .count = 1 });
+    try Sequence.send(&f, other, .{ .time = 630, .press = false, .count = 0 });
+    try f.event(seat.id, &wl.Seat.interface, 0, &.{.{ .uint = 2 }});
+    try expectNext(&f, other, .pointer_leave);
+    try f.event(seat.id, &wl.Seat.interface, 0, &.{.{ .uint = 3 }});
+    try pointerEnter(&f, other, 10, 10);
+    try pointerFrame(&f);
+    try expectNext(&f, other, .pointer_enter);
+    try expectNext(&f, other, .pointer_frame);
+    try Sequence.send(&f, other, .{ .time = 640, .press = true, .count = 1 });
+    try Sequence.send(&f, other, .{ .time = 650, .press = false, .count = 0 });
+}
