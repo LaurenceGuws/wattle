@@ -672,6 +672,14 @@ pub const Canvas = struct {
         try self.sample(texture, options, .{ .red = 255, .green = 255, .blue = 255 }, false);
     }
 
+    /// Sample the current completed image of one unselected target.
+    /// The ordinary recording and exact submission own the read borrow.
+    /// No texture handle, pixel copy or persistent alias is created.
+    pub fn drawTarget(self: Canvas, target: TargetId, options: render.Sample) vulkan.Error!void {
+        const impl = try self.live();
+        try impl.active.?.list.?.sampleTarget(target, self.geometry(), options);
+    }
+
     /// Record one tinted retained coverage texture.
     pub fn drawTextureMask(self: Canvas, texture: render.Texture, options: render.Sample, tint: render.Rgb) vulkan.Error!void {
         try self.sample(texture, options, tint, true);
@@ -1233,4 +1241,206 @@ test "batched glyph identities remain usable after frame abort and exact async c
             try std.testing.expectEqualSlices(u8, &expected, bytes[i * 4 ..][0..4]);
         }
     }
+}
+
+test "completed target sampling borrows exact storage through frame retirement" {
+    if (!@import("executor_selection").compute_enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const extent: render.Extent = .{ .width = 17, .height = 13 };
+    const options: vulkan.Options = .{
+        .extent = extent,
+        .max_targets = 3,
+        .sample_targets = true,
+        .max_commands = 16,
+        .max_textures = 4,
+        .max_texture_bytes = 4096,
+        .mapping_coordinates = 256,
+        .overlap_upload_bytes = 16,
+        .composite = true,
+        .compute_tiles = true,
+        .max_allocation_bytes = 16 * 1024 * 1024,
+    };
+    var invalid = options;
+    invalid.max_textures = 512;
+    try std.testing.expectError(error.TextureLimit, Renderer.init(a, invalid));
+    invalid = options;
+    invalid.compute_tiles = false;
+    try std.testing.expectError(error.BackendUnavailable, Renderer.init(a, invalid));
+    invalid = options;
+    invalid.max_targets = 1;
+    try std.testing.expectError(error.BackendUnavailable, Renderer.init(a, invalid));
+    invalid = options;
+    invalid.mapping_coordinates = 0;
+    try std.testing.expectError(error.MappingUnavailable, Renderer.init(a, invalid));
+    const owner = try Renderer.init(a, options);
+    defer owner.deinit() catch |err| std.debug.panic("target sampling retirement: {t}", .{err});
+    const main = owner.currentTarget();
+    const size: render.Extent = .{ .width = 5, .height = 3 };
+    const source = try owner.createTarget(size);
+    const second = try owner.createTarget(.{ .width = 3, .height = 2 });
+    const background: render.Rgb = .{ .red = 11, .green = 37, .blue = 193 };
+    const red: render.Rgb = .{ .red = 249, .green = 5, .blue = 17 };
+    const green: render.Rgb = .{ .red = 22, .green = 211, .blue = 71 };
+    const sample: render.Sample = .{ .destination = .{ .x = 1.25, .y = 2.5, .width = 11, .height = 7.75 }, .filter = .linear, .opacity = 173, .source = .{ .x = 1, .y = 0, .width = 4, .height = 3 } };
+    const empty = try owner.begin(null);
+    try empty.clear(background);
+    const ec = try empty.canvas();
+    try std.testing.expectError(error.TargetActive, ec.drawTarget(main, sample));
+    try std.testing.expectError(error.ImageUnavailable, ec.drawTarget(source, sample));
+    var foreign = source;
+    foreign.owner_identity +%= 1;
+    try std.testing.expectError(error.WrongOwner, ec.drawTarget(foreign, sample));
+    try empty.abort();
+
+    try owner.selectTarget(source);
+    const initial = try owner.begin(null);
+    try initial.clear(red);
+    try (try initial.canvas()).fillRect(.{ .x = 2, .y = 1, .width = 3, .height = 2 }, green);
+    try initial.end();
+    try owner.selectTarget(second);
+    const other = try owner.begin(null);
+    try other.clear(green);
+    try (try other.canvas()).fillRect(.{ .x = 1, .y = 0, .width = 2, .height = 1 }, red);
+    try other.end();
+
+    var source_bytes: [5 * 3 * 4]u8 = undefined;
+    var second_bytes: [3 * 2 * 4]u8 = undefined;
+    const source_pixels = try render.Target.init(&source_bytes, .{ .width_px = 5, .height_px = 3, .stride_bytes = 20, .max_bytes = source_bytes.len });
+    const second_pixels = try render.Target.init(&second_bytes, .{ .width_px = 3, .height_px = 2, .stride_bytes = 12, .max_bytes = second_bytes.len });
+    try owner.capture(second_pixels);
+    try owner.selectTarget(source);
+    try owner.capture(source_pixels);
+    const source_view = try render.PixelView.init(&source_bytes, .{ .extent = size, .stride_bytes = 20, .max_bytes = source_bytes.len, .format = .xrgb8888 });
+    const second_view = try render.PixelView.init(&second_bytes, .{ .extent = .{ .width = 3, .height = 2 }, .stride_bytes = 12, .max_bytes = second_bytes.len, .format = .xrgb8888 });
+    // An ordinary texture uses the disjoint texture namespace and stays
+    // live alongside two sampled targets.
+    const texture = try owner.createTexture(second_view);
+    // zig-audit: acknowledge catch_unreachable
+    // reason: The exact live texture outlives every completed test frame.
+    defer owner.destroyTexture(texture) catch unreachable;
+    try owner.selectTarget(main);
+    const usage = owner.info();
+    const viewport: render.Viewport = .{ .logical = .{ .width = 12, .height = 9 }, .physical = .{ .x = 1, .y = 1, .width = 15, .height = 11 } };
+    var expected: [17 * 13 * 4]u8 = undefined;
+    var actual: [expected.len]u8 = undefined;
+    const opts: render.Target.Options = .{ .width_px = 17, .height_px = 13, .stride_bytes = 68, .max_bytes = expected.len };
+    const cpu_target = try render.Target.init(&expected, opts);
+    const gpu_target = try render.Target.init(&actual, opts);
+    try cpu_target.clear(background);
+    const cpu = try (try render.Canvas.rootMapped(cpu_target, viewport)).child(.{ .x = -2, .y = 1, .width = 12, .height = 6 });
+    const second_sample: render.Sample = .{ .destination = .{ .x = 5, .y = -1, .width = 4.25, .height = 5.5 }, .filter = .nearest };
+    try cpu.drawImage(source_view, sample);
+    try cpu.drawImage(second_view, second_sample);
+    try cpu.drawImage(second_view, .{ .destination = .{ .x = 3, .y = 0, .width = 3, .height = 2 }, .filter = .nearest });
+    const frame = try owner.begin(viewport);
+    try frame.clear(background);
+    const canvas = try (try frame.canvas()).child(.{ .x = -2, .y = 1, .width = 12, .height = 6 });
+    try canvas.drawTarget(source, sample);
+    try canvas.drawTarget(second, second_sample);
+    try canvas.drawTexture(texture, .{ .destination = .{ .x = 3, .y = 0, .width = 3, .height = 2 }, .filter = .nearest });
+    var invalid_crop = sample;
+    invalid_crop.source = .{ .x = 4, .y = 2, .width = 2, .height = 2 };
+    try std.testing.expectError(error.InvalidSourceRegion, canvas.drawTarget(source, invalid_crop));
+    try std.testing.expectError(error.FrameActive, owner.selectTarget(source));
+    try std.testing.expectError(error.FrameActive, owner.resizeTarget(source, .{ .width = 4, .height = 3 }));
+    try std.testing.expectError(error.FrameActive, owner.destroyTarget(second));
+    const submitted = try frame.submit();
+    try std.testing.expectError(error.GpuBusy, owner.selectTarget(source));
+    try std.testing.expectError(error.GpuBusy, owner.resizeTarget(source, size));
+    try std.testing.expectError(error.GpuBusy, owner.destroyTarget(second));
+    try submitted.wait();
+    try std.testing.expectError(error.StaleFrame, canvas.drawTarget(source, sample));
+    try owner.capture(gpu_target);
+    try std.testing.expectEqualSlices(u8, &expected, &actual);
+    try std.testing.expectEqual(usage, owner.info());
+    // Preserve may use either formerly sampled target immediately after
+    // retirement. Compare the completed bytes before changing them.
+    try owner.selectTarget(source);
+    var unchanged: [source_bytes.len]u8 = undefined;
+    const check = try render.Target.init(&unchanged, .{ .width_px = 5, .height_px = 3, .stride_bytes = 20, .max_bytes = unchanged.len });
+    try owner.capture(check);
+    try std.testing.expectEqualSlices(u8, &source_bytes, &unchanged);
+    const repair = try owner.begin(null);
+    try repair.preserve();
+    try (try repair.canvas()).fillRect(.{ .x = 0, .y = 0, .width = 1, .height = 1 }, green);
+    try repair.end();
+    try owner.capture(source_pixels);
+    try owner.selectTarget(main);
+    // Clearing or abandoning a recorded borrow must not execute it.
+    const discard = try owner.begin(null);
+    try discard.clear(red);
+    try (try discard.canvas()).drawTarget(source, sample);
+    try discard.clear(background);
+    try discard.end();
+    try owner.capture(gpu_target);
+    try cpu_target.clear(background);
+    try std.testing.expectEqualSlices(u8, &expected, &actual);
+    const abort = try owner.begin(null);
+    try abort.preserve();
+    try (try abort.canvas()).drawTarget(source, sample);
+    try abort.abort();
+    try owner.capture(gpu_target);
+    try std.testing.expectEqualSlices(u8, &expected, &actual);
+    // Same-size resize keeps completed pixels. Actual replacement
+    // invalidates readiness, not the target identity or other targets.
+    try owner.resizeTarget(source, size);
+    const same = try owner.begin(null);
+    try same.clear(background);
+    try (try same.canvas()).drawTarget(source, sample);
+    try same.abort();
+    try owner.resizeTarget(source, .{ .width = 4, .height = 3 });
+    const replaced = try owner.begin(null);
+    try replaced.clear(background);
+    try std.testing.expectError(error.ImageUnavailable, (try replaced.canvas()).drawTarget(source, sample));
+    try (try replaced.canvas()).drawTarget(second, second_sample);
+    try replaced.end();
+    try owner.selectTarget(source);
+    const rebuilt = try owner.begin(null);
+    try rebuilt.clear(red);
+    try rebuilt.end();
+    try owner.selectTarget(main);
+    const current = try owner.begin(null);
+    try current.clear(background);
+    try (try current.canvas()).drawTarget(source, .{ .destination = .{ .x = 0, .y = 0, .width = 4, .height = 3 }, .filter = .nearest });
+    try current.end();
+    try owner.destroyTarget(source);
+    const reused = try owner.createTarget(size);
+    try std.testing.expectEqual(source.slot, reused.slot);
+    try std.testing.expect(source.generation != reused.generation);
+    const stale = try owner.begin(null);
+    try stale.clear(background);
+    try std.testing.expectError(error.StaleTarget, (try stale.canvas()).drawTarget(source, sample));
+    try std.testing.expectError(error.ImageUnavailable, (try stale.canvas()).drawTarget(reused, sample));
+    try stale.abort();
+    try owner.selectTarget(reused);
+    const initialized = try owner.begin(null);
+    try initialized.clear(green);
+    try initialized.end();
+    try owner.selectTarget(main);
+    const fresh = try owner.begin(null);
+    try fresh.clear(background);
+    const fresh_sample: render.Sample = .{ .destination = .{ .x = 2, .y = 1, .width = 5, .height = 3 }, .filter = .nearest };
+    try (try fresh.canvas()).drawTarget(reused, fresh_sample);
+    try fresh.end();
+    try owner.capture(gpu_target);
+    try cpu_target.clear(background);
+    try (try render.Canvas.root(cpu_target)).fillRect(.{ .x = 2, .y = 1, .width = 5, .height = 3 }, green);
+    try std.testing.expectEqualSlices(u8, &expected, &actual);
+    const overlap = try owner.beginOverlap(null);
+    try overlap.clear(background);
+    try std.testing.expectError(error.BackendUnavailable, (try overlap.canvas()).drawTarget(second, second_sample));
+    try overlap.abort();
+    try owner.destroyTarget(reused);
+    try owner.destroyTarget(second);
+    try std.testing.expectEqual(@as(u32, 1), owner.info().target_count);
+
+    var disabled_options = options;
+    disabled_options.sample_targets = false;
+    const disabled = try Renderer.init(a, disabled_options);
+    defer disabled.deinit() catch |err| std.debug.panic("disabled target sampling retirement: {t}", .{err});
+    const disabled_target = try disabled.createTarget(size);
+    const disabled_frame = try disabled.begin(null);
+    try disabled_frame.clear(background);
+    try std.testing.expectError(error.BackendUnavailable, (try disabled_frame.canvas()).drawTarget(disabled_target, sample));
+    try disabled_frame.abort();
 }

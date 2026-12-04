@@ -422,6 +422,37 @@ is no hidden growth, fallback or additional per-target transfer allocation.
 Command and mapping limits remain fixed; callers must admit sufficient
 capacity for their extents and scenes.
 
+The compute owner optionally admits direct completed-target sampling with
+`sample_targets = true`. This requires at least two targets, logical
+sampling capacity, and `max_textures + max_targets <= 512`. Each admitted
+target reserves a separate sampled descriptor slot, not a texture handle
+or additional image allocation. The default does not reserve these slots
+or request sampled target usage.
+
+`Canvas.drawTarget(id, sample)` borrows the current completed backing of
+an unselected target into the exact live ordinary recording. It uses the
+same XRGB sampling, crop, fractional projection, clipping, opacity and
+painter-order command admission as colour textures. The target identity
+is not a historical image snapshot: a successful extent-changing resize
+makes it uninitialized until a new draw completes, and destruction
+invalidates it. Selected, uninitialized, foreign and stale targets
+refuse; overlap recordings and non-compute owners do not admit this
+operation. Target selection, replacement and destruction remain
+excluded until the recording and its submitted fence retire.
+
+Only admitted visible target samples acquire a read obligation. Clear,
+preserve and abort discard unsubmitted borrows. The compute executor
+binds the source's current sampled-only XRGB view and transitions it for
+shader reads in the same ordered submission, restoring its completed
+transfer-source layout before the fence retires. No retained texture
+alias, CPU readback, image copy or extra copy submission is involved.
+The sampled view retires with its target backing. Target bytes remain
+in the aggregate target allocation budget; the ordinary per-texture
+byte limit does not constrain this source. Callers choose when to repair
+and when to replay directly. A read borrow does not establish a WSI
+presentation or external release receipt.
+
+
 ### Private Wayland WSI qualification
 
 The explicitly selected Linux graph `-Dbackends=all -Dvulkan-wsi=true`

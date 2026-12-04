@@ -181,6 +181,9 @@ pub const Options = struct {
     /// Includes the initial target. Above one, execution storage is fixed
     /// at the initial extent plus explicit transfer/tile reservations.
     max_targets: u32 = 1,
+    /// Admit direct sampling of completed, unselected compute targets.
+    /// Each target reserves one descriptor in addition to max_textures.
+    sample_targets: bool = false,
     /// Maximum total physical fills and sampled draws per submission.
     max_commands: usize,
     /// Maximum resident images, with one reusable transfer allocation.
@@ -907,7 +910,7 @@ const Wsi = struct {
 };
 
 const ImageKind = union(enum) {
-    target: bool,
+    target: struct { composite: bool, sampled: bool },
     texture: render.PixelFormat,
 };
 
@@ -1006,6 +1009,7 @@ const Image = struct {
     handle: vk.VkImage = null,
     memory: vk.VkDeviceMemory = null,
     view: vk.VkImageView = null,
+    sampled_view: vk.VkImageView = null,
     framebuffer: vk.VkFramebuffer = null,
     bytes: u64 = 0,
     shared: ?*TextureMemory = null,
@@ -1014,7 +1018,10 @@ const Image = struct {
     fn init(device: *const Device, extent: render.Extent, budget: u64, kind: ImageKind, compute: bool, shared: ?*TextureMemory) Error!Image {
         const target = kind == .target;
         const usage: vk.VkImageUsageFlags = switch (kind) {
-            .target => |composite| if (compute) @as(vk.VkImageUsageFlags, vk.VK_IMAGE_USAGE_STORAGE_BIT | vk.VK_IMAGE_USAGE_TRANSFER_SRC_BIT) else image_usage | (if (composite) @as(vk.VkImageUsageFlags, vk.VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) else 0),
+            .target => |options| if (compute)
+                @as(vk.VkImageUsageFlags, vk.VK_IMAGE_USAGE_STORAGE_BIT | vk.VK_IMAGE_USAGE_TRANSFER_SRC_BIT) | (if (options.sampled) @as(vk.VkImageUsageFlags, vk.VK_IMAGE_USAGE_SAMPLED_BIT) else 0)
+            else
+                image_usage | (if (options.composite) @as(vk.VkImageUsageFlags, vk.VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) else 0),
             .texture => vk.VK_IMAGE_USAGE_SAMPLED_BIT | vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT,
         };
         const image_format: vk.VkFormat = switch (kind) {
@@ -1110,6 +1117,20 @@ const Image = struct {
         var view: vk.VkImageView = null;
         try checked(vk.vkCreateImageView(device.logical, &view_info, null, &view));
         self.view = view;
+        if (kind == .target and kind.target.sampled) {
+            const sampled_usage: vk.VkImageViewUsageCreateInfo = .{
+                .sType = vk.VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+                .usage = vk.VK_IMAGE_USAGE_SAMPLED_BIT,
+            };
+            var sampled = view_info;
+            // zig-audit: acknowledge ptr_cast
+            // reason: Restrict the swizzled read view to sampled usage; the original storage view remains identity-mapped.
+            sampled.pNext = @ptrCast(&sampled_usage);
+            sampled.components = .{ .r = vk.VK_COMPONENT_SWIZZLE_B, .g = vk.VK_COMPONENT_SWIZZLE_G, .b = vk.VK_COMPONENT_SWIZZLE_R, .a = vk.VK_COMPONENT_SWIZZLE_ONE };
+            var sampled_view: vk.VkImageView = null;
+            try checked(vk.vkCreateImageView(device.logical, &sampled, null, &sampled_view));
+            self.sampled_view = sampled_view;
+        }
         return self;
     }
 
@@ -1192,6 +1213,7 @@ const Image = struct {
 
     fn deinit(self: *Image, device: vk.VkDevice) void {
         if (self.framebuffer != null) vk.vkDestroyFramebuffer(device, self.framebuffer, null);
+        if (self.sampled_view != null) vk.vkDestroyImageView(device, self.sampled_view, null);
         if (self.view != null) vk.vkDestroyImageView(device, self.view, null);
         if (self.handle != null) vk.vkDestroyImage(device, self.handle, null);
         if (self.shared) |arena| {
@@ -1292,6 +1314,9 @@ const ActiveList = struct {
     overlap: bool = false,
     work: ?Tiles.Work = null,
     upload: ?struct { slot: u32, bytes: usize } = null,
+    // Exact unselected targets borrowed by admitted sample commands.
+    // Target mutation is already excluded until this list/fence retires.
+    sampled_targets: u64 = 0,
 };
 
 // Bounded exact coverage of the current dependency group. An intersecting
@@ -1997,6 +2022,7 @@ const Tiles = struct {
             const resource = &impl.resources.slots[u.slot].?;
             impl.recordUpload(resource, .{ .x = 0, .y = 0 }, resource.extent, cold_end);
         }
+        impl.transitionSampledTargets(true);
         const preserving = prepared.push.preserve != 0;
         const before: vk.VkImageMemoryBarrier = .{
             .sType = vk.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -2029,6 +2055,7 @@ const Tiles = struct {
         after.oldLayout = vk.VK_IMAGE_LAYOUT_GENERAL;
         after.newLayout = vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         vk.vkCmdPipelineBarrier(impl.command, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, null, 0, null, 1, &after);
+        impl.transitionSampledTargets(false);
         try impl.queue(.draw);
         impl.list = null;
     }
@@ -2300,7 +2327,7 @@ const State = struct {
     }
 
     fn newTargetImage(self: *State, size: render.Extent, budget: u64) Error!Image {
-        var image = Image.init(&self.device, size, budget, .{ .target = self.options.composite }, self.options.compute_tiles, null) catch |err| {
+        var image = Image.init(&self.device, size, budget, .{ .target = .{ .composite = self.options.composite, .sampled = self.options.sample_targets } }, self.options.compute_tiles, null) catch |err| {
             if (err == error.DeviceLost) self.failed = true;
             return err;
         };
@@ -2400,23 +2427,41 @@ const State = struct {
         try self.append(.{ .fill = .{ .rect = visible, .color = fill.color } }, 0, null);
     }
 
-    fn admitSample(self: *State, sample: Sample, mask: ?bool) Error!void {
-        const resource = try self.resources.lookup(sample.texture);
-        if (!resource.ready and !resource.staged) return error.TextureUnavailable;
-        if (mask) |expected| {
-            if ((resource.format == .alpha8) != expected) return error.FormatMismatch;
+    const TargetSample = struct {
+        target: TargetId,
+        source: ?render.Rect,
+        destination: Destination,
+        clip: ?render.Rect = null,
+        filter: render.Filter,
+        opacity: u8,
+        tint: render.Rgb = .{ .red = 255, .green = 255, .blue = 255 },
+    };
+
+    // Both source kinds use the same geometry and painter-order admission.
+    // The texture specialization retains the original pointer-based lookup.
+    const SampleKind = enum { texture, target };
+    fn admitSample(self: *State, comptime kind: SampleKind, sample: if (kind == .texture) Sample else TargetSample, mask: ?bool) Error!void {
+        const resource = if (kind == .texture) try self.resources.lookup(sample.texture) else try self.lookupTarget(sample.target);
+        if (kind == .texture) {
+            if (!resource.ready and !resource.staged) return error.TextureUnavailable;
+            if (mask) |expected| {
+                if ((resource.format == .alpha8) != expected) return error.FormatMismatch;
+            }
+        } else {
+            if (resource == self.target()) return error.TargetActive;
+            if (!resource.ready) return error.ImageUnavailable;
         }
         if (!self.options.composite and sample.opacity != 255) return error.CompositeUnavailable;
         if (sample.clip) |clip| try clip.validate();
         const crop = try resource.extent.crop(sample.source);
         var entry: PreparedSample = .{
             .rect = undefined,
-            .slot = sample.texture.slot,
+            .slot = if (kind == .texture) sample.texture.slot else self.options.max_textures + resource.slot,
             .mapping = .{
                 .source = .{ crop.x, crop.y, @intCast(crop.width), @intCast(crop.height) },
                 .destination = undefined,
                 .linear_filter = @intFromBool(sample.filter == .linear),
-                .source_format = switch (resource.format) {
+                .source_format = if (kind == .target) 0 else switch (resource.format) {
                     .xrgb8888 => 0,
                     .rgba8 => 1,
                     .alpha8 => 2,
@@ -2477,6 +2522,30 @@ const State = struct {
         }
         if (sample.opacity == 0) return;
         try self.append(.{ .sample = entry }, coordinates, axes);
+        if (kind == .target) self.list.?.sampled_targets |= @as(u64, 1) << @as(u6, @intCast(resource.slot));
+    }
+
+    fn transitionSampledTargets(self: *State, to_sample: bool) void {
+        var mask = self.list.?.sampled_targets;
+        while (mask != 0) {
+            const index: u32 = @intCast(@ctz(mask));
+            mask &= mask - 1;
+            const source = &self.targetSlot(index).*.?;
+            std.debug.assert(source != self.target() and source.ready and source.image.sampled_view != null);
+            if (to_sample) self.tiles.bindTexture(self.device.logical, self.options.max_textures + index, source.image.sampled_view);
+            const barrier: vk.VkImageMemoryBarrier = .{
+                .sType = vk.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .srcAccessMask = if (to_sample) vk.VK_ACCESS_MEMORY_READ_BIT | vk.VK_ACCESS_MEMORY_WRITE_BIT else vk.VK_ACCESS_SHADER_READ_BIT,
+                .dstAccessMask = if (to_sample) vk.VK_ACCESS_SHADER_READ_BIT else vk.VK_ACCESS_TRANSFER_READ_BIT,
+                .oldLayout = if (to_sample) vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL else vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                .newLayout = if (to_sample) vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL else vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                .srcQueueFamilyIndex = vk.VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = vk.VK_QUEUE_FAMILY_IGNORED,
+                .image = source.image.handle,
+                .subresourceRange = .{ .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1 },
+            };
+            vk.vkCmdPipelineBarrier(self.command, if (to_sample) vk.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT else vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, if (to_sample) vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT else vk.VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, null, 0, null, 1, &barrier);
+        }
     }
 
     fn begin(self: *State) Error!void {
@@ -2623,6 +2692,11 @@ pub const Offscreen = opaque {
         const bytes = std.math.mul(usize, pixels, 4) catch return error.ArithmeticOverflow;
         if (options.max_targets == 0 or options.max_targets > max_targets) return error.TargetLimit;
         if (options.max_textures > max_textures) return error.TextureLimit;
+        if (options.sample_targets) {
+            if (!options.compute_tiles or options.max_targets < 2) return error.BackendUnavailable;
+            if (options.mapping_coordinates == 0) return error.MappingUnavailable;
+            if (options.max_textures > Tiles.image_slots - options.max_targets) return error.TextureLimit;
+        }
         if (options.rounded_geometry and !options.composite) return error.CompositeUnavailable;
         if (options.max_textures == 0) {
             if ((options.composite and !options.rounded_geometry) or options.max_texture_bytes != 0 or options.mapping_coordinates != 0) return error.TextureUnavailable;
@@ -2689,7 +2763,7 @@ pub const Offscreen = opaque {
             .generation = 1,
             .extent = extent,
             .payload_bytes = bytes,
-            .image = try Image.init(&impl.device, extent, initial_budget, .{ .target = options.composite }, options.compute_tiles, null),
+            .image = try Image.init(&impl.device, extent, initial_budget, .{ .target = .{ .composite = options.composite, .sampled = options.sample_targets } }, options.compute_tiles, null),
         };
         impl.selected_target = &impl.initial_target.?;
         impl.target_count = 1;
@@ -3134,7 +3208,7 @@ pub const Offscreen = opaque {
         for (commands) |operation| {
             switch (operation) {
                 .fill => |fill| try impl.admitFill(fill),
-                .sample => |sample| try impl.admitSample(sample, null),
+                .sample => |sample| try impl.admitSample(.texture, sample, null),
             }
             if (impl.list.?.coordinates > impl.options.mapping_coordinates) return error.MappingBudget;
         }
@@ -3518,6 +3592,7 @@ pub const Recording = struct {
         impl.list.?.has_rounding = false;
         impl.list.?.load = .{ .clear = color };
         impl.list.?.upload = null;
+        impl.list.?.sampled_targets = 0;
     }
 
     /// Retain the selected completed image and discard earlier unsubmitted
@@ -3533,6 +3608,7 @@ pub const Recording = struct {
         impl.list.?.has_rounding = false;
         impl.list.?.load = .preserve;
         impl.list.?.upload = null;
+        impl.list.?.sampled_targets = 0;
     }
 
     /// Admit a command already expressed in physical target coordinates.
@@ -3544,7 +3620,7 @@ pub const Recording = struct {
             .fill => |fill| try impl.admitFill(fill),
             .sample => |value| {
                 if (value.destination != .physical) return error.InvalidGeometry;
-                try impl.admitSample(value, null);
+                try impl.admitSample(.texture, value, null);
             },
         }
     }
@@ -3577,7 +3653,7 @@ pub const Recording = struct {
     pub fn sample(self: Recording, texture: render.Texture, geometry: render.Geometry, options: render.Sample, tint: render.Rgb, mask: bool) Error!void {
         const impl = try self.writable();
         const logical: LogicalDestination = .{ .geometry = geometry, .rect = options.destination };
-        try impl.admitSample(.{
+        try impl.admitSample(.texture, .{
             .texture = texture,
             .source = options.source,
             .destination = .{ .logical = &logical },
@@ -3585,6 +3661,21 @@ pub const Recording = struct {
             .opacity = options.opacity,
             .tint = tint,
         }, mask);
+    }
+
+    /// Borrow the current completed backing of an unselected target
+    /// for this exact ordinary recording and its eventual fence.
+    pub fn sampleTarget(self: Recording, id: TargetId, geometry: render.Geometry, options: render.Sample) Error!void {
+        const impl = try self.writable();
+        if (!impl.options.sample_targets or impl.list.?.overlap) return error.BackendUnavailable;
+        const logical: LogicalDestination = .{ .geometry = geometry, .rect = options.destination };
+        try impl.admitSample(.target, .{
+            .target = id,
+            .source = options.source,
+            .destination = .{ .logical = &logical },
+            .filter = options.filter,
+            .opacity = options.opacity,
+        }, null);
     }
 
     /// Copy one full update into bounded cached staging. It defines the
