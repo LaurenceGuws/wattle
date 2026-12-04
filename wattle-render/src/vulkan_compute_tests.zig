@@ -302,3 +302,46 @@ test "explicit tile and transfer reservations survive resize without host work a
     options.max_allocation_bytes = before.image_bytes + before.transfer_bytes - 1;
     try std.testing.expectError(error.MemoryBudget, vulkan.Offscreen.init(std.testing.allocator, options));
 }
+
+test "explicit sole-target execution resize preserves fixed multi-target admission" {
+    const small: render.Extent = .{ .width = 17, .height = 13 };
+    const large: render.Extent = .{ .width = 193, .height = 129 };
+    const ink: render.Rgb = .{ .red = 11, .green = 43, .blue = 79 };
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const owner = try vulkan.Offscreen.init(failing.allocator(), .{
+        .extent = small,
+        .max_targets = 2,
+        .max_commands = 4,
+        .max_allocation_bytes = 8 * 1024 * 1024,
+        .compute_tiles = true,
+    });
+    defer retire(owner);
+    const main = owner.currentTarget();
+    const original = owner.info();
+    try owner.draw(ink, &.{});
+    try std.testing.expectError(error.MemoryBudget, owner.resize(large));
+    const parked = try owner.createTarget(small);
+    try std.testing.expectError(error.TargetActive, owner.resizeWithExecution(large));
+    try owner.destroyTarget(parked);
+    const before = try owner.targetInfo(main);
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, owner.resizeWithExecution(large));
+    try std.testing.expectEqual(before, try owner.targetInfo(main));
+    try std.testing.expectEqual(original, owner.info());
+    failing.fail_index = std.math.maxInt(usize);
+    try owner.resizeWithExecution(large);
+    try std.testing.expectEqual(main, owner.currentTarget());
+    try std.testing.expect(!(try owner.targetInfo(main)).ready);
+    try std.testing.expect(owner.info().transfer_bytes > original.transfer_bytes);
+    const new = try owner.createTarget(large);
+    try owner.selectTarget(new);
+    try owner.draw(ink, &.{});
+    try owner.selectTarget(main);
+    try owner.destroyTarget(new);
+    try owner.resizeWithExecution(small);
+    try std.testing.expectEqual(original, owner.info());
+    try owner.draw(ink, &.{});
+    var pixels: [17 * 13 * 4]u8 = undefined;
+    try owner.readback(try render.Target.init(&pixels, .{ .width_px = 17, .height_px = 13, .stride_bytes = 68, .max_bytes = pixels.len }));
+    for (0..17 * 13) |i| try std.testing.expectEqualSlices(u8, &.{ 79, 43, 11, 0 }, pixels[i * 4 ..][0..4]);
+}

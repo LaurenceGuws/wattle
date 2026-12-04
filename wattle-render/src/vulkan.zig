@@ -2943,20 +2943,32 @@ pub const Offscreen = opaque {
     /// and their completion state remain intact. In multi-target mode
     /// the shared execution reservation cannot be resized implicitly.
     pub fn resizeTarget(self: *Offscreen, id: TargetId, size: render.Extent) Error!void {
+        try self.resizeTargetStorage(id, size, false);
+    }
+
+    /// Explicitly resize the sole live target and shared execution storage.
+    /// Reserved target slots may remain available for later admission.
+    /// The ordinary multi-target resize contract remains fixed-capacity.
+    pub fn resizeWithExecution(self: *Offscreen, size: render.Extent) Error!void {
+        try self.resizeTargetStorage(self.currentTarget(), size, true);
+    }
+
+    fn resizeTargetStorage(self: *Offscreen, id: TargetId, size: render.Extent, execution: bool) Error!void {
         const impl = self.state();
         try self.requireIdle();
         if (impl.list != null) return error.FrameActive;
         const entry = try impl.lookupTarget(id);
         const bytes = try impl.targetPayload(size);
         if (std.meta.eql(size, entry.extent)) return;
+        if (execution and impl.target_count != 1) return error.TargetActive;
         const compute = impl.options.compute_tiles;
-        const multi = impl.options.max_targets > 1;
-        if (multi) try impl.checkTargetCapacity(size, bytes);
+        const fixed = impl.options.max_targets > 1 and !execution;
+        if (fixed) try impl.checkTargetCapacity(size, bytes);
         const mapping_bytes = @as(u64, impl.options.mapping_coordinates) * 4;
         const tile_bytes = if (compute) Tiles.workBytes(impl.options, size) else 0;
         const capacity = Transfer.requiredCapacity(impl.options, size, bytes);
         if (compute and capacity > impl.device.properties.limits.maxStorageBufferRange) return error.MappingBudget;
-        const replace_transfer = !multi and capacity != impl.transfer.capacity;
+        const replace_transfer = !fixed and capacity != impl.transfer.capacity;
         const allocation_count = impl.textureAllocationCount() + impl.target_count + impl.export_count + 2 + @intFromBool(replace_transfer);
         if (allocation_count > impl.device.properties.limits.maxMemoryAllocationCount) return error.MemoryBudget;
         const budget = impl.targetBudget();
@@ -2972,7 +2984,7 @@ pub const Offscreen = opaque {
                 return err;
             };
         }
-        const replace_work = !multi and compute and tile_bytes / 4 != impl.tiles.work.len;
+        const replace_work = !fixed and compute and tile_bytes / 4 != impl.tiles.work.len;
         const work: []u32 = if (replace_work) try impl.allocator.alloc(u32, tile_bytes / 4) else &.{};
         errdefer impl.allocator.free(work);
         // All fallible admission is complete. Only the selected target

@@ -140,6 +140,15 @@ pub const Renderer = opaque {
         try impl.gpu.resize(size);
     }
 
+    /// Resize shared execution storage only with one live target.
+    /// Callers retire optional retained targets before this transaction.
+    pub fn resizeWithExecution(self: *Renderer, size: render.Extent) vulkan.Error!void {
+        const impl = self.state();
+        if (impl.active != null) return error.FrameActive;
+        try impl.requireIdle();
+        try impl.gpu.resizeWithExecution(size);
+    }
+
     /// Identify the selected target without creating a new lease.
     pub fn currentTarget(self: *Renderer) TargetId {
         return self.state().gpu.currentTarget();

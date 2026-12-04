@@ -417,8 +417,13 @@ for upload, coordinates and diagnostic readback. Compute also accepts
 capacity. Single-target resize may transactionally replace execution
 allocations when their required capacities change. Multi-target owners
 retain the initial execution reservation, including these explicit minima,
-until destruction; create/resize refuse requirements outside it. There
-is no hidden growth, fallback or additional per-target transfer allocation.
+until explicit replacement; ordinary create/resize refuse requirements
+outside it. `resizeWithExecution` explicitly permits the selected sole
+live target and shared execution reservation to resize transactionally,
+even when additional target slots are reserved. Actual extent changes
+refuse while another target lives. Retire optional cached targets first;
+the renderer never evicts them. The same-size operation is a no-op.
+There is no hidden growth, fallback or additional per-target transfer allocation.
 Command and mapping limits remain fixed; callers must admit sufficient
 capacity for their extents and scenes.
 
