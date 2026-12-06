@@ -86,6 +86,7 @@ pub fn build(b: *std.Build) void {
         executor_selection.addOption(bool, "compute_enabled", selection.compute());
         executor_selection.addOption(bool, "wsi_enabled", selection.wsi);
         executor_selection.addOption(bool, "dmabuf_enabled", selection.dmabuf);
+        executor_selection.addOption(bool, "hardware_tests", selection.vulkan_tests);
         const executor_module = executor_selection.createModule();
         gpu.addImport("executor_selection", executor_module);
         gpu.addImport("wattle_render", module);
@@ -125,7 +126,9 @@ pub fn build(b: *std.Build) void {
             }
         }
         const span_tests = b.addTest(.{ .name = "vulkan-texture-span-tests", .root_module = gpu, .use_llvm = true, .use_lld = false });
-        test_step.dependOn(&b.addRunArtifact(span_tests).step);
+        const span_run = b.addRunArtifact(span_tests);
+        span_run.has_side_effects = selection.vulkan_tests and selection.dmabuf;
+        test_step.dependOn(&span_run.step);
         const frame = b.addModule("wattle_render_vulkan_frame", .{
             .root_source_file = b.path("src/vulkan_frame.zig"),
             .target = target,

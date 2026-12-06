@@ -562,17 +562,40 @@ allocation while any external import references it. `queueExport`
 copies the selected completed target on the GPU, with explicit
 FOREIGN ownership transitions. The copy recording is reused only
 for the exact live source image and layout history; source retirement
-invalidates it. No CPU image upload or direct external rendering
-is implied. The prior published write requires its exact external
-release sync-file; Vulkan consumes only a duplicate of that fd.
+invalidates it. The copy path requires no CPU image transfer.
+The prior published write requires its exact external release
+sync-file; Vulkan consumes only a duplicate of that fd.
+
+The raster executor additionally admits direct external rendering with
+`supportsRenderExport`, `createRenderExport` and
+`Recording.submitExport` (also `Frame.submitExport`). The image is
+allocated as an actual color attachment, with input-attachment usage
+when source-over is selected. The selected internal target supplies the
+extent and execution capacity, but its image is not written or copied
+by this submission. The same admitted painter-order commands render
+directly into the exported allocation, and the same export receipt
+and fence owner governs its lifetime. The shared composite descriptor
+is restored to the internal target after the exact producer fence.
+The copy and direct-render destinations are distinct explicit
+capabilities; neither operation silently substitutes the other.
+
+This initial direct-render lane requires a complete clear/redraw at
+the selected extent, initialized owned textures, and a compatible
+explicit DRM modifier. It refuses preserve, pending cold uploads and
+the compute executor. A pending external release returns
+`ExportBusy` instead of queueing an indefinite consumer wait. A
+refused recording may be aborted or retried; an accepted submission
+consumes it. Compute's integer storage-image export compatibility is
+not established. No arbitrary application buffer import or physical
+display ownership is implied.
 
 Extract the exact binary producer completion with `exportCompletion`
 (owned sync-file or -1 already-signalled sentinel). On known
 allocation refusal the extraction can be retried; a consumed
 signal cannot be extracted twice. Record `publishExport` only after
 the caller has queued the entire external commit and before
-dispatch or flush. `finishExport` observes only the corresponding
-producer fence. The caller may cancel a write only while unpublished,
+dispatch or flush. `pollExport` observes the corresponding producer
+fence without waiting; `finishExport` uses the bounded fence deadline. The caller may cancel a write only while unpublished,
 with no queued external commit referring to it, and after exact
 producer retirement. Cancellation timeout retains the obligation.
 Retiring an export requires its producer retired, all external
@@ -588,7 +611,10 @@ descriptor sets for raster sampling; changing a target does not
 rewrite every texture descriptor. Compute ownership is unchanged.
 Actual private opaque scale-one XDG copy qualification and independent
 surface comparisons are described in [Zoo](../zoo/README.md).
-This is a private qualification seam, not a public GPU API.
+Direct raster export also has a source-colocated hardware lifecycle
+proof, and independent same-storage GPU import qualification on NVIDIA
+with opaque and straight-alpha composition. These are private
+qualification seams, not a public GPU API.
 Other device families, fractional/alpha/layer-shell GPU presentation,
 physical scanout and arbitrary device/peer loss remain unqualified.
 

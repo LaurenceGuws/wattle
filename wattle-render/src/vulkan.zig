@@ -2142,7 +2142,7 @@ const ColdUploads = struct {
     }
 };
 
-const Pending = union(enum) { none, draw, readback, upload: u32, cold, export_copy: u32 };
+const Pending = union(enum) { none, draw, readback, upload: u32, cold, export_write: u32 };
 
 const TargetImage = struct {
     slot: u32,
@@ -2629,6 +2629,12 @@ const State = struct {
         }
         try checked(result);
         if (self.pending == .draw) self.target().ready = true;
+        // The shared input-attachment descriptor belonged to the direct
+        // export draw until this exact fence retired. Restore only now.
+        if (comptime dmabuf_enabled) {
+            if (self.pending == .export_write and self.options.composite and self.exports[self.pending.export_write].?.framebuffer != null)
+                self.bindTarget(self.target().image.view, self.transfer, false);
+        }
         if (self.pending == .upload) self.resources.slots[self.pending.upload].?.ready = true;
         if (self.pending == .draw or self.pending == .cold) {
             for (self.cold.entries[0..self.cold.count]) |entry| {
@@ -3041,14 +3047,14 @@ pub const Offscreen = opaque {
     pub fn poll(self: *Offscreen) Error!bool {
         const impl = self.state();
         if (impl.failed) return error.BackendFailed;
-        if (impl.wsiBusy() or impl.pending == .export_copy) return error.GpuBusy;
+        if (impl.wsiBusy() or impl.pending == .export_write) return error.GpuBusy;
         return impl.complete(0);
     }
 
     /// Retry retirement of the current submission.
     pub fn wait(self: *Offscreen) Error!void {
         const impl = self.state();
-        if (impl.wsiBusy() or impl.pending == .export_copy) return error.GpuBusy;
+        if (impl.wsiBusy() or impl.pending == .export_write) return error.GpuBusy;
         try impl.wait();
     }
 
@@ -3298,8 +3304,32 @@ pub const Offscreen = opaque {
         return export_image.supports(impl.device.physical, size, modifier);
     }
 
-    /// Allocate a separate export image inside the existing allocation budget.
+    /// Private direct attachment capability, with the existing raster
+    /// executor and no new renderer or window-system dependency.
+    pub fn supportsRenderExport(self: *Offscreen, size: render.Extent, modifier: u64) Error!bool {
+        if (comptime !dmabuf_enabled) return error.PresentationUnavailable;
+        const impl = self.state();
+        if (impl.device.export_device == null or impl.options.compute_tiles) return false;
+        try size.validate();
+        return export_image.supportsRender(impl.device.physical, size, modifier, impl.options.composite);
+    }
+
+    /// Allocate an exportable raster attachment for full redraws at
+    /// the selected target's exact extent, including source-over.
+    pub fn createRenderExport(self: *Offscreen, size: render.Extent, modifier: u64) Error!ExportId {
+        try self.requireIdle();
+        if (self.state().list != null) return error.FrameActive;
+        if (!try self.supportsRenderExport(size, modifier)) return error.FormatUnavailable;
+        if (!std.meta.eql(size, self.state().target().extent)) return error.InvalidExtent;
+        return self.createExportImage(size, modifier, self.state().pass);
+    }
+
+    /// Allocate a separate copy destination inside the existing allocation budget.
     pub fn createExport(self: *Offscreen, size: render.Extent, modifier: u64) Error!ExportId {
+        return self.createExportImage(size, modifier, null);
+    }
+
+    fn createExportImage(self: *Offscreen, size: render.Extent, modifier: u64, pass: vk.VkRenderPass) Error!ExportId {
         if (comptime !dmabuf_enabled) return error.PresentationUnavailable;
         const impl = self.state();
         try self.requireIdle();
@@ -3307,13 +3337,13 @@ pub const Offscreen = opaque {
         if (impl.device.export_device == null) return error.PresentationUnavailable;
         if (impl.export_count == impl.exports.len) return error.ExportLimit;
         if (impl.next_export_generation == std.math.maxInt(u64)) return error.IdentityExhausted;
-        if (!try self.supportsExport(size, modifier)) return error.FormatUnavailable;
+        if (pass == null and !try self.supportsExport(size, modifier)) return error.FormatUnavailable;
         if (impl.textureAllocationCount() + impl.target_count + impl.export_count + 2 > impl.device.properties.limits.maxMemoryAllocationCount) return error.MemoryBudget;
         const slot: u32 = for (impl.exports, 0..) |entry, i| {
             if (entry == null) break @intCast(i);
         } else return error.ExportLimit;
         const generation = impl.next_export_generation;
-        const entry = export_image.Image.init(impl.device.logical, impl.pool, impl.device.memory, size, modifier, impl.targetBudget(), generation) catch |err| {
+        const entry = export_image.Image.init(impl.device.logical, impl.pool, impl.device.memory, size, modifier, impl.targetBudget(), generation, pass, impl.options.composite) catch |err| {
             if (err == error.DeviceLost) impl.failed = true;
             return err;
         };
@@ -3345,6 +3375,7 @@ pub const Offscreen = opaque {
         try self.requireIdle();
         if (impl.list != null) return error.FrameActive;
         const entry = try impl.lookupExport(id);
+        if (entry.framebuffer != null) return error.PresentationUnavailable;
         if (!impl.target().ready) return error.ImageUnavailable;
         if (!std.meta.eql(entry.info.extent, impl.target().extent)) return error.InvalidExtent;
         try entry.checkRelease(id, release);
@@ -3365,6 +3396,11 @@ pub const Offscreen = opaque {
             if (err == error.DeviceLost) impl.failed = true;
             return err;
         };
+        return self.queueExportWrite(id, entry, release, entry.copy_command, serial);
+    }
+
+    fn queueExportWrite(self: *Offscreen, id: ExportId, entry: *export_image.Image, release: ?ExportRelease, command: vk.VkCommandBuffer, serial: u64) Error!ExportWrite {
+        const impl = self.state();
         try impl.checkExportResult(vk.vkResetFences(impl.device.logical, 1, &impl.fence));
         if (release) |receipt| entry.importRelease(impl.device.logical, receipt.fd) catch |err| {
             entry.discardReuse(impl.device.logical);
@@ -3378,7 +3414,7 @@ pub const Offscreen = opaque {
             .pWaitSemaphores = if (release != null) &entry.reuse else null,
             .pWaitDstStageMask = if (release != null) &stage else null,
             .commandBufferCount = 1,
-            .pCommandBuffers = &entry.copy_command,
+            .pCommandBuffers = &command,
             .signalSemaphoreCount = 1,
             .pSignalSemaphores = &entry.completion,
         };
@@ -3394,7 +3430,7 @@ pub const Offscreen = opaque {
             }
             return err;
         };
-        impl.pending = .{ .export_copy = id.slot };
+        impl.pending = .{ .export_write = id.slot };
         entry.serial = serial;
         entry.phase = .submitted;
         impl.next_export_serial += 1;
@@ -3415,14 +3451,25 @@ pub const Offscreen = opaque {
         };
     }
 
+    /// Observe this exact producer fence without waiting. The caller
+    /// may drive this from its existing completion event loop.
+    pub fn pollExport(self: *Offscreen, write: ExportWrite) Error!bool {
+        return self.retireExport(write, 0);
+    }
+
     /// Consume the producer fence only for this exact write.
     pub fn finishExport(self: *Offscreen, write: ExportWrite) Error!void {
+        if (!try self.retireExport(write, timeout_ns)) return error.GpuTimeout;
+    }
+
+    fn retireExport(self: *Offscreen, write: ExportWrite, budget_ns: u64) Error!bool {
         const impl = self.state();
         const entry = try impl.lookupExport(write.image);
         try entry.checkWrite(write);
-        if (impl.pending == .none) return;
-        if (impl.pending != .export_copy or impl.pending.export_copy != write.image.slot) return error.GpuBusy;
-        try impl.wait();
+        if (impl.failed) return error.BackendFailed;
+        if (impl.pending == .none) return true;
+        if (impl.pending != .export_write or impl.pending.export_write != write.image.slot) return error.GpuBusy;
+        return impl.complete(budget_ns);
     }
 
     /// Consume a completion receipt into external ownership after the
@@ -3744,6 +3791,49 @@ pub const Recording = struct {
             const work = active.work orelse try Tiles.prepare(impl, commands, coordinate_count, load);
             return Tiles.submit(impl, work);
         }
+        try recordRaster(impl, null);
+        try impl.queue(.draw);
+        impl.list = null;
+    }
+
+    /// Render the same admitted list directly into externally shareable
+    /// storage. No intermediate image, copy command or readback. A
+    /// pending consumer release refuses instead of blocking our queue.
+    pub fn submitExport(self: Recording, id: ExportId, release: ?ExportRelease) Error!ExportWrite {
+        const impl = try self.live();
+        try self.owner.requireIdle();
+        if (comptime !dmabuf_enabled) return error.PresentationUnavailable;
+        if (impl.options.compute_tiles) return error.PresentationUnavailable;
+        const active = impl.list.?;
+        if (active.load == null or active.load.? != .clear or impl.cold.used != 0 or active.upload != null) return error.ImageUnavailable;
+        if (active.coordinates > impl.options.mapping_coordinates) return error.MappingBudget;
+        const entry = try impl.lookupExport(id);
+        if (entry.framebuffer == null) return error.PresentationUnavailable;
+        if (!std.meta.eql(entry.info.extent, impl.target().extent)) return error.InvalidExtent;
+        try entry.checkRelease(id, release);
+        if (release) |receipt| try export_image.requireSignaled(receipt.fd);
+        if (impl.next_export_serial == std.math.maxInt(u64)) return error.IdentityExhausted;
+        const serial = impl.next_export_serial;
+        entry.ensureSemaphores(impl.device.logical, release != null) catch |err| {
+            if (err == error.DeviceLost) impl.failed = true;
+            return err;
+        };
+        // Only the idle shared descriptor set is rebound. On refusal
+        // with known no enqueue restore it; unknown work stays owned.
+        if (impl.options.composite) impl.bindTarget(entry.render_view, impl.transfer, false);
+        errdefer if (!impl.failed and impl.options.composite) impl.bindTarget(impl.target().image.view, impl.transfer, false);
+        try recordRaster(impl, entry);
+        try impl.checkExportResult(vk.vkEndCommandBuffer(impl.command));
+        const write = try self.owner.queueExportWrite(id, entry, release, impl.command, serial);
+        impl.list = null;
+        return write;
+    }
+
+    fn recordRaster(impl: *State, destination: ?*export_image.Image) Error!void {
+        const active = impl.list.?;
+        const load = active.load.?;
+        const coordinate_count = active.coordinates;
+        const commands = impl.prepared[0..active.used];
         const coordinate_bytes = @as(usize, coordinate_count) * 4;
         if (coordinate_count != 0 or impl.cold.used != 0) {
             // zig-audit: acknowledge anyopaque
@@ -3780,14 +3870,18 @@ pub const Recording = struct {
             std.debug.assert(axis_index == active.axis_count);
         }
         try impl.begin();
-        impl.target().ready = false;
+        if (destination) |entry| {
+            entry.acquireRender(impl.command, impl.device.family);
+        } else {
+            impl.target().ready = false;
+        }
         impl.recordCold(coordinate_bytes);
         const extent = impl.target().extent;
         const clear_value = if (load == .clear) clearColor(load.clear) else std.mem.zeroes(vk.VkClearValue);
         const begin: vk.VkRenderPassBeginInfo = .{
             .sType = vk.VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
             .renderPass = if (load == .preserve) impl.preserve_pass else impl.pass,
-            .framebuffer = impl.target().image.framebuffer,
+            .framebuffer = if (destination) |entry| entry.framebuffer else impl.target().image.framebuffer,
             .renderArea = .{ .extent = .{ .width = extent.width, .height = extent.height } },
             .clearValueCount = @intFromBool(load == .clear),
             .pClearValues = if (load == .clear) &clear_value else null,
@@ -3795,8 +3889,7 @@ pub const Recording = struct {
         vk.vkCmdBeginRenderPass(impl.command, &begin, vk.VK_SUBPASS_CONTENTS_INLINE);
         impl.sampling.record(impl.command, impl.options, extent, impl.resources.slots, commands);
         vk.vkCmdEndRenderPass(impl.command);
-        try impl.queue(.draw);
-        impl.list = null;
+        if (destination) |entry| entry.releaseRender(impl.command, impl.device.family);
     }
 };
 
@@ -3914,4 +4007,121 @@ test "logical swapchain reservation bounds both generations and returned image c
     try std.testing.expectError(error.SwapchainBudget, smaller.admit(old, extent, 2, 0));
     try std.testing.expectError(error.SwapchainBudget, limits.admit(exact + 1, extent, 2, 0));
     try std.testing.expectError(error.ArithmeticOverflow, swapchainPayload(.{ .width = std.math.maxInt(u32), .height = std.math.maxInt(u32) }, 8));
+}
+
+// Hardware qualification uses the same physical-device capabilities as
+// the runtime. No fixed GPU model, node number or modifier in the test.
+test "direct raster export retains exact image and fence ownership" {
+    if (comptime !dmabuf_enabled or !@import("executor_selection").hardware_tests) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const extent: render.Extent = .{ .width = 64, .height = 48 };
+    const admission = probe: {
+        var device = try Device.init(0, false, null, null);
+        defer device.deinit();
+        const identity = (try export_image.deviceIdentity(device.physical)) orelse return error.SkipZigTest;
+        const config: DmaBufOptions = .{
+            .render_major = @intCast(((identity.render >> 8) & 0xfff) | ((identity.render >> 32) & ~@as(u64, 0xfff))),
+            .render_minor = @intCast((identity.render & 0xff) | ((identity.render >> 12) & ~@as(u64, 0xff))),
+            .max_images = 1,
+        };
+        const admitted = export_image.admitDevice(device.physical);
+        const modifier: ?u64 = blk: {
+            admitted catch break :blk null;
+            var properties: vk.VkDrmFormatModifierPropertiesListEXT = .{ .sType = vk.VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT };
+            // zig-audit: acknowledge ptr_cast
+            // reason: Query the actual physical device's explicit modifier table.
+            var query: vk.VkFormatProperties2 = .{ .sType = vk.VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, .pNext = @ptrCast(&properties) };
+            vk.vkGetPhysicalDeviceFormatProperties2(device.physical, format, &query);
+            var available: [256]vk.VkDrmFormatModifierPropertiesEXT = undefined;
+            if (properties.drmFormatModifierCount > available.len) break :blk null;
+            properties.pDrmFormatModifierProperties = &available;
+            vk.vkGetPhysicalDeviceFormatProperties2(device.physical, format, &query);
+            if (properties.drmFormatModifierCount > available.len) break :blk null;
+            for (available[0..properties.drmFormatModifierCount]) |entry| {
+                if (try export_image.supportsRender(device.physical, extent, entry.drmFormatModifier, true))
+                    break :blk entry.drmFormatModifier;
+            }
+            break :blk null;
+        };
+        break :probe .{ .config = config, .modifier = modifier orelse return error.SkipZigTest };
+    };
+    const owner = try Offscreen.init(std.testing.allocator, .{
+        .extent = extent,
+        .max_allocation_bytes = 16 * 1024 * 1024,
+        .max_commands = 4,
+        .max_textures = 1,
+        .max_texture_bytes = 4,
+        .composite = true,
+        .mapping_coordinates = 128,
+        .dmabuf = admission.config,
+    });
+    defer owner.deinit() catch |err| std.debug.panic("export proof retirement: {t}", .{err});
+    const texture = try owner.allocateTexture(.{ .width = 1, .height = 1 }, .rgba8);
+    defer owner.destroyTexture(texture) catch |err| std.debug.panic("texture proof retirement: {t}", .{err});
+    try owner.updateTexture(texture, .{ .x = 0, .y = 0 }, try render.PixelView.init(&.{ 255, 0, 0, 128 }, .{
+        .extent = .{ .width = 1, .height = 1 },
+        .stride_bytes = 4,
+        .max_bytes = 4,
+        .format = .rgba8,
+    }));
+    const clear: render.Rgb = .{ .red = 0, .green = 0, .blue = 255 };
+    try owner.draw(clear, &.{});
+    const target = owner.currentTarget();
+    const id = try owner.createRenderExport(extent, admission.modifier);
+    const memory = try owner.exportMemory(id);
+    // zig-audit: acknowledge discard
+    // reason: Close consumes the owned descriptor even on error.
+    defer _ = linux.close(memory.fd);
+    try std.testing.expectError(error.ExportLimit, owner.createRenderExport(extent, admission.modifier));
+    try std.testing.expectError(error.PresentationUnavailable, owner.queueExport(id, null));
+    try std.testing.expectError(error.ExportBusy, owner.deinit());
+    const list = try owner.beginList();
+    try list.clear(.{ .red = 0, .green = 255, .blue = 0 });
+    const sample: Command = .{ .sample = .{
+        .texture = texture,
+        .destination = .{ .physical = .{ .x = 0, .y = 0, .width = extent.width, .height = extent.height } },
+    } };
+    try list.drawPhysical(sample);
+    const write = try list.submitExport(id, null);
+    try std.testing.expectError(error.StaleFrame, list.clear(clear));
+    try std.testing.expectError(error.ExportCompletionRequired, owner.publishExport(write));
+    try std.testing.expectError(error.GpuBusy, owner.beginList());
+    var stale = write;
+    stale.serial += 1;
+    try std.testing.expectError(error.StaleExport, owner.pollExport(stale));
+    const acquire = try owner.exportCompletion(write);
+    defer if (acquire >= 0) {
+        // zig-audit: acknowledge discard
+        // reason: The fixture never publishes the owned completion descriptor.
+        _ = linux.close(acquire);
+    };
+    try owner.publishExport(write);
+    if (!try owner.pollExport(write)) try owner.finishExport(write);
+    try std.testing.expect(try owner.pollExport(write));
+    try std.testing.expectEqualDeep(target, owner.currentTarget());
+    var bytes: [64 * 48 * 4]u8 = undefined;
+    const actual = try render.Target.init(&bytes, .{
+        .width_px = 64,
+        .height_px = 48,
+        .stride_bytes = 64 * 4,
+        .max_bytes = bytes.len,
+    });
+    try owner.readback(actual);
+    for (0..64 * 48) |i| try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 0 }, bytes[i * 4 ..][0..4]);
+    // A normal composite draw after the export exercises restoration of
+    // the shared input attachment, not a different descriptor owner.
+    try owner.draw(clear, &.{sample});
+    try owner.readback(actual);
+    for (0..64 * 48) |i| try std.testing.expectEqualSlices(u8, &.{ 127, 0, 128, 0 }, bytes[i * 4 ..][0..4]);
+    const next = try owner.beginList();
+    try next.clear(clear);
+    try std.testing.expectError(error.ExportReleaseRequired, next.submitExport(id, null));
+    try std.testing.expectError(error.StaleExport, next.submitExport(id, .{ .write = stale, .fd = -1 }));
+    try std.testing.expectError(error.DescriptorFailure, next.submitExport(id, .{ .write = write, .fd = memory.fd }));
+    // No external reader was given this image. The fixture can attest
+    // that the consumer is finished; -1 is the defined completed sentinel.
+    const reused = try next.submitExport(id, .{ .write = write, .fd = -1 });
+    try std.testing.expectError(error.StaleExport, owner.pollExport(write));
+    try owner.cancelExport(reused);
+    try owner.destroyExport(id, null);
 }

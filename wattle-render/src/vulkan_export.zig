@@ -60,6 +60,18 @@ pub fn admitDevice(physical: vk.VkPhysicalDevice) Error!void {
 
 /// Check the exact extent and explicit modifier for one exportable plane.
 pub fn supports(physical: vk.VkPhysicalDevice, size: render.Extent, modifier: u64) Error!bool {
+    return supportsUsage(physical, size, modifier, vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT, vk.VK_FORMAT_FEATURE_TRANSFER_DST_BIT);
+}
+
+const render_usage: vk.VkImageUsageFlags = vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+
+/// Admit the exact direct raster attachment usage and explicit modifier.
+pub fn supportsRender(physical: vk.VkPhysicalDevice, size: render.Extent, modifier: u64, composite: bool) Error!bool {
+    const usage = render_usage | (if (composite) @as(vk.VkImageUsageFlags, vk.VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) else 0);
+    return supportsUsage(physical, size, modifier, usage, vk.VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | vk.VK_FORMAT_FEATURE_TRANSFER_SRC_BIT);
+}
+
+fn supportsUsage(physical: vk.VkPhysicalDevice, size: render.Extent, modifier: u64, usage: vk.VkImageUsageFlags, features: vk.VkFormatFeatureFlags) Error!bool {
     if (modifier == 0x00ff_ffff_ffff_ffff) return false;
     var list: vk.VkDrmFormatModifierPropertiesListEXT = .{ .sType = vk.VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT };
     // zig-audit: acknowledge ptr_cast
@@ -72,10 +84,10 @@ pub fn supports(physical: vk.VkPhysicalDevice, size: render.Extent, modifier: u6
     vk.vkGetPhysicalDeviceFormatProperties2(physical, format, &props);
     if (list.drmFormatModifierCount > available.len) return error.FormatUnavailable;
     for (available[0..list.drmFormatModifierCount]) |p| {
-        if (p.drmFormatModifier != modifier or p.drmFormatModifierPlaneCount != 1 or p.drmFormatModifierTilingFeatures & vk.VK_FORMAT_FEATURE_TRANSFER_DST_BIT == 0) continue;
+        if (p.drmFormatModifier != modifier or p.drmFormatModifierPlaneCount != 1 or p.drmFormatModifierTilingFeatures & features != features) continue;
         const mi: vk.VkPhysicalDeviceImageDrmFormatModifierInfoEXT = .{ .sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT, .drmFormatModifier = modifier, .sharingMode = vk.VK_SHARING_MODE_EXCLUSIVE };
         const ei: vk.VkPhysicalDeviceExternalImageFormatInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO, .pNext = &mi, .handleType = external };
-        const query: vk.VkPhysicalDeviceImageFormatInfo2 = .{ .sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, .pNext = &ei, .format = format, .type = vk.VK_IMAGE_TYPE_2D, .tiling = vk.VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT, .usage = vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT };
+        const query: vk.VkPhysicalDeviceImageFormatInfo2 = .{ .sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, .pNext = &ei, .format = format, .type = vk.VK_IMAGE_TYPE_2D, .tiling = vk.VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT, .usage = usage };
         var ep: vk.VkExternalImageFormatProperties = .{ .sType = vk.VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES };
         // zig-audit: acknowledge ptr_cast
         // reason: Query actual external-memory compatibility and extent.
@@ -94,6 +106,10 @@ pub const Image = struct {
     info: owner.ExportInfo,
     image: vk.VkImage = null,
     memory: vk.VkDeviceMemory = null,
+    // Direct raster targets reuse the existing executor, rather than
+    // allocate or record an additional copy command.
+    render_view: vk.VkImageView = null,
+    framebuffer: vk.VkFramebuffer = null,
     completion: vk.VkSemaphore = null,
     reuse: vk.VkSemaphore = null,
     // One bounded executable copy recording per exported image. Never
@@ -106,13 +122,14 @@ pub const Image = struct {
     serial: ?u64 = null,
     phase: enum { idle, submitted, consumed, ready, published } = .idle,
 
-    /// Allocate exactly one exportable image. No implicit fallback or view.
-    pub fn init(device: vk.VkDevice, pool: vk.VkCommandPool, properties: vk.VkPhysicalDeviceMemoryProperties, size: render.Extent, modifier: u64, budget: u64, generation: u64) Error!Image {
+    /// Allocate one exportable image for the explicit copy or raster role.
+    /// A raster attachment uses the existing compatible render pass.
+    pub fn init(device: vk.VkDevice, pool: vk.VkCommandPool, properties: vk.VkPhysicalDeviceMemoryProperties, size: render.Extent, modifier: u64, budget: u64, generation: u64, pass: vk.VkRenderPass, composite: bool) Error!Image {
         var self: Image = .{ .generation = generation, .info = .{ .extent = size, .modifier = modifier, .stride = 0, .offset = 0, .allocation_bytes = 0, .fd_bytes = 0 } };
         errdefer self.deinit(device, pool);
         const mi: vk.VkImageDrmFormatModifierListCreateInfoEXT = .{ .sType = vk.VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT, .drmFormatModifierCount = 1, .pDrmFormatModifiers = &modifier };
         const ei: vk.VkExternalMemoryImageCreateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, .pNext = &mi, .handleTypes = external };
-        const ci: vk.VkImageCreateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &ei, .imageType = vk.VK_IMAGE_TYPE_2D, .format = format, .extent = .{ .width = size.width, .height = size.height, .depth = 1 }, .mipLevels = 1, .arrayLayers = 1, .samples = vk.VK_SAMPLE_COUNT_1_BIT, .tiling = vk.VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT, .usage = vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT, .sharingMode = vk.VK_SHARING_MODE_EXCLUSIVE, .initialLayout = vk.VK_IMAGE_LAYOUT_UNDEFINED };
+        const ci: vk.VkImageCreateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &ei, .imageType = vk.VK_IMAGE_TYPE_2D, .format = format, .extent = .{ .width = size.width, .height = size.height, .depth = 1 }, .mipLevels = 1, .arrayLayers = 1, .samples = vk.VK_SAMPLE_COUNT_1_BIT, .tiling = vk.VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT, .usage = if (pass != null) render_usage | (if (composite) @as(vk.VkImageUsageFlags, vk.VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) else 0) else vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT, .sharingMode = vk.VK_SHARING_MODE_EXCLUSIVE, .initialLayout = vk.VK_IMAGE_LAYOUT_UNDEFINED };
         var image: vk.VkImage = null;
         try checked(vk.vkCreateImage(device, &ci, null, &image));
         self.image = image;
@@ -150,6 +167,27 @@ pub const Image = struct {
         self.info.offset = @intCast(layout.offset);
         self.info.stride = @intCast(layout.rowPitch);
         try self.ensureSemaphores(device, true);
+        if (pass != null) {
+            const view_info: vk.VkImageViewCreateInfo = .{
+                .sType = vk.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                .image = self.image,
+                .viewType = vk.VK_IMAGE_VIEW_TYPE_2D,
+                .format = format,
+                .subresourceRange = .{ .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1 },
+            };
+            try checked(vk.vkCreateImageView(device, &view_info, null, &self.render_view));
+            const framebuffer_info: vk.VkFramebufferCreateInfo = .{
+                .sType = vk.VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+                .renderPass = pass,
+                .attachmentCount = 1,
+                .pAttachments = &self.render_view,
+                .width = size.width,
+                .height = size.height,
+                .layers = 1,
+            };
+            try checked(vk.vkCreateFramebuffer(device, &framebuffer_info, null, &self.framebuffer));
+            return self;
+        }
         const command_info: vk.VkCommandBufferAllocateInfo = .{
             .sType = vk.VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
             .commandPool = pool,
@@ -296,6 +334,7 @@ pub const Image = struct {
     /// separately. A successful repeat uses the executable command
     /// after its previous producer fence retired, without re-recording.
     pub fn prepareCopy(self: *Image, family: u32, source: vk.VkImage) Error!void {
+        if (self.copy_command == null) return error.PresentationUnavailable;
         const used = self.serial != null;
         if (self.recorded_source == source and self.recorded_foreign == used) return;
         self.recorded_source = null;
@@ -338,11 +377,46 @@ pub const Image = struct {
         vk.vkCmdPipelineBarrier(command, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, null, 0, null, 1, &barrier);
     }
 
+    /// Direct raster first-use/FOREIGN reacquisition. The clear pass
+    /// discards previous pixels; no preserve or external image read.
+    pub fn acquireRender(self: *const Image, command: vk.VkCommandBuffer, family: u32) void {
+        std.debug.assert(self.framebuffer != null);
+        if (self.serial == null) return;
+        const barrier: vk.VkImageMemoryBarrier = .{
+            .sType = vk.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .dstAccessMask = vk.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | vk.VK_ACCESS_INPUT_ATTACHMENT_READ_BIT,
+            .oldLayout = vk.VK_IMAGE_LAYOUT_GENERAL,
+            .newLayout = vk.VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = vk.VK_QUEUE_FAMILY_FOREIGN_EXT,
+            .dstQueueFamilyIndex = family,
+            .image = self.image,
+            .subresourceRange = .{ .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1 },
+        };
+        vk.vkCmdPipelineBarrier(command, vk.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | vk.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, null, 0, null, 1, &barrier);
+    }
+
+    /// Release the directly rendered attachment to the foreign reader.
+    pub fn releaseRender(self: *const Image, command: vk.VkCommandBuffer, family: u32) void {
+        const barrier: vk.VkImageMemoryBarrier = .{
+            .sType = vk.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = vk.VK_ACCESS_MEMORY_WRITE_BIT,
+            .oldLayout = vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            .newLayout = vk.VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = family,
+            .dstQueueFamilyIndex = vk.VK_QUEUE_FAMILY_FOREIGN_EXT,
+            .image = self.image,
+            .subresourceRange = .{ .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1 },
+        };
+        vk.vkCmdPipelineBarrier(command, vk.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, vk.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, null, 0, null, 1, &barrier);
+    }
+
     /// Only after producer and external ownership have retired.
     pub fn deinit(self: *Image, device: vk.VkDevice, pool: vk.VkCommandPool) void {
         if (self.copy_command != null) vk.vkFreeCommandBuffers(device, pool, 1, &self.copy_command);
         if (self.reuse != null) vk.vkDestroySemaphore(device, self.reuse, null);
         if (self.completion != null) vk.vkDestroySemaphore(device, self.completion, null);
+        if (self.framebuffer != null) vk.vkDestroyFramebuffer(device, self.framebuffer, null);
+        if (self.render_view != null) vk.vkDestroyImageView(device, self.render_view, null);
         if (self.image != null) vk.vkDestroyImage(device, self.image, null);
         if (self.memory != null) vk.vkFreeMemory(device, self.memory, null);
     }

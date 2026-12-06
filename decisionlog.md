@@ -159,3 +159,19 @@ and exact logical/physical geometry; Vulkan owns only its buffer
 commit and execution. No implicit fallback or permanent Vulkan-only
 scope. Future GLES/EGL, Direct3D and Metal remain separate qualification
 choices, not prerequisites to the current cutover.
+
+
+## Compositor output ownership and explicit executor lanes (6 December 2026)
+
+> ok happy comrade, we also started gles I think? and egl? you can have a look , but we can get that raster path a reason to get off wlroot as a happy path
+
+Retain CPU, Vulkan raster and Vulkan compute as distinct useful
+execution capabilities. Compute remains the preferred qualified
+high-throughput path, not a hardware portability prerequisite.
+Raster is the first explicit independent compositor-output migration
+lane; this does not select it permanently or authorize a hidden
+fallback. Direct export, external image admission and synchronization
+belong to Render, while scene policy, output demand, client release
+obligations and display submission belong to their compositor/backend
+owners. Retain GLES/EGL G5 as an independent experimental reference;
+no parallel production-backend expansion selected by this decision.

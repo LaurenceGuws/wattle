@@ -315,6 +315,19 @@ pub const Renderer = opaque {
         return impl.gpu.createExport(size, modifier);
     }
 
+    /// Check the exact modifier and direct raster attachment capability.
+    pub fn supportsRenderExport(self: *Renderer, size: render.Extent, modifier: u64) vulkan.Error!bool {
+        return self.state().gpu.supportsRenderExport(size, modifier);
+    }
+
+    /// Admit a directly rendered export image under the shared budget.
+    pub fn createRenderExport(self: *Renderer, size: render.Extent, modifier: u64) vulkan.Error!ExportId {
+        const impl = self.state();
+        if (impl.active != null) return error.FrameActive;
+        try impl.requireIdle();
+        return impl.gpu.createRenderExport(size, modifier);
+    }
+
     /// Borrow allocation metadata.
     pub fn exportInfo(self: *Renderer, id: ExportId) vulkan.Error!ExportInfo {
         return self.state().gpu.exportInfo(id);
@@ -336,6 +349,11 @@ pub const Renderer = opaque {
     /// Export one exact completion sync-file.
     pub fn exportCompletion(self: *Renderer, write: ExportWrite) vulkan.Error!i32 {
         return self.state().gpu.exportCompletion(write);
+    }
+
+    /// Observe the exact producer without waiting.
+    pub fn pollExport(self: *Renderer, write: ExportWrite) vulkan.Error!bool {
+        return self.state().gpu.pollExport(write);
     }
 
     /// Observe only the specified producer fence.
@@ -551,6 +569,17 @@ pub const Frame = struct {
         impl.pending_complete = false;
         impl.active = null;
         return .{ .owner = self.owner, .owner_identity = self.owner_identity, .serial = self.serial };
+    }
+
+    /// Consume this frame into an exportable raster attachment, not the
+    /// selected internal target. Admission refusal leaves the lease
+    /// available for explicit abort or retry with another free export.
+    pub fn submitExport(self: Frame, id: ExportId, release: ?ExportRelease) vulkan.Error!ExportWrite {
+        const impl = try self.recording();
+        if (impl.pending_serial != null) return error.GpuBusy;
+        const write = try impl.active.?.list.?.submitExport(id, release);
+        impl.active = null;
+        return write;
     }
 
     /// Discard unsubmitted commands or close a failed lease. Does not
