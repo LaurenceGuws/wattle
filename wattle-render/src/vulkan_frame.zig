@@ -10,6 +10,8 @@ pub const TargetId = vulkan.TargetId;
 pub const DmaBufOptions = vulkan.DmaBufOptions;
 /// Explicit packed DMA-BUF source semantics.
 pub const DmaBufFormat = vulkan.DmaBufFormat;
+/// Orthogonal orientation of a raw texture crop.
+pub const SourceTransform = vulkan.SourceTransform;
 /// Exact committed external source grant.
 pub const DmaBufSource = vulkan.DmaBufSource;
 /// Selected physical DRM device.

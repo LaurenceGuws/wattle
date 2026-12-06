@@ -104,7 +104,10 @@ pub fn build(b: *std.Build) void {
             if (std.mem.startsWith(u8, variant, "mapped-")) compile.addArg("-DWATTLE_MAPPED=1");
             if (composite) compile.addArg("-DWATTLE_COMPOSITE=1");
             compile.addFileArg(b.path(b.fmt("src/shaders/{s}", .{if (std.mem.eql(u8, name, "sampled.vert") or std.mem.eql(u8, name, "rounded.frag")) name else "sampled.frag"})));
-            if (std.mem.eql(u8, name, "rounded.frag")) compile.addFileInput(b.path("src/shaders/rounded.glsl"));
+            if (std.mem.eql(u8, name, "rounded.frag"))
+                compile.addFileInput(b.path("src/shaders/rounded.glsl"))
+            else if (!std.mem.eql(u8, name, "sampled.vert"))
+                compile.addFileInput(b.path("src/shaders/orthogonal.glsl"));
             compile.addArg("-o");
             const spv = compile.addOutputFileArg(b.fmt("{s}.spv", .{name}));
             const validate = b.addSystemCommand(&.{ "spirv-val", "--target-env", "vulkan1.1" });
@@ -120,6 +123,7 @@ pub fn build(b: *std.Build) void {
                     tile_compile.addArg("-DWATTLE_ROUNDED=1");
                     tile_compile.addFileInput(b.path("src/shaders/rounded.glsl"));
                 }
+                tile_compile.addFileInput(b.path("src/shaders/orthogonal.glsl"));
                 tile_compile.addFileArg(b.path("src/shaders/tile.comp"));
                 tile_compile.addArg("-o");
                 const spv = tile_compile.addOutputFileArg(b.fmt("{s}.spv", .{name}));

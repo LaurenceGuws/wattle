@@ -149,3 +149,112 @@ test "physical operations mix with logical views and preserve their exact clippe
     try owner.capture(resized_target);
     try std.testing.expectEqualSlices(u8, &resized_expected, &resized_actual);
 }
+
+test "orthogonal raw crop orientations retain exact clipped sampling" {
+    const extent: render.Extent = .{ .width = 19, .height = 13 };
+    const source_extent: render.Extent = .{ .width = 7, .height = 5 };
+    const crop: render.Rect = .{ .x = 2, .y = 1, .width = 4, .height = 3 };
+    const background: render.Rgb = .{ .red = 17, .green = 53, .blue = 117 };
+    const destination: render.Rect = .{ .x = -2, .y = 2, .width = 17, .height = 9 };
+    const clip: render.Rect = .{ .x = 1, .y = 3, .width = 13, .height = 7 };
+    var source_words: [7 * 5]u32 = undefined;
+    for (&source_words, 0..) |*word, index| {
+        const i: u32 = @intCast(index);
+        word.* = ((i * 73 + 17) & 255) << 24 |
+            ((i * 31 + 19) & 255) << 16 |
+            ((i * 47 + 29) & 255) << 8 |
+            ((i * 59 + 37) & 255);
+    }
+    const owner = try vulkan.Offscreen.init(std.testing.allocator, .{
+        .extent = extent,
+        .max_commands = 2,
+        .max_textures = 1,
+        .max_texture_bytes = source_words.len * 4,
+        .mapping_coordinates = 64,
+        .composite = true,
+        .compute_tiles = compute,
+        .max_allocation_bytes = 4 * 1024 * 1024,
+    });
+    defer owner.deinit() catch |err| std.debug.panic("orientation proof retirement: {t}", .{err});
+    const texture = try owner.allocateTexture(source_extent, .argb8888_premultiplied);
+    try owner.updateTexture(texture, .{ .x = 0, .y = 0 }, try render.PixelView.init(std.mem.sliceAsBytes(&source_words), .{
+        .extent = source_extent,
+        .stride_bytes = source_extent.width * 4,
+        .max_bytes = source_words.len * 4,
+        .format = .argb8888_premultiplied,
+    }));
+    // Independently written permutations of the twelve raw crop indices.
+    // These are the destination's row-major texel order, not the shader
+    // coordinate implementation or a second production sampler.
+    const permutations = [8][12]usize{
+        .{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 },
+        .{ 8, 4, 0, 9, 5, 1, 10, 6, 2, 11, 7, 3 },
+        .{ 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0 },
+        .{ 3, 7, 11, 2, 6, 10, 1, 5, 9, 0, 4, 8 },
+        .{ 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8 },
+        .{ 0, 4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11 },
+        .{ 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3 },
+        .{ 11, 7, 3, 10, 6, 2, 9, 5, 1, 8, 4, 0 },
+    };
+    var expected: [19 * 13 * 4]u8 = undefined;
+    var actual: [expected.len]u8 = undefined;
+    const opts: render.Target.Options = .{ .width_px = 19, .height_px = 13, .stride_bytes = 76, .max_bytes = expected.len };
+    const cpu = try render.Target.init(&expected, opts);
+    const target = try render.Target.init(&actual, opts);
+    for (permutations, 0..) |order, transform| {
+        var rotated: [12]u32 = undefined;
+        for (&rotated, order) |*pixel, index|
+            pixel.* = source_words[(1 + index / 4) * 7 + 2 + index % 4];
+        const rotated_extent: render.Extent = if (transform % 2 == 0)
+            .{ .width = 4, .height = 3 }
+        else
+            .{ .width = 3, .height = 4 };
+        const reference = try render.PixelView.init(std.mem.sliceAsBytes(&rotated), .{
+            .extent = rotated_extent,
+            .stride_bytes = rotated_extent.width * 4,
+            .max_bytes = rotated.len * 4,
+            .format = .argb8888_premultiplied,
+        });
+        for ([_]render.Filter{ .nearest, .linear }) |filter| {
+            for ([_]u8{ 255, 113 }) |opacity| {
+                for ([_]bool{ false, true }) |mapped| {
+                    const logical: vulkan.LogicalDestination = .{
+                        .geometry = try render.Geometry.root(extent, null),
+                        .rect = .{
+                            .x = @as(f64, @floatFromInt(destination.x)) + 0.25,
+                            .y = @as(f64, @floatFromInt(destination.y)) - 0.125,
+                            .width = @as(f64, @floatFromInt(destination.width)) + 0.5,
+                            .height = @as(f64, @floatFromInt(destination.height)) + 0.25,
+                        },
+                    };
+                    const rect = if (mapped) logical.rect else render.FractionalRect.fromRect(destination);
+                    try cpu.clear(background);
+                    const canvas = try (try render.Canvas.root(cpu)).child(clip);
+                    try canvas.drawImage(reference, .{
+                        .destination = .{
+                            .x = rect.x - @as(f64, @floatFromInt(clip.x)),
+                            .y = rect.y - @as(f64, @floatFromInt(clip.y)),
+                            .width = rect.width,
+                            .height = rect.height,
+                        },
+                        .filter = filter,
+                        .opacity = opacity,
+                    });
+                    try owner.draw(background, &.{.{ .sample = .{
+                        .texture = texture,
+                        .source = crop,
+                        .transform = @fromBackingInt(@intCast(transform)),
+                        .destination = if (mapped) .{ .logical = &logical } else .{ .physical = destination },
+                        .clip = clip,
+                        .filter = filter,
+                        .opacity = opacity,
+                    } }});
+                    try owner.readback(target);
+                    errdefer std.debug.print("orientation={d} filter={t} opacity={d} mapped={} compute={}\n", .{ transform, filter, opacity, mapped, compute });
+                    try std.testing.expectEqualSlices(u8, &expected, &actual);
+                }
+            }
+        }
+    }
+    try owner.destroyTexture(texture);
+}

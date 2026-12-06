@@ -274,12 +274,33 @@ pub const LogicalDestination = struct {
     rect: render.FractionalRect,
 };
 
+/// Orientation of a raw source crop as viewed in the destination.
+/// The 90-degree rotation is clockwise in downward-positive image axes.
+pub const SourceTransform = enum(u3) {
+    normal = 0,
+    rotate_cw = 1,
+    rotate_180 = 2,
+    rotate_ccw = 3,
+    mirror_x = 4,
+    transpose = 5,
+    mirror_y = 6,
+    anti_transpose = 7,
+
+    fn oriented(self: SourceTransform, crop: render.Rect) render.Rect {
+        return if (@backingInt(self) & 1 != 0)
+            .{ .x = 0, .y = 0, .width = crop.height, .height = crop.width }
+        else
+            .{ .x = 0, .y = 0, .width = crop.width, .height = crop.height };
+    }
+};
+
 /// A sampled crop, clipped to target and optional physical clip without
 /// changing the original sampling mapping.
 pub const Sample = struct {
     texture: render.Texture,
     /// Null selects the entire admitted source image.
     source: ?render.Rect = null,
+    transform: SourceTransform = .normal,
     destination: Destination,
     clip: ?render.Rect = null,
     filter: render.Filter = .nearest,
@@ -2604,13 +2625,15 @@ const State = struct {
         if (!self.options.composite and sample.opacity != 255) return error.CompositeUnavailable;
         if (sample.clip) |clip| try clip.validate();
         const crop = try resource.extent.crop(sample.source);
+        const transform: SourceTransform = if (kind == .texture) sample.transform else .normal;
+        const oriented = transform.oriented(crop);
         var entry: PreparedSample = .{
             .rect = undefined,
             .slot = if (kind == .texture) sample.texture.slot else self.options.max_textures + resource.slot,
             .mapping = .{
                 .source = .{ crop.x, crop.y, @intCast(crop.width), @intCast(crop.height) },
                 .destination = undefined,
-                .linear_filter = @intFromBool(sample.filter == .linear),
+                .linear_filter = @as(u32, @intFromBool(sample.filter == .linear)) | (@as(u32, @backingInt(transform)) << 16),
                 .source_format = if (kind == .target) 0 else switch (resource.format) {
                     .pixels => |pixels| switch (pixels) {
                         .xrgb8888 => 0,
@@ -2653,15 +2676,15 @@ const State = struct {
                 const y = destination.y + @as(f64, @floatFromInt(viewport.physical.y));
                 if (viewport.logical.width == viewport.physical.width and
                     viewport.logical.height == viewport.physical.height and
-                    destination.width == @as(f64, @floatFromInt(crop.width)) and
-                    destination.height == @as(f64, @floatFromInt(crop.height)) and
+                    destination.width == @as(f64, @floatFromInt(oriented.width)) and
+                    destination.height == @as(f64, @floatFromInt(oriented.height)) and
                     destination.x == @trunc(destination.x) and destination.y == @trunc(destination.y) and
                     x >= @as(f64, std.math.minInt(i32)) and
                     y >= @as(f64, std.math.minInt(i32)) and
                     x + destination.width <= @as(f64, std.math.maxInt(i32)) and
                     y + destination.height <= @as(f64, std.math.maxInt(i32)))
                 {
-                    entry.mapping.destination = .{ @intFromFloat(x), @intFromFloat(y), @intCast(crop.width), @intCast(crop.height) };
+                    entry.mapping.destination = .{ @intFromFloat(x), @intFromFloat(y), @intCast(oriented.width), @intCast(oriented.height) };
                 } else {
                     entry.mapping.destination = .{
                         visible.x,                                        visible.y,
@@ -2669,7 +2692,7 @@ const State = struct {
                     };
                     entry.mapping.linear_filter |= 2;
                     axes = .{
-                        .mapping = render.sampling_mapping.Mapping.init(projection.viewport, projection.absolute, crop),
+                        .mapping = render.sampling_mapping.Mapping.init(projection.viewport, projection.absolute, oriented),
                         .x = @intCast(visible.x - projection.viewport.physical.x),
                         .y = @intCast(visible.y - projection.viewport.physical.y),
                     };

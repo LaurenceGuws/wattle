@@ -1,8 +1,9 @@
 #version 450
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
-#ifdef WATTLE_ROUNDED
 #extension GL_GOOGLE_include_directive : require
+#include "orthogonal.glsl"
+#ifdef WATTLE_ROUNDED
 #include "rounded.glsl"
 #endif
 layout(local_size_x=8, local_size_y=16) in;
@@ -29,8 +30,8 @@ layout(push_constant) uniform Frame {
 uvec3 unpackColor(uint rgb) {
     return uvec3(rgb >> 16u, (rgb >> 8u)&255u, rgb&255u);
 }
-uvec4 bytesAt(uint slot, uint format, uvec3 tint, ivec2 position) {
-    uvec4 rgba = texelFetch(images[nonuniformEXT(slot)], position, 0);
+uvec4 bytesAt(uint slot, uint format, uvec3 tint, ivec4 crop, ivec2 position, uint transform) {
+    uvec4 rgba = texelFetch(images[nonuniformEXT(slot)], crop.xy+sourcePosition(position,crop.zw,transform), 0);
     if (format==3u) return uvec4(min(rgba.rgb,uvec3(rgba.a))*255u,rgba.a);
     if (format==0u) rgba.a=255u;
     else if (format==2u) rgba=uvec4(tint,rgba.r);
@@ -39,9 +40,9 @@ uvec4 bytesAt(uint slot, uint format, uvec3 tint, ivec2 position) {
 
 // Integer separable filtering: vertical sums fit u32, final
 // horizontal products and blend use the same exact Q32 numerator.
-uvec4 column(uint slot,uint format,uvec3 tint,ivec2 src,uint x,uvec2 y,uint f) {
-    return bytesAt(slot,format,tint,src+ivec2(x,y.x))*(65536u-f)
-        +bytesAt(slot,format,tint,src+ivec2(x,y.y))*f;
+uvec4 column(uint slot,uint format,uvec3 tint,ivec4 crop,uint x,uvec2 y,uint f,uint transform) {
+    return bytesAt(slot,format,tint,crop,ivec2(x,y.x),transform)*(65536u-f)
+        +bytesAt(slot,format,tint,crop,ivec2(x,y.y),transform)*f;
 }
 uvec3 blendNearest(uvec3 rgb,uvec4 weighted) {
     return (weighted.rgb+rgb*(65025u-weighted.a)+32512u)/65025u;
@@ -60,8 +61,9 @@ void applyPair(inout uvec3 rgb,inout uvec3 next_rgb,uvec2 p,bool left,bool right
     uint opacity=(flags>>8u)&255u;
     bool linear=(flags&1u)!=0u;
     bool mapped=(flags&2u)!=0u;
-    ivec2 src=crop.xy;
-    uvec3 extent=uvec3(crop.z,crop.z,crop.w);
+    uint transform=(flags>>16u)&7u;
+    uvec2 oriented=orientedExtent(uvec2(crop.zw),transform);
+    uvec3 extent=oriented.xxy;
     uvec3 edge,nearest;
     if (mapped) {
         uint offset=dest.w;
@@ -77,11 +79,11 @@ void applyPair(inout uvec3 rgb,inout uvec3 next_rgb,uvec2 p,bool left,bool right
         } else nearest=numerator/denominator;
     }
     if (!linear) {
-        uvec4 a=bytesAt(slot,format,tint,src+ivec2(nearest.x,nearest.z))*opacity;
+        uvec4 a=bytesAt(slot,format,tint,crop,ivec2(nearest.x,nearest.z),transform)*opacity;
         if (left) rgb=blendNearest(rgb,a);
         if (right) {
             uvec4 b=a;
-            if (nearest.y!=nearest.x) b=bytesAt(slot,format,tint,src+ivec2(nearest.y,nearest.z))*opacity;
+            if (nearest.y!=nearest.x) b=bytesAt(slot,format,tint,crop,ivec2(nearest.y,nearest.z),transform)*opacity;
             next_rgb=blendNearest(next_rgb,b);
         }
     } else {
@@ -90,13 +92,13 @@ void applyPair(inout uvec3 rgb,inout uvec3 next_rgb,uvec2 p,bool left,bool right
         uvec3 second=min(first+1u,extent-1u);
         uvec3 f=q&65535u;
         uvec2 y=uvec2(first.z,second.z);
-        uvec4 a=column(slot,format,tint,src,first.x,y,f.z);
-        uvec4 b=column(slot,format,tint,src,second.x,y,f.z);
+        uvec4 a=column(slot,format,tint,crop,first.x,y,f.z,transform);
+        uvec4 b=column(slot,format,tint,crop,second.x,y,f.z,transform);
         if (left) rgb=blendLinear(rgb,a,b,f.x,opacity);
         if (right) {
             if (first.y!=first.x) {
-                a=first.y==second.x?b:column(slot,format,tint,src,first.y,y,f.z);
-                b=column(slot,format,tint,src,second.y,y,f.z);
+                a=first.y==second.x?b:column(slot,format,tint,crop,first.y,y,f.z,transform);
+                b=column(slot,format,tint,crop,second.y,y,f.z,transform);
             }
             next_rgb=blendLinear(next_rgb,a,b,f.y,opacity);
         }

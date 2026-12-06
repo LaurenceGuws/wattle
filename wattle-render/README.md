@@ -249,7 +249,19 @@ The raster shader samples nearest and bilinear crops with integer physical
 geometry, bounded to 8192 pixels per side. Rational inverse mapping matches
 the CPU Q16 rule within those bounds; bilinear uses exact two-axis integer
 weights and one final round-half-up, without requiring shaderInt64. Both
-filters share one sampling implementation. Source padding and the unused XRGB
+filters share one sampling implementation. The low-level GPU Sample
+can orient an integral raw crop through all eight orthogonal transforms;
+both executors use the same oriented-texel coordinate helper, including
+physical and mapped destination paths. No rotated intermediate image.
+The crop remains in original storage coordinates; destination geometry
+is expressed after orientation. Nearest and bilinear filtering preserve
+the original clipped destination mapping. The low-level GPU Sample
+can orient an integral raw crop through all eight orthogonal transforms;
+both executors use the same oriented-texel coordinate helper, including
+physical and mapped destination paths. No rotated intermediate image.
+The crop remains in original storage coordinates; destination geometry
+is expressed after orientation. Nearest and bilinear filtering preserve
+the original clipped destination mapping. Source padding and the unused XRGB
 byte are not sampled; clipping does not change the sampling mapping.
 Exact source-over compositing is an explicit owner mode. The target is
 also an input attachment, in GENERAL layout; framebuffer-local

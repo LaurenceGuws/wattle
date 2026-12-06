@@ -1,4 +1,6 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#include "orthogonal.glsl"
 #ifdef WATTLE_SOURCE_UNORM
 layout(set = 0, binding = 0) uniform sampler2D source_image;
 uvec4 sourceBytes(ivec2 position) {
@@ -46,7 +48,8 @@ uvec2 rationalEdge(uvec2 numerator, uvec2 denominator) {
 }
 
 Channels bytesAt(ivec2 position) {
-    uvec4 texel = sourceBytes(mapping.source.xy + position);
+    uint transform = (mapping.linear_filter >> 16u) & 7u;
+    uvec4 texel = sourceBytes(mapping.source.xy + sourcePosition(position, mapping.source.zw, transform));
 #ifdef WATTLE_COMPOSITE
     uvec4 rgba = texel;
     if (mapping.source_format == 3u) {
@@ -101,7 +104,7 @@ void main() {
 #ifdef WATTLE_MAPPED
     if (gl_HelperInvocation) return;
 #endif
-    uvec2 extent = uvec2(mapping.source.zw);
+    uvec2 extent = orientedExtent(uvec2(mapping.source.zw), (mapping.linear_filter >> 16u) & 7u);
     uvec2 position = uvec2(ivec2(gl_FragCoord.xy) - mapping.destination.xy);
     uvec2 numerator = (2u * position + 1u) * extent;
     uvec2 denominator = 2u * uvec2(mapping.destination.zw);
@@ -131,7 +134,7 @@ void main() {
         uvec3 rgb = (weighted.rgb + priorBytes() * (65025u - weighted.a) + 32512u) / 65025u;
         pixel = vec4(vec3(rgb) / 255.0, 0.0);
 #else
-        vec3 rgb = vec3(sourceBytes(mapping.source.xy + ivec2(nearest)).rgb) / 255.0;
+        vec3 rgb = vec3(bytesAt(ivec2(nearest))) / 255.0;
         pixel = vec4(rgb, 0.0);
 #endif
         return;
@@ -139,7 +142,7 @@ void main() {
 
     uvec2 q = min(max(edge, uvec2(32768u)) - 32768u, (extent - 1u) * 65536u);
     ivec2 first = ivec2(q >> 16u);
-    ivec2 second = min(first + 1, mapping.source.zw - 1);
+    ivec2 second = min(first + 1, ivec2(extent) - 1);
     uvec2 fraction = q & 65535u;
     Channels top = bytesAt(first) * (65536u - fraction.x) +
         bytesAt(ivec2(second.x, first.y)) * fraction.x;
