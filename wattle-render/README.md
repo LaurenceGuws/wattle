@@ -24,9 +24,12 @@ remain untouched. XRGB8888 words are native endian with the unused byte set
 to zero on writes.
 
 Sampled drawing borrows a checked PixelView over alpha8 coverage, straight
-RGBA8 bytes (red, green, blue, alpha), or native-endian XRGB8888 words.
-Source regions are nonempty and fully contained. Canvas.drawMask applies
-a tint; Canvas.drawImage composites RGBA or XRGB. An XRGB source ignores
+RGBA8 bytes (red, green, blue, alpha), native-endian XRGB8888 or
+premultiplied ARGB8888 words. Source regions are nonempty and fully
+contained. Canvas.drawMask applies a tint; Canvas.drawImage composites
+the declared colour representation. Premultiplied ARGB retains its
+coverage-weighted colour without applying alpha twice; RGB greater than
+alpha clamps to coverage. An XRGB source ignores
 the unused high byte. Full-opacity XRGB draws overwrite the destination
 without reading it; partial opacity is exact source-over. Filtering
 interpolates opaque encoded RGB directly with the same Q16 coordinates
@@ -122,8 +125,8 @@ a general renderable RGBA framebuffer backend.
 
 Renderer.init selects the qualified CPU backend and allocates a bounded slot
 table. The caller supplies texture-count, per-texture and aggregate payload
-limits. createTexture copies admitted alpha8, RGBA8 or XRGB8888 pixels into tight owned
-storage; padding is not retained. updateTexture replaces a contained region
+limits. createTexture copies admitted alpha8, RGBA8, XRGB8888 or
+premultiplied ARGB8888 pixels into tight owned storage; padding is not retained. updateTexture replaces a contained region
 without changing format or identity; destroyTexture immediately retires the
 allocation. All operations are serialized by the caller. Upload can allocate;
 update, draw and frame operations do not. The usage report counts retained
@@ -177,7 +180,8 @@ Vulkan loader, glslangValidator and spirv-val. Pinned headers and validated
 SPIR-V are acquired only for this opt-in graph. No implicit executor fallback.
 
 The private offscreen owner supports opaque physical fills and bounded
-retained XRGB, RGBA8 and alpha8 images in one ordered draw list. CPU and GPU
+retained XRGB, straight RGBA, premultiplied ARGB and alpha8 images in
+one ordered draw list. CPU and GPU
 share the owner/slot/generation registry. Allocate a texture identity before
 its first complete upload; partial updates require initialization. Draws
 may also admit a texture with explicitly staged first-upload bytes.
@@ -230,8 +234,10 @@ retirement of the current list. No caller-provided
 prevalidated metadata or resource pointer can bypass admission.
 
 Retained source images use unsigned integer byte formats:
-R8G8B8A8_UINT for RGBA8 and little-endian XRGB8888, with an exact
-B/G/R component swizzle for XRGB; R8_UINT for alpha8 coverage. Image
+R8G8B8A8_UINT for RGBA8 and little-endian packed XRGB/ARGB8888,
+with an exact B/G/R component swizzle for packed words; R8_UINT for
+alpha8 coverage. ARGB retains alpha and uses the shared premultiplied
+composition arithmetic on CPU, raster and compute. Image
 format support is admitted explicitly. The shader fetches the original
 integer bytes directly, without UNORM-to-byte conversion. Raster uses
 B8G8R8A8_UNORM for its target, compute R8G8B8A8_UINT with explicit
@@ -625,9 +631,12 @@ first-use binary acquire semaphore, then returns it to FOREIGN/GENERAL
 after the recorded reads. Subsequent submissions may sample the same
 exclusive immutable grant without consuming its acquire twice. The
 ordinary target and direct export both use this source contract.
-`releaseImportedTexture` succeeds only after the last exact GPU fence
-has been observed and no recording is live; it retires the imported
-Vulkan resources and returns the completed grant. Neither aborting a
+The raw owner's `releaseImportedTexture` and the frame owner's
+`retireTexture` succeed only after the last exact GPU fence has been
+observed and no recording is live. The frame operation physically
+retires either uploaded or imported storage; imported retirement
+returns the completed grant. Deferred `destroyTexture` remains a
+distinct logical revocation of owned textures. Neither aborting a
 frame nor generic texture destruction releases an import. Imported
 texture updates and owner destruction with outstanding imports are
 refused. Failed or unknown GPU work retains the obligation.

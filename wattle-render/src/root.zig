@@ -450,17 +450,20 @@ pub const PixelFormat = enum {
     rgba8,
     /// Native-endian 0xXXRRGGBB; X is ignored, every sample is opaque.
     xrgb8888,
+    /// Native-endian 0xAARRGGBB with already-premultiplied colour.
+    /// Channels exceeding alpha are clamped during sampling.
+    argb8888_premultiplied,
 
     /// Byte size of one source pixel.
     pub fn bytesPerPixel(self: PixelFormat) usize {
         return switch (self) {
             .alpha8 => 1,
-            .rgba8, .xrgb8888 => 4,
+            .rgba8, .xrgb8888, .argb8888_premultiplied => 4,
         };
     }
 };
 
-/// Borrowed coverage, straight RGBA bytes or native-endian XRGB words.
+/// Borrowed coverage, straight RGBA bytes or native-endian packed words.
 /// The caller retains storage ownership and must not mutate or retire the
 /// view during a synchronous draw.
 /// Source and target must not alias, including through different mappings of
@@ -723,12 +726,13 @@ pub const Canvas = struct {
         try self.drawSampled(source, options, tint, .alpha8);
     }
 
-    /// Draw straight RGBA or opaque XRGB with filtering and source-over.
+    /// Draw colour pixels with their declared alpha semantics and source-over.
     pub fn drawImage(self: Canvas, source: PixelView, options: Sample) Error!void {
         const white: Rgb = .{ .red = 255, .green = 255, .blue = 255 };
         switch (source.format) {
             .alpha8, .rgba8 => try self.drawSampled(source, options, white, .rgba8),
             .xrgb8888 => try self.drawSampled(source, options, white, .xrgb8888),
+            .argb8888_premultiplied => try self.drawSampled(source, options, white, .argb8888_premultiplied),
         }
     }
 

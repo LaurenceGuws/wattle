@@ -74,6 +74,18 @@ const Premultiplied = struct {
         const source_x = @as(usize, @intCast(crop.x)) + x;
         const source_y = @as(usize, @intCast(crop.y)) + y;
         const offset = source_y * source.stride_bytes + source_x * @as(usize, if (format == .alpha8) 1 else 4);
+        // Premultiplied packed input extends the frozen oracle without
+        // changing the original straight-alpha/coverage arithmetic.
+        if (format == .argb8888_premultiplied) {
+            const word = std.mem.readInt(u32, source.pixels[offset..][0..4], endian);
+            const alpha: u64 = word >> 24;
+            return .{
+                .red = @min(@as(u64, (word >> 16) & 255), alpha) * 255,
+                .green = @min(@as(u64, (word >> 8) & 255), alpha) * 255,
+                .blue = @min(@as(u64, word & 255), alpha) * 255,
+                .alpha = alpha,
+            };
+        }
         const rgba = if (format == .alpha8)
             [4]u8{ tint.red, tint.green, tint.blue, source.pixels[offset] }
         else

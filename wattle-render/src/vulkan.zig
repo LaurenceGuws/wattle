@@ -1057,7 +1057,7 @@ const Image = struct {
         const image_format: vk.VkFormat = switch (kind) {
             .target => if (compute) vk.VK_FORMAT_R8G8B8A8_UINT else format,
             .texture => |pixel_format| switch (pixel_format) {
-                .xrgb8888, .rgba8 => vk.VK_FORMAT_R8G8B8A8_UINT,
+                .xrgb8888, .rgba8, .argb8888_premultiplied => vk.VK_FORMAT_R8G8B8A8_UINT,
                 .alpha8 => vk.VK_FORMAT_R8_UINT,
             },
         };
@@ -1138,8 +1138,8 @@ const Image = struct {
             .format = image_format,
             // Native little-endian XRGB is stored as B,G,R,X. Use the
             // standard RGBA integer format with an exact component swizzle.
-            .components = if (kind == .texture and kind.texture == .xrgb8888)
-                .{ .r = vk.VK_COMPONENT_SWIZZLE_B, .g = vk.VK_COMPONENT_SWIZZLE_G, .b = vk.VK_COMPONENT_SWIZZLE_R, .a = vk.VK_COMPONENT_SWIZZLE_ONE }
+            .components = if (kind == .texture and (kind.texture == .xrgb8888 or kind.texture == .argb8888_premultiplied))
+                .{ .r = vk.VK_COMPONENT_SWIZZLE_B, .g = vk.VK_COMPONENT_SWIZZLE_G, .b = vk.VK_COMPONENT_SWIZZLE_R, .a = if (kind.texture == .xrgb8888) vk.VK_COMPONENT_SWIZZLE_ONE else vk.VK_COMPONENT_SWIZZLE_IDENTITY }
             else
                 .{},
             .subresourceRange = .{ .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1 },
@@ -2616,6 +2616,7 @@ const State = struct {
                         .xrgb8888 => 0,
                         .rgba8 => 1,
                         .alpha8 => 2,
+                        .argb8888_premultiplied => 3,
                     },
                     .dmabuf => |external| switch (external) {
                         .xrgb8888 => 0,

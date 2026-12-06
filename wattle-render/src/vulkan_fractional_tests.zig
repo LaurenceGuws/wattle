@@ -18,7 +18,7 @@ test "exact logical sampling with fractional viewport nested clips and mixed phy
     const seed: u64 = 0x716d617070656437;
     var prng = std.Random.DefaultPrng.init(seed);
     const random = prng.random();
-    const formats = [_]render.PixelFormat{ .xrgb8888, .rgba8, .alpha8 };
+    const formats = [_]render.PixelFormat{ .xrgb8888, .rgba8, .alpha8, .argb8888_premultiplied };
     for (formats) |pixel_format| {
         const bpp = pixel_format.bytesPerPixel();
         const stride = texture_extent.width * bpp + 3;
@@ -265,7 +265,7 @@ test "seeded ordered solid and sampled draws preserve clipped fractional painter
     for ([_]bool{ false, true }) |composite| {
         const owner = try support.init(std.testing.allocator, .{
             .extent = extent,
-            .max_textures = if (composite) 3 else 1,
+            .max_textures = if (composite) 4 else 1,
             .max_texture_bytes = texture_extent.width * texture_extent.height * 4,
             .max_commands = 48,
             .max_allocation_bytes = 4 * 1024 * 1024,
@@ -273,11 +273,11 @@ test "seeded ordered solid and sampled draws preserve clipped fractional painter
             .composite = composite,
         });
         defer retire(owner);
-        const formats = [_]render.PixelFormat{ .xrgb8888, .rgba8, .alpha8 };
-        const count: usize = if (composite) 3 else 1;
-        var sources: [3][13 * 11 * 4]u8 = undefined;
-        var views: [3]render.PixelView = undefined;
-        var handles: [3]render.Texture = undefined;
+        const formats = [_]render.PixelFormat{ .xrgb8888, .rgba8, .alpha8, .argb8888_premultiplied };
+        const count: usize = if (composite) 4 else 1;
+        var sources: [4][13 * 11 * 4]u8 = undefined;
+        var views: [4]render.PixelView = undefined;
+        var handles: [4]render.Texture = undefined;
         for (formats[0..count], 0..) |pixel_format, i| {
             random.bytes(&sources[i]);
             views[i] = try render.PixelView.init(&sources[i], .{

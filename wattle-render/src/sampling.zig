@@ -36,9 +36,9 @@ fn loadPixel(row: []const u8, x: usize, tint: LinearChannels, comptime format: r
     return switch (format) {
         .alpha8 => .{ tint[0], tint[1], tint[2], row[x] },
         .rgba8 => @intCast(@as(@Vector(4, u8), row[x * 4 ..][0..4].*)),
-        .xrgb8888 => blk: {
+        .xrgb8888, .argb8888_premultiplied => blk: {
             const word = std.mem.readInt(u32, row[x * 4 ..][0..4], endian);
-            break :blk .{ (word >> 16) & 255, (word >> 8) & 255, word & 255, 255 };
+            break :blk .{ (word >> 16) & 255, (word >> 8) & 255, word & 255, if (format == .xrgb8888) 255 else word >> 24 };
         },
     };
 }
@@ -48,6 +48,8 @@ fn loadChannels(row: []const u8, x: u32, comptime format: render.PixelFormat) Li
     const rgba = loadPixel(row, x, @splat(0), format);
     if (format == .xrgb8888) return .{ rgba[0], rgba[1], rgba[2], 0 };
     const alpha: u32 = rgba[3];
+    if (format == .argb8888_premultiplied)
+        return .{ @min(rgba[0], alpha) * 255, @min(rgba[1], alpha) * 255, @min(rgba[2], alpha) * 255, alpha };
     return .{ rgba[0] * alpha, rgba[1] * alpha, rgba[2] * alpha, alpha };
 }
 
@@ -260,7 +262,7 @@ fn alignedOrigin(viewport: render.Viewport, destination: render.FractionalRect, 
     return origin;
 }
 
-fn blendDirect(pixel: *[4]u8, rgba: LinearChannels, opacity: u8, comptime full_opacity: bool) void {
+fn blendDirect(pixel: *[4]u8, rgba: LinearChannels, opacity: u8, comptime full_opacity: bool, comptime premultiplied: bool) void {
     const denominator: u32 = if (full_opacity) 255 else 255 * 255;
     const contribution: u32 = if (full_opacity) rgba[3] else rgba[3] * opacity;
     if (contribution == 0) return;
@@ -270,7 +272,11 @@ fn blendDirect(pixel: *[4]u8, rgba: LinearChannels, opacity: u8, comptime full_o
     const foreground: Channels = .{ rgba[0], rgba[1], rgba[2], 0 };
     const prior: Channels = .{ (background >> 16) & 255, (background >> 8) & 255, background & 255, 0 };
     // Maximum numerator is 255*65025 + 32512; each channel fits u32.
-    const blended = (foreground * @as(Channels, @splat(contribution)) +
+    const ink = if (premultiplied)
+        @min(foreground, @as(Channels, @splat(rgba[3]))) * @as(Channels, @splat(if (full_opacity) 255 else 255 * @as(u32, opacity)))
+    else
+        foreground * @as(Channels, @splat(contribution));
+    const blended = (ink +
         prior * @as(Channels, @splat(denominator - contribution)) +
         @as(Channels, @splat(denominator / 2))) / @as(Channels, @splat(denominator));
     std.debug.assert(blended[0] <= 255);
@@ -284,7 +290,7 @@ fn paintPixel(pixel: *[4]u8, rgba: LinearChannels, opacity: u8, comptime format:
         const word = rgba[0] << 16 | rgba[1] << 8 | rgba[2];
         std.mem.writeInt(u32, pixel, word, endian);
     } else {
-        blendDirect(pixel, rgba, opacity, full_opacity);
+        blendDirect(pixel, rgba, opacity, full_opacity, format == .argb8888_premultiplied);
     }
 }
 
@@ -504,7 +510,7 @@ test "aligned paths preserve the general sampling contract including crop and pa
     const crop: render.Rect = .{ .x = 1, .y = 1, .width = 14, .height = 7 };
     const destination: render.FractionalRect = .{ .x = -3, .y = -2, .width = 14, .height = 7 };
     const visible: render.Rect = .{ .x = 3, .y = 2, .width = 10, .height = 4 };
-    inline for ([_]render.PixelFormat{ .alpha8, .rgba8 }) |format| {
+    inline for ([_]render.PixelFormat{ .alpha8, .rgba8, .argb8888_premultiplied }) |format| {
         const stride: usize = 16 * (if (format == .alpha8) @as(usize, 1) else 4) + 3;
         var bytes: [9 * stride]u8 = undefined;
         for (&bytes, 0..) |*byte, index| byte.* = @truncate(index * 71 + 29);
@@ -537,9 +543,9 @@ test "direct source-over equals exact integer oracle across all alpha and opacit
             const background: u32 = 0x7f315baf;
             var pixel = std.mem.toBytes(background);
             if (o == 255) {
-                blendDirect(&pixel, @intCast(@as(@Vector(4, u8), rgba)), @intCast(o), true);
+                blendDirect(&pixel, @intCast(@as(@Vector(4, u8), rgba)), @intCast(o), true, false);
             } else {
-                blendDirect(&pixel, @intCast(@as(@Vector(4, u8), rgba)), @intCast(o), false);
+                blendDirect(&pixel, @intCast(@as(@Vector(4, u8), rgba)), @intCast(o), false, false);
             }
             const contribution = @as(u64, a) * o;
             const expected: u32 = if (contribution == 0) background else blk: {
@@ -591,7 +597,7 @@ test "scaled paths preserve the frozen scalar sampling contract across tile boun
             .visible = .{ .x = 2, .y = 1, .width = 260, .height = 27 },
         },
     };
-    inline for ([_]render.PixelFormat{ .alpha8, .rgba8 }) |format| {
+    inline for ([_]render.PixelFormat{ .alpha8, .rgba8, .argb8888_premultiplied }) |format| {
         const stride = 17 * (if (format == .alpha8) @as(usize, 1) else 4) + 3;
         var bytes: [10 * stride]u8 = undefined;
         for (&bytes, 0..) |*byte, index| byte.* = if (index % 11 == 0) 0 else @truncate(index * 53 + 17);

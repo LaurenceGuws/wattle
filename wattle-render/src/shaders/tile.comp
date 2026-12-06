@@ -31,6 +31,7 @@ uvec3 unpackColor(uint rgb) {
 }
 uvec4 bytesAt(uint slot, uint format, uvec3 tint, ivec2 position) {
     uvec4 rgba = texelFetch(images[nonuniformEXT(slot)], position, 0);
+    if (format==3u) return uvec4(min(rgba.rgb,uvec3(rgba.a))*255u,rgba.a);
     if (format==0u) rgba.a=255u;
     else if (format==2u) rgba=uvec4(tint,rgba.r);
     return uvec4(rgba.rgb*rgba.a,rgba.a);

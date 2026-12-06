@@ -220,12 +220,17 @@ pub const Renderer = opaque {
         return impl.gpu.importDmaBuf(source);
     }
 
-    /// Return the exact source grant after its last GPU read retires.
-    pub fn releaseImportedTexture(self: *Renderer, texture: render.Texture) vulkan.Error!void {
+    /// Physically retire the exact owned texture or imported source grant.
+    /// Unlike deferred logical destruction, refuse a live recording or
+    /// outstanding GPU read and leave the caller's identity unchanged.
+    pub fn retireTexture(self: *Renderer, texture: render.Texture) vulkan.Error!void {
         const impl = self.state();
         if (impl.active != null) return error.FrameActive;
         try impl.requireIdle();
-        return impl.gpu.releaseImportedTexture(texture);
+        if ((try impl.metadata(texture)).imported)
+            try impl.gpu.releaseImportedTexture(texture)
+        else
+            try impl.gpu.destroyTexture(texture);
     }
 
     /// Copy an immutable source into a newly admitted image. With the
@@ -964,6 +969,7 @@ test "submission owns the pending frame and revoked resources until observed com
     try std.testing.expectError(error.GpuBusy, owner.begin(null));
     try std.testing.expectError(error.GpuBusy, owner.createTexture(source));
     try std.testing.expectError(error.GpuBusy, owner.updateTexture(texture, .{ .x = 0, .y = 0 }, source));
+    try std.testing.expectError(error.GpuBusy, owner.retireTexture(texture));
     try std.testing.expectError(error.GpuBusy, owner.capture(target));
     try std.testing.expectError(error.GpuBusy, owner.recover());
     try std.testing.expectEqualSlices(u8, &(@as([bytes.len]u8, @splat(0x55))), &bytes);
@@ -991,6 +997,9 @@ test "submission owns the pending frame and revoked resources until observed com
     const replacement = try owner.createTexture(source);
     try std.testing.expectEqual(texture.slot, replacement.slot);
     try std.testing.expect(texture.generation != replacement.generation);
+    try owner.retireTexture(replacement);
+    try std.testing.expectEqual(@as(u32, 0), owner.usage().textures);
+    try std.testing.expectError(error.StaleTexture, owner.retireTexture(replacement));
     const second = try owner.begin(null);
     try second.clear(green);
     const next = try second.submit();

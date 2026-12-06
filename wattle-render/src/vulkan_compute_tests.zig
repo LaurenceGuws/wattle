@@ -101,7 +101,7 @@ test "paired sampling exact for equal adjacent and distant source columns and si
     const source_extent: render.Extent = .{ .width = 19, .height = 5 };
     const owner = try vulkan.Offscreen.init(std.testing.allocator, .{
         .extent = extent,
-        .max_textures = 3,
+        .max_textures = 4,
         .max_texture_bytes = 512,
         .max_commands = 2,
         .mapping_coordinates = 128,
@@ -110,7 +110,7 @@ test "paired sampling exact for equal adjacent and distant source columns and si
         .compute_tiles = true,
     });
     defer retire(owner);
-    const formats = [_]render.PixelFormat{ .rgba8, .xrgb8888, .alpha8 };
+    const formats = [_]render.PixelFormat{ .rgba8, .xrgb8888, .alpha8, .argb8888_premultiplied };
     var prng = std.Random.DefaultPrng.init(0x706169722d636f6c);
     const random = prng.random();
     const pitch = extent.width * 4 + 5;
