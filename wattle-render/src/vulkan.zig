@@ -136,10 +136,18 @@ pub const DmaBufOptions = struct {
     max_imports: u32 = 0,
 };
 
-/// One explicit single-plane XRGB8888 DMA-BUF source occurrence.
+/// Explicit native-endian packed external source semantics.
+pub const DmaBufFormat = enum {
+    xrgb8888,
+    /// 0xAARRGGBB, colour channels already weighted by alpha.
+    argb8888_premultiplied,
+};
+
+/// One explicit single-plane DMA-BUF source occurrence.
 /// Both descriptors are borrowed. The caller grants an immutable image
 /// in FOREIGN/GENERAL ownership until explicit source retirement.
 pub const DmaBufSource = struct {
+    format: DmaBufFormat,
     render_device: u64,
     extent: render.Extent,
     modifier: u64,
@@ -1156,7 +1164,7 @@ const Image = struct {
         return self;
     }
 
-    fn importXrgb(device: *const Device, source: DmaBufSource, bytes: u64) Error!Image {
+    fn importDmaBuf(device: *const Device, source: DmaBufSource, bytes: u64) Error!Image {
         const linux = std.os.linux;
         const external = vk.VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
         const plane: vk.VkSubresourceLayout = .{ .offset = source.offset, .rowPitch = source.stride };
@@ -1233,7 +1241,7 @@ const Image = struct {
             .image = self.handle,
             .viewType = vk.VK_IMAGE_VIEW_TYPE_2D,
             .format = format,
-            .components = .{ .a = vk.VK_COMPONENT_SWIZZLE_ONE },
+            .components = .{ .a = if (source.format == .xrgb8888) vk.VK_COMPONENT_SWIZZLE_ONE else vk.VK_COMPONENT_SWIZZLE_IDENTITY },
             .subresourceRange = .{ .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1 },
         };
         try checked(vk.vkCreateImageView(device.logical, &view, null, &self.view));
@@ -2186,10 +2194,23 @@ const ForeignRead = struct {
     wait_pending: bool = true,
 };
 
+/// GPU texture semantics distinguish uploaded pixels from external storage.
+pub const TextureFormat = union(enum) {
+    pixels: render.PixelFormat,
+    dmabuf: DmaBufFormat,
+
+    fn bytesPerPixel(self: TextureFormat) usize {
+        return switch (self) {
+            .pixels => |pixels| pixels.bytesPerPixel(),
+            .dmabuf => 4,
+        };
+    }
+};
+
 const Resource = struct {
     generation: u64,
     extent: render.Extent,
-    format: render.PixelFormat,
+    format: TextureFormat,
     image: Image,
     set: vk.VkDescriptorSet,
     ready: bool = false,
@@ -2574,7 +2595,7 @@ const State = struct {
         if (kind == .texture) {
             if (!resource.ready and !resource.staged) return error.TextureUnavailable;
             if (mask) |expected| {
-                if ((resource.format == .alpha8) != expected) return error.FormatMismatch;
+                if ((resource.format == .pixels and resource.format.pixels == .alpha8) != expected) return error.FormatMismatch;
             }
         } else {
             if (resource == self.target()) return error.TargetActive;
@@ -2591,9 +2612,15 @@ const State = struct {
                 .destination = undefined,
                 .linear_filter = @intFromBool(sample.filter == .linear),
                 .source_format = if (kind == .target) 0 else switch (resource.format) {
-                    .xrgb8888 => 0,
-                    .rgba8 => 1,
-                    .alpha8 => 2,
+                    .pixels => |pixels| switch (pixels) {
+                        .xrgb8888 => 0,
+                        .rgba8 => 1,
+                        .alpha8 => 2,
+                    },
+                    .dmabuf => |external| switch (external) {
+                        .xrgb8888 => 0,
+                        .argb8888_premultiplied => 3,
+                    },
                 },
                 .opacity = sample.opacity,
                 .tint = @as(u32, sample.tint.red) << 16 | @as(u32, sample.tint.green) << 8 | sample.tint.blue,
@@ -3224,7 +3251,7 @@ pub const Offscreen = opaque {
     /// Read-only retained image metadata, including an uninitialized image.
     pub const TextureInfo = struct {
         extent: render.Extent,
-        format: render.PixelFormat,
+        format: TextureFormat,
         ready: bool,
         imported: bool,
     };
@@ -3260,25 +3287,26 @@ pub const Offscreen = opaque {
     }
 
     /// Query exact foreign-source sampling capability.
-    pub fn supportsImport(self: *Offscreen, extent: render.Extent, modifier: u64) Error!bool {
+    pub fn supportsImport(self: *Offscreen, pixel_format: DmaBufFormat, extent: render.Extent, modifier: u64) Error!bool {
         if (comptime !dmabuf_enabled) return error.PresentationUnavailable;
         const impl = self.state();
         const config = impl.options.dmabuf orelse return false;
-        if (config.max_imports == 0) return false;
+        if (config.max_imports == 0 or (pixel_format == .argb8888_premultiplied and !impl.options.composite)) return false;
         try extent.validate();
         return export_image.supportsImport(impl.device.physical, extent, modifier);
     }
 
-    /// Borrow one committed opaque image without uploading its pixels.
+    /// Borrow one committed packed image without uploading its pixels.
     /// The caller retains the exclusive immutable grant until
     /// releaseImportedTexture succeeds. An unready acquire never queues.
-    pub fn importXrgb(self: *Offscreen, source: DmaBufSource) Error!render.Texture {
+    pub fn importDmaBuf(self: *Offscreen, source: DmaBufSource) Error!render.Texture {
         if (comptime !dmabuf_enabled) return error.PresentationUnavailable;
         const impl = self.state();
         try self.requireIdle();
         if (impl.list != null) return error.FrameActive;
         const config = impl.options.dmabuf orelse return error.PresentationUnavailable;
         if (config.max_imports == 0 or impl.import_count == config.max_imports) return error.ImportLimit;
+        if (source.format == .argb8888_premultiplied and !impl.options.composite) return error.CompositeUnavailable;
         if (source.render_device != (try self.dmabufDevice()).render) return error.WrongOwner;
         try source.extent.validate();
         if (source.extent.width > max_sample_side or source.extent.height > max_sample_side) return error.InvalidExtent;
@@ -3300,9 +3328,9 @@ pub const Offscreen = opaque {
         if (linux.errno(bytes) != .SUCCESS or bytes == 0) return error.DescriptorFailure;
         if (source.offset >= bytes or @as(u64, source.stride) * source.extent.height > bytes - source.offset) return error.InvalidStorage;
         if (bytes > impl.targetBudget()) return error.MemoryBudget;
-        if (!try self.supportsImport(source.extent, source.modifier)) return error.FormatUnavailable;
+        if (!try self.supportsImport(source.format, source.extent, source.modifier)) return error.FormatUnavailable;
         const handle = try impl.resources.next();
-        var image = Image.importXrgb(&impl.device, source, bytes) catch |err| {
+        var image = Image.importDmaBuf(&impl.device, source, bytes) catch |err| {
             if (err == error.DeviceLost) impl.failed = true;
             return err;
         };
@@ -3322,7 +3350,7 @@ pub const Offscreen = opaque {
         impl.resources.insert(handle, .{
             .generation = handle.generation,
             .extent = source.extent,
-            .format = .xrgb8888,
+            .format = .{ .dmabuf = source.format },
             .image = image,
             .set = set,
             .ready = true,
@@ -3371,7 +3399,7 @@ pub const Offscreen = opaque {
             if (err == error.DeviceLost) impl.failed = true;
             return err;
         };
-        impl.resources.insert(handle, .{ .generation = handle.generation, .extent = extent, .format = pixel_format, .image = image, .set = set });
+        impl.resources.insert(handle, .{ .generation = handle.generation, .extent = extent, .format = .{ .pixels = pixel_format }, .image = image, .set = set });
         if (shared == null) impl.texture_commitment += image.bytes;
         impl.usage.textures += 1;
         impl.usage.texture_bytes += payload;
@@ -3478,7 +3506,7 @@ pub const Offscreen = opaque {
         }
         const extent = resource.extent;
         try source.validate();
-        if (source.format != resource.format) return error.FormatMismatch;
+        if (resource.format != .pixels or source.format != resource.format.pixels) return error.FormatMismatch;
         if (@as(u64, origin.x) + source.extent.width > extent.width or
             @as(u64, origin.y) + source.extent.height > extent.height) return error.InvalidSourceRegion;
         if (!resource.ready and (origin.x != 0 or origin.y != 0 or
@@ -4049,7 +4077,7 @@ pub const Recording = struct {
         const resource = try impl.resources.lookup(texture);
         if (!resource.ready) return error.TextureUnavailable;
         try source.validate();
-        if (source.format != resource.format) return error.FormatMismatch;
+        if (resource.format != .pixels or source.format != resource.format.pixels) return error.FormatMismatch;
         if (!std.meta.eql(source.extent, resource.extent)) return error.InvalidSourceRegion;
         const row_bytes = @as(usize, source.extent.width) * source.format.bytesPerPixel();
         const size = row_bytes * source.extent.height;
@@ -4485,6 +4513,7 @@ test "foreign raster grant retains original backing until exact read retirement"
     try producer.publishExport(write);
     try producer.finishExport(write);
     const source: DmaBufSource = .{
+        .format = .xrgb8888,
         .render_device = (try producer.dmabufDevice()).render,
         .extent = extent,
         .modifier = admission.modifier,
@@ -4493,10 +4522,10 @@ test "foreign raster grant retains original backing until exact read retirement"
         .memory_fd = memory.fd,
         .acquire_fd = acquire,
     };
-    const texture = try consumer.importXrgb(source);
+    const texture = try consumer.importDmaBuf(source);
     var alias = source;
     alias.memory_fd = duplicate.fd;
-    try std.testing.expectError(error.AliasedStorage, consumer.importXrgb(alias));
+    try std.testing.expectError(error.AliasedStorage, consumer.importDmaBuf(alias));
     try std.testing.expectError(error.ImportBusy, consumer.deinit());
     try std.testing.expectError(error.InvalidStorage, consumer.destroyTexture(texture));
     try std.testing.expectEqual(@as(u32, 1), consumer.info().import_count);
@@ -4528,6 +4557,19 @@ test "foreign raster grant retains original backing until exact read retirement"
         for (0..64 * 48) |i| try std.testing.expectEqualSlices(u8, &.{ 5, 17, 231, 0 }, pixels[i * 4 ..][0..4]);
     }
     try consumer.releaseImportedTexture(texture);
+    // Exported XRGB storage has ignored alpha bytes set to zero. This
+    // deliberately malformed ARGB declaration exercises deterministic
+    // clamp/zero coverage, never treats XRGB's ignored X as opaque alpha.
+    var transparent = source;
+    transparent.format = .argb8888_premultiplied;
+    const alpha = try consumer.importDmaBuf(transparent);
+    try std.testing.expectEqualDeep(TextureFormat{ .dmabuf = .argb8888_premultiplied }, (try consumer.textureInfo(alpha)).format);
+    var alpha_sample = sample;
+    alpha_sample.sample.texture = alpha;
+    try consumer.draw(black, &.{alpha_sample});
+    try consumer.readback(target);
+    for (0..64 * 48) |i| try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, pixels[i * 4 ..][0..4]);
+    try consumer.releaseImportedTexture(alpha);
     try std.testing.expectEqual(@as(u32, 0), consumer.info().import_count);
     try std.testing.expectEqual(@as(u64, 0), consumer.info().import_bytes);
     try std.testing.expectError(error.StaleTexture, consumer.releaseImportedTexture(texture));

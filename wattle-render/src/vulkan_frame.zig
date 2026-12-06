@@ -8,7 +8,9 @@ const vulkan = @import("vulkan");
 pub const TargetId = vulkan.TargetId;
 /// Explicit Linux export device and exact image/write identities.
 pub const DmaBufOptions = vulkan.DmaBufOptions;
-/// Exact committed external XRGB source grant.
+/// Explicit packed DMA-BUF source semantics.
+pub const DmaBufFormat = vulkan.DmaBufFormat;
+/// Exact committed external source grant.
 pub const DmaBufSource = vulkan.DmaBufSource;
 /// Selected physical DRM device.
 pub const DmaBufDevice = vulkan.DmaBufDevice;
@@ -205,17 +207,17 @@ pub const Renderer = opaque {
     }
 
     /// Query exact explicit-modifier foreign source sampling capability.
-    pub fn supportsImport(self: *Renderer, extent_: render.Extent, modifier: u64) vulkan.Error!bool {
-        return self.state().gpu.supportsImport(extent_, modifier);
+    pub fn supportsImport(self: *Renderer, pixel_format: DmaBufFormat, extent_: render.Extent, modifier: u64) vulkan.Error!bool {
+        return self.state().gpu.supportsImport(pixel_format, extent_, modifier);
     }
 
     /// Import an immutable external source into the existing texture owner.
-    pub fn importXrgb(self: *Renderer, source: DmaBufSource) vulkan.Error!render.Texture {
+    pub fn importDmaBuf(self: *Renderer, source: DmaBufSource) vulkan.Error!render.Texture {
         const impl = self.state();
         if (impl.active != null) return error.FrameActive;
         try impl.requireIdle();
         try impl.drain();
-        return impl.gpu.importXrgb(source);
+        return impl.gpu.importDmaBuf(source);
     }
 
     /// Return the exact source grant after its last GPU read retires.

@@ -49,6 +49,14 @@ Channels bytesAt(ivec2 position) {
     uvec4 texel = sourceBytes(mapping.source.xy + position);
 #ifdef WATTLE_COMPOSITE
     uvec4 rgba = texel;
+#ifdef WATTLE_SOURCE_UNORM
+    if (mapping.source_format == 3u) {
+        // Already premultiplied: lift to the existing 255*255 colour
+        // denominator without applying alpha twice. Invalid RGB>A
+        // saturates to coverage; alpha zero remains fully transparent.
+        return uvec4(min(rgba.rgb, uvec3(rgba.a)) * 255u, rgba.a);
+    }
+#endif
     if (mapping.source_format == 0u) {
         rgba.a = 255u;
     } else if (mapping.source_format == 2u) {

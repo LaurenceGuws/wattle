@@ -583,8 +583,7 @@ capabilities; neither operation silently substitutes the other.
 
 This initial direct-render lane requires a complete clear/redraw at
 the selected extent, initialized owned or admitted imported textures,
-and a compatible
-explicit DRM modifier. It refuses preserve, pending cold uploads and
+and a compatible explicit DRM modifier. It refuses preserve, pending cold uploads and
 the compute executor. A pending external release returns
 `ExportBusy` instead of queueing an indefinite consumer wait. A
 refused recording may be aborted or retried; an accepted submission
@@ -596,8 +595,9 @@ Explicit raster source import is opt-in through `DmaBufOptions.max_imports`
 (default zero, at most 64 and no more than `max_textures`). It is not
 admitted with compute tiles or the shared texture memory arena.
 `supportsImport` queries actual modifier-specific sampled-image import
-capability. `importXrgb` borrows one explicit single-plane XRGB8888
-DMA-BUF descriptor, caller-attested matching render-device identity,
+capability for the selected packed source format. `importDmaBuf` borrows
+one explicit single-plane XRGB8888 or premultiplied ARGB8888 DMA-BUF
+descriptor, caller-attested matching render-device identity,
 extent, modifier, stride, offset and completed acquire sync-file. The
 -1 acquire sentinel requires the caller's proof of completion. Pending
 acquires are refused, never waited on by admission. The caller must
@@ -605,9 +605,13 @@ serialize the descriptor borrows and grant immutable exclusive GPU
 access in FOREIGN/GENERAL ownership until explicit retirement.
 
 Import binds the original storage with a dedicated Vulkan memory import
-and a BGRA UNORM view. The raster pipeline decodes normalized samples
-to byte values before the existing integer composition/filter math;
-there is no upload, image-copy or conversion pass. Only a duplicate
+and a BGRA UNORM view. XRGB ignores the X byte; ARGB retains alpha and
+requires composite execution. GPU texture metadata distinguishes these
+external formats from uploaded pixel formats. The raster pipeline
+decodes normalized samples to byte values and lifts premultiplied colour
+into the existing integer composition/filter denominator without
+multiplying by alpha twice. Invalid RGB greater than alpha clamps to
+coverage. There is no upload, image-copy or conversion pass. Only a duplicate
 of the borrowed memory/acquire descriptor is consumed by Vulkan.
 Import uses the existing texture registry; the full backing byte charge
 is separate in `Info.import_bytes` and included in the aggregate memory
@@ -631,11 +635,11 @@ refused. Failed or unknown GPU work retains the obligation.
 The source retirement receipt is CPU-observed completion, not a Wayland
 release event or an exported asynchronous source-release fence. The
 caller must own the surface occurrence, all readers and release merger.
-Concurrent foreign readers, pending native acquires, premultiplied
-ARGB import, arbitrary multi-plane formats, cross-device import and
-physical compositor integration remain unqualified. The current
-foreign-source proof uses independently allocated same-device GPU
-images, not live client surfaces.
+Concurrent foreign readers, pending native acquires, arbitrary
+multi-plane formats, cross-device import and physical compositor
+integration remain unqualified. Same-device external source admission
+is exercised by the colocated GPU tests; actual client composition
+and protocol release ownership are Snowman's consumer qualification.
 
 Extract the exact binary producer completion with `exportCompletion`
 (owned sync-file or -1 already-signalled sentinel). On known
