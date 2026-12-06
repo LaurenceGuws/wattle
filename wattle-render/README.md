@@ -619,7 +619,7 @@ Explicit raster source import is opt-in through `DmaBufOptions.max_imports`
 admitted with compute tiles or the shared texture memory arena.
 `supportsImport` queries actual modifier-specific sampled-image import
 capability for the selected packed source format. `importDmaBuf` borrows
-one explicit single-plane XRGB8888 or premultiplied ARGB8888 DMA-BUF
+one explicit single-plane XRGB8888 or premultiplied ARGB8888/ABGR8888 DMA-BUF
 descriptor, caller-attested matching render-device identity,
 extent, modifier, stride, offset and completed acquire sync-file. The
 -1 acquire sentinel requires the caller's proof of completion. Pending
@@ -628,8 +628,10 @@ serialize the descriptor borrows and grant immutable exclusive GPU
 access in FOREIGN/GENERAL ownership until explicit retirement.
 
 Import binds the original storage with a dedicated Vulkan memory import
-and a BGRA UNORM view. XRGB ignores the X byte; ARGB retains alpha and
-requires composite execution. GPU texture metadata distinguishes these
+and the declared packed format's matching UNORM view: BGRA for XRGB
+and ARGB, RGBA for ABGR. Modifier admission queries that exact format.
+XRGB ignores the X byte; ARGB and ABGR retain premultiplied alpha
+and require composite execution. GPU texture metadata distinguishes these
 external formats from uploaded pixel formats. The raster pipeline
 decodes normalized samples to byte values and lifts premultiplied colour
 into the existing integer composition/filter denominator without

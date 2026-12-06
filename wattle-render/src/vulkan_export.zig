@@ -60,7 +60,7 @@ pub fn admitDevice(physical: vk.VkPhysicalDevice) Error!void {
 
 /// Check the exact extent and explicit modifier for one exportable plane.
 pub fn supports(physical: vk.VkPhysicalDevice, size: render.Extent, modifier: u64) Error!bool {
-    return supportsUsage(physical, size, modifier, vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT, vk.VK_FORMAT_FEATURE_TRANSFER_DST_BIT, false);
+    return supportsUsage(physical, format, size, modifier, vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT, vk.VK_FORMAT_FEATURE_TRANSFER_DST_BIT, false);
 }
 
 const render_usage: vk.VkImageUsageFlags = vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
@@ -68,32 +68,32 @@ const render_usage: vk.VkImageUsageFlags = vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BI
 /// Admit the exact direct raster attachment usage and explicit modifier.
 pub fn supportsRender(physical: vk.VkPhysicalDevice, size: render.Extent, modifier: u64, composite: bool) Error!bool {
     const usage = render_usage | (if (composite) @as(vk.VkImageUsageFlags, vk.VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) else 0);
-    return supportsUsage(physical, size, modifier, usage, vk.VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | vk.VK_FORMAT_FEATURE_TRANSFER_SRC_BIT, false);
+    return supportsUsage(physical, format, size, modifier, usage, vk.VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | vk.VK_FORMAT_FEATURE_TRANSFER_SRC_BIT, false);
 }
 
-/// Import an explicit single-plane BGRA UNORM allocation for sampling.
-/// The raster source adapter decodes its normalized texels to exact bytes.
-pub fn supportsImport(physical: vk.VkPhysicalDevice, size: render.Extent, modifier: u64) Error!bool {
-    return supportsUsage(physical, size, modifier, vk.VK_IMAGE_USAGE_SAMPLED_BIT, vk.VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT, true);
+/// Admit the actual external image format, modifier and sampling usage.
+/// Export remains the independent opaque BGRA allocation contract.
+pub fn supportsImport(physical: vk.VkPhysicalDevice, image_format: vk.VkFormat, size: render.Extent, modifier: u64) Error!bool {
+    return supportsUsage(physical, image_format, size, modifier, vk.VK_IMAGE_USAGE_SAMPLED_BIT, vk.VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT, true);
 }
 
-fn supportsUsage(physical: vk.VkPhysicalDevice, size: render.Extent, modifier: u64, usage: vk.VkImageUsageFlags, features: vk.VkFormatFeatureFlags, importing: bool) Error!bool {
+fn supportsUsage(physical: vk.VkPhysicalDevice, image_format: vk.VkFormat, size: render.Extent, modifier: u64, usage: vk.VkImageUsageFlags, features: vk.VkFormatFeatureFlags, importing: bool) Error!bool {
     if (modifier == 0x00ff_ffff_ffff_ffff) return false;
     var list: vk.VkDrmFormatModifierPropertiesListEXT = .{ .sType = vk.VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT };
     // zig-audit: acknowledge ptr_cast
     // reason: Exact format modifier capability query.
     var props: vk.VkFormatProperties2 = .{ .sType = vk.VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, .pNext = @ptrCast(&list) };
-    vk.vkGetPhysicalDeviceFormatProperties2(physical, format, &props);
+    vk.vkGetPhysicalDeviceFormatProperties2(physical, image_format, &props);
     var available: [256]vk.VkDrmFormatModifierPropertiesEXT = undefined;
     if (list.drmFormatModifierCount > available.len) return error.FormatUnavailable;
     list.pDrmFormatModifierProperties = &available;
-    vk.vkGetPhysicalDeviceFormatProperties2(physical, format, &props);
+    vk.vkGetPhysicalDeviceFormatProperties2(physical, image_format, &props);
     if (list.drmFormatModifierCount > available.len) return error.FormatUnavailable;
     for (available[0..list.drmFormatModifierCount]) |p| {
         if (p.drmFormatModifier != modifier or p.drmFormatModifierPlaneCount != 1 or p.drmFormatModifierTilingFeatures & features != features) continue;
         const mi: vk.VkPhysicalDeviceImageDrmFormatModifierInfoEXT = .{ .sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT, .drmFormatModifier = modifier, .sharingMode = vk.VK_SHARING_MODE_EXCLUSIVE };
         const ei: vk.VkPhysicalDeviceExternalImageFormatInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO, .pNext = &mi, .handleType = external };
-        const query: vk.VkPhysicalDeviceImageFormatInfo2 = .{ .sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, .pNext = &ei, .format = format, .type = vk.VK_IMAGE_TYPE_2D, .tiling = vk.VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT, .usage = usage };
+        const query: vk.VkPhysicalDeviceImageFormatInfo2 = .{ .sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, .pNext = &ei, .format = image_format, .type = vk.VK_IMAGE_TYPE_2D, .tiling = vk.VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT, .usage = usage };
         var ep: vk.VkExternalImageFormatProperties = .{ .sType = vk.VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES };
         // zig-audit: acknowledge ptr_cast
         // reason: Query actual external-memory compatibility and extent.

@@ -132,7 +132,7 @@ pub const DmaBufOptions = struct {
     render_major: u32,
     render_minor: u32,
     max_images: u32,
-    /// Simultaneously retained exclusive XRGB source grants.
+    /// Simultaneously retained exclusive packed source grants.
     max_imports: u32 = 0,
 };
 
@@ -141,6 +141,15 @@ pub const DmaBufFormat = enum {
     xrgb8888,
     /// 0xAARRGGBB, colour channels already weighted by alpha.
     argb8888_premultiplied,
+    /// 0xAABBGGRR, colour channels already weighted by alpha.
+    abgr8888_premultiplied,
+
+    fn imageFormat(self: DmaBufFormat) vk.VkFormat {
+        return switch (self) {
+            .xrgb8888, .argb8888_premultiplied => vk.VK_FORMAT_B8G8R8A8_UNORM,
+            .abgr8888_premultiplied => vk.VK_FORMAT_R8G8B8A8_UNORM,
+        };
+    }
 };
 
 /// One explicit single-plane DMA-BUF source occurrence.
@@ -1272,7 +1281,7 @@ const Image = struct {
             .sType = vk.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
             .pNext = &external_info,
             .imageType = vk.VK_IMAGE_TYPE_2D,
-            .format = format,
+            .format = source.format.imageFormat(),
             .extent = .{ .width = source.extent.width, .height = source.extent.height, .depth = 1 },
             .mipLevels = 1,
             .arrayLayers = 1,
@@ -1329,7 +1338,7 @@ const Image = struct {
             .sType = vk.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
             .image = self.handle,
             .viewType = vk.VK_IMAGE_VIEW_TYPE_2D,
-            .format = format,
+            .format = source.format.imageFormat(),
             .components = .{ .a = if (source.format == .xrgb8888) vk.VK_COMPONENT_SWIZZLE_ONE else vk.VK_COMPONENT_SWIZZLE_IDENTITY },
             .subresourceRange = .{ .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1 },
         };
@@ -2718,7 +2727,7 @@ const State = struct {
                     },
                     .dmabuf => |external| switch (external) {
                         .xrgb8888 => 0,
-                        .argb8888_premultiplied => 3,
+                        .argb8888_premultiplied, .abgr8888_premultiplied => 3,
                     },
                 },
                 .opacity = sample.opacity,
@@ -3440,9 +3449,9 @@ pub const Offscreen = opaque {
         if (comptime !dmabuf_enabled) return error.PresentationUnavailable;
         const impl = self.state();
         const config = impl.options.dmabuf orelse return false;
-        if (config.max_imports == 0 or (pixel_format == .argb8888_premultiplied and !impl.options.composite)) return false;
+        if (config.max_imports == 0 or (pixel_format != .xrgb8888 and !impl.options.composite)) return false;
         try extent.validate();
-        return export_image.supportsImport(impl.device.physical, extent, modifier);
+        return export_image.supportsImport(impl.device.physical, pixel_format.imageFormat(), extent, modifier);
     }
 
     /// Borrow one committed packed image without uploading its pixels.
@@ -3455,7 +3464,7 @@ pub const Offscreen = opaque {
         if (impl.list != null) return error.FrameActive;
         const config = impl.options.dmabuf orelse return error.PresentationUnavailable;
         if (config.max_imports == 0 or impl.import_count == config.max_imports) return error.ImportLimit;
-        if (source.format == .argb8888_premultiplied and !impl.options.composite) return error.CompositeUnavailable;
+        if (source.format != .xrgb8888 and !impl.options.composite) return error.CompositeUnavailable;
         if (source.render_device != (try self.dmabufDevice()).render) return error.WrongOwner;
         try source.extent.validate();
         if (source.extent.width > max_sample_side or source.extent.height > max_sample_side) return error.InvalidExtent;
@@ -4514,7 +4523,7 @@ fn directExportProofAdmission(extent: render.Extent, imports: bool) !struct { co
         if (properties.drmFormatModifierCount > available.len) break :blk null;
         for (available[0..properties.drmFormatModifierCount]) |entry| {
             if (try export_image.supportsRender(device.physical, extent, entry.drmFormatModifier, true) and
-                (!imports or try export_image.supportsImport(device.physical, extent, entry.drmFormatModifier)))
+                (!imports or try export_image.supportsImport(device.physical, DmaBufFormat.xrgb8888.imageFormat(), extent, entry.drmFormatModifier)))
                 break :blk entry.drmFormatModifier;
         }
         break :blk null;
