@@ -95,6 +95,17 @@ test "physical operations mix with logical views and preserve their exact clippe
     try preserved.preserve();
     try preserved.drawPhysical(edge);
     try root.drawImage(rgba, .{ .destination = .{ .x = 17, .y = 15, .width = 2, .height = 2 }, .filter = .linear, .opacity = 201 });
+    // Fractional physical draw bypasses the non-unit active viewport.
+    // Its half-pixel coverage and original inverse mapping are checked
+    // against the ordinary CPU root, not the mapped child.
+    const fractional: render.FractionalRect = .{ .x = -0.75, .y = 9.5, .width = 7.25, .height = 4.75 };
+    try preserved.drawPhysical(.{ .sample = .{
+        .texture = image,
+        .destination = .{ .physical_fractional = fractional },
+        .filter = .linear,
+        .opacity = 173,
+    } });
+    try root.drawImage(rgba, .{ .destination = fractional, .filter = .linear, .opacity = 173 });
     try preserved.end();
     try owner.capture(target);
     try std.testing.expectEqualSlices(u8, &expected, &actual);
@@ -113,6 +124,15 @@ test "physical operations mix with logical views and preserve their exact clippe
     const borrowed: vulkan.LogicalDestination = .{ .geometry = try render.Geometry.root(extent, null), .rect = .{ .x = 0, .y = 0, .width = 2, .height = 2 } };
     invalid.sample.destination = .{ .logical = &borrowed };
     try std.testing.expectError(error.InvalidGeometry, rejected.drawPhysical(invalid));
+    for ([_]render.FractionalRect{
+        .{ .x = 50, .y = 50, .width = -0.5, .height = 2 },
+        .{ .x = 50, .y = std.math.nan(f64), .width = 2, .height = 2 },
+        .{ .x = 2147483647, .y = 50, .width = 0.5, .height = 2 },
+        .{ .x = 50, .y = 50, .width = 8192.5, .height = 2 },
+    }) |rect| {
+        invalid.sample.destination = .{ .physical_fractional = rect };
+        try std.testing.expectError(error.InvalidGeometry, rejected.drawPhysical(invalid));
+    }
     try owner.destroyTexture(mask);
     try std.testing.expectError(error.StaleTexture, rejected.drawPhysical(sample));
     try rejected.drawPhysical(fill);
@@ -316,7 +336,8 @@ test "fractional raw source windows preserve exact oriented Q16 sampling" {
         const span: [2]u64 = if (orientation % 2 == 0) .{ 229376, 139264 } else .{ 139264, 229376 };
         for ([_]render.Filter{ .nearest, .linear }) |filter| {
             for ([_]u8{ 255, 113 }) |opacity| {
-                for ([_]bool{ false, true }) |mapped| {
+                for (0..3) |destination_kind| {
+                    const mapped = destination_kind != 0;
                     const logical: vulkan.LogicalDestination = .{
                         .geometry = try render.Geometry.root(extent, null),
                         .rect = .{ .x = -1.75, .y = 1.875, .width = 17.5, .height = 9.25 },
@@ -325,7 +346,12 @@ test "fractional raw source windows preserve exact oriented Q16 sampling" {
                         .texture = texture,
                         .fractional_source = region,
                         .transform = @fromBackingInt(@intCast(orientation)),
-                        .destination = if (mapped) .{ .logical = &logical } else .{ .physical = destination },
+                        .destination = switch (destination_kind) {
+                            0 => .{ .physical = destination },
+                            1 => .{ .logical = &logical },
+                            2 => .{ .physical_fractional = logical.rect },
+                            else => return error.InvalidTestDestination,
+                        },
                         .clip = clip,
                         .filter = filter,
                         .opacity = opacity,
@@ -379,7 +405,7 @@ test "fractional raw source windows preserve exact oriented Q16 sampling" {
                                 const denominator: u64 = 65025 * (@as(u64, 1) << 32);
                                 for (0..3) |channel| expected[channel] = @intCast((weighted[channel] + expected[channel] * (denominator - weighted[3]) + denominator / 2) / denominator);
                             }
-                            errdefer std.debug.print("fractional crop orientation={d} filter={t} opacity={d} mapped={} compute={} pixel=({d},{d})\n", .{ orientation, filter, opacity, mapped, compute, x, y });
+                            errdefer std.debug.print("fractional crop orientation={d} filter={t} opacity={d} destination={d} compute={} pixel=({d},{d})\n", .{ orientation, filter, opacity, destination_kind, compute, x, y });
                             try std.testing.expectEqualSlices(u8, &expected, actual[(y * extent.width + x) * 4 ..][0..4]);
                         }
                     }

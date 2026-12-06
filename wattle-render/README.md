@@ -263,6 +263,10 @@ Fractional source edges require the existing mapping reservation;
 integral fractional_source values normalize to the integral path.
 No rotated or cropped intermediate image. Destination geometry is
 expressed after orientation; clipping never changes the source mapping.
+The explicit physical_fractional destination uses physical pixel edges,
+independent of the current logical viewport. Integral values normalize
+to the original physical command; genuinely fractional edges use the
+same bounded mapped-coordinate admission and exact pixel-centre coverage.
 Source padding and the unused XRGB byte are not sampled.
 Exact source-over compositing is an explicit owner mode. The target is
 also an input attachment, in GENERAL layout; framebuffer-local

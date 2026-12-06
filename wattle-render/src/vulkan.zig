@@ -261,10 +261,13 @@ pub const Fill = struct {
     color: render.Rgb,
 };
 
-/// The compact physical case or a borrowed complete logical destination.
+/// An explicit physical destination or a borrowed logical destination.
 /// The borrow is consumed synchronously before GPU submission.
 pub const Destination = union(enum) {
     physical: render.Rect,
+    /// Fractional pixel edges, independent of the active logical viewport.
+    /// Integral edges normalize to the original compact physical path.
+    physical_fractional: render.FractionalRect,
     logical: *const LogicalDestination,
 };
 
@@ -2722,8 +2725,30 @@ const State = struct {
                 .tint = @as(u32, sample.tint.red) << 16 | @as(u32, sample.tint.green) << 8 | sample.tint.blue,
             },
         };
+        // Normalize representable integral physical destinations without
+        // charging a coordinate-table budget for the existing direct path.
+        const selected_destination: Destination = if (sample.destination == .physical_fractional) blk: {
+            const physical = sample.destination.physical_fractional;
+            const maximum: f64 = std.math.maxInt(i32);
+            const minimum: f64 = std.math.minInt(i32);
+            if (!std.math.isFinite(physical.x) or !std.math.isFinite(physical.y) or
+                !std.math.isFinite(physical.width) or !std.math.isFinite(physical.height) or
+                physical.x < minimum or physical.y < minimum or physical.x > maximum or physical.y > maximum or
+                physical.width < 0 or physical.height < 0 or physical.width > max_sample_side or physical.height > max_sample_side or
+                physical.x + physical.width > maximum or physical.y + physical.height > maximum)
+                return error.InvalidGeometry;
+            if (physical.x == @trunc(physical.x) and physical.y == @trunc(physical.y) and
+                physical.width == @trunc(physical.width) and physical.height == @trunc(physical.height))
+                break :blk .{ .physical = .{
+                    .x = @intFromFloat(physical.x),
+                    .y = @intFromFloat(physical.y),
+                    .width = @intFromFloat(physical.width),
+                    .height = @intFromFloat(physical.height),
+                } };
+            break :blk sample.destination;
+        } else sample.destination;
         var projection_for_axes: ?render.SamplingProjection = null;
-        switch (sample.destination) {
+        switch (selected_destination) {
             .physical => |physical| {
                 try physical.validate();
                 if (physical.width > max_sample_side or physical.height > max_sample_side) return error.InvalidGeometry;
@@ -2738,6 +2763,15 @@ const State = struct {
                         .visible = entry.rect,
                     };
                 }
+            },
+            .physical_fractional => |physical| {
+                if (self.options.mapping_coordinates == 0) return error.MappingUnavailable;
+                const extent = self.target().extent;
+                const root = try render.Geometry.root(extent, null);
+                var projection = (try root.samplingProjection(extent, physical)) orelse return;
+                if (sample.clip) |clip| projection.visible = projection.visible.intersect(clip) orelse return;
+                entry.rect = projection.visible;
+                projection_for_axes = projection;
             },
             .logical => |logical| {
                 if (self.options.mapping_coordinates == 0) return error.MappingUnavailable;
@@ -4123,7 +4157,7 @@ pub const Recording = struct {
         switch (operation) {
             .fill => |fill| try impl.admitFill(fill),
             .sample => |value| {
-                if (value.destination != .physical) return error.InvalidGeometry;
+                if (value.destination == .logical) return error.InvalidGeometry;
                 try impl.admitSample(.texture, value, null);
             },
         }
