@@ -1518,6 +1518,8 @@ const MappedAxes = struct {
 const Load = union(enum) { clear: render.Rgb, preserve };
 const ActiveList = struct {
     serial: u64,
+    extent: render.Extent,
+    export_id: ?ExportId = null,
     load: ?Load = null,
     used: usize = 0,
     coordinates: u32 = 0,
@@ -2638,12 +2640,17 @@ const State = struct {
         self.allocator.destroy(self);
     }
 
-    fn openList(self: *State, owner: *Offscreen, overlap: bool) Error!Recording {
+    fn openList(self: *State, owner: *Offscreen, overlap: bool, export_id: ?ExportId) Error!Recording {
         if (self.list != null) return error.FrameActive;
         if (self.next_list_serial == std.math.maxInt(u64)) return error.IdentityExhausted;
+        const extent = if (export_id) |id| blk: {
+            const entry = try self.lookupExport(id);
+            if (entry.framebuffer == null) return error.PresentationUnavailable;
+            break :blk entry.info.extent;
+        } else self.target().extent;
         const serial = self.next_list_serial;
         self.next_list_serial += 1;
-        self.list = .{ .serial = serial, .overlap = overlap };
+        self.list = .{ .serial = serial, .extent = extent, .export_id = export_id, .overlap = overlap };
         return .{ .owner = owner, .owner_identity = self.resources.identity, .serial = serial };
     }
 
@@ -2671,7 +2678,7 @@ const State = struct {
 
     fn admitFill(self: *State, fill: Fill) Error!void {
         try fill.rect.validate();
-        const visible = fill.rect.intersect(self.target().extent.bounds()) orelse return;
+        const visible = fill.rect.intersect(self.list.?.extent.bounds()) orelse return;
         try self.append(.{ .fill = .{ .rect = visible, .color = fill.color } }, 0, null);
     }
 
@@ -2761,11 +2768,11 @@ const State = struct {
             .physical => |physical| {
                 try physical.validate();
                 if (physical.width > max_sample_side or physical.height > max_sample_side) return error.InvalidGeometry;
-                entry.rect = physical.intersect(self.target().extent.bounds()) orelse return;
+                entry.rect = physical.intersect(self.list.?.extent.bounds()) orelse return;
                 if (sample.clip) |clip| entry.rect = entry.rect.intersect(clip) orelse return;
                 entry.mapping.destination = .{ physical.x, physical.y, @intCast(physical.width), @intCast(physical.height) };
                 if (fractional) {
-                    const extent = self.target().extent;
+                    const extent = self.list.?.extent;
                     projection_for_axes = .{
                         .viewport = .{ .logical = extent, .physical = extent.bounds() },
                         .absolute = render.FractionalRect.fromRect(physical),
@@ -2775,7 +2782,7 @@ const State = struct {
             },
             .physical_fractional => |physical| {
                 if (self.options.mapping_coordinates == 0) return error.MappingUnavailable;
-                const extent = self.target().extent;
+                const extent = self.list.?.extent;
                 const root = try render.Geometry.root(extent, null);
                 var projection = (try root.samplingProjection(extent, physical)) orelse return;
                 if (sample.clip) |clip| projection.visible = projection.visible.intersect(clip) orelse return;
@@ -2784,7 +2791,7 @@ const State = struct {
             },
             .logical => |logical| {
                 if (self.options.mapping_coordinates == 0) return error.MappingUnavailable;
-                var projection = (try logical.geometry.samplingProjection(self.target().extent, logical.rect)) orelse return;
+                var projection = (try logical.geometry.samplingProjection(self.list.?.extent, logical.rect)) orelse return;
                 if (sample.clip) |clip| projection.visible = projection.visible.intersect(clip) orelse return;
                 const visible = projection.visible;
                 entry.rect = visible;
@@ -3723,7 +3730,16 @@ pub const Offscreen = opaque {
     pub fn beginList(self: *Offscreen) Error!Recording {
         const impl = self.state();
         try self.requireIdle();
-        return impl.openList(self, false);
+        return impl.openList(self, false, null);
+    }
+
+    /// Record directly into an exact export allocation's own extent.
+    /// No selected internal target is resized, rebound or allocated.
+    pub fn beginExportList(self: *Offscreen, id: ExportId) Error!Recording {
+        if (comptime !dmabuf_enabled) return error.PresentationUnavailable;
+        const impl = self.state();
+        try self.requireIdle();
+        return impl.openList(self, false, id);
     }
 
     /// Allow one cached host list while a prior compute dispatch is pending.
@@ -3733,7 +3749,7 @@ pub const Offscreen = opaque {
         if (impl.failed) return error.BackendFailed;
         if (impl.options.overlap_upload_bytes == 0) return error.BackendUnavailable;
         if (impl.wsiBusy() or (impl.pending != .none and impl.pending != .draw)) return error.GpuBusy;
-        return impl.openList(self, true);
+        return impl.openList(self, true, null);
     }
 
     /// Exact current presentation occurrence, if the selected target is bound.
@@ -3796,16 +3812,16 @@ pub const Offscreen = opaque {
         const impl = self.state();
         if (impl.device.export_device == null or impl.options.compute_tiles) return false;
         try size.validate();
+        if (size.width > max_sample_side or size.height > max_sample_side) return error.InvalidExtent;
         return export_image.supportsRender(impl.device.physical, size, modifier, impl.options.composite);
     }
 
-    /// Allocate an exportable raster attachment for full redraws at
-    /// the selected target's exact extent, including source-over.
+    /// Allocate an independently sized exportable raster attachment
+    /// for full redraws, including source-over.
     pub fn createRenderExport(self: *Offscreen, size: render.Extent, modifier: u64) Error!ExportId {
         try self.requireIdle();
         if (self.state().list != null) return error.FrameActive;
         if (!try self.supportsRenderExport(size, modifier)) return error.FormatUnavailable;
-        if (!std.meta.eql(size, self.state().target().extent)) return error.InvalidExtent;
         return self.createExportImage(size, modifier, self.state().pass);
     }
 
@@ -4146,7 +4162,7 @@ pub const Recording = struct {
     /// Overlapping preserve recordings are not yet admitted.
     pub fn preserve(self: Recording) Error!void {
         const impl = try self.writable();
-        if (impl.list.?.overlap) return error.BackendUnavailable;
+        if (impl.list.?.overlap or impl.list.?.export_id != null) return error.BackendUnavailable;
         if (!impl.target().ready) return error.ImageUnavailable;
         impl.list.?.used = 0;
         impl.list.?.coordinates = 0;
@@ -4175,7 +4191,7 @@ pub const Recording = struct {
     /// Project and admit a logical fill without a second validation pass.
     pub fn fillLogical(self: Recording, geometry: render.Geometry, local: render.FractionalRect, color: render.Rgb) Error!void {
         const impl = try self.writable();
-        const rect = (try geometry.project(impl.target().extent, local)) orelse return;
+        const rect = (try geometry.project(impl.list.?.extent, local)) orelse return;
         try impl.append(.{ .fill = .{ .rect = rect, .color = color } }, 0, null);
     }
 
@@ -4184,7 +4200,7 @@ pub const Recording = struct {
     pub fn roundedRect(self: Recording, geometry: render.Geometry, local: render.FractionalRect, style: render.RoundedPaint) Error!void {
         const impl = try self.writable();
         if (!impl.options.rounded_geometry) return error.BackendUnavailable;
-        const p = (try geometry.roundedProjection(impl.target().extent, local, style)) orelse return;
+        const p = (try geometry.roundedProjection(impl.list.?.extent, local, style)) orelse return;
         if (style.opacity == 0) return;
         const shape = p.shape;
         if (style.opacity == 255 and style.stroke == null and (shape.rx == 0 or shape.ry == 0)) {
@@ -4270,6 +4286,7 @@ pub const Recording = struct {
         const impl = try self.live();
         try self.owner.requireIdle();
         const active = impl.list.?;
+        if (active.export_id != null) return error.PresentationUnavailable;
         const load = active.load orelse return error.ImageUnavailable;
         if (load == .preserve and !impl.target().ready) return error.ImageUnavailable;
         const coordinate_count = active.coordinates;
@@ -4297,7 +4314,9 @@ pub const Recording = struct {
         if (active.coordinates > impl.options.mapping_coordinates) return error.MappingBudget;
         const entry = try impl.lookupExport(id);
         if (entry.framebuffer == null) return error.PresentationUnavailable;
-        if (!std.meta.eql(entry.info.extent, impl.target().extent)) return error.InvalidExtent;
+        const selected = active.export_id orelse return error.PresentationUnavailable;
+        if (!std.meta.eql(selected, id)) return error.StaleExport;
+        if (!std.meta.eql(entry.info.extent, active.extent)) return error.InvalidExtent;
         try entry.checkRelease(id, release);
         if (release) |receipt| try export_image.requireSignaled(receipt.fd);
         if (impl.next_export_serial == std.math.maxInt(u64)) return error.IdentityExhausted;
@@ -4365,7 +4384,7 @@ pub const Recording = struct {
         }
         impl.recordCold(coordinate_bytes);
         impl.transitionImportedReads(true);
-        const extent = impl.target().extent;
+        const extent = active.extent;
         const clear_value = if (load == .clear) clearColor(load.clear) else std.mem.zeroes(vk.VkClearValue);
         const begin: vk.VkRenderPassBeginInfo = .{
             .sType = vk.VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
@@ -4537,7 +4556,8 @@ test "direct raster export retains exact image and fence ownership" {
     if (comptime !dmabuf_enabled or !@import("executor_selection").hardware_tests) return error.SkipZigTest;
     const linux = std.os.linux;
     const extent: render.Extent = .{ .width = 64, .height = 48 };
-    const admission = try directExportProofAdmission(extent, false);
+    var admission = try directExportProofAdmission(extent, false);
+    admission.config.max_images = 2;
     const owner = try Offscreen.init(std.testing.allocator, .{
         .extent = extent,
         .max_allocation_bytes = 16 * 1024 * 1024,
@@ -4565,16 +4585,21 @@ test "direct raster export retains exact image and fence ownership" {
     // zig-audit: acknowledge discard
     // reason: Close consumes the owned descriptor even on error.
     defer _ = linux.close(memory.fd);
+    const small = try owner.createRenderExport(.{ .width = 23, .height = 19 }, admission.modifier);
     try std.testing.expectError(error.ExportLimit, owner.createRenderExport(extent, admission.modifier));
     try std.testing.expectError(error.PresentationUnavailable, owner.queueExport(id, null));
     try std.testing.expectError(error.ExportBusy, owner.deinit());
-    const list = try owner.beginList();
+    const list = try owner.beginExportList(id);
     try list.clear(.{ .red = 0, .green = 255, .blue = 0 });
     const sample: Command = .{ .sample = .{
         .texture = texture,
         .destination = .{ .physical = .{ .x = 0, .y = 0, .width = extent.width, .height = extent.height } },
     } };
     try list.drawPhysical(sample);
+    try std.testing.expectError(error.PresentationUnavailable, list.submit());
+    try std.testing.expectError(error.BackendUnavailable, list.preserve());
+    try std.testing.expectError(error.StaleExport, list.submitExport(small, null));
+    try std.testing.expectError(error.FrameActive, owner.destroyExport(small, null));
     const write = try list.submitExport(id, null);
     try std.testing.expectError(error.StaleFrame, list.clear(clear));
     try std.testing.expectError(error.ExportCompletionRequired, owner.publishExport(write));
@@ -4606,7 +4631,7 @@ test "direct raster export retains exact image and fence ownership" {
     try owner.draw(clear, &.{sample});
     try owner.readback(actual);
     for (0..64 * 48) |i| try std.testing.expectEqualSlices(u8, &.{ 127, 0, 128, 0 }, bytes[i * 4 ..][0..4]);
-    const next = try owner.beginList();
+    const next = try owner.beginExportList(id);
     try next.clear(clear);
     try std.testing.expectError(error.ExportReleaseRequired, next.submitExport(id, null));
     try std.testing.expectError(error.StaleExport, next.submitExport(id, .{ .write = stale, .fd = -1 }));
@@ -4617,6 +4642,15 @@ test "direct raster export retains exact image and fence ownership" {
     try std.testing.expectError(error.StaleExport, owner.pollExport(write));
     try owner.cancelExport(reused);
     try owner.destroyExport(id, null);
+    const small_list = try owner.beginExportList(small);
+    try small_list.clear(clear);
+    try small_list.drawPhysical(sample);
+    const small_write = try small_list.submitExport(small, null);
+    try owner.cancelExport(small_write);
+    try owner.destroyExport(small, null);
+    try std.testing.expectError(error.StaleExport, owner.beginExportList(small));
+    try std.testing.expectEqualDeep(target, owner.currentTarget());
+    try std.testing.expectEqualDeep(extent, owner.targetExtent());
 }
 
 test "foreign raster grant retains original backing until exact read retirement" {
@@ -4624,8 +4658,9 @@ test "foreign raster grant retains original backing until exact read retirement"
     const linux = std.os.linux;
     const extent: render.Extent = .{ .width = 64, .height = 48 };
     const admission = try directExportProofAdmission(extent, true);
+    const internal_extent: render.Extent = .{ .width = 17, .height = 13 };
     const producer = try Offscreen.init(std.testing.allocator, .{
-        .extent = extent,
+        .extent = internal_extent,
         .max_allocation_bytes = 16 * 1024 * 1024,
         .max_commands = 4,
         .max_textures = 1,
@@ -4658,9 +4693,12 @@ test "foreign raster grant retains original backing until exact read retirement"
     // reason: Close consumes the owned descriptor even on error.
     defer _ = linux.close(duplicate.fd);
     try std.testing.expectEqualDeep(try export_image.storageIdentity(memory.fd), try export_image.storageIdentity(duplicate.fd));
-    const list = try producer.beginList();
+    const list = try producer.beginExportList(id);
     const red: render.Rgb = .{ .red = 231, .green = 17, .blue = 5 };
     try list.clear(red);
+    // A fill beyond the selected internal target must survive admission.
+    const fringe: render.Rect = .{ .x = 40, .y = 30, .width = 24, .height = 18 };
+    try list.drawPhysical(.{ .fill = .{ .rect = fringe, .color = .{ .red = 7, .green = 181, .blue = 93 } } });
     const write = try list.submitExport(id, null);
     const acquire = try producer.exportCompletion(write);
     defer if (acquire >= 0) {
@@ -4712,7 +4750,13 @@ test "foreign raster grant retains original backing until exact read retirement"
         try std.testing.expectError(error.GpuBusy, consumer.releaseImportedTexture(texture));
         try consumer.wait();
         try consumer.readback(target);
-        for (0..64 * 48) |i| try std.testing.expectEqualSlices(u8, &.{ 5, 17, 231, 0 }, pixels[i * 4 ..][0..4]);
+        for (0..64 * 48) |i| {
+            const expected: []const u8 = if (i % 64 >= 40 and i / 64 >= 30)
+                &.{ 93, 181, 7, 0 }
+            else
+                &.{ 5, 17, 231, 0 };
+            try std.testing.expectEqualSlices(u8, expected, pixels[i * 4 ..][0..4]);
+        }
     }
     try consumer.releaseImportedTexture(texture);
     // Exported XRGB storage has ignored alpha bytes set to zero. This
@@ -4733,9 +4777,10 @@ test "foreign raster grant retains original backing until exact read retirement"
     try std.testing.expectError(error.StaleTexture, consumer.releaseImportedTexture(texture));
     // This fixture alone owns every reader, and observed its retirement.
     // It may therefore attest an already-complete foreign release.
-    const next = try producer.beginList();
+    const next = try producer.beginExportList(id);
     try next.clear(black);
     const reused = try next.submitExport(id, .{ .write = write, .fd = -1 });
     try producer.cancelExport(reused);
     try producer.destroyExport(id, null);
+    try std.testing.expectEqualDeep(internal_extent, producer.targetExtent());
 }

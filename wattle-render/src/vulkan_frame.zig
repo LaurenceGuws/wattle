@@ -47,6 +47,7 @@ pub const PresentOutcome = vulkan.PresentOutcome;
 
 const Active = struct {
     serial: u64,
+    extent: render.Extent,
     viewport: render.Viewport,
     list: ?vulkan.Recording,
     failed: bool = false,
@@ -308,7 +309,21 @@ pub const Renderer = opaque {
         try impl.requireIdle();
         try impl.drain();
         const list = try impl.gpu.beginList();
-        impl.active = .{ .serial = list.serial, .viewport = geometry.viewport, .list = list };
+        impl.active = .{ .serial = list.serial, .extent = impl.gpu.targetExtent(), .viewport = geometry.viewport, .list = list };
+        return .{ .owner = self, .owner_identity = list.owner_identity, .serial = list.serial };
+    }
+
+    /// Admit an exact direct-export lease, independent of the selected
+    /// internal target. All canvas and physical geometry uses its extent.
+    pub fn beginExport(self: *Renderer, id: ExportId, viewport: ?render.Viewport) vulkan.Error!Frame {
+        const impl = self.state();
+        if (impl.active != null) return error.FrameActive;
+        const size = (try impl.gpu.exportInfo(id)).extent;
+        const geometry = try render.Geometry.root(size, viewport);
+        try impl.requireIdle();
+        try impl.drain();
+        const list = try impl.gpu.beginExportList(id);
+        impl.active = .{ .serial = list.serial, .extent = size, .viewport = geometry.viewport, .list = list };
         return .{ .owner = self, .owner_identity = list.owner_identity, .serial = list.serial };
     }
 
@@ -324,7 +339,7 @@ pub const Renderer = opaque {
             try impl.drain();
         }
         const list = try impl.gpu.beginOverlapList();
-        impl.active = .{ .serial = list.serial, .viewport = geometry.viewport, .list = list, .overlap = true };
+        impl.active = .{ .serial = list.serial, .extent = impl.gpu.targetExtent(), .viewport = geometry.viewport, .list = list, .overlap = true };
         return .{ .owner = self, .owner_identity = list.owner_identity, .serial = list.serial };
     }
 
@@ -523,7 +538,7 @@ pub const Frame = struct {
     /// Borrow the exact live viewport.
     pub fn canvas(self: Frame) vulkan.Error!Canvas {
         const impl = try self.recording();
-        return Canvas.fromGeometry(self, try render.Geometry.root(impl.gpu.targetExtent(), impl.active.?.viewport));
+        return Canvas.fromGeometry(self, try render.Geometry.root(impl.active.?.extent, impl.active.?.viewport));
     }
 
     /// Start from a complete clear, discarding previously queued draws.
@@ -703,14 +718,14 @@ pub const Canvas = struct {
     /// Validate lease, geometry and exact retained owner.
     pub fn validateOwner(self: Canvas, owner: *Renderer) vulkan.Error!void {
         const impl = try self.live();
-        try self.geometry().validate(impl.gpu.targetExtent());
+        try self.geometry().validate(impl.active.?.extent);
         if (self.frame.owner != owner) return error.WrongOwner;
     }
 
     /// Derive a child without mutating the parent or its clip.
     pub fn child(self: Canvas, local: render.Rect) vulkan.Error!Canvas {
         const impl = try self.live();
-        return fromGeometry(self.frame, try self.geometry().child(impl.gpu.targetExtent(), local));
+        return fromGeometry(self.frame, try self.geometry().child(impl.active.?.extent, local));
     }
 
     /// Fill the visible local bounds.

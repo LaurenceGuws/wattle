@@ -593,20 +593,23 @@ sync-file; Vulkan consumes only a duplicate of that fd.
 
 The raster executor additionally admits direct external rendering with
 `supportsRenderExport`, `createRenderExport` and
+an exact `beginExportList` / `Renderer.beginExport` lease followed by
 `Recording.submitExport` (also `Frame.submitExport`). The image is
 allocated as an actual color attachment, with input-attachment usage
-when source-over is selected. The selected internal target supplies the
-extent and execution capacity, but its image is not written or copied
-by this submission. The same admitted painter-order commands render
-directly into the exported allocation, and the same export receipt
-and fence owner governs its lifetime. The shared composite descriptor
-is restored to the internal target after the exact producer fence.
-The copy and direct-render destinations are distinct explicit
+when source-over is selected. Its own extent controls clipping, canvas
+geometry and raster recording, independently of the selected internal
+target. A direct-export lease cannot submit to another export or the
+ordinary target. The selected internal image is not resized, written
+or copied by this submission. The same admitted painter-order commands
+render directly into the exported allocation, and the same export
+receipt and fence owner governs its lifetime. The shared composite
+descriptor is restored to the internal target after the exact producer
+fence. Copy and direct-render destinations remain distinct explicit
 capabilities; neither operation silently substitutes the other.
 
-This initial direct-render lane requires a complete clear/redraw at
-the selected extent, initialized owned or admitted imported textures,
-and a compatible explicit DRM modifier. It refuses preserve, pending cold uploads and
+This direct-render lane requires a complete clear/redraw at the export
+extent, initialized owned or admitted imported textures and a compatible
+explicit DRM modifier. It refuses preserve, pending cold uploads and
 the compute executor. A pending external release returns
 `ExportBusy` instead of queueing an indefinite consumer wait. A
 refused recording may be aborted or retried; an accepted submission
