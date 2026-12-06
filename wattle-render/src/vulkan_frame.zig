@@ -419,6 +419,12 @@ pub const Renderer = opaque {
         try impl.gpu.cancelExport(write);
     }
 
+    /// Query the exact external release without waiting or transferring
+    /// the caller's descriptor. This never grants a target reuse lease.
+    pub fn releaseReady(self: *Renderer, receipt: ExportRelease) vulkan.Error!bool {
+        return self.state().gpu.releaseReady(receipt);
+    }
+
     /// Retire one exact externally released allocation.
     pub fn destroyExport(self: *Renderer, id: ExportId, release: ?ExportRelease) vulkan.Error!void {
         const impl = self.state();

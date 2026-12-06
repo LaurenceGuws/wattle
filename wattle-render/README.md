@@ -611,7 +611,11 @@ This direct-render lane requires a complete clear/redraw at the export
 extent, initialized owned or admitted imported textures and a compatible
 explicit DRM modifier. It refuses preserve, pending cold uploads and
 the compute executor. A pending external release returns
-`ExportBusy` instead of queueing an indefinite consumer wait. A
+`ExportBusy` instead of queueing an indefinite consumer wait.
+`releaseReady` inspects the exact published write's borrowed release
+sync-file without waiting, transferring ownership or changing the
+allocation. The caller can monitor readiness through its existing
+event loop. Submission and destruction still validate the receipt. A
 refused recording may be aborted or retried; an accepted submission
 consumes it. Compute's integer storage-image export compatibility is
 not established. No arbitrary application buffer import or physical

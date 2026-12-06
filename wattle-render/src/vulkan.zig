@@ -3999,6 +3999,18 @@ pub const Offscreen = opaque {
         entry.cancel(impl.device.logical);
     }
 
+    /// Inspect the exact published write's borrowed external release.
+    /// No wait, ownership transfer or state change. A valid pending
+    /// sync-file returns false; an invalid or failed fence refuses.
+    pub fn releaseReady(self: *Offscreen, receipt: ExportRelease) Error!bool {
+        if (comptime !dmabuf_enabled) return error.PresentationUnavailable;
+        const impl = self.state();
+        if (impl.failed) return error.BackendFailed;
+        const entry = try impl.lookupExport(receipt.write.image);
+        try entry.checkRelease(receipt.write.image, receipt);
+        return export_image.syncFileReady(receipt.fd);
+    }
+
     /// Retire unused storage or storage whose exact external release is
     /// already signalled. GPU completion is independently required.
     /// Caller has retired every external import/borrow of this storage.
@@ -4614,6 +4626,9 @@ test "direct raster export retains exact image and fence ownership" {
         _ = linux.close(acquire);
     };
     try owner.publishExport(write);
+    try std.testing.expect(try owner.releaseReady(.{ .write = write, .fd = -1 }));
+    try std.testing.expectError(error.StaleExport, owner.releaseReady(.{ .write = stale, .fd = -1 }));
+    try std.testing.expectError(error.DescriptorFailure, owner.releaseReady(.{ .write = write, .fd = memory.fd }));
     if (!try owner.pollExport(write)) try owner.finishExport(write);
     try std.testing.expect(try owner.pollExport(write));
     try std.testing.expectEqualDeep(target, owner.currentTarget());
@@ -4641,6 +4656,7 @@ test "direct raster export retains exact image and fence ownership" {
     const reused = try next.submitExport(id, .{ .write = write, .fd = -1 });
     try std.testing.expectError(error.StaleExport, owner.pollExport(write));
     try owner.cancelExport(reused);
+    try std.testing.expectError(error.StaleExport, owner.releaseReady(.{ .write = reused, .fd = -1 }));
     try owner.destroyExport(id, null);
     const small_list = try owner.beginExportList(small);
     try small_list.clear(clear);
