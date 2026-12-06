@@ -258,3 +258,178 @@ test "orthogonal raw crop orientations retain exact clipped sampling" {
     }
     try owner.destroyTexture(texture);
 }
+
+test "fractional raw source windows preserve exact oriented Q16 sampling" {
+    const extent: render.Extent = .{ .width = 19, .height = 13 };
+    const source_extent: render.Extent = .{ .width = 7, .height = 5 };
+    const region: render.FractionalRect = .{ .x = 2.125, .y = 1.625, .width = 3.5, .height = 2.125 };
+    const background: render.Rgb = .{ .red = 17, .green = 53, .blue = 117 };
+    const destination: render.Rect = .{ .x = -2, .y = 2, .width = 17, .height = 9 };
+    const clip: render.Rect = .{ .x = 1, .y = 3, .width = 13, .height = 7 };
+    var words: [35]u32 = undefined;
+    for (&words, 0..) |*word, index| {
+        const i: u32 = @intCast(index);
+        word.* = ((i * 73 + 17) & 255) << 24 |
+            ((i * 31 + 19) & 255) << 16 |
+            ((i * 47 + 29) & 255) << 8 |
+            ((i * 59 + 37) & 255);
+    }
+    const owner = try vulkan.Offscreen.init(std.testing.allocator, .{
+        .extent = extent,
+        .max_commands = 2,
+        .max_textures = 1,
+        .max_texture_bytes = words.len * 4,
+        .mapping_coordinates = 64,
+        .composite = true,
+        .compute_tiles = compute,
+        .max_allocation_bytes = 4 * 1024 * 1024,
+    });
+    defer owner.deinit() catch |err| std.debug.panic("fractional source proof retirement: {t}", .{err});
+    const texture = try owner.allocateTexture(source_extent, .argb8888_premultiplied);
+    const source = try render.PixelView.init(std.mem.sliceAsBytes(&words), .{
+        .extent = source_extent,
+        .stride_bytes = source_extent.width * 4,
+        .max_bytes = words.len * 4,
+        .format = .argb8888_premultiplied,
+    });
+    try owner.updateTexture(texture, .{ .x = 0, .y = 0 }, source);
+    var actual: [19 * 13 * 4]u8 = undefined;
+    const target = try render.Target.init(&actual, .{ .width_px = 19, .height_px = 13, .stride_bytes = 76, .max_bytes = actual.len });
+    const permutations = [8][12]usize{
+        .{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 },
+        .{ 8, 4, 0, 9, 5, 1, 10, 6, 2, 11, 7, 3 },
+        .{ 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0 },
+        .{ 3, 7, 11, 2, 6, 10, 1, 5, 9, 0, 4, 8 },
+        .{ 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8 },
+        .{ 0, 4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11 },
+        .{ 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3 },
+        .{ 11, 7, 3, 10, 6, 2, 9, 5, 1, 8, 4, 0 },
+    };
+    // Independent exact Q16 intervals for the oriented 4x3 envelope.
+    // Raw left=1/8, top=5/8, right margin=3/8, bottom=1/4.
+    const offsets = [8][2]u64{
+        .{ 8192, 40960 },  .{ 16384, 8192 }, .{ 24576, 16384 }, .{ 40960, 24576 },
+        .{ 24576, 40960 }, .{ 40960, 8192 }, .{ 8192, 16384 },  .{ 16384, 24576 },
+    };
+    for (permutations, offsets, 0..) |order, offset, orientation| {
+        const dims: [2]u64 = if (orientation % 2 == 0) .{ 4, 3 } else .{ 3, 4 };
+        const span: [2]u64 = if (orientation % 2 == 0) .{ 229376, 139264 } else .{ 139264, 229376 };
+        for ([_]render.Filter{ .nearest, .linear }) |filter| {
+            for ([_]u8{ 255, 113 }) |opacity| {
+                for ([_]bool{ false, true }) |mapped| {
+                    const logical: vulkan.LogicalDestination = .{
+                        .geometry = try render.Geometry.root(extent, null),
+                        .rect = .{ .x = -1.75, .y = 1.875, .width = 17.5, .height = 9.25 },
+                    };
+                    try owner.draw(background, &.{.{ .sample = .{
+                        .texture = texture,
+                        .fractional_source = region,
+                        .transform = @fromBackingInt(@intCast(orientation)),
+                        .destination = if (mapped) .{ .logical = &logical } else .{ .physical = destination },
+                        .clip = clip,
+                        .filter = filter,
+                        .opacity = opacity,
+                    } }});
+                    try owner.readback(target);
+                    // Independent rational pixel-centre oracle. Both
+                    // destinations have exact 24.8 edges; the entire
+                    // clipped rectangle lies within either destination.
+                    const dest_origin: [2]i64 = if (mapped) .{ -448, 480 } else .{ -512, 512 };
+                    const dest_span: [2]u64 = if (mapped) .{ 4480, 2368 } else .{ 4352, 2304 };
+                    for (0..extent.height) |y| {
+                        for (0..extent.width) |x| {
+                            const ix: i64 = @intCast(x);
+                            const iy: i64 = @intCast(y);
+                            var expected: [4]u8 = .{ background.blue, background.green, background.red, 0 };
+                            if (ix >= clip.x and ix < @as(i64, clip.x) + clip.width and
+                                iy >= clip.y and iy < @as(i64, clip.y) + clip.height)
+                            {
+                                const centres = [2]i64{ ix * 256 + 128, iy * 256 + 128 };
+                                var low: [2]u64 = undefined;
+                                var high: [2]u64 = undefined;
+                                var fractions: [2]u64 = undefined;
+                                for (0..2) |axis| {
+                                    const numerator: u64 = @intCast(centres[axis] - dest_origin[axis]);
+                                    const edge = offset[axis] + (numerator * span[axis] + dest_span[axis] / 2) / dest_span[axis];
+                                    if (filter == .nearest) {
+                                        low[axis] = @min(edge / 65536, dims[axis] - 1);
+                                        high[axis] = low[axis];
+                                        fractions[axis] = 0;
+                                    } else {
+                                        const q = @min(edge -| 32768, (dims[axis] - 1) * 65536);
+                                        low[axis] = q / 65536;
+                                        high[axis] = @min(low[axis] + 1, dims[axis] - 1);
+                                        fractions[axis] = q % 65536;
+                                    }
+                                }
+                                var weighted: [4]u64 = @splat(0);
+                                for (0..2) |row| for (0..2) |col| {
+                                    const sx = if (col == 0) low[0] else high[0];
+                                    const sy = if (row == 0) low[1] else high[1];
+                                    const wx = if (col == 0) 65536 - fractions[0] else fractions[0];
+                                    const wy = if (row == 0) 65536 - fractions[1] else fractions[1];
+                                    const weight = wx * wy * opacity;
+                                    const index = order[sy * dims[0] + sx];
+                                    const pixel = words[(1 + index / 4) * 7 + 2 + index % 4];
+                                    const alpha: u64 = pixel >> 24;
+                                    for ([_]u5{ 0, 8, 16 }, 0..) |shift, channel|
+                                        weighted[channel] += @min(@as(u64, (pixel >> shift) & 255), alpha) * 255 * weight;
+                                    weighted[3] += alpha * weight;
+                                };
+                                const denominator: u64 = 65025 * (@as(u64, 1) << 32);
+                                for (0..3) |channel| expected[channel] = @intCast((weighted[channel] + expected[channel] * (denominator - weighted[3]) + denominator / 2) / denominator);
+                            }
+                            errdefer std.debug.print("fractional crop orientation={d} filter={t} opacity={d} mapped={} compute={} pixel=({d},{d})\n", .{ orientation, filter, opacity, mapped, compute, x, y });
+                            try std.testing.expectEqualSlices(u8, &expected, actual[(y * extent.width + x) * 4 ..][0..4]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const recording = try owner.beginList();
+    try recording.clear(background);
+    var sample: vulkan.Command = .{ .sample = .{
+        .texture = texture,
+        .destination = .{ .physical = .{ .x = 40, .y = 40, .width = 2, .height = 2 } },
+        .fractional_source = region,
+    } };
+    sample.sample.source = source_extent.bounds();
+    try std.testing.expectError(error.InvalidSourceRegion, recording.drawPhysical(sample));
+    sample.sample.source = null;
+    for ([_]render.FractionalRect{
+        .{ .x = -0.25, .y = 0, .width = 1, .height = 1 },
+        .{ .x = 6.75, .y = 4, .width = 0.5, .height = 1 },
+        .{ .x = 0, .y = 0, .width = 0, .height = 1 },
+        .{ .x = std.math.nan(f64), .y = 0, .width = 1, .height = 1 },
+        .{ .x = 0.1, .y = 0, .width = 1, .height = 1 },
+    }) |invalid| {
+        sample.sample.fractional_source = invalid;
+        try std.testing.expectError(error.InvalidSourceRegion, recording.drawPhysical(sample));
+    }
+    try recording.abort();
+
+    // An interval lying entirely inside the last source texel must
+    // never read beyond that texel, even under linear filtering.
+    const tiny: render.FractionalRect = .{ .x = 6.75, .y = 4.75, .width = 0.25, .height = 0.25 };
+    const rect: render.Rect = .{ .x = 0, .y = 0, .width = 2, .height = 2 };
+    try owner.draw(background, &.{.{ .sample = .{
+        .texture = texture,
+        .fractional_source = tiny,
+        .transform = .anti_transpose,
+        .destination = .{ .physical = rect },
+        .filter = .linear,
+    } }});
+    try owner.readback(target);
+    var expected_bytes: [actual.len]u8 = undefined;
+    const expected = try render.Target.init(&expected_bytes, .{ .width_px = 19, .height_px = 13, .stride_bytes = 76, .max_bytes = actual.len });
+    try expected.clear(background);
+    try (try render.Canvas.root(expected)).drawImage(source, .{
+        .source = .{ .x = 6, .y = 4, .width = 1, .height = 1 },
+        .destination = render.FractionalRect.fromRect(rect),
+        .filter = .linear,
+    });
+    try std.testing.expectEqualSlices(u8, &expected_bytes, &actual);
+    try owner.destroyTexture(texture);
+}

@@ -294,12 +294,77 @@ pub const SourceTransform = enum(u3) {
     }
 };
 
+// Normalize fractional raw edges to their enclosing texel support.
+// Q16 is the shared sampling precision; never silently quantize input.
+const FractionalCrop = struct {
+    bounds: render.Rect,
+    start: [2]u32,
+    span: [2]u32,
+
+    fn init(extent: render.Extent, region: render.FractionalRect, transform: SourceTransform) Error!FractionalCrop {
+        const unit: u32 = 65536;
+        const values = [_]f64{ region.x, region.y, region.width, region.height };
+        var fixed: [4]u32 = undefined;
+        for (values, &fixed, 0..) |value, *edge, index| {
+            if (!std.math.isFinite(value) or value < 0 or value > max_sample_side)
+                return error.InvalidSourceRegion;
+            const scaled = value * unit;
+            if (scaled != @trunc(scaled) or (index >= 2 and scaled == 0))
+                return error.InvalidSourceRegion;
+            edge.* = @intFromFloat(scaled);
+        }
+        const right = fixed[0] + fixed[2];
+        const bottom = fixed[1] + fixed[3];
+        if (@as(u64, right) > @as(u64, extent.width) * unit or @as(u64, bottom) > @as(u64, extent.height) * unit)
+            return error.InvalidSourceRegion;
+        const x = fixed[0] / unit;
+        const y = fixed[1] / unit;
+        const bounds = try extent.crop(.{
+            .x = @intCast(x),
+            .y = @intCast(y),
+            .width = (right + unit - 1) / unit - x,
+            .height = (bottom + unit - 1) / unit - y,
+        });
+        const left = fixed[0] % unit;
+        const top = fixed[1] % unit;
+        const trailing_x = bounds.width * unit - left - fixed[2];
+        const trailing_y = bounds.height * unit - top - fixed[3];
+        // Oriented leading margins correspond to the same orthogonal
+        // sourcePosition contract used by both texel executors.
+        const start: [2]u32 = switch (transform) {
+            .normal => .{ left, top },
+            .rotate_cw => .{ trailing_y, left },
+            .rotate_180 => .{ trailing_x, trailing_y },
+            .rotate_ccw => .{ top, trailing_x },
+            .mirror_x => .{ trailing_x, top },
+            .transpose => .{ top, left },
+            .mirror_y => .{ left, trailing_y },
+            .anti_transpose => .{ trailing_y, trailing_x },
+        };
+        const span: [2]u32 = if (@backingInt(transform) & 1 != 0)
+            .{ fixed[3], fixed[2] }
+        else
+            .{ fixed[2], fixed[3] };
+        return .{ .bounds = bounds, .start = start, .span = span };
+    }
+
+    fn fractional(self: FractionalCrop) bool {
+        return self.start[0] % 65536 != 0 or self.start[1] % 65536 != 0 or
+            self.span[0] % 65536 != 0 or self.span[1] % 65536 != 0;
+    }
+};
+
 /// A sampled crop, clipped to target and optional physical clip without
 /// changing the original sampling mapping.
 pub const Sample = struct {
     texture: render.Texture,
-    /// Null selects the entire admitted source image.
+    /// Null selects the entire admitted source image unless a
+    /// fractional_source is provided.
     source: ?render.Rect = null,
+    /// Exact Q16 raw-pixel source region. Mutually exclusive with source.
+    /// Filtering uses texels intersecting the region, clamped at their
+    /// centres. Fractional edges require the existing mapping reservation.
+    fractional_source: ?render.FractionalRect = null,
     transform: SourceTransform = .normal,
     destination: Destination,
     clip: ?render.Rect = null,
@@ -2624,9 +2689,16 @@ const State = struct {
         }
         if (!self.options.composite and sample.opacity != 255) return error.CompositeUnavailable;
         if (sample.clip) |clip| try clip.validate();
-        const crop = try resource.extent.crop(sample.source);
         const transform: SourceTransform = if (kind == .texture) sample.transform else .normal;
+        const fractional_source = if (kind == .texture) sample.fractional_source else null;
+        const normalized: ?FractionalCrop = if (fractional_source) |region| blk: {
+            if (sample.source != null) return error.InvalidSourceRegion;
+            break :blk try FractionalCrop.init(resource.extent, region, transform);
+        } else null;
+        const crop = if (normalized) |region| region.bounds else try resource.extent.crop(sample.source);
         const oriented = transform.oriented(crop);
+        const fractional = if (normalized) |region| region.fractional() else false;
+        if (fractional and self.options.mapping_coordinates == 0) return error.MappingUnavailable;
         var entry: PreparedSample = .{
             .rect = undefined,
             .slot = if (kind == .texture) sample.texture.slot else self.options.max_textures + resource.slot,
@@ -2650,8 +2722,7 @@ const State = struct {
                 .tint = @as(u32, sample.tint.red) << 16 | @as(u32, sample.tint.green) << 8 | sample.tint.blue,
             },
         };
-        var coordinates: u32 = 0;
-        var axes: ?MappedAxes = null;
+        var projection_for_axes: ?render.SamplingProjection = null;
         switch (sample.destination) {
             .physical => |physical| {
                 try physical.validate();
@@ -2659,6 +2730,14 @@ const State = struct {
                 entry.rect = physical.intersect(self.target().extent.bounds()) orelse return;
                 if (sample.clip) |clip| entry.rect = entry.rect.intersect(clip) orelse return;
                 entry.mapping.destination = .{ physical.x, physical.y, @intCast(physical.width), @intCast(physical.height) };
+                if (fractional) {
+                    const extent = self.target().extent;
+                    projection_for_axes = .{
+                        .viewport = .{ .logical = extent, .physical = extent.bounds() },
+                        .absolute = render.FractionalRect.fromRect(physical),
+                        .visible = entry.rect,
+                    };
+                }
             },
             .logical => |logical| {
                 if (self.options.mapping_coordinates == 0) return error.MappingUnavailable;
@@ -2674,7 +2753,7 @@ const State = struct {
                 // not the clipped rectangle. All other mappings retain Q16.
                 const x = destination.x + @as(f64, @floatFromInt(viewport.physical.x));
                 const y = destination.y + @as(f64, @floatFromInt(viewport.physical.y));
-                if (viewport.logical.width == viewport.physical.width and
+                if (!fractional and viewport.logical.width == viewport.physical.width and
                     viewport.logical.height == viewport.physical.height and
                     destination.width == @as(f64, @floatFromInt(oriented.width)) and
                     destination.height == @as(f64, @floatFromInt(oriented.height)) and
@@ -2686,19 +2765,31 @@ const State = struct {
                 {
                     entry.mapping.destination = .{ @intFromFloat(x), @intFromFloat(y), @intCast(oriented.width), @intCast(oriented.height) };
                 } else {
-                    entry.mapping.destination = .{
-                        visible.x,                                        visible.y,
-                        @bitCast(visible.width | (visible.height << 16)), @intCast(self.list.?.coordinates),
-                    };
-                    entry.mapping.linear_filter |= 2;
-                    axes = .{
-                        .mapping = render.sampling_mapping.Mapping.init(projection.viewport, projection.absolute, oriented),
-                        .x = @intCast(visible.x - projection.viewport.physical.x),
-                        .y = @intCast(visible.y - projection.viewport.physical.y),
-                    };
-                    coordinates = visible.width + visible.height;
+                    projection_for_axes = projection;
                 }
             },
+        }
+        var coordinates: u32 = 0;
+        var axes: ?MappedAxes = null;
+        if (projection_for_axes) |projection| {
+            const visible = projection.visible;
+            entry.mapping.destination = .{
+                visible.x,                                        visible.y,
+                @bitCast(visible.width | (visible.height << 16)), @intCast(self.list.?.coordinates),
+            };
+            entry.mapping.linear_filter |= 2;
+            var mapping = render.sampling_mapping.Mapping.init(projection.viewport, projection.absolute, oriented);
+            if (fractional) {
+                const region = normalized.?;
+                mapping.horizontal.source_window = .{ .start = region.start[0], .span = region.span[0] };
+                mapping.vertical.source_window = .{ .start = region.start[1], .span = region.span[1] };
+            }
+            axes = .{
+                .mapping = mapping,
+                .x = @intCast(visible.x - projection.viewport.physical.x),
+                .y = @intCast(visible.y - projection.viewport.physical.y),
+            };
+            coordinates = visible.width + visible.height;
         }
         if (sample.opacity == 0) return;
         try self.append(.{ .sample = entry }, coordinates, axes);

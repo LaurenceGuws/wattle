@@ -250,19 +250,20 @@ geometry, bounded to 8192 pixels per side. Rational inverse mapping matches
 the CPU Q16 rule within those bounds; bilinear uses exact two-axis integer
 weights and one final round-half-up, without requiring shaderInt64. Both
 filters share one sampling implementation. The low-level GPU Sample
-can orient an integral raw crop through all eight orthogonal transforms;
-both executors use the same oriented-texel coordinate helper, including
-physical and mapped destination paths. No rotated intermediate image.
-The crop remains in original storage coordinates; destination geometry
-is expressed after orientation. Nearest and bilinear filtering preserve
-the original clipped destination mapping. The low-level GPU Sample
-can orient an integral raw crop through all eight orthogonal transforms;
-both executors use the same oriented-texel coordinate helper, including
-physical and mapped destination paths. No rotated intermediate image.
-The crop remains in original storage coordinates; destination geometry
-is expressed after orientation. Nearest and bilinear filtering preserve
-the original clipped destination mapping. Source padding and the unused XRGB
-byte are not sampled; clipping does not change the sampling mapping.
+can orient a raw crop through all eight orthogonal transforms; both
+executors share the same oriented-texel coordinate helper. Integral
+source rectangles retain their existing direct and mapped paths.
+An explicit fractional_source selects a mutually exclusive exact Q16
+raw rectangle, validated before clipping. The enclosing texel rectangle
+is only the address/filter support: oriented fractional edge intervals
+feed the existing bounded coordinate tables, with nearest or bilinear
+filtering clamped to the centres of texels intersecting the source.
+Nonrepresentable, empty, conflicting or out-of-bounds regions refuse.
+Fractional source edges require the existing mapping reservation;
+integral fractional_source values normalize to the integral path.
+No rotated or cropped intermediate image. Destination geometry is
+expressed after orientation; clipping never changes the source mapping.
+Source padding and the unused XRGB byte are not sampled.
 Exact source-over compositing is an explicit owner mode. The target is
 also an input attachment, in GENERAL layout; framebuffer-local
 dependencies order overlapping draws without another target image.

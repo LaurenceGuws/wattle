@@ -11,6 +11,9 @@ pub const Axis = struct {
     destination_origin: f64,
     destination_span: f64,
     source_extent: u32,
+    /// Optional Q16 edge interval within the enclosing crop. Null
+    /// preserves the integral crop's original coordinate arithmetic.
+    source_window: ?struct { start: u32, span: u32 } = null,
 
     // One binary64 expression for both scalar and packed generation.
     // Do not reassociate the divisions or replace them with reciprocals:
@@ -27,7 +30,14 @@ pub const Axis = struct {
         const F = @Vector(lanes, f64);
         const unit = @min(@as(F, @splat(1.0)), @max(@as(F, @splat(0.0)), (centres - @as(F, @splat(self.destination_origin))) / @as(F, @splat(self.destination_span))));
         const limit = @as(f64, @floatFromInt(@as(u64, self.source_extent) * weight_one));
-        const result = @floor(unit * @as(F, @splat(limit)) + @as(F, @splat(0.5)));
+        const result = if (self.source_window) |window| blk: {
+            std.debug.assert(window.span > 0 and @as(u64, window.start) + window.span <= @as(u64, self.source_extent) * weight_one);
+            const span: f64 = @floatFromInt(window.span);
+            const start: f64 = @floatFromInt(window.start);
+            // The integer Q16 origin is added after rounding the span.
+            // Preserve the same nearest-edge rounding as integral crops.
+            break :blk @floor(unit * @as(F, @splat(span)) + @as(F, @splat(0.5))) + @as(F, @splat(start));
+        } else @floor(unit * @as(F, @splat(limit)) + @as(F, @splat(0.5)));
         std.debug.assert(@reduce(.And, result <= @as(F, @splat(limit))));
         return result;
     }
