@@ -60,7 +60,7 @@ pub fn admitDevice(physical: vk.VkPhysicalDevice) Error!void {
 
 /// Check the exact extent and explicit modifier for one exportable plane.
 pub fn supports(physical: vk.VkPhysicalDevice, size: render.Extent, modifier: u64) Error!bool {
-    return supportsUsage(physical, size, modifier, vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT, vk.VK_FORMAT_FEATURE_TRANSFER_DST_BIT);
+    return supportsUsage(physical, size, modifier, vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT, vk.VK_FORMAT_FEATURE_TRANSFER_DST_BIT, false);
 }
 
 const render_usage: vk.VkImageUsageFlags = vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
@@ -68,10 +68,16 @@ const render_usage: vk.VkImageUsageFlags = vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BI
 /// Admit the exact direct raster attachment usage and explicit modifier.
 pub fn supportsRender(physical: vk.VkPhysicalDevice, size: render.Extent, modifier: u64, composite: bool) Error!bool {
     const usage = render_usage | (if (composite) @as(vk.VkImageUsageFlags, vk.VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) else 0);
-    return supportsUsage(physical, size, modifier, usage, vk.VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | vk.VK_FORMAT_FEATURE_TRANSFER_SRC_BIT);
+    return supportsUsage(physical, size, modifier, usage, vk.VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | vk.VK_FORMAT_FEATURE_TRANSFER_SRC_BIT, false);
 }
 
-fn supportsUsage(physical: vk.VkPhysicalDevice, size: render.Extent, modifier: u64, usage: vk.VkImageUsageFlags, features: vk.VkFormatFeatureFlags) Error!bool {
+/// Import an explicit single-plane BGRA UNORM allocation for sampling.
+/// The raster source adapter decodes its normalized texels to exact bytes.
+pub fn supportsImport(physical: vk.VkPhysicalDevice, size: render.Extent, modifier: u64) Error!bool {
+    return supportsUsage(physical, size, modifier, vk.VK_IMAGE_USAGE_SAMPLED_BIT, vk.VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT, true);
+}
+
+fn supportsUsage(physical: vk.VkPhysicalDevice, size: render.Extent, modifier: u64, usage: vk.VkImageUsageFlags, features: vk.VkFormatFeatureFlags, importing: bool) Error!bool {
     if (modifier == 0x00ff_ffff_ffff_ffff) return false;
     var list: vk.VkDrmFormatModifierPropertiesListEXT = .{ .sType = vk.VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT };
     // zig-audit: acknowledge ptr_cast
@@ -95,15 +101,37 @@ fn supportsUsage(physical: vk.VkPhysicalDevice, size: render.Extent, modifier: u
         const rc = vk.vkGetPhysicalDeviceImageFormatProperties2(physical, &query, &result);
         if (rc == vk.VK_ERROR_FORMAT_NOT_SUPPORTED) return false;
         try checked(rc);
-        return ep.externalMemoryProperties.externalMemoryFeatures & vk.VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT != 0 and ep.externalMemoryProperties.compatibleHandleTypes & external != 0 and result.imageFormatProperties.maxExtent.width >= size.width and result.imageFormatProperties.maxExtent.height >= size.height;
+        const required: vk.VkExternalMemoryFeatureFlags = if (importing) vk.VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT else vk.VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
+        return ep.externalMemoryProperties.externalMemoryFeatures & required != 0 and ep.externalMemoryProperties.compatibleHandleTypes & external != 0 and result.imageFormatProperties.maxExtent.width >= size.width and result.imageFormatProperties.maxExtent.height >= size.height;
     }
     return false;
+}
+
+/// Kernel backing identity, independent of duplicated descriptor numbers.
+/// This detects exact DMA-BUF object aliasing, not arbitrary driver aliases.
+pub const StorageIdentity = struct {
+    major: u32,
+    minor: u32,
+    inode: u64,
+};
+
+/// Read the backing identity without mapping or taking ownership.
+pub fn storageIdentity(fd: i32) Error!StorageIdentity {
+    if (fd < 0) return error.DescriptorFailure;
+    var info: linux.Statx = undefined;
+    const rc = linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .INO = true }, &info);
+    if (linux.errno(rc) != .SUCCESS or !info.mask.INO or info.ino == 0) return error.DescriptorFailure;
+    return .{ .major = info.dev_major, .minor = info.dev_minor, .inode = info.ino };
 }
 
 /// Each export image carries its own completion and temporary-import semaphore.
 pub const Image = struct {
     generation: u64,
     info: owner.ExportInfo,
+    storage: StorageIdentity = undefined,
+    // Export once. Some drivers mint distinct DMA-BUF objects on repeated
+    // memory export calls. All owner-issued handles duplicate this object.
+    memory_fd: i32 = -1,
     image: vk.VkImage = null,
     memory: vk.VkDeviceMemory = null,
     // Direct raster targets reuse the existing executor, rather than
@@ -153,11 +181,9 @@ pub const Image = struct {
         var actual: vk.VkImageDrmFormatModifierPropertiesEXT = .{ .sType = vk.VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_PROPERTIES_EXT };
         try checked((get_modifier orelse return error.PresentationUnavailable)(device, image, &actual));
         if (actual.drmFormatModifier != modifier) return error.FormatUnavailable;
-        const fd = try self.memoryFd(device);
-        // zig-audit: acknowledge discard
-        // reason: Linux close consumes this owned fd; retry could close a reused number.
-        defer _ = linux.close(fd);
-        const end = linux.lseek(fd, 0, linux.SEEK.END);
+        self.memory_fd = try self.newMemoryFd(device);
+        self.storage = try storageIdentity(self.memory_fd);
+        const end = linux.lseek(self.memory_fd, 0, linux.SEEK.END);
         if (linux.errno(end) != .SUCCESS or end == 0) return error.DescriptorFailure;
         self.info.fd_bytes = end;
         const sub: vk.VkImageSubresource = .{ .aspectMask = vk.VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT };
@@ -255,8 +281,15 @@ pub const Image = struct {
         if (self.phase == .idle or self.serial != write.serial) return error.StaleExport;
     }
 
-    /// Return a new CLOEXEC memory descriptor.
-    pub fn memoryFd(self: *const Image, device: vk.VkDevice) Error!i32 {
+    /// Duplicate the exact live DMA-BUF object; never mint another alias.
+    pub fn memoryFd(self: *const Image) Error!i32 {
+        if (self.memory_fd < 0) return error.DescriptorFailure;
+        const fd = linux.fcntl(self.memory_fd, linux.F.DUPFD_CLOEXEC, 0);
+        if (linux.errno(fd) != .SUCCESS) return error.DescriptorFailure;
+        return @intCast(fd);
+    }
+
+    fn newMemoryFd(self: *const Image, device: vk.VkDevice) Error!i32 {
         // zig-audit: acknowledge ptr_cast
         // reason: Exact external memory fd function from the live device.
         const get: vk.PFN_vkGetMemoryFdKHR = @ptrCast(vk.vkGetDeviceProcAddr(device, "vkGetMemoryFdKHR"));
@@ -306,22 +339,7 @@ pub const Image = struct {
 
     /// Import only a duplicate; successful Vulkan import owns that duplicate.
     pub fn importRelease(self: *const Image, device: vk.VkDevice, fd: i32) Error!void {
-        // zig-audit: acknowledge ptr_cast
-        // reason: Exact enabled semaphore import entrypoint.
-        const import: vk.PFN_vkImportSemaphoreFdKHR = @ptrCast(vk.vkGetDeviceProcAddr(device, "vkImportSemaphoreFdKHR"));
-        const call = import orelse return error.PresentationUnavailable;
-        const copy: i32 = if (fd == -1) -1 else blk: {
-            const result = linux.fcntl(fd, linux.F.DUPFD_CLOEXEC, 0);
-            if (linux.errno(result) != .SUCCESS) return error.DescriptorFailure;
-            break :blk @intCast(result);
-        };
-        errdefer if (copy >= 0) {
-            // zig-audit: acknowledge discard
-            // reason: Linux close consumes this owned fd; retry could close a reused number.
-            _ = linux.close(copy);
-        };
-        const info: vk.VkImportSemaphoreFdInfoKHR = .{ .sType = vk.VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR, .semaphore = self.reuse, .flags = vk.VK_SEMAPHORE_IMPORT_TEMPORARY_BIT, .handleType = sync_fd, .fd = copy };
-        try checked(call(device, &info));
+        try importSyncFile(device, self.reuse, fd);
     }
 
     /// Retiring a source image invalidates only recordings borrowing
@@ -419,8 +437,34 @@ pub const Image = struct {
         if (self.render_view != null) vk.vkDestroyImageView(device, self.render_view, null);
         if (self.image != null) vk.vkDestroyImage(device, self.image, null);
         if (self.memory != null) vk.vkFreeMemory(device, self.memory, null);
+        if (self.memory_fd >= 0) {
+            // zig-audit: acknowledge discard
+            // reason: This is the owner's single retained backing descriptor.
+            _ = linux.close(self.memory_fd);
+        }
     }
 };
+
+/// Import a borrowed sync-file into an exact binary semaphore. Only
+/// the duplicated descriptor transfers ownership on successful import.
+pub fn importSyncFile(device: vk.VkDevice, semaphore: vk.VkSemaphore, fd: i32) Error!void {
+    // zig-audit: acknowledge ptr_cast
+    // reason: Exact enabled semaphore import entrypoint.
+    const import: vk.PFN_vkImportSemaphoreFdKHR = @ptrCast(vk.vkGetDeviceProcAddr(device, "vkImportSemaphoreFdKHR"));
+    const call = import orelse return error.PresentationUnavailable;
+    const copy: i32 = if (fd == -1) -1 else blk: {
+        const result = linux.fcntl(fd, linux.F.DUPFD_CLOEXEC, 0);
+        if (linux.errno(result) != .SUCCESS) return error.DescriptorFailure;
+        break :blk @intCast(result);
+    };
+    errdefer if (copy >= 0) {
+        // zig-audit: acknowledge discard
+        // reason: Linux close consumes this owned fd; retry could close a reused number.
+        _ = linux.close(copy);
+    };
+    const info: vk.VkImportSemaphoreFdInfoKHR = .{ .sType = vk.VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR, .semaphore = semaphore, .flags = vk.VK_SEMAPHORE_IMPORT_TEMPORARY_BIT, .handleType = sync_fd, .fd = copy };
+    try checked(call(device, &info));
+}
 
 fn normalizeCloexec(fd: i32) Error!void {
     const flags = linux.fcntl(fd, linux.F.GETFD, 0);

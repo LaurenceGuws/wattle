@@ -542,7 +542,7 @@ queue/device-wide idle fallback or implicit scheduling. See the
 independent-surface qualification for actual proofs. Genuine device loss and other driver families are not
 yet physically qualified.
 
-### Private explicit DMA-BUF image export
+### Private explicit DMA-BUF image import and export
 
 The opt-in Linux graph `-Dbackends=all -Dvulkan-dmabuf=true`
 admits an explicit physical DRM render-node identity and a bounded
@@ -557,8 +557,10 @@ has no Wayland transport dependency.
 under the same allocation budget as other renderer resources.
 `ExportId` identifies an exact allocation occurrence; `ExportWrite`
 identifies one producer submission. `exportMemory` transfers an
-owned descriptor with checked layout and extent. Caller retains the
-allocation while any external import references it. `queueExport`
+owned duplicate of the allocation's retained DMA-BUF descriptor,
+with checked layout and extent. Export memory only once per allocation;
+subsequent descriptors preserve that kernel object's identity. Caller
+retains the allocation while any external import references it. `queueExport`
 copies the selected completed target on the GPU, with explicit
 FOREIGN ownership transitions. The copy recording is reused only
 for the exact live source image and layout history; source retirement
@@ -580,7 +582,8 @@ The copy and direct-render destinations are distinct explicit
 capabilities; neither operation silently substitutes the other.
 
 This initial direct-render lane requires a complete clear/redraw at
-the selected extent, initialized owned textures, and a compatible
+the selected extent, initialized owned or admitted imported textures,
+and a compatible
 explicit DRM modifier. It refuses preserve, pending cold uploads and
 the compute executor. A pending external release returns
 `ExportBusy` instead of queueing an indefinite consumer wait. A
@@ -588,6 +591,51 @@ refused recording may be aborted or retried; an accepted submission
 consumes it. Compute's integer storage-image export compatibility is
 not established. No arbitrary application buffer import or physical
 display ownership is implied.
+
+Explicit raster source import is opt-in through `DmaBufOptions.max_imports`
+(default zero, at most 64 and no more than `max_textures`). It is not
+admitted with compute tiles or the shared texture memory arena.
+`supportsImport` queries actual modifier-specific sampled-image import
+capability. `importXrgb` borrows one explicit single-plane XRGB8888
+DMA-BUF descriptor, caller-attested matching render-device identity,
+extent, modifier, stride, offset and completed acquire sync-file. The
+-1 acquire sentinel requires the caller's proof of completion. Pending
+acquires are refused, never waited on by admission. The caller must
+serialize the descriptor borrows and grant immutable exclusive GPU
+access in FOREIGN/GENERAL ownership until explicit retirement.
+
+Import binds the original storage with a dedicated Vulkan memory import
+and a BGRA UNORM view. The raster pipeline decodes normalized samples
+to byte values before the existing integer composition/filter math;
+there is no upload, image-copy or conversion pass. Only a duplicate
+of the borrowed memory/acquire descriptor is consumed by Vulkan.
+Import uses the existing texture registry; the full backing byte charge
+is separate in `Info.import_bytes` and included in the aggregate memory
+budget. Imported texture count is reported by `Info.import_count`.
+Duplicate live kernel backing identities and exact owned-export aliases
+are refused. This is not general detection of independently minted
+driver aliases or proof of exporter provenance.
+
+Each submission acquires each admitted sampled source once, waits on its
+first-use binary acquire semaphore, then returns it to FOREIGN/GENERAL
+after the recorded reads. Subsequent submissions may sample the same
+exclusive immutable grant without consuming its acquire twice. The
+ordinary target and direct export both use this source contract.
+`releaseImportedTexture` succeeds only after the last exact GPU fence
+has been observed and no recording is live; it retires the imported
+Vulkan resources and returns the completed grant. Neither aborting a
+frame nor generic texture destruction releases an import. Imported
+texture updates and owner destruction with outstanding imports are
+refused. Failed or unknown GPU work retains the obligation.
+
+The source retirement receipt is CPU-observed completion, not a Wayland
+release event or an exported asynchronous source-release fence. The
+caller must own the surface occurrence, all readers and release merger.
+Concurrent foreign readers, pending native acquires, premultiplied
+ARGB import, arbitrary multi-plane formats, cross-device import and
+physical compositor integration remain unqualified. The current
+foreign-source proof uses independently allocated same-device GPU
+images, not live client surfaces.
 
 Extract the exact binary producer completion with `exportCompletion`
 (owned sync-file or -1 already-signalled sentinel). On known

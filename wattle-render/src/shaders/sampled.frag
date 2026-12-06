@@ -1,5 +1,17 @@
 #version 450
+#ifdef WATTLE_SOURCE_UNORM
+layout(set = 0, binding = 0) uniform sampler2D source_image;
+uvec4 sourceBytes(ivec2 position) {
+    // Exact 8-bit normalized texels recover their original byte values.
+    // No image conversion or intermediate allocation is involved.
+    return uvec4(round(texelFetch(source_image, position, 0) * 255.0));
+}
+#else
 layout(set = 0, binding = 0) uniform usampler2D source_image;
+uvec4 sourceBytes(ivec2 position) {
+    return texelFetch(source_image, position, 0);
+}
+#endif
 layout(push_constant) uniform Mapping {
     ivec4 source;
     ivec4 destination;
@@ -34,7 +46,7 @@ uvec2 rationalEdge(uvec2 numerator, uvec2 denominator) {
 }
 
 Channels bytesAt(ivec2 position) {
-    uvec4 texel = texelFetch(source_image, mapping.source.xy + position, 0);
+    uvec4 texel = sourceBytes(mapping.source.xy + position);
 #ifdef WATTLE_COMPOSITE
     uvec4 rgba = texel;
     if (mapping.source_format == 0u) {
@@ -113,7 +125,7 @@ void main() {
         uvec3 rgb = (weighted.rgb + priorBytes() * (65025u - weighted.a) + 32512u) / 65025u;
         pixel = vec4(vec3(rgb) / 255.0, 0.0);
 #else
-        vec3 rgb = vec3(texelFetch(source_image, mapping.source.xy + ivec2(nearest), 0).rgb) / 255.0;
+        vec3 rgb = vec3(sourceBytes(mapping.source.xy + ivec2(nearest)).rgb) / 255.0;
         pixel = vec4(rgb, 0.0);
 #endif
         return;

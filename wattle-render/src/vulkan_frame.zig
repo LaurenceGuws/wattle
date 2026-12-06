@@ -8,6 +8,8 @@ const vulkan = @import("vulkan");
 pub const TargetId = vulkan.TargetId;
 /// Explicit Linux export device and exact image/write identities.
 pub const DmaBufOptions = vulkan.DmaBufOptions;
+/// Exact committed external XRGB source grant.
+pub const DmaBufSource = vulkan.DmaBufSource;
 /// Selected physical DRM device.
 pub const DmaBufDevice = vulkan.DmaBufDevice;
 /// Exact independently owned exported image.
@@ -202,6 +204,28 @@ pub const Renderer = opaque {
         return self.state().gpu.info();
     }
 
+    /// Query exact explicit-modifier foreign source sampling capability.
+    pub fn supportsImport(self: *Renderer, extent_: render.Extent, modifier: u64) vulkan.Error!bool {
+        return self.state().gpu.supportsImport(extent_, modifier);
+    }
+
+    /// Import an immutable external source into the existing texture owner.
+    pub fn importXrgb(self: *Renderer, source: DmaBufSource) vulkan.Error!render.Texture {
+        const impl = self.state();
+        if (impl.active != null) return error.FrameActive;
+        try impl.requireIdle();
+        try impl.drain();
+        return impl.gpu.importXrgb(source);
+    }
+
+    /// Return the exact source grant after its last GPU read retires.
+    pub fn releaseImportedTexture(self: *Renderer, texture: render.Texture) vulkan.Error!void {
+        const impl = self.state();
+        if (impl.active != null) return error.FrameActive;
+        try impl.requireIdle();
+        return impl.gpu.releaseImportedTexture(texture);
+    }
+
     /// Copy an immutable source into a newly admitted image. With the
     /// explicit cold-upload reservation, creation during recording queues
     /// owned initial bytes rather than waiting for an individual upload.
@@ -262,9 +286,7 @@ pub const Renderer = opaque {
     /// deferred until no recorded command can access the allocation.
     pub fn destroyTexture(self: *Renderer, texture: render.Texture) render.Error!void {
         const impl = self.state();
-        // zig-audit: acknowledge discard
-        // reason: Validate the exact owner and generation before revocation.
-        _ = try impl.metadata(texture);
+        if ((try impl.metadata(texture)).imported) return error.InvalidStorage;
         impl.revoke(texture);
     }
 

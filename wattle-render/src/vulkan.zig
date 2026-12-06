@@ -17,6 +17,7 @@ const max_commands = 64 * 1024;
 const max_sample_side = 8192;
 const max_textures = 4096;
 const max_targets = 64;
+const max_imports = 64;
 const max_mapping_coordinates = 2 * 1024 * 1024;
 
 /// Admission, ownership and GPU operation failures.
@@ -41,6 +42,9 @@ pub const Error = render.Error || std.mem.Allocator.Error || error{
     ExportBusy,
     ExportReleaseRequired,
     ExportCompletionRequired,
+    ImportLimit,
+    ImportBusy,
+    SourceNotReady,
     DescriptorFailure,
     SwapchainBudget,
     PresentationBound,
@@ -128,6 +132,21 @@ pub const DmaBufOptions = struct {
     render_major: u32,
     render_minor: u32,
     max_images: u32,
+    /// Simultaneously retained exclusive XRGB source grants.
+    max_imports: u32 = 0,
+};
+
+/// One explicit single-plane XRGB8888 DMA-BUF source occurrence.
+/// Both descriptors are borrowed. The caller grants an immutable image
+/// in FOREIGN/GENERAL ownership until explicit source retirement.
+pub const DmaBufSource = struct {
+    render_device: u64,
+    extent: render.Extent,
+    modifier: u64,
+    stride: u32,
+    offset: u32,
+    memory_fd: i32,
+    acquire_fd: i32,
 };
 
 /// Exact allocation occurrence; independent of target selection and resizing.
@@ -280,6 +299,9 @@ pub const Info = struct {
     target_count: u32,
     export_bytes: u64,
     export_count: u32,
+    /// Imported backing charges are separate from owned allocations.
+    import_bytes: u64,
+    import_count: u32,
     transfer_bytes: u64,
     texture_bytes: u64,
     /// Budget reserved for the arena, including before physical allocation.
@@ -1134,6 +1156,90 @@ const Image = struct {
         return self;
     }
 
+    fn importXrgb(device: *const Device, source: DmaBufSource, bytes: u64) Error!Image {
+        const linux = std.os.linux;
+        const external = vk.VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+        const plane: vk.VkSubresourceLayout = .{ .offset = source.offset, .rowPitch = source.stride };
+        const modifier: vk.VkImageDrmFormatModifierExplicitCreateInfoEXT = .{
+            .sType = vk.VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
+            .drmFormatModifier = source.modifier,
+            .drmFormatModifierPlaneCount = 1,
+            .pPlaneLayouts = &plane,
+        };
+        const external_info: vk.VkExternalMemoryImageCreateInfo = .{
+            .sType = vk.VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+            .pNext = &modifier,
+            .handleTypes = external,
+        };
+        const info: vk.VkImageCreateInfo = .{
+            .sType = vk.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .pNext = &external_info,
+            .imageType = vk.VK_IMAGE_TYPE_2D,
+            .format = format,
+            .extent = .{ .width = source.extent.width, .height = source.extent.height, .depth = 1 },
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = vk.VK_SAMPLE_COUNT_1_BIT,
+            .tiling = vk.VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+            .usage = vk.VK_IMAGE_USAGE_SAMPLED_BIT,
+            .sharingMode = vk.VK_SHARING_MODE_EXCLUSIVE,
+            .initialLayout = vk.VK_IMAGE_LAYOUT_UNDEFINED,
+        };
+        var self: Image = .{};
+        errdefer self.deinit(device.logical);
+        try checked(vk.vkCreateImage(device.logical, &info, null, &self.handle));
+        var req: vk.VkMemoryRequirements = undefined;
+        vk.vkGetImageMemoryRequirements(device.logical, self.handle, &req);
+        if (req.size == 0 or req.size > bytes) return error.InvalidStorage;
+        // zig-audit: acknowledge ptr_cast
+        // reason: Resolve the exact enabled external-memory FD entrypoint.
+        const get: vk.PFN_vkGetMemoryFdPropertiesKHR = @ptrCast(vk.vkGetDeviceProcAddr(device.logical, "vkGetMemoryFdPropertiesKHR"));
+        var properties: vk.VkMemoryFdPropertiesKHR = .{ .sType = vk.VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR };
+        const rc = (get orelse return error.PresentationUnavailable)(device.logical, external, source.memory_fd, &properties);
+        if (rc == vk.VK_ERROR_INVALID_EXTERNAL_HANDLE) return error.DescriptorFailure;
+        try checked(rc);
+        const memory_type: u32 = for (device.memory.memoryTypes[0..device.memory.memoryTypeCount], 0..) |m, index| {
+            if (req.memoryTypeBits & properties.memoryTypeBits & (@as(u32, 1) << @as(u5, @intCast(index))) != 0 and
+                m.propertyFlags & (vk.VK_MEMORY_PROPERTY_PROTECTED_BIT | vk.VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) == 0) break @intCast(index);
+        } else return error.MemoryTypeUnavailable;
+        const duplicated = linux.fcntl(source.memory_fd, linux.F.DUPFD_CLOEXEC, 0);
+        if (linux.errno(duplicated) != .SUCCESS) return error.DescriptorFailure;
+        const fd: i32 = @intCast(duplicated);
+        var transferred = false;
+        defer if (!transferred) {
+            // zig-audit: acknowledge discard
+            // reason: Import failure leaves the duplicate locally owned.
+            _ = linux.close(fd);
+        };
+        const dedicated: vk.VkMemoryDedicatedAllocateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, .image = self.handle };
+        const import_info: vk.VkImportMemoryFdInfoKHR = .{
+            .sType = vk.VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
+            .pNext = &dedicated,
+            .handleType = external,
+            .fd = fd,
+        };
+        const allocation: vk.VkMemoryAllocateInfo = .{
+            .sType = vk.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .pNext = &import_info,
+            .allocationSize = bytes,
+            .memoryTypeIndex = memory_type,
+        };
+        try checked(vk.vkAllocateMemory(device.logical, &allocation, null, &self.memory));
+        transferred = true;
+        self.bytes = bytes;
+        try checked(vk.vkBindImageMemory(device.logical, self.handle, self.memory, 0));
+        const view: vk.VkImageViewCreateInfo = .{
+            .sType = vk.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .image = self.handle,
+            .viewType = vk.VK_IMAGE_VIEW_TYPE_2D,
+            .format = format,
+            .components = .{ .a = vk.VK_COMPONENT_SWIZZLE_ONE },
+            .subresourceRange = .{ .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1 },
+        };
+        try checked(vk.vkCreateImageView(device.logical, &view, null, &self.view));
+        return self;
+    }
+
     fn createPass(device: vk.VkDevice, composite: bool, preserve: bool) Error!vk.VkRenderPass {
         const attachment: vk.VkAttachmentDescription = .{
             .format = format,
@@ -1317,6 +1423,8 @@ const ActiveList = struct {
     // Exact unselected targets borrowed by admitted sample commands.
     // Target mutation is already excluded until this list/fence retires.
     sampled_targets: u64 = 0,
+    // Indices into the bounded source list, not a second texture registry.
+    imported_reads: u32 = 0,
 };
 
 // Bounded exact coverage of the current dependency group. An intersecting
@@ -1345,9 +1453,10 @@ const Sampling = struct {
     pool: vk.VkDescriptorPool = null,
     layout: vk.VkPipelineLayout = null,
     pipeline: vk.VkPipeline = null,
+    foreign_pipeline: vk.VkPipeline = null,
     rounded_pipeline: vk.VkPipeline = null,
 
-    fn init(device: vk.VkDevice, pass: vk.VkRenderPass, count: u32, composite: bool, mapped: bool, rounded_geometry: bool) Error!Sampling {
+    fn init(device: vk.VkDevice, pass: vk.VkRenderPass, count: u32, composite: bool, mapped: bool, rounded_geometry: bool, imports: bool) Error!Sampling {
         var self: Sampling = .{};
         errdefer self.deinit(device);
         const sampler_info: vk.VkSamplerCreateInfo = .{
@@ -1436,8 +1545,9 @@ const Sampling = struct {
         var layout: vk.VkPipelineLayout = null;
         try checked(vk.vkCreatePipelineLayout(device, &layout_info, null, &layout));
         self.layout = layout;
-        if (count != 0) self.pipeline = try createPipeline(device, pass, layout, composite, mapped, false);
-        if (rounded_geometry) self.rounded_pipeline = try createPipeline(device, pass, layout, true, false, true);
+        if (count != 0) self.pipeline = try createPipeline(device, pass, layout, composite, mapped, false, false);
+        if (imports) self.foreign_pipeline = try createPipeline(device, pass, layout, composite, mapped, false, true);
+        if (rounded_geometry) self.rounded_pipeline = try createPipeline(device, pass, layout, true, false, true, false);
         return self;
     }
 
@@ -1524,10 +1634,16 @@ const Sampling = struct {
         return module;
     }
 
-    fn createPipeline(device: vk.VkDevice, pass: vk.VkRenderPass, layout: vk.VkPipelineLayout, composite: bool, mapped: bool, rounding: bool) Error!vk.VkPipeline {
+    fn createPipeline(device: vk.VkDevice, pass: vk.VkRenderPass, layout: vk.VkPipelineLayout, composite: bool, mapped: bool, rounding: bool, foreign: bool) Error!vk.VkPipeline {
         const vertex = try createShader(device, @embedFile("sampled.vert.spv"));
         defer vk.vkDestroyShaderModule(device, vertex, null);
-        const fragment = if (rounding) try createShader(device, @embedFile("rounded.frag.spv")) else if (mapped)
+        const fragment = if (rounding) try createShader(device, @embedFile("rounded.frag.spv")) else if (foreign) blk: {
+            if (comptime !dmabuf_enabled) return error.PresentationUnavailable;
+            break :blk if (mapped)
+                (if (composite) try createShader(device, @embedFile("unorm-mapped-composite.frag.spv")) else try createShader(device, @embedFile("unorm-mapped-opaque.frag.spv")))
+            else
+                (if (composite) try createShader(device, @embedFile("unorm-composite.frag.spv")) else try createShader(device, @embedFile("unorm-opaque.frag.spv")));
+        } else if (mapped)
             (if (composite) try createShader(device, @embedFile("mapped-composite.frag.spv")) else try createShader(device, @embedFile("mapped-opaque.frag.spv")))
         else
             (if (composite) try createShader(device, @embedFile("composite.frag.spv")) else try createShader(device, @embedFile("opaque.frag.spv")));
@@ -1597,6 +1713,7 @@ const Sampling = struct {
 
     fn deinit(self: *Sampling, device: vk.VkDevice) void {
         if (self.pipeline != null) vk.vkDestroyPipeline(device, self.pipeline, null);
+        if (self.foreign_pipeline != null) vk.vkDestroyPipeline(device, self.foreign_pipeline, null);
         if (self.rounded_pipeline != null) vk.vkDestroyPipeline(device, self.rounded_pipeline, null);
         if (self.layout != null) vk.vkDestroyPipelineLayout(device, self.layout, null);
         if (self.pool != null) vk.vkDestroyDescriptorPool(device, self.pool, null);
@@ -1608,7 +1725,7 @@ const Sampling = struct {
     fn record(self: *const Sampling, command: vk.VkCommandBuffer, options: Options, extent: render.Extent, resources: []const ?Resource, commands: []const Prepared) void {
         var overlap: Overlap = .{};
         var bound_slot: ?u32 = null;
-        var bound: enum { none, sample, rounded } = .none;
+        var bound: enum { none, sample, foreign, rounded } = .none;
         for (commands) |*operation| {
             const rect = switch (operation.*) {
                 .fill => |fill| fill.rect,
@@ -1660,12 +1777,14 @@ const Sampling = struct {
                 continue;
             }
             const sample = &operation.sample;
-            if (bound != .sample) {
-                vk.vkCmdBindPipeline(command, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, self.pipeline);
-                bound = .sample;
-            }
             // Admission resolved the same live slot before recording.
             const resource = &resources[sample.slot].?;
+            const pipeline = if (dmabuf_enabled and resource.foreign != null) self.foreign_pipeline else self.pipeline;
+            const binding: @TypeOf(bound) = if (dmabuf_enabled and resource.foreign != null) .foreign else .sample;
+            if (bound != binding) {
+                vk.vkCmdBindPipeline(command, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+                bound = binding;
+            }
             if (bound_slot != sample.slot) {
                 const sets = [_]vk.VkDescriptorSet{ resource.set, self.frame_set };
                 const count: u32 = if (bound_slot == null and self.frame_set != null) 2 else 1;
@@ -2061,6 +2180,12 @@ const Tiles = struct {
     }
 };
 
+const ForeignRead = struct {
+    storage: export_image.StorageIdentity,
+    acquire: vk.VkSemaphore,
+    wait_pending: bool = true,
+};
+
 const Resource = struct {
     generation: u64,
     extent: render.Extent,
@@ -2069,6 +2194,7 @@ const Resource = struct {
     set: vk.VkDescriptorSet,
     ready: bool = false,
     staged: bool = false,
+    foreign: if (dmabuf_enabled) ?ForeignRead else void = if (dmabuf_enabled) null else {},
 
     fn payload(self: Resource) usize {
         return @as(usize, self.extent.width) * self.extent.height * self.format.bytesPerPixel();
@@ -2188,6 +2314,9 @@ const State = struct {
     exports: if (dmabuf_enabled) []?export_image.Image else void = if (dmabuf_enabled) &.{} else {},
     export_bytes: u64 = 0,
     export_count: u32 = 0,
+    import_count: u32 = 0,
+    import_bytes: u64 = 0,
+    import_slots: if (dmabuf_enabled) [max_imports]u32 else void = if (dmabuf_enabled) undefined else {},
     next_export_generation: u64 = 1,
     next_export_serial: u64 = 1,
     next_wsi_serial: u64 = 1,
@@ -2318,7 +2447,7 @@ const State = struct {
     }
 
     fn targetBudget(self: *const State) u64 {
-        return self.options.max_allocation_bytes - self.target_bytes - self.transfer.bytes - self.texture_commitment - self.export_bytes;
+        return self.options.max_allocation_bytes - self.target_bytes - self.transfer.bytes - self.texture_commitment - self.export_bytes - self.import_bytes;
     }
 
     fn checkTargetCapacity(self: *const State, size: render.Extent, bytes: usize) Error!void {
@@ -2354,7 +2483,7 @@ const State = struct {
     }
 
     fn deinit(self: *State) void {
-        std.debug.assert(self.pending == .none);
+        std.debug.assert(self.pending == .none and self.import_count == 0);
         const device = self.device.logical;
         if (wsi_enabled) {
             if (self.initial_target) |*entry| if (entry.wsi) |*wsi| wsi.deinit(&self.device);
@@ -2523,6 +2652,67 @@ const State = struct {
         if (sample.opacity == 0) return;
         try self.append(.{ .sample = entry }, coordinates, axes);
         if (kind == .target) self.list.?.sampled_targets |= @as(u64, 1) << @as(u6, @intCast(resource.slot));
+        if (comptime dmabuf_enabled and kind == .texture) {
+            if (resource.foreign != null) {
+                const count = self.list.?.imported_reads;
+                if (std.mem.indexOfScalar(u32, self.import_slots[0..count], sample.texture.slot) == null) {
+                    std.debug.assert(count < self.import_count and count < max_imports);
+                    self.import_slots[count] = sample.texture.slot;
+                    self.list.?.imported_reads += 1;
+                }
+            }
+        }
+    }
+
+    fn transitionImportedReads(self: *State, acquire: bool) void {
+        if (comptime !dmabuf_enabled) return;
+        for (self.import_slots[0..self.list.?.imported_reads]) |slot| {
+            const resource = &self.resources.slots[slot].?;
+            const barrier: vk.VkImageMemoryBarrier = .{
+                .sType = vk.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .srcAccessMask = if (acquire) 0 else vk.VK_ACCESS_SHADER_READ_BIT,
+                .dstAccessMask = if (acquire) vk.VK_ACCESS_SHADER_READ_BIT else 0,
+                .oldLayout = if (acquire) vk.VK_IMAGE_LAYOUT_GENERAL else vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                .newLayout = if (acquire) vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL else vk.VK_IMAGE_LAYOUT_GENERAL,
+                .srcQueueFamilyIndex = if (acquire) vk.VK_QUEUE_FAMILY_FOREIGN_EXT else self.device.family,
+                .dstQueueFamilyIndex = if (acquire) self.device.family else vk.VK_QUEUE_FAMILY_FOREIGN_EXT,
+                .image = resource.image.handle,
+                .subresourceRange = .{ .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1 },
+            };
+            vk.vkCmdPipelineBarrier(self.command, if (acquire) vk.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT else vk.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, if (acquire) vk.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT else vk.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, null, 0, null, 1, &barrier);
+        }
+    }
+
+    const Waits = struct {
+        count: u32 = 0,
+        semaphores: [if (dmabuf_enabled) max_imports + 1 else 1]vk.VkSemaphore = undefined,
+        stages: [if (dmabuf_enabled) max_imports + 1 else 1]vk.VkPipelineStageFlags = undefined,
+
+        fn append(self: *Waits, semaphore: vk.VkSemaphore) void {
+            self.semaphores[self.count] = semaphore;
+            self.stages[self.count] = vk.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+            self.count += 1;
+        }
+    };
+
+    fn readWaits(self: *State, destination: vk.VkSemaphore, sources: bool) Waits {
+        var waits: Waits = .{};
+        if (destination != null) waits.append(destination);
+        if (comptime dmabuf_enabled) {
+            if (sources) {
+                for (self.import_slots[0..self.list.?.imported_reads]) |slot| {
+                    const foreign = self.resources.slots[slot].?.foreign.?;
+                    if (foreign.wait_pending) waits.append(foreign.acquire);
+                }
+            }
+        }
+        return waits;
+    }
+
+    fn readsQueued(self: *State) void {
+        if (comptime !dmabuf_enabled) return;
+        for (self.import_slots[0..self.list.?.imported_reads]) |slot|
+            self.resources.slots[slot].?.foreign.?.wait_pending = false;
     }
 
     fn transitionSampledTargets(self: *State, to_sample: bool) void {
@@ -2604,13 +2794,18 @@ const State = struct {
         errdefer self.failed = true;
         try checked(vk.vkEndCommandBuffer(self.command));
         try checked(vk.vkResetFences(self.device.logical, 1, &self.fence));
+        const waits = self.readWaits(null, kind == .draw);
         const info: vk.VkSubmitInfo = .{
             .sType = vk.VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .waitSemaphoreCount = waits.count,
+            .pWaitSemaphores = &waits.semaphores,
+            .pWaitDstStageMask = &waits.stages,
             .commandBufferCount = 1,
             .pCommandBuffers = &self.command,
         };
         try checked(vk.vkQueueSubmit(self.device.queue, 1, &info, self.fence));
         self.pending = kind;
+        if (kind == .draw) self.readsQueued();
     }
 
     fn submit(self: *State, kind: Pending) Error!void {
@@ -2686,6 +2881,8 @@ pub const Offscreen = opaque {
         if (options.dmabuf) |config| {
             if (!dmabuf_enabled or options.wayland != null) return error.PresentationUnavailable;
             if (config.max_images == 0 or config.max_images > 32) return error.ExportLimit;
+            if (config.max_imports > max_imports or config.max_imports > options.max_textures) return error.ImportLimit;
+            if (config.max_imports != 0 and (options.compute_tiles or options.texture_pool_bytes != 0)) return error.PresentationUnavailable;
         }
         if (wsi_enabled) {
             if (options.wayland) |surface| {
@@ -2783,7 +2980,7 @@ pub const Offscreen = opaque {
         if (compute_enabled and options.compute_tiles) {
             impl.tiles = try Tiles.init(allocator, &impl.device, impl.target().image.view, impl.transfer, tile_bytes / 4, options.overlap_upload_bytes, options.rounded_geometry);
         } else if (options.max_textures != 0 or options.rounded_geometry) {
-            impl.sampling = try Sampling.init(impl.device.logical, impl.pass, options.max_textures, options.composite, mapping_bytes != 0, options.rounded_geometry);
+            impl.sampling = try Sampling.init(impl.device.logical, impl.pass, options.max_textures, options.composite, mapping_bytes != 0, options.rounded_geometry, if (options.dmabuf) |config| config.max_imports != 0 else false);
             impl.bindTarget(impl.target().image.view, impl.transfer, true);
         }
         const pool_info: vk.VkCommandPoolCreateInfo = .{
@@ -2823,6 +3020,7 @@ pub const Offscreen = opaque {
     pub fn deinit(self: *Offscreen) Error!void {
         const impl = self.state();
         if (impl.export_count != 0) return error.ExportBusy;
+        if (impl.import_count != 0) return error.ImportBusy;
         // Destruction may explicitly cancel a known acquired image or
         // finish an enqueued present. A timeout keeps this owner alive.
         if (wsi_enabled) if (impl.selectedWsi()) |wsi| {
@@ -2854,6 +3052,8 @@ pub const Offscreen = opaque {
             .target_count = impl.target_count,
             .export_count = impl.export_count,
             .export_bytes = impl.export_bytes,
+            .import_count = impl.import_count,
+            .import_bytes = impl.import_bytes,
             .transfer_bytes = impl.transfer.bytes,
             .texture_bytes = if (impl.texture_memory.capacity != 0 and impl.texture_memory.memory == null) 0 else impl.texture_commitment,
             .texture_pool_bytes = impl.texture_memory.capacity,
@@ -3026,12 +3226,13 @@ pub const Offscreen = opaque {
         extent: render.Extent,
         format: render.PixelFormat,
         ready: bool,
+        imported: bool,
     };
 
     /// Resolve an exact handle without accessing or mutating GPU memory.
     pub fn textureInfo(self: *Offscreen, texture: render.Texture) render.Error!TextureInfo {
         const resource = try self.state().resources.lookup(texture);
-        return .{ .extent = resource.extent, .format = resource.format, .ready = resource.ready };
+        return .{ .extent = resource.extent, .format = resource.format, .ready = resource.ready, .imported = if (dmabuf_enabled) resource.foreign != null else false };
     }
 
     /// Refuse pending or failed GPU work. A live host-only list may
@@ -3056,6 +3257,82 @@ pub const Offscreen = opaque {
         const impl = self.state();
         if (impl.wsiBusy() or impl.pending == .export_write) return error.GpuBusy;
         try impl.wait();
+    }
+
+    /// Query exact foreign-source sampling capability.
+    pub fn supportsImport(self: *Offscreen, extent: render.Extent, modifier: u64) Error!bool {
+        if (comptime !dmabuf_enabled) return error.PresentationUnavailable;
+        const impl = self.state();
+        const config = impl.options.dmabuf orelse return false;
+        if (config.max_imports == 0) return false;
+        try extent.validate();
+        return export_image.supportsImport(impl.device.physical, extent, modifier);
+    }
+
+    /// Borrow one committed opaque image without uploading its pixels.
+    /// The caller retains the exclusive immutable grant until
+    /// releaseImportedTexture succeeds. An unready acquire never queues.
+    pub fn importXrgb(self: *Offscreen, source: DmaBufSource) Error!render.Texture {
+        if (comptime !dmabuf_enabled) return error.PresentationUnavailable;
+        const impl = self.state();
+        try self.requireIdle();
+        if (impl.list != null) return error.FrameActive;
+        const config = impl.options.dmabuf orelse return error.PresentationUnavailable;
+        if (config.max_imports == 0 or impl.import_count == config.max_imports) return error.ImportLimit;
+        if (source.render_device != (try self.dmabufDevice()).render) return error.WrongOwner;
+        try source.extent.validate();
+        if (source.extent.width > max_sample_side or source.extent.height > max_sample_side) return error.InvalidExtent;
+        const payload = @as(usize, source.extent.width) * source.extent.height * 4;
+        if (payload > impl.options.max_texture_bytes or payload > std.math.maxInt(usize) - impl.usage.texture_bytes) return error.TextureBudget;
+        if (source.stride < @as(u64, source.extent.width) * 4) return error.InvalidStride;
+        if (!try export_image.syncFileReady(source.acquire_fd)) return error.SourceNotReady;
+        const linux = std.os.linux;
+        const storage = try export_image.storageIdentity(source.memory_fd);
+        for (impl.resources.slots) |slot| {
+            if (slot) |resource| if (resource.foreign) |foreign| {
+                if (std.meta.eql(foreign.storage, storage)) return error.AliasedStorage;
+            };
+        }
+        for (impl.exports) |slot| {
+            if (slot) |entry| if (std.meta.eql(entry.storage, storage)) return error.AliasedStorage;
+        }
+        const bytes = linux.lseek(source.memory_fd, 0, linux.SEEK.END);
+        if (linux.errno(bytes) != .SUCCESS or bytes == 0) return error.DescriptorFailure;
+        if (source.offset >= bytes or @as(u64, source.stride) * source.extent.height > bytes - source.offset) return error.InvalidStorage;
+        if (bytes > impl.targetBudget()) return error.MemoryBudget;
+        if (!try self.supportsImport(source.extent, source.modifier)) return error.FormatUnavailable;
+        const handle = try impl.resources.next();
+        var image = Image.importXrgb(&impl.device, source, bytes) catch |err| {
+            if (err == error.DeviceLost) impl.failed = true;
+            return err;
+        };
+        errdefer image.deinit(impl.device.logical);
+        const semaphore_info: vk.VkSemaphoreCreateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+        var acquire: vk.VkSemaphore = null;
+        try impl.checkExportResult(vk.vkCreateSemaphore(impl.device.logical, &semaphore_info, null, &acquire));
+        errdefer vk.vkDestroySemaphore(impl.device.logical, acquire, null);
+        export_image.importSyncFile(impl.device.logical, acquire, source.acquire_fd) catch |err| {
+            if (err == error.DeviceLost) impl.failed = true;
+            return err;
+        };
+        const set = impl.sampling.allocateSet(impl.device.logical, image.view) catch |err| {
+            if (err == error.DeviceLost) impl.failed = true;
+            return err;
+        };
+        impl.resources.insert(handle, .{
+            .generation = handle.generation,
+            .extent = source.extent,
+            .format = .xrgb8888,
+            .image = image,
+            .set = set,
+            .ready = true,
+            .foreign = .{ .storage = storage, .acquire = acquire },
+        });
+        impl.import_count += 1;
+        impl.import_bytes += bytes;
+        impl.usage.textures += 1;
+        impl.usage.texture_bytes += payload;
+        return handle;
     }
 
     /// Allocate one image and descriptor with an explicit identity. Its
@@ -3146,17 +3423,36 @@ pub const Offscreen = opaque {
     /// Retire an exact texture only with no live list or pending submission. No slot
     /// or descriptor is reused before the GPU has completed its last use.
     pub fn destroyTexture(self: *Offscreen, texture: render.Texture) Error!void {
+        return self.retireTexture(texture, false);
+    }
+
+    /// Return the exclusive source grant only after all GPU reads retire.
+    /// Success is the exact completed-release receipt for this occurrence.
+    /// No generic texture retirement or frame abort releases the grant.
+    pub fn releaseImportedTexture(self: *Offscreen, texture: render.Texture) Error!void {
+        if (comptime !dmabuf_enabled) return error.PresentationUnavailable;
+        return self.retireTexture(texture, true);
+    }
+
+    fn retireTexture(self: *Offscreen, texture: render.Texture, imported: bool) Error!void {
         const impl = self.state();
         if (impl.failed) return error.BackendFailed;
         if (impl.pending != .none or impl.wsiBusy()) return error.GpuBusy;
         if (impl.list != null) return error.FrameActive;
         const resource = try impl.resources.lookup(texture);
+        if (imported != (if (dmabuf_enabled) resource.foreign != null else false)) return error.InvalidStorage;
         if (!impl.options.compute_tiles) checked(vk.vkFreeDescriptorSets(impl.device.logical, impl.sampling.pool, 1, &resource.set)) catch |err| {
             if (err == error.DeviceLost) impl.failed = true;
             return err;
         };
         if (resource.staged) impl.cold.cancel(texture.slot);
-        if (resource.image.shared == null) impl.texture_commitment -= resource.image.bytes;
+        if (comptime dmabuf_enabled) {
+            if (resource.foreign) |foreign| {
+                vk.vkDestroySemaphore(impl.device.logical, foreign.acquire, null);
+                impl.import_count -= 1;
+                impl.import_bytes -= resource.image.bytes;
+            } else if (resource.image.shared == null) impl.texture_commitment -= resource.image.bytes;
+        } else if (resource.image.shared == null) impl.texture_commitment -= resource.image.bytes;
         impl.usage.texture_bytes -= resource.payload();
         impl.usage.textures -= 1;
         resource.image.deinit(impl.device.logical);
@@ -3172,6 +3468,9 @@ pub const Offscreen = opaque {
         if (impl.pending != .none or impl.wsiBusy()) return error.GpuBusy;
         const resource = try impl.resources.lookup(texture);
         if (resource.staged) return error.TextureUnavailable;
+        if (comptime dmabuf_enabled) {
+            if (resource.foreign != null) return error.InvalidStorage;
+        }
         // Only first upload of an unreferenced image can occur during
         // admission. Existing prepared sources remain immutable.
         if (impl.list) |active| {
@@ -3363,7 +3662,7 @@ pub const Offscreen = opaque {
     pub fn exportMemory(self: *Offscreen, id: ExportId) Error!ExportMemory {
         const impl = self.state();
         const entry = try impl.lookupExport(id);
-        return .{ .info = entry.info, .fd = try entry.memoryFd(impl.device.logical) };
+        return .{ .info = entry.info, .fd = try entry.memoryFd() };
     }
 
     /// Queue an exact GPU copy from the selected completed target.
@@ -3407,12 +3706,12 @@ pub const Offscreen = opaque {
             if (err == error.DeviceLost) impl.failed = true;
             return err;
         };
-        const stage: vk.VkPipelineStageFlags = vk.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        const waits = impl.readWaits(if (release != null) entry.reuse else null, impl.list != null);
         const submission: vk.VkSubmitInfo = .{
             .sType = vk.VK_STRUCTURE_TYPE_SUBMIT_INFO,
-            .waitSemaphoreCount = if (release != null) 1 else 0,
-            .pWaitSemaphores = if (release != null) &entry.reuse else null,
-            .pWaitDstStageMask = if (release != null) &stage else null,
+            .waitSemaphoreCount = waits.count,
+            .pWaitSemaphores = &waits.semaphores,
+            .pWaitDstStageMask = &waits.stages,
             .commandBufferCount = 1,
             .pCommandBuffers = &command,
             .signalSemaphoreCount = 1,
@@ -3431,6 +3730,7 @@ pub const Offscreen = opaque {
             return err;
         };
         impl.pending = .{ .export_write = id.slot };
+        if (impl.list != null) impl.readsQueued();
         entry.serial = serial;
         entry.phase = .submitted;
         impl.next_export_serial += 1;
@@ -3652,6 +3952,7 @@ pub const Recording = struct {
         impl.list.?.load = .{ .clear = color };
         impl.list.?.upload = null;
         impl.list.?.sampled_targets = 0;
+        impl.list.?.imported_reads = 0;
     }
 
     /// Retain the selected completed image and discard earlier unsubmitted
@@ -3668,6 +3969,7 @@ pub const Recording = struct {
         impl.list.?.load = .preserve;
         impl.list.?.upload = null;
         impl.list.?.sampled_targets = 0;
+        impl.list.?.imported_reads = 0;
     }
 
     /// Admit a command already expressed in physical target coordinates.
@@ -3876,6 +4178,7 @@ pub const Recording = struct {
             impl.target().ready = false;
         }
         impl.recordCold(coordinate_bytes);
+        impl.transitionImportedReads(true);
         const extent = impl.target().extent;
         const clear_value = if (load == .clear) clearColor(load.clear) else std.mem.zeroes(vk.VkClearValue);
         const begin: vk.VkRenderPassBeginInfo = .{
@@ -3889,6 +4192,7 @@ pub const Recording = struct {
         vk.vkCmdBeginRenderPass(impl.command, &begin, vk.VK_SUBPASS_CONTENTS_INLINE);
         impl.sampling.record(impl.command, impl.options, extent, impl.resources.slots, commands);
         vk.vkCmdEndRenderPass(impl.command);
+        impl.transitionImportedReads(false);
         if (destination) |entry| entry.releaseRender(impl.command, impl.device.family);
     }
 };
@@ -4009,42 +4313,45 @@ test "logical swapchain reservation bounds both generations and returned image c
     try std.testing.expectError(error.ArithmeticOverflow, swapchainPayload(.{ .width = std.math.maxInt(u32), .height = std.math.maxInt(u32) }, 8));
 }
 
+fn directExportProofAdmission(extent: render.Extent, imports: bool) !struct { config: DmaBufOptions, modifier: u64 } {
+    var device = try Device.init(0, false, null, null);
+    defer device.deinit();
+    const identity = (try export_image.deviceIdentity(device.physical)) orelse return error.SkipZigTest;
+    const config: DmaBufOptions = .{
+        .render_major = @intCast(((identity.render >> 8) & 0xfff) | ((identity.render >> 32) & ~@as(u64, 0xfff))),
+        .render_minor = @intCast((identity.render & 0xff) | ((identity.render >> 12) & ~@as(u64, 0xff))),
+        .max_images = 1,
+    };
+    const admitted = export_image.admitDevice(device.physical);
+    const modifier: ?u64 = blk: {
+        admitted catch break :blk null;
+        var properties: vk.VkDrmFormatModifierPropertiesListEXT = .{ .sType = vk.VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT };
+        // zig-audit: acknowledge ptr_cast
+        // reason: Query the actual physical device's explicit modifier table.
+        var query: vk.VkFormatProperties2 = .{ .sType = vk.VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, .pNext = @ptrCast(&properties) };
+        vk.vkGetPhysicalDeviceFormatProperties2(device.physical, format, &query);
+        var available: [256]vk.VkDrmFormatModifierPropertiesEXT = undefined;
+        if (properties.drmFormatModifierCount > available.len) break :blk null;
+        properties.pDrmFormatModifierProperties = &available;
+        vk.vkGetPhysicalDeviceFormatProperties2(device.physical, format, &query);
+        if (properties.drmFormatModifierCount > available.len) break :blk null;
+        for (available[0..properties.drmFormatModifierCount]) |entry| {
+            if (try export_image.supportsRender(device.physical, extent, entry.drmFormatModifier, true) and
+                (!imports or try export_image.supportsImport(device.physical, extent, entry.drmFormatModifier)))
+                break :blk entry.drmFormatModifier;
+        }
+        break :blk null;
+    };
+    return .{ .config = config, .modifier = modifier orelse return error.SkipZigTest };
+}
+
 // Hardware qualification uses the same physical-device capabilities as
 // the runtime. No fixed GPU model, node number or modifier in the test.
 test "direct raster export retains exact image and fence ownership" {
     if (comptime !dmabuf_enabled or !@import("executor_selection").hardware_tests) return error.SkipZigTest;
     const linux = std.os.linux;
     const extent: render.Extent = .{ .width = 64, .height = 48 };
-    const admission = probe: {
-        var device = try Device.init(0, false, null, null);
-        defer device.deinit();
-        const identity = (try export_image.deviceIdentity(device.physical)) orelse return error.SkipZigTest;
-        const config: DmaBufOptions = .{
-            .render_major = @intCast(((identity.render >> 8) & 0xfff) | ((identity.render >> 32) & ~@as(u64, 0xfff))),
-            .render_minor = @intCast((identity.render & 0xff) | ((identity.render >> 12) & ~@as(u64, 0xff))),
-            .max_images = 1,
-        };
-        const admitted = export_image.admitDevice(device.physical);
-        const modifier: ?u64 = blk: {
-            admitted catch break :blk null;
-            var properties: vk.VkDrmFormatModifierPropertiesListEXT = .{ .sType = vk.VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT };
-            // zig-audit: acknowledge ptr_cast
-            // reason: Query the actual physical device's explicit modifier table.
-            var query: vk.VkFormatProperties2 = .{ .sType = vk.VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, .pNext = @ptrCast(&properties) };
-            vk.vkGetPhysicalDeviceFormatProperties2(device.physical, format, &query);
-            var available: [256]vk.VkDrmFormatModifierPropertiesEXT = undefined;
-            if (properties.drmFormatModifierCount > available.len) break :blk null;
-            properties.pDrmFormatModifierProperties = &available;
-            vk.vkGetPhysicalDeviceFormatProperties2(device.physical, format, &query);
-            if (properties.drmFormatModifierCount > available.len) break :blk null;
-            for (available[0..properties.drmFormatModifierCount]) |entry| {
-                if (try export_image.supportsRender(device.physical, extent, entry.drmFormatModifier, true))
-                    break :blk entry.drmFormatModifier;
-            }
-            break :blk null;
-        };
-        break :probe .{ .config = config, .modifier = modifier orelse return error.SkipZigTest };
-    };
+    const admission = try directExportProofAdmission(extent, false);
     const owner = try Offscreen.init(std.testing.allocator, .{
         .extent = extent,
         .max_allocation_bytes = 16 * 1024 * 1024,
@@ -4124,4 +4431,111 @@ test "direct raster export retains exact image and fence ownership" {
     try std.testing.expectError(error.StaleExport, owner.pollExport(write));
     try owner.cancelExport(reused);
     try owner.destroyExport(id, null);
+}
+
+test "foreign raster grant retains original backing until exact read retirement" {
+    if (comptime !dmabuf_enabled or !@import("executor_selection").hardware_tests) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const extent: render.Extent = .{ .width = 64, .height = 48 };
+    const admission = try directExportProofAdmission(extent, true);
+    const producer = try Offscreen.init(std.testing.allocator, .{
+        .extent = extent,
+        .max_allocation_bytes = 16 * 1024 * 1024,
+        .max_commands = 4,
+        .max_textures = 1,
+        .max_texture_bytes = 4,
+        .composite = true,
+        .mapping_coordinates = 128,
+        .dmabuf = admission.config,
+    });
+    defer producer.deinit() catch |err| std.debug.panic("source proof retirement: {t}", .{err});
+    var config = admission.config;
+    config.max_imports = 2;
+    const consumer = try Offscreen.init(std.testing.allocator, .{
+        .extent = extent,
+        .max_allocation_bytes = 16 * 1024 * 1024,
+        .max_commands = 4,
+        .max_textures = 2,
+        .max_texture_bytes = 64 * 48 * 4,
+        .composite = true,
+        .mapping_coordinates = 128,
+        .dmabuf = config,
+    });
+    defer consumer.deinit() catch |err| std.debug.panic("reader proof retirement: {t}", .{err});
+    const id = try producer.createRenderExport(extent, admission.modifier);
+    const memory = try producer.exportMemory(id);
+    // zig-audit: acknowledge discard
+    // reason: Close consumes the owned descriptor even on error.
+    defer _ = linux.close(memory.fd);
+    const duplicate = try producer.exportMemory(id);
+    // zig-audit: acknowledge discard
+    // reason: Close consumes the owned descriptor even on error.
+    defer _ = linux.close(duplicate.fd);
+    try std.testing.expectEqualDeep(try export_image.storageIdentity(memory.fd), try export_image.storageIdentity(duplicate.fd));
+    const list = try producer.beginList();
+    const red: render.Rgb = .{ .red = 231, .green = 17, .blue = 5 };
+    try list.clear(red);
+    const write = try list.submitExport(id, null);
+    const acquire = try producer.exportCompletion(write);
+    defer if (acquire >= 0) {
+        // zig-audit: acknowledge discard
+        // reason: Import borrows rather than consumes this descriptor.
+        _ = linux.close(acquire);
+    };
+    try producer.publishExport(write);
+    try producer.finishExport(write);
+    const source: DmaBufSource = .{
+        .render_device = (try producer.dmabufDevice()).render,
+        .extent = extent,
+        .modifier = admission.modifier,
+        .stride = memory.info.stride,
+        .offset = memory.info.offset,
+        .memory_fd = memory.fd,
+        .acquire_fd = acquire,
+    };
+    const texture = try consumer.importXrgb(source);
+    var alias = source;
+    alias.memory_fd = duplicate.fd;
+    try std.testing.expectError(error.AliasedStorage, consumer.importXrgb(alias));
+    try std.testing.expectError(error.ImportBusy, consumer.deinit());
+    try std.testing.expectError(error.InvalidStorage, consumer.destroyTexture(texture));
+    try std.testing.expectEqual(@as(u32, 1), consumer.info().import_count);
+    try std.testing.expectEqual(memory.info.fd_bytes, consumer.info().import_bytes);
+    const sample: Command = .{ .sample = .{
+        .texture = texture,
+        .destination = .{ .physical = .{ .x = 0, .y = 0, .width = extent.width, .height = extent.height } },
+    } };
+    const abandoned = try consumer.beginList();
+    try abandoned.clear(red);
+    try abandoned.drawPhysical(sample);
+    try std.testing.expectError(error.FrameActive, consumer.releaseImportedTexture(texture));
+    try abandoned.abort();
+    const black: render.Rgb = .{ .red = 0, .green = 0, .blue = 0 };
+    var pixels: [64 * 48 * 4]u8 = undefined;
+    const target = try render.Target.init(&pixels, .{
+        .width_px = extent.width,
+        .height_px = extent.height,
+        .stride_bytes = extent.width * 4,
+        .max_bytes = pixels.len,
+    });
+    // The second draw uses the same immutable grant, not a second
+    // consumption of its binary acquire semaphore.
+    for (0..2) |_| {
+        try consumer.submitDraw(black, &.{ sample, sample });
+        try std.testing.expectError(error.GpuBusy, consumer.releaseImportedTexture(texture));
+        try consumer.wait();
+        try consumer.readback(target);
+        for (0..64 * 48) |i| try std.testing.expectEqualSlices(u8, &.{ 5, 17, 231, 0 }, pixels[i * 4 ..][0..4]);
+    }
+    try consumer.releaseImportedTexture(texture);
+    try std.testing.expectEqual(@as(u32, 0), consumer.info().import_count);
+    try std.testing.expectEqual(@as(u64, 0), consumer.info().import_bytes);
+    try std.testing.expectError(error.StaleTexture, consumer.releaseImportedTexture(texture));
+    // This fixture alone owns every reader, and observed its retirement.
+    // It may therefore attest an already-complete foreign release.
+    const next = try producer.beginList();
+    try next.clear(black);
+    const reused = try next.submitExport(id, .{ .write = write, .fd = -1 });
+    try producer.cancelExport(reused);
+    try producer.destroyExport(id, null);
 }

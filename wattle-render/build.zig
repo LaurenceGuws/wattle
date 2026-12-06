@@ -93,10 +93,15 @@ pub fn build(b: *std.Build) void {
         gpu.addImport("vulkan_abi", abi.createModule());
         gpu.linkSystemLibrary("vulkan", .{});
         const bench = b.step("vulkan-bench-build", "Build matched CPU and Vulkan sampling benchmarks");
-        for ([_][]const u8{ "sampled.vert", "opaque.frag", "composite.frag", "mapped-opaque.frag", "mapped-composite.frag", "rounded.frag" }) |name| {
+        const shaders = [_][]const u8{ "sampled.vert", "opaque.frag", "composite.frag", "mapped-opaque.frag", "mapped-composite.frag", "rounded.frag", "unorm-opaque.frag", "unorm-composite.frag", "unorm-mapped-opaque.frag", "unorm-mapped-composite.frag" };
+        for (shaders) |name| {
+            const unorm = std.mem.startsWith(u8, name, "unorm-");
+            if (unorm and !selection.dmabuf) continue;
+            const variant = if (unorm) name["unorm-".len..] else name;
             const compile = b.addSystemCommand(&.{ "glslangValidator", "-V", "--target-env", "vulkan1.1" });
-            const composite = std.mem.endsWith(u8, name, "composite.frag");
-            if (std.mem.startsWith(u8, name, "mapped-")) compile.addArg("-DWATTLE_MAPPED=1");
+            const composite = std.mem.endsWith(u8, variant, "composite.frag");
+            if (unorm) compile.addArg("-DWATTLE_SOURCE_UNORM=1");
+            if (std.mem.startsWith(u8, variant, "mapped-")) compile.addArg("-DWATTLE_MAPPED=1");
             if (composite) compile.addArg("-DWATTLE_COMPOSITE=1");
             compile.addFileArg(b.path(b.fmt("src/shaders/{s}", .{if (std.mem.eql(u8, name, "sampled.vert") or std.mem.eql(u8, name, "rounded.frag")) name else "sampled.frag"})));
             if (std.mem.eql(u8, name, "rounded.frag")) compile.addFileInput(b.path("src/shaders/rounded.glsl"));
