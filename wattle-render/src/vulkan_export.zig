@@ -71,6 +71,12 @@ pub fn supportsRender(physical: vk.VkPhysicalDevice, size: render.Extent, modifi
     return supportsUsage(physical, format, size, modifier, usage, vk.VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | vk.VK_FORMAT_FEATURE_TRANSFER_SRC_BIT, false);
 }
 
+/// Admit the exact direct raster attachment usage for imported memory.
+pub fn supportsRenderImport(physical: vk.VkPhysicalDevice, size: render.Extent, modifier: u64, composite: bool) Error!bool {
+    const usage = render_usage | (if (composite) @as(vk.VkImageUsageFlags, vk.VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) else 0);
+    return supportsUsage(physical, format, size, modifier, usage, vk.VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | vk.VK_FORMAT_FEATURE_TRANSFER_SRC_BIT, true);
+}
+
 /// Admit the actual external image format, modifier and sampling usage.
 /// Export remains the independent opaque BGRA allocation contract.
 pub fn supportsImport(physical: vk.VkPhysicalDevice, image_format: vk.VkFormat, size: render.Extent, modifier: u64) Error!bool {
@@ -152,11 +158,13 @@ pub const Image = struct {
 
     /// Allocate one exportable image for the explicit copy or raster role.
     /// A raster attachment uses the existing compatible render pass.
-    pub fn init(device: vk.VkDevice, pool: vk.VkCommandPool, properties: vk.VkPhysicalDeviceMemoryProperties, size: render.Extent, modifier: u64, budget: u64, generation: u64, pass: vk.VkRenderPass, composite: bool) Error!Image {
+    pub fn init(device: vk.VkDevice, pool: vk.VkCommandPool, properties: vk.VkPhysicalDeviceMemoryProperties, size: render.Extent, modifier: u64, budget: u64, generation: u64, pass: vk.VkRenderPass, composite: bool, imported: ?owner.DmaBufDestination) Error!Image {
         var self: Image = .{ .generation = generation, .info = .{ .extent = size, .modifier = modifier, .stride = 0, .offset = 0, .allocation_bytes = 0, .fd_bytes = 0 } };
         errdefer self.deinit(device, pool);
         const mi: vk.VkImageDrmFormatModifierListCreateInfoEXT = .{ .sType = vk.VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT, .drmFormatModifierCount = 1, .pDrmFormatModifiers = &modifier };
-        const ei: vk.VkExternalMemoryImageCreateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, .pNext = &mi, .handleTypes = external };
+        const plane: vk.VkSubresourceLayout = if (imported) |source| .{ .offset = source.offset, .rowPitch = source.stride } else .{};
+        const explicit: vk.VkImageDrmFormatModifierExplicitCreateInfoEXT = .{ .sType = vk.VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT, .drmFormatModifier = modifier, .drmFormatModifierPlaneCount = 1, .pPlaneLayouts = &plane };
+        const ei: vk.VkExternalMemoryImageCreateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, .pNext = if (imported != null) &explicit else &mi, .handleTypes = external };
         const ci: vk.VkImageCreateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &ei, .imageType = vk.VK_IMAGE_TYPE_2D, .format = format, .extent = .{ .width = size.width, .height = size.height, .depth = 1 }, .mipLevels = 1, .arrayLayers = 1, .samples = vk.VK_SAMPLE_COUNT_1_BIT, .tiling = vk.VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT, .usage = if (pass != null) render_usage | (if (composite) @as(vk.VkImageUsageFlags, vk.VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) else 0) else vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT, .sharingMode = vk.VK_SHARING_MODE_EXCLUSIVE, .initialLayout = vk.VK_IMAGE_LAYOUT_UNDEFINED };
         var image: vk.VkImage = null;
         try checked(vk.vkCreateImage(device, &ci, null, &image));
@@ -164,16 +172,49 @@ pub const Image = struct {
         var req: vk.VkMemoryRequirements = undefined;
         vk.vkGetImageMemoryRequirements(device, image, &req);
         if (req.size == 0 or req.size > budget) return error.MemoryBudget;
+        var memory_bits = req.memoryTypeBits;
+        var bytes = req.size;
+        if (imported) |source| {
+            std.debug.assert(pass != null);
+            self.storage = try storageIdentity(source.memory_fd);
+            const end = linux.lseek(source.memory_fd, 0, linux.SEEK.END);
+            if (linux.errno(end) != .SUCCESS or end == 0) return error.DescriptorFailure;
+            if (req.size > end or source.offset >= end or @as(u64, source.stride) * size.height > end - source.offset) return error.InvalidStorage;
+            if (end > budget) return error.MemoryBudget;
+            bytes = end;
+            // zig-audit: acknowledge ptr_cast
+            // reason: Resolve the enabled exact external-memory fd query.
+            const get: vk.PFN_vkGetMemoryFdPropertiesKHR = @ptrCast(vk.vkGetDeviceProcAddr(device, "vkGetMemoryFdPropertiesKHR"));
+            var fd_props: vk.VkMemoryFdPropertiesKHR = .{ .sType = vk.VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR };
+            const rc = (get orelse return error.PresentationUnavailable)(device, external, source.memory_fd, &fd_props);
+            if (rc == vk.VK_ERROR_INVALID_EXTERNAL_HANDLE) return error.DescriptorFailure;
+            try checked(rc);
+            memory_bits &= fd_props.memoryTypeBits;
+            const retained = linux.fcntl(source.memory_fd, linux.F.DUPFD_CLOEXEC, 0);
+            if (linux.errno(retained) != .SUCCESS) return error.DescriptorFailure;
+            self.memory_fd = @intCast(retained);
+        }
         const memory_type: u32 = for (properties.memoryTypes[0..properties.memoryTypeCount], 0..) |m, i| {
-            if (req.memoryTypeBits & (@as(u32, 1) << @as(u5, @intCast(i))) != 0 and m.propertyFlags & vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT != 0 and m.propertyFlags & (vk.VK_MEMORY_PROPERTY_PROTECTED_BIT | vk.VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) == 0) break @intCast(i);
+            if (memory_bits & (@as(u32, 1) << @as(u5, @intCast(i))) != 0 and (imported != null or m.propertyFlags & vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT != 0) and m.propertyFlags & (vk.VK_MEMORY_PROPERTY_PROTECTED_BIT | vk.VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) == 0) break @intCast(i);
         } else return error.MemoryTypeUnavailable;
         const dedicated: vk.VkMemoryDedicatedAllocateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, .image = image };
         const export_info: vk.VkExportMemoryAllocateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, .pNext = &dedicated, .handleTypes = external };
-        const ai: vk.VkMemoryAllocateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &export_info, .allocationSize = req.size, .memoryTypeIndex = memory_type };
+        var import_fd: i32 = -1;
+        if (imported != null) import_fd = try self.memoryFd();
+        defer if (import_fd >= 0) {
+            // zig-audit: acknowledge discard
+            // reason: A refused Vulkan allocation leaves this duplicate locally owned.
+            _ = linux.close(import_fd);
+        };
+        const import_info: vk.VkImportMemoryFdInfoKHR = .{ .sType = vk.VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, .pNext = &dedicated, .handleType = external, .fd = import_fd };
+        const ai: vk.VkMemoryAllocateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = if (imported != null) &import_info else &export_info, .allocationSize = bytes, .memoryTypeIndex = memory_type };
         var memory: vk.VkDeviceMemory = null;
-        try checked(vk.vkAllocateMemory(device, &ai, null, &memory));
+        const result = vk.vkAllocateMemory(device, &ai, null, &memory);
+        if (result == vk.VK_ERROR_INVALID_EXTERNAL_HANDLE) return error.DescriptorFailure;
+        try checked(result);
+        import_fd = -1;
         self.memory = memory;
-        self.info.allocation_bytes = req.size;
+        self.info.allocation_bytes = bytes;
         try checked(vk.vkBindImageMemory(device, image, memory, 0));
         // zig-audit: acknowledge ptr_cast
         // reason: Resolve the exact enabled Vulkan extension entrypoint.
@@ -181,8 +222,10 @@ pub const Image = struct {
         var actual: vk.VkImageDrmFormatModifierPropertiesEXT = .{ .sType = vk.VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_PROPERTIES_EXT };
         try checked((get_modifier orelse return error.PresentationUnavailable)(device, image, &actual));
         if (actual.drmFormatModifier != modifier) return error.FormatUnavailable;
-        self.memory_fd = try self.newMemoryFd(device);
-        self.storage = try storageIdentity(self.memory_fd);
+        if (imported == null) {
+            self.memory_fd = try self.newMemoryFd(device);
+            self.storage = try storageIdentity(self.memory_fd);
+        }
         const end = linux.lseek(self.memory_fd, 0, linux.SEEK.END);
         if (linux.errno(end) != .SUCCESS or end == 0) return error.DescriptorFailure;
         self.info.fd_bytes = end;
@@ -192,6 +235,9 @@ pub const Image = struct {
         if (layout.offset > std.math.maxInt(u32) or layout.rowPitch < @as(u64, size.width) * 4 or layout.rowPitch > std.math.maxInt(u32) or layout.offset >= end or layout.rowPitch * size.height > end - layout.offset) return error.InvalidExtent;
         self.info.offset = @intCast(layout.offset);
         self.info.stride = @intCast(layout.rowPitch);
+        if (imported) |source| {
+            if (source.offset != self.info.offset or source.stride != self.info.stride) return error.InvalidStorage;
+        }
         try self.ensureSemaphores(device, true);
         if (pass != null) {
             const view_info: vk.VkImageViewCreateInfo = .{

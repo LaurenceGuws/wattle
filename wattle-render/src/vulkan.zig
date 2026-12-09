@@ -166,6 +166,20 @@ pub const DmaBufSource = struct {
     acquire_fd: i32,
 };
 
+/// Fresh, uninitialized packed XRGB8888 allocation supplied by the
+/// external owner. No prior GPU or foreign access may be in flight.
+/// Caller lends exclusive writable ownership until destroyExport returns;
+/// after each publication the exact ordinary external release is required.
+/// The memory descriptor is borrowed; Vulkan consumes only a duplicate.
+pub const DmaBufDestination = struct {
+    render_device: u64,
+    extent: render.Extent,
+    modifier: u64,
+    stride: u32,
+    offset: u32,
+    memory_fd: i32,
+};
+
 /// Exact allocation occurrence; independent of target selection and resizing.
 pub const ExportId = struct {
     owner_identity: u64,
@@ -3816,21 +3830,53 @@ pub const Offscreen = opaque {
         return export_image.supportsRender(impl.device.physical, size, modifier, impl.options.composite);
     }
 
+    /// Query exact writable external-image attachment import capability.
+    pub fn supportsRenderImport(self: *Offscreen, size: render.Extent, modifier: u64) Error!bool {
+        if (comptime !dmabuf_enabled) return error.PresentationUnavailable;
+        const impl = self.state();
+        if (impl.device.export_device == null or impl.options.compute_tiles) return false;
+        try size.validate();
+        if (size.width > max_sample_side or size.height > max_sample_side) return error.InvalidExtent;
+        return export_image.supportsRenderImport(impl.device.physical, size, modifier, impl.options.composite);
+    }
+
+    /// Admit a caller-allocated direct raster destination. Preserve its
+    /// exact storage identity and use the same export/write lifecycle.
+    pub fn importRenderExport(self: *Offscreen, destination: DmaBufDestination) Error!ExportId {
+        if (comptime !dmabuf_enabled) return error.PresentationUnavailable;
+        try self.requireIdle();
+        const impl = self.state();
+        if (impl.list != null) return error.FrameActive;
+        if (destination.render_device != (try self.dmabufDevice()).render) return error.WrongOwner;
+        if (!try self.supportsRenderImport(destination.extent, destination.modifier)) return error.FormatUnavailable;
+        if (destination.stride < @as(u64, destination.extent.width) * 4) return error.InvalidStride;
+        const storage = try export_image.storageIdentity(destination.memory_fd);
+        for (impl.resources.slots) |slot| {
+            if (slot) |resource| if (resource.foreign) |foreign| {
+                if (std.meta.eql(foreign.storage, storage)) return error.AliasedStorage;
+            };
+        }
+        for (impl.exports) |slot| {
+            if (slot) |entry| if (std.meta.eql(entry.storage, storage)) return error.AliasedStorage;
+        }
+        return self.createExportImage(destination.extent, destination.modifier, impl.pass, destination);
+    }
+
     /// Allocate an independently sized exportable raster attachment
     /// for full redraws, including source-over.
     pub fn createRenderExport(self: *Offscreen, size: render.Extent, modifier: u64) Error!ExportId {
         try self.requireIdle();
         if (self.state().list != null) return error.FrameActive;
         if (!try self.supportsRenderExport(size, modifier)) return error.FormatUnavailable;
-        return self.createExportImage(size, modifier, self.state().pass);
+        return self.createExportImage(size, modifier, self.state().pass, null);
     }
 
     /// Allocate a separate copy destination inside the existing allocation budget.
     pub fn createExport(self: *Offscreen, size: render.Extent, modifier: u64) Error!ExportId {
-        return self.createExportImage(size, modifier, null);
+        return self.createExportImage(size, modifier, null, null);
     }
 
-    fn createExportImage(self: *Offscreen, size: render.Extent, modifier: u64, pass: vk.VkRenderPass) Error!ExportId {
+    fn createExportImage(self: *Offscreen, size: render.Extent, modifier: u64, pass: vk.VkRenderPass, imported: ?DmaBufDestination) Error!ExportId {
         if (comptime !dmabuf_enabled) return error.PresentationUnavailable;
         const impl = self.state();
         try self.requireIdle();
@@ -3844,7 +3890,7 @@ pub const Offscreen = opaque {
             if (entry == null) break @intCast(i);
         } else return error.ExportLimit;
         const generation = impl.next_export_generation;
-        const entry = export_image.Image.init(impl.device.logical, impl.pool, impl.device.memory, size, modifier, impl.targetBudget(), generation, pass, impl.options.composite) catch |err| {
+        const entry = export_image.Image.init(impl.device.logical, impl.pool, impl.device.memory, size, modifier, impl.targetBudget(), generation, pass, impl.options.composite, imported) catch |err| {
             if (err == error.DeviceLost) impl.failed = true;
             return err;
         };
@@ -4667,6 +4713,98 @@ test "direct raster export retains exact image and fence ownership" {
     try std.testing.expectError(error.StaleExport, owner.beginExportList(small));
     try std.testing.expectEqualDeep(target, owner.currentTarget());
     try std.testing.expectEqualDeep(extent, owner.targetExtent());
+}
+
+test "fresh writable external destination retains one backing and exact release authority" {
+    if (comptime !dmabuf_enabled or !@import("executor_selection").hardware_tests) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const size: render.Extent = .{ .width = 64, .height = 48 };
+    var admission = try directExportProofAdmission(size, true);
+    admission.config.max_images = 2;
+    admission.config.max_imports = 1;
+    const options: Options = .{
+        .extent = size,
+        .max_allocation_bytes = 16 * 1024 * 1024,
+        .max_commands = 4,
+        .max_textures = 1,
+        .max_texture_bytes = 64 * 48 * 4,
+        .composite = true,
+        .mapping_coordinates = 128,
+        .dmabuf = admission.config,
+    };
+    const allocator = try Offscreen.init(std.testing.allocator, options);
+    defer allocator.deinit() catch |err| std.debug.panic("allocation proof retirement: {t}", .{err});
+    const owner = try Offscreen.init(std.testing.allocator, options);
+    defer owner.deinit() catch |err| std.debug.panic("destination proof retirement: {t}", .{err});
+    if (!try owner.supportsRenderImport(size, admission.modifier)) return error.SkipZigTest;
+    // Fresh, never submitted allocation from an independent owner.
+    const original = try allocator.createRenderExport(size, admission.modifier);
+    defer allocator.destroyExport(original, null) catch |err| std.debug.panic("backing proof retirement: {t}", .{err});
+    const memory = try allocator.exportMemory(original);
+    // zig-audit: acknowledge discard
+    // reason: Close consumes the caller-owned backing descriptor.
+    defer _ = linux.close(memory.fd);
+    const destination: DmaBufDestination = .{
+        .render_device = (try owner.dmabufDevice()).render,
+        .extent = size,
+        .modifier = admission.modifier,
+        .stride = memory.info.stride,
+        .offset = memory.info.offset,
+        .memory_fd = memory.fd,
+    };
+    var invalid = destination;
+    invalid.render_device ^= 1;
+    try std.testing.expectError(error.WrongOwner, owner.importRenderExport(invalid));
+    invalid = destination;
+    invalid.stride = 1;
+    try std.testing.expectError(error.InvalidStride, owner.importRenderExport(invalid));
+    invalid = destination;
+    invalid.memory_fd = -1;
+    try std.testing.expectError(error.DescriptorFailure, owner.importRenderExport(invalid));
+    try std.testing.expectError(error.AliasedStorage, allocator.importRenderExport(destination));
+    const id = try owner.importRenderExport(destination);
+    try std.testing.expectError(error.AliasedStorage, owner.importRenderExport(destination));
+    try std.testing.expectEqual(memory.info.fd_bytes, owner.info().export_bytes);
+    const duplicate = try owner.exportMemory(id);
+    // zig-audit: acknowledge discard
+    // reason: Close consumes the exact owner-issued duplicate.
+    defer _ = linux.close(duplicate.fd);
+    try std.testing.expectEqualDeep(try export_image.storageIdentity(memory.fd), try export_image.storageIdentity(duplicate.fd));
+    try std.testing.expectEqual(memory.info.stride, duplicate.info.stride);
+    try std.testing.expectEqual(memory.info.offset, duplicate.info.offset);
+    const reader = try Offscreen.init(std.testing.allocator, options);
+    defer reader.deinit() catch |err| std.debug.panic("reader proof retirement: {t}", .{err});
+    var previous: ?ExportRelease = null;
+    var pixels: [64 * 48 * 4]u8 = undefined;
+    const target = try render.Target.init(&pixels, .{ .width_px = size.width, .height_px = size.height, .stride_bytes = size.width * 4, .max_bytes = pixels.len });
+    for ([_]render.Rgb{ .{ .red = 23, .green = 75, .blue = 147 }, .{ .red = 194, .green = 80, .blue = 23 } }) |color| {
+        const list = try owner.beginExportList(id);
+        try list.clear(color);
+        if (previous != null) try std.testing.expectError(error.ExportReleaseRequired, list.submitExport(id, null));
+        const write = try list.submitExport(id, previous);
+        const acquire = try owner.exportCompletion(write);
+        defer if (acquire >= 0) {
+            // zig-audit: acknowledge discard
+            // reason: Exact completion descriptor is borrowed by the reader.
+            _ = linux.close(acquire);
+        };
+        try owner.finishExport(write);
+        try owner.publishExport(write);
+        try std.testing.expectError(error.ExportReleaseRequired, owner.destroyExport(id, null));
+        const source: DmaBufSource = .{ .format = .xrgb8888, .render_device = destination.render_device, .extent = size, .modifier = destination.modifier, .stride = destination.stride, .offset = destination.offset, .memory_fd = duplicate.fd, .acquire_fd = acquire };
+        try std.testing.expectError(error.AliasedStorage, owner.importDmaBuf(source));
+        const texture = try reader.importDmaBuf(source);
+        try reader.submitDraw(color, &.{.{ .sample = .{ .texture = texture, .destination = .{ .physical = .{ .x = 0, .y = 0, .width = size.width, .height = size.height } } } }});
+        try reader.wait();
+        try reader.readback(target);
+        for (0..size.width * size.height) |i| try std.testing.expectEqualSlices(u8, &.{ color.blue, color.green, color.red, 0 }, pixels[i * 4 ..][0..4]);
+        try reader.releaseImportedTexture(texture);
+        if (previous) |stale| try std.testing.expectError(error.StaleExport, owner.releaseReady(stale));
+        previous = .{ .write = write, .fd = -1 };
+    }
+    try owner.destroyExport(id, previous);
+    try std.testing.expectEqual(@as(u64, 0), owner.info().export_bytes);
+    try std.testing.expectEqualDeep(try export_image.storageIdentity(memory.fd), try export_image.storageIdentity(duplicate.fd));
 }
 
 test "foreign raster grant retains original backing until exact read retirement" {

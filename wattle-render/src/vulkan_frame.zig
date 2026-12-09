@@ -14,6 +14,8 @@ pub const DmaBufFormat = vulkan.DmaBufFormat;
 pub const SourceTransform = vulkan.SourceTransform;
 /// Exact committed external source grant.
 pub const DmaBufSource = vulkan.DmaBufSource;
+/// Exclusive fresh writable external allocation.
+pub const DmaBufDestination = vulkan.DmaBufDestination;
 /// Selected physical DRM device.
 pub const DmaBufDevice = vulkan.DmaBufDevice;
 /// Exact independently owned exported image.
@@ -372,6 +374,19 @@ pub const Renderer = opaque {
         if (impl.active != null) return error.FrameActive;
         try impl.requireIdle();
         return impl.gpu.createRenderExport(size, modifier);
+    }
+
+    /// Check exact imported raster-attachment capability.
+    pub fn supportsRenderImport(self: *Renderer, size: render.Extent, modifier: u64) vulkan.Error!bool {
+        return self.state().gpu.supportsRenderImport(size, modifier);
+    }
+
+    /// Admit a caller-allocated writable export in the same GPU owner.
+    pub fn importRenderExport(self: *Renderer, destination: DmaBufDestination) vulkan.Error!ExportId {
+        const impl = self.state();
+        if (impl.active != null) return error.FrameActive;
+        try impl.requireIdle();
+        return impl.gpu.importRenderExport(destination);
     }
 
     /// Borrow allocation metadata.

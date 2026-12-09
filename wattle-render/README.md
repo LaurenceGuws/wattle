@@ -607,6 +607,24 @@ descriptor is restored to the internal target after the exact producer
 fence. Copy and direct-render destinations remain distinct explicit
 capabilities; neither operation silently substitutes the other.
 
+A caller that owns fresh, uninitialized packed XRGB8888 DMA-BUF
+storage may instead use `supportsRenderImport` and
+`importRenderExport(DmaBufDestination)`. The caller attests the exact
+render-device identity, single-plane layout and exclusive writable
+grant, with no prior foreign access in flight. No allocation policy
+or window-system dependency enters this module. Import binds a dedicated
+Vulkan memory object to a duplicate of the original descriptor, retaining
+the same kernel backing identity for all subsequent `exportMemory`
+duplicates. Validate actual modifier, plane layout, FD size, memory
+requirements, import capability and memory-type intersection. Charge
+the full backing size to the existing export budget; reject live aliases
+against both exported images and sampled imports. First use discards
+uninitialized contents; later writes use the same FOREIGN transitions,
+exact release and full-redraw contract. No source upload, image copy,
+new export object identity, implicit fallback or consumer authority.
+The caller may retire its original allocation only after the imported
+destination's exact destruction and every foreign read have retired.
+
 This direct-render lane requires a complete clear/redraw at the export
 extent, initialized owned or admitted imported textures and a compatible
 explicit DRM modifier. It refuses preserve, pending cold uploads and
