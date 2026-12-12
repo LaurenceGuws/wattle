@@ -132,7 +132,7 @@ pub const DmaBufOptions = struct {
     render_major: u32,
     render_minor: u32,
     max_images: u32,
-    /// Simultaneously retained exclusive packed source grants.
+    /// Upper bound on active grants plus reclaimable image bindings.
     max_imports: u32 = 0,
 };
 
@@ -164,6 +164,50 @@ pub const DmaBufSource = struct {
     offset: u32,
     memory_fd: i32,
     acquire_fd: i32,
+    /// Optional stable storage for this allocation across independent grants.
+    binding: ?*DmaBufBinding = null,
+};
+
+/// Client allocation lifetime, independent of the right to sample it.
+/// Keep this address and the backing alive until deinit. No descriptor
+/// is borrowed across calls. Empty after eviction or renderer teardown.
+pub const DmaBufBinding = struct {
+    owner: ?*State = null,
+    layout: Layout = undefined,
+    idle: ?Image = null,
+    link: std.DoublyLinkedList.Node = .{},
+
+    const Layout = struct {
+        storage: export_image.StorageIdentity,
+        format: DmaBufFormat,
+        extent: render.Extent,
+        modifier: u64,
+        stride: u32,
+        offset: u32,
+    };
+
+    /// An active grant pins the binding until exact GPU retirement.
+    pub fn active(self: *const DmaBufBinding) bool {
+        return self.owner != null and self.idle == null;
+    }
+
+    fn take(self: *DmaBufBinding) Image {
+        const owner = self.owner.?;
+        const image = self.idle.?;
+        owner.idle_imports.remove(&self.link);
+        owner.idle_import_bytes -= image.bytes;
+        owner.idle_import_count -= 1;
+        self.* = .{};
+        return image;
+    }
+
+    /// Safe during unrelated GPU work. No live texture names an idle image.
+    pub fn deinit(self: *DmaBufBinding) error{ImportBusy}!void {
+        const owner = self.owner orelse return;
+        if (self.active()) return error.ImportBusy;
+        var image = self.take();
+        image.deinit(owner.device.logical);
+    }
 };
 
 /// Fresh, uninitialized packed XRGB8888 allocation supplied by the
@@ -422,6 +466,9 @@ pub const Info = struct {
     /// Imported backing charges are separate from owned allocations.
     import_bytes: u64,
     import_count: u32,
+    /// Evictable bindings have no grant, texture slot or descriptor set.
+    idle_import_bytes: u64,
+    idle_import_count: u32,
     transfer_bytes: u64,
     texture_bytes: u64,
     /// Budget reserved for the arena, including before physical allocation.
@@ -2303,6 +2350,7 @@ const Tiles = struct {
 };
 
 const ForeignRead = struct {
+    binding: ?*DmaBufBinding,
     storage: export_image.StorageIdentity,
     acquire: vk.VkSemaphore,
     wait_pending: bool = true,
@@ -2449,6 +2497,9 @@ const State = struct {
     exports: if (dmabuf_enabled) []?export_image.Image else void = if (dmabuf_enabled) &.{} else {},
     export_bytes: u64 = 0,
     export_count: u32 = 0,
+    idle_imports: std.DoublyLinkedList = .{},
+    idle_import_count: u32 = 0,
+    idle_import_bytes: u64 = 0,
     import_count: u32 = 0,
     import_bytes: u64 = 0,
     import_slots: if (dmabuf_enabled) [max_imports]u32 else void = if (dmabuf_enabled) undefined else {},
@@ -2581,8 +2632,19 @@ const State = struct {
         return error.StaleExport;
     }
 
+    // Other allocation classes can require driver-specific padding.
+    // Release idle residency before computing their available budget.
+    fn discardIdleImports(self: *State) void {
+        if (comptime !dmabuf_enabled) return;
+        while (self.idle_imports.first) |node| {
+            const binding: *DmaBufBinding = @fieldParentPtr("link", node);
+            var image = binding.take();
+            image.deinit(self.device.logical);
+        }
+    }
+
     fn targetBudget(self: *const State) u64 {
-        return self.options.max_allocation_bytes - self.target_bytes - self.transfer.bytes - self.texture_commitment - self.export_bytes - self.import_bytes;
+        return self.options.max_allocation_bytes - self.target_bytes - self.transfer.bytes - self.texture_commitment - self.export_bytes - self.import_bytes - self.idle_import_bytes;
     }
 
     fn checkTargetCapacity(self: *const State, size: render.Extent, bytes: usize) Error!void {
@@ -2619,6 +2681,7 @@ const State = struct {
 
     fn deinit(self: *State) void {
         std.debug.assert(self.pending == .none and self.import_count == 0);
+        self.discardIdleImports();
         const device = self.device.logical;
         if (wsi_enabled) {
             if (self.initial_target) |*entry| if (entry.wsi) |*wsi| wsi.deinit(&self.device);
@@ -3260,6 +3323,8 @@ pub const Offscreen = opaque {
             .export_bytes = impl.export_bytes,
             .import_count = impl.import_count,
             .import_bytes = impl.import_bytes,
+            .idle_import_bytes = impl.idle_import_bytes,
+            .idle_import_count = impl.idle_import_count,
             .transfer_bytes = impl.transfer.bytes,
             .texture_bytes = if (impl.texture_memory.capacity != 0 and impl.texture_memory.memory == null) 0 else impl.texture_commitment,
             .texture_pool_bytes = impl.texture_memory.capacity,
@@ -3298,6 +3363,7 @@ pub const Offscreen = opaque {
         try impl.checkTargetCapacity(size, bytes);
         if (impl.textureAllocationCount() + impl.target_count + impl.export_count + 2 > impl.device.properties.limits.maxMemoryAllocationCount)
             return error.MemoryBudget;
+        impl.discardIdleImports();
         const budget = impl.targetBudget();
         if (bytes > budget) return error.MemoryBudget;
         const index: u32 = for (0..impl.options.max_targets) |i| {
@@ -3383,6 +3449,7 @@ pub const Offscreen = opaque {
         const replace_transfer = !fixed and capacity != impl.transfer.capacity;
         const allocation_count = impl.textureAllocationCount() + impl.target_count + impl.export_count + 2 + @intFromBool(replace_transfer);
         if (allocation_count > impl.device.properties.limits.maxMemoryAllocationCount) return error.MemoryBudget;
+        impl.discardIdleImports();
         const budget = impl.targetBudget();
         if (bytes > budget or (replace_transfer and capacity > budget - bytes)) return error.MemoryBudget;
 
@@ -3506,12 +3573,42 @@ pub const Offscreen = opaque {
         const bytes = linux.lseek(source.memory_fd, 0, linux.SEEK.END);
         if (linux.errno(bytes) != .SUCCESS or bytes == 0) return error.DescriptorFailure;
         if (source.offset >= bytes or @as(u64, source.stride) * source.extent.height > bytes - source.offset) return error.InvalidStorage;
-        if (bytes > impl.targetBudget()) return error.MemoryBudget;
-        if (!try self.supportsImport(source.format, source.extent, source.modifier)) return error.FormatUnavailable;
+        const layout: DmaBufBinding.Layout = .{
+            .storage = storage,
+            .extent = source.extent,
+            .format = source.format,
+            .modifier = source.modifier,
+            .stride = source.stride,
+            .offset = source.offset,
+        };
         const handle = try impl.resources.next();
-        var image = Image.importDmaBuf(&impl.device, source, bytes) catch |err| {
-            if (err == error.DeviceLost) impl.failed = true;
-            return err;
+        var image = acquire: {
+            if (source.binding) |binding| {
+                if (binding.owner) |owner| {
+                    if (owner != impl) return error.WrongOwner;
+                    if (binding.active()) return error.ImportBusy;
+                    if (binding.idle.?.bytes != bytes or !std.meta.eql(binding.layout, layout)) return error.InvalidStorage;
+                    break :acquire binding.take();
+                }
+            }
+            if (!try self.supportsImport(source.format, source.extent, source.modifier)) return error.FormatUnavailable;
+            // An independently admitted wrapper may name a former backing.
+            // Never keep two Vulkan bindings to the same DMA-BUF.
+            var next = impl.idle_imports.first;
+            while (next) |node| {
+                const prior: *DmaBufBinding = @fieldParentPtr("link", node);
+                next = node.next;
+                if (std.meta.eql(prior.layout.storage, storage) or
+                    impl.import_count + impl.idle_import_count >= config.max_imports or
+                    impl.usage.textures + impl.idle_import_count >= impl.options.max_textures or
+                    bytes > impl.targetBudget())
+                    try prior.deinit();
+            }
+            if (bytes > impl.targetBudget()) return error.MemoryBudget;
+            break :acquire Image.importDmaBuf(&impl.device, source, bytes) catch |err| {
+                if (err == error.DeviceLost) impl.failed = true;
+                return err;
+            };
         };
         errdefer image.deinit(impl.device.logical);
         const semaphore_info: vk.VkSemaphoreCreateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
@@ -3526,6 +3623,7 @@ pub const Offscreen = opaque {
             if (err == error.DeviceLost) impl.failed = true;
             return err;
         };
+        if (source.binding) |binding| binding.* = .{ .owner = impl, .layout = layout };
         impl.resources.insert(handle, .{
             .generation = handle.generation,
             .extent = source.extent,
@@ -3533,7 +3631,7 @@ pub const Offscreen = opaque {
             .image = image,
             .set = set,
             .ready = true,
-            .foreign = .{ .storage = storage, .acquire = acquire },
+            .foreign = .{ .storage = storage, .acquire = acquire, .binding = source.binding },
         });
         impl.import_count += 1;
         impl.import_bytes += bytes;
@@ -3564,6 +3662,7 @@ pub const Offscreen = opaque {
         // Roll back a newly committed arena after image/descriptor cleanup
         // if the first texture cannot be published. Established arenas stay.
         errdefer if (first_commit) impl.texture_memory.uncommit(impl.device.logical);
+        impl.discardIdleImports();
         const budget = if (shared) |arena| arena.capacity else impl.targetBudget();
         if (payload > budget) return error.MemoryBudget;
         var image = Image.init(&impl.device, extent, budget, .{ .texture = pixel_format }, false, shared) catch |err| {
@@ -3653,17 +3752,24 @@ pub const Offscreen = opaque {
             return err;
         };
         if (resource.staged) impl.cold.cancel(texture.slot);
-        if (comptime dmabuf_enabled) {
-            if (resource.foreign) |foreign| {
-                vk.vkDestroySemaphore(impl.device.logical, foreign.acquire, null);
-                impl.import_count -= 1;
-                impl.import_bytes -= resource.image.bytes;
-            } else if (resource.image.shared == null) impl.texture_commitment -= resource.image.bytes;
-        } else if (resource.image.shared == null) impl.texture_commitment -= resource.image.bytes;
-        impl.usage.texture_bytes -= resource.payload();
         impl.usage.textures -= 1;
+        impl.usage.texture_bytes -= resource.payload();
+        defer impl.resources.slots[texture.slot] = null;
+        if (dmabuf_enabled and imported) {
+            const foreign = resource.foreign.?;
+            vk.vkDestroySemaphore(impl.device.logical, foreign.acquire, null);
+            impl.import_count -= 1;
+            impl.import_bytes -= resource.image.bytes;
+            if (foreign.binding) |binding| {
+                std.debug.assert(binding.owner == impl and binding.active());
+                binding.idle = resource.image;
+                impl.idle_imports.append(&binding.link);
+                impl.idle_import_bytes += resource.image.bytes;
+                impl.idle_import_count += 1;
+                return;
+            }
+        } else if (resource.image.shared == null) impl.texture_commitment -= resource.image.bytes;
         resource.image.deinit(impl.device.logical);
-        impl.resources.slots[texture.slot] = null;
     }
 
     /// Replace a contained region of one retained texture. The first
@@ -3890,6 +3996,7 @@ pub const Offscreen = opaque {
             if (entry == null) break @intCast(i);
         } else return error.ExportLimit;
         const generation = impl.next_export_generation;
+        impl.discardIdleImports();
         const entry = export_image.Image.init(impl.device.logical, impl.pool, impl.device.memory, size, modifier, impl.targetBudget(), generation, pass, impl.options.composite, imported) catch |err| {
             if (err == error.DeviceLost) impl.failed = true;
             return err;
@@ -4862,7 +4969,9 @@ test "foreign raster grant retains original backing until exact read retirement"
     };
     try producer.publishExport(write);
     try producer.finishExport(write);
+    var binding: DmaBufBinding = .{};
     const source: DmaBufSource = .{
+        .binding = &binding,
         .format = .xrgb8888,
         .render_device = (try producer.dmabufDevice()).render,
         .extent = extent,
@@ -4873,6 +4982,8 @@ test "foreign raster grant retains original backing until exact read retirement"
         .acquire_fd = acquire,
     };
     const texture = try consumer.importDmaBuf(source);
+    try std.testing.expectError(error.ImportBusy, binding.deinit());
+    const original = (try consumer.state().resources.lookup(texture)).image.handle;
     var alias = source;
     alias.memory_fd = duplicate.fd;
     try std.testing.expectError(error.AliasedStorage, consumer.importDmaBuf(alias));
@@ -4913,28 +5024,80 @@ test "foreign raster grant retains original backing until exact read retirement"
         }
     }
     try consumer.releaseImportedTexture(texture);
+    try std.testing.expectError(error.StaleTexture, consumer.textureInfo(texture));
+    try std.testing.expectEqual(@as(u32, 0), consumer.info().texture_count);
+    try std.testing.expectEqual(@as(u32, 0), consumer.info().import_count);
+    try std.testing.expectEqual(memory.info.fd_bytes, consumer.info().idle_import_bytes);
+    try std.testing.expectEqual(original, binding.idle.?.handle);
+    var invalid = alias;
+    invalid.acquire_fd = -2;
+    try std.testing.expectError(error.DescriptorFailure, consumer.importDmaBuf(invalid));
+    invalid = alias;
+    invalid.format = .argb8888_premultiplied;
+    try std.testing.expectError(error.InvalidStorage, consumer.importDmaBuf(invalid));
+    try std.testing.expectEqual(original, binding.idle.?.handle);
+
+    // A new producer write changes every pixel. The binding survives,
+    // but the former texture and binary acquire must never be reused.
+    const next = try producer.beginExportList(id);
+    try next.clear(.{ .red = 23, .green = 149, .blue = 79 });
+    const reused = try next.submitExport(id, .{ .write = write, .fd = -1 });
+    const second = try producer.exportCompletion(reused);
+    defer if (second >= 0) {
+        // zig-audit: acknowledge discard
+        // reason: The caller owns the new producer sync-file.
+        _ = linux.close(second);
+    };
+    try producer.publishExport(reused);
+    try producer.finishExport(reused);
+    alias.acquire_fd = second;
+    const fresh = try consumer.importDmaBuf(alias);
+    try std.testing.expectEqual(original, (try consumer.state().resources.lookup(fresh)).image.handle);
+    try std.testing.expectEqual(@as(u64, 0), consumer.info().idle_import_bytes);
+    try std.testing.expectError(error.StaleTexture, consumer.releaseImportedTexture(texture));
+    var fresh_sample = sample;
+    fresh_sample.sample.texture = fresh;
+    try consumer.draw(red, &.{fresh_sample});
+    try consumer.readback(target);
+    for (0..64 * 48) |i| try std.testing.expectEqualSlices(u8, &.{ 79, 149, 23, 0 }, pixels[i * 4 ..][0..4]);
+    try consumer.releaseImportedTexture(fresh);
+    try std.testing.expectEqual(@as(u32, 1), consumer.info().idle_import_count);
+    // An owned allocation can reclaim idle residency without a client release.
+    const owned = try consumer.allocateTexture(extent, .xrgb8888);
+    try std.testing.expectEqual(@as(u64, 0), consumer.info().idle_import_bytes);
+    try std.testing.expect(binding.owner == null);
+    try binding.deinit();
+    try consumer.destroyTexture(owned);
+
+    // Another wrapper for this allocation can replace an idle binding.
+    // It cannot inherit a prior interpretation of the same bytes.
+    const last = try consumer.importDmaBuf(alias);
+    try consumer.releaseImportedTexture(last);
+    try std.testing.expectEqual(@as(u32, 1), consumer.info().idle_import_count);
     // Exported XRGB storage has ignored alpha bytes set to zero. This
     // deliberately malformed ARGB declaration exercises deterministic
     // clamp/zero coverage, never treats XRGB's ignored X as opaque alpha.
-    var transparent = source;
+    var transparent = alias;
+    transparent.binding = null;
     transparent.format = .argb8888_premultiplied;
     const alpha = try consumer.importDmaBuf(transparent);
+    try std.testing.expect(binding.owner == null);
+    try std.testing.expectEqual(@as(u32, 0), consumer.info().idle_import_count);
     try std.testing.expectEqualDeep(TextureFormat{ .dmabuf = .argb8888_premultiplied }, (try consumer.textureInfo(alpha)).format);
     var alpha_sample = sample;
     alpha_sample.sample.texture = alpha;
-    try consumer.draw(black, &.{alpha_sample});
+    try consumer.draw(red, &.{alpha_sample});
     try consumer.readback(target);
-    for (0..64 * 48) |i| try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, pixels[i * 4 ..][0..4]);
+    for (0..64 * 48) |i| try std.testing.expectEqualSlices(u8, &.{ 5, 17, 231, 0 }, pixels[i * 4 ..][0..4]);
     try consumer.releaseImportedTexture(alpha);
     try std.testing.expectEqual(@as(u32, 0), consumer.info().import_count);
     try std.testing.expectEqual(@as(u64, 0), consumer.info().import_bytes);
     try std.testing.expectError(error.StaleTexture, consumer.releaseImportedTexture(texture));
-    // This fixture alone owns every reader, and observed its retirement.
-    // It may therefore attest an already-complete foreign release.
-    const next = try producer.beginExportList(id);
-    try next.clear(black);
-    const reused = try next.submitExport(id, .{ .write = write, .fd = -1 });
-    try producer.cancelExport(reused);
+    try std.testing.expectEqual(@as(u32, 0), consumer.info().idle_import_count);
+    const final = try producer.beginExportList(id);
+    try final.clear(black);
+    const cancelled = try final.submitExport(id, .{ .write = reused, .fd = -1 });
+    try producer.cancelExport(cancelled);
     try producer.destroyExport(id, null);
     try std.testing.expectEqualDeep(internal_extent, producer.targetExtent());
 }

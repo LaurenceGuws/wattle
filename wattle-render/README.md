@@ -677,13 +677,30 @@ exclusive immutable grant without consuming its acquire twice. The
 ordinary target and direct export both use this source contract.
 The raw owner's `releaseImportedTexture` and the frame owner's
 `retireTexture` succeed only after the last exact GPU fence has been
-observed and no recording is live. The frame operation physically
-retires either uploaded or imported storage; imported retirement
-returns the completed grant. Deferred `destroyTexture` remains a
+observed and no recording is live. Retirement revokes the texture and
+returns the completed grant. By default it also destroys the image.
+Deferred `destroyTexture` remains a
 distinct logical revocation of owned textures. Neither aborting a
 frame nor generic texture destruction releases an import. Imported
 texture updates and owner destruction with outstanding imports are
 refused. Failed or unknown GPU work retains the obligation.
+
+For recurring packed buffers, supply a zero-initialized `DmaBufBinding`
+in `DmaBufSource.binding`. Keep its address stable and its original backing
+alive until `binding.deinit()`. An active grant makes deinit return
+`ImportBusy`. After retirement only an idle image, memory and view can
+survive. The producer may write again. Reuse requires the same renderer,
+kernel backing, size, format, extent, modifier, stride and offset. Each
+grant validates its own acquire and receives a new semaphore, descriptor
+set and texture generation. A failed admission can discard idle storage
+but cannot consume the caller's grant.
+
+`Info.idle_import_bytes` and `idle_import_count` report this separate
+charge. Active and idle images share the allocation, texture and import
+limits. New imports evict idle images for aliases and capacity. Target,
+export and owned texture allocations reclaim idle bindings before reserving
+memory. Renderer teardown clears remaining idle bindings. No idle image
+keeps a protocol read active or grants permission to sample its contents.
 
 The source retirement receipt is CPU-observed completion, not a Wayland
 release event or an exported asynchronous source-release fence. The

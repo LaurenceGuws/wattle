@@ -14,6 +14,8 @@ pub const DmaBufFormat = vulkan.DmaBufFormat;
 pub const SourceTransform = vulkan.SourceTransform;
 /// Exact committed external source grant.
 pub const DmaBufSource = vulkan.DmaBufSource;
+/// Optional caller-stable binding across separate read grants.
+pub const DmaBufBinding = vulkan.DmaBufBinding;
 /// Exclusive fresh writable external allocation.
 pub const DmaBufDestination = vulkan.DmaBufDestination;
 /// Selected physical DRM device.
