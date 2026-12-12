@@ -16,14 +16,12 @@ Retire the local delta when an exact reviewed upstream revision fixes these
 checks and passes the libc-linked native-surface regressions. Do not modify
 Zig's immutable package cache or depend on a sibling checkout.
 
-The native-rendering R4 transport qualification subsequently adapted this
-vendored source for exact domain/connection/descriptor ownership, bounded
-readiness and cancellation, callback identity and protocol admission. It is
-not an unmodified upstream snapshot or merely the original six-site fix.
-The qualified source, exact local deltas and evidence are preserved in the
-native-rendering workstream. Requalify all affected contracts before replacing
-this dependency; the original upstream identity above is provenance, not a
-claim of byte equality.
+The vendored source also carries changes for domain, connection and
+descriptor ownership, bounded readiness and cancellation, callback identity
+and protocol admission. Use the checked-in tree and its Git history to review
+the complete local changes against the upstream revision above. Before an
+update, requalify these contracts and the libc-linked syscall checks against
+the [Window package](../../README.md).
 
 Wattle distribution integration marks the three external scanner inputs lazy
 without changing their URLs, hashes or versions. Zig 0.17 traverses nested

@@ -232,10 +232,11 @@ frame callbacks are not scanout receipts. Same-process comparisons
 account for shared driver state rather than multiplying per-process
 measurements.
 
-Optional private diagnostic fault modes require an explicit matching
-interposer (except `cross_connection`); they are not timing runs.
-The workstream evidence contains the qualified fault libraries and
-their sources. The traced healthy proof checks per-surface attachment,
+For WSI fault tests use `--mode shared` without `--timing`. Select a fault with `--fault` and supply the
+matching diagnostic library with `--interposer`. The `cross_connection` case
+runs without a library. [The controller](live_multi.py) validates the pair,
+copies the supplied library and records its SHA-256 before launch. Keep these
+runs separate from timings. The traced healthy proof checks per-surface attachment,
 commit, buffer and explicit-sync timeline identity through numeric
 Wayland object ID reuse. A cross-connection trace uses aggregate
 counts because numeric proxy IDs are connection-local.
