@@ -220,6 +220,11 @@ fn SelectionOwner(comptime api: type, comptime channel: api.Window.SelectionChan
             }
             for (representations) |representation| {
                 if (representation.blob >= blobs.len or names.find(representation.mime) != null) return error.InvalidPublication;
+                // Both source.offer requests carry one length-prefixed
+                // string. Validate each before creating any protocol object.
+                const wire = api.wire.wire;
+                const max_name = wire.max_message_size - wire.header_size - @sizeOf(u32) - 1;
+                if (representation.mime.len > max_name) return error.MimeLimit;
                 try names.append(representation.mime);
                 used.set(representation.blob);
             }

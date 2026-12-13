@@ -228,6 +228,10 @@ try clip.publish(trigger, &.{
 Each advertised representation refers to a captured blob by index;
 multiple MIME names can alias one blob. All blobs must be referenced.
 Names are exact, unique and subject to the bounded inventory contract.
+Each name, including an alias, must also fit one Wayland offer request.
+The 4096-byte message leaves 4083 bytes after the header, string length
+and terminator. A longer name returns `MimeLimit` before allocation,
+trigger consumption or source creation. The previous offer remains live.
 Payload bytes are opaque: empty, non-UTF-8, NUL-containing, image,
 styled text and application-defined formats need no conversion.
 Publication validates and copies the bundle into one exact payload

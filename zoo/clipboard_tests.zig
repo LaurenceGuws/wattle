@@ -1390,6 +1390,19 @@ test "publication preflight and allocation refusal preserve previous source and 
         try p.key(3, false);
         const next = try p.deliveredTrigger(s);
         try t.expectError(error.SourceBudget, clip.publish(next, &.{"123456"}, &one_representation));
+        // All three candidates fit the inventory. Only a 4083-byte name
+        // fits a single offer request. Refuse before even allocating a source.
+        const exact: [4083:0]u8 = @splat('x');
+        const over: [4084:0]u8 = @splat('x');
+        account.fail_index = account.alloc_index;
+        try t.expectError(error.MimeLimit, clip.publish(next, &.{"bad"}, &.{.{ .mime = &over, .blob = 0 }}));
+        try t.expectError(error.MimeLimit, clip.publish(next, &.{"bad"}, &.{
+            .{ .mime = "x/a", .blob = 0 },
+            .{ .mime = &over, .blob = 0 },
+        }));
+        try t.expectError(error.OutOfMemory, clip.publish(next, &.{"new"}, &.{.{ .mime = &exact, .blob = 0 }}));
+        account.fail_index = std.math.maxInt(usize);
+        try t.expect(p.display.conn.failure() == null);
         try t.expectEqual(@as(usize, 3), clip.retainedBytes());
         try t.expectEqual(@as(usize, 0), p.pending().bytes);
         // The existing source still serves the exact original bytes.
