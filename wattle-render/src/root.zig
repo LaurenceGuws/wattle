@@ -247,6 +247,10 @@ pub const Viewport = struct {
         std.debug.assert(logical > 0);
         std.debug.assert(physical > 0);
         std.debug.assert(value >= 0 and value <= @as(f64, @floatFromInt(logical)));
+        // At unit scale every half-pixel boundary is exactly representable.
+        // Subtracting 0.5 is exact above the first centre in this range,
+        // and smaller nonnegative values always round up to zero.
+        if (logical == physical) return @intFromFloat(@ceil(value - 0.5));
         const result: u32 = if (@trunc(value) == value) blk: {
             const position: u64 = @intFromFloat(value);
             const numerator = 2 * position * physical + logical - 1;
@@ -779,6 +783,9 @@ pub const Canvas = struct {
 
 test "pixel centre edge mapping remains exact at admitted extreme extents" {
     const maximum = std.math.maxInt(i32);
+    try std.testing.expectEqual(@as(u32, 0), Viewport.edge(0, maximum, maximum));
+    try std.testing.expectEqual(@as(u32, 0), Viewport.edge(0.5, maximum, maximum));
+    try std.testing.expectEqual(@as(u32, 1), Viewport.edge(0.5000000000000001, maximum, maximum));
     try std.testing.expectEqual(@as(u32, maximum), Viewport.edge(maximum, maximum, maximum));
     try std.testing.expectEqual(@as(u32, maximum - 1), Viewport.edge(@as(f64, maximum) - 0.5, maximum, maximum));
     try std.testing.expectEqual(@as(u32, 0), Viewport.edge(0x1p-32, 1, maximum));

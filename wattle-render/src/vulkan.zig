@@ -2731,32 +2731,21 @@ const State = struct {
         return .{ .owner = owner, .owner_identity = self.resources.identity, .serial = serial };
     }
 
-    fn append(self: *State, operation: Prepared, coordinates: u32, axes: ?MappedAxes) Error!void {
+    // Reserve only after all fallible validation. The caller initializes
+    // the returned command before any other list operation.
+    fn reserveCommand(self: *State) Error!*Prepared {
         const active = &self.list.?;
         if (active.load == null) return error.ImageUnavailable;
         if (active.used == self.prepared.len) return error.CommandBudget;
-        // Every mapped draw consumes at least one coordinate per axis.
-        // Preserve late aggregate MappingBudget refusal: once over budget,
-        // no submission can observe the omitted axis entries until clear.
-        comptime std.debug.assert(max_commands * 2 * max_sample_side <= std.math.maxInt(i32));
-        const next = active.coordinates + coordinates;
-        if (axes) |entry| {
-            std.debug.assert(coordinates >= 2);
-            if (next <= self.options.mapping_coordinates) {
-                std.debug.assert(active.axis_count < self.axes.len);
-                self.axes[active.axis_count] = entry;
-                active.axis_count += 1;
-            }
-        }
-        self.prepared[active.used] = operation;
+        const command = &self.prepared[active.used];
         active.used += 1;
-        active.coordinates = next;
+        return command;
     }
 
     fn admitFill(self: *State, fill: Fill) Error!void {
         try fill.rect.validate();
         const visible = fill.rect.intersect(self.list.?.extent.bounds()) orelse return;
-        try self.append(.{ .fill = .{ .rect = visible, .color = fill.color } }, 0, null);
+        (try self.reserveCommand()).* = .{ .fill = .{ .rect = visible, .color = fill.color } };
     }
 
     const TargetSample = struct {
@@ -2896,8 +2885,8 @@ const State = struct {
                 }
             },
         }
-        var coordinates: u32 = 0;
-        var axes: ?MappedAxes = null;
+        if (sample.opacity == 0) return;
+        const command = try self.reserveCommand();
         if (projection_for_axes) |projection| {
             const visible = projection.visible;
             entry.mapping.destination = .{
@@ -2905,21 +2894,28 @@ const State = struct {
                 @bitCast(visible.width | (visible.height << 16)), @intCast(self.list.?.coordinates),
             };
             entry.mapping.linear_filter |= 2;
-            var mapping = render.sampling_mapping.Mapping.init(projection.viewport, projection.absolute, oriented);
-            if (fractional) {
-                const region = normalized.?;
-                mapping.horizontal.source_window = .{ .start = region.start[0], .span = region.span[0] };
-                mapping.vertical.source_window = .{ .start = region.start[1], .span = region.span[1] };
+            // Preserve late aggregate MappingBudget refusal. Once over
+            // budget no submission can observe the omitted axes until clear.
+            comptime std.debug.assert(max_commands * 2 * max_sample_side <= std.math.maxInt(i32));
+            const active = &self.list.?;
+            active.coordinates += visible.width + visible.height;
+            if (active.coordinates <= self.options.mapping_coordinates) {
+                std.debug.assert(active.axis_count < self.axes.len);
+                var mapping = render.sampling_mapping.Mapping.init(projection.viewport, projection.absolute, oriented);
+                if (fractional) {
+                    const region = normalized.?;
+                    mapping.horizontal.source_window = .{ .start = region.start[0], .span = region.span[0] };
+                    mapping.vertical.source_window = .{ .start = region.start[1], .span = region.span[1] };
+                }
+                self.axes[active.axis_count] = .{
+                    .mapping = mapping,
+                    .x = @intCast(visible.x - projection.viewport.physical.x),
+                    .y = @intCast(visible.y - projection.viewport.physical.y),
+                };
+                active.axis_count += 1;
             }
-            axes = .{
-                .mapping = mapping,
-                .x = @intCast(visible.x - projection.viewport.physical.x),
-                .y = @intCast(visible.y - projection.viewport.physical.y),
-            };
-            coordinates = visible.width + visible.height;
         }
-        if (sample.opacity == 0) return;
-        try self.append(.{ .sample = entry }, coordinates, axes);
+        command.* = .{ .sample = entry };
         if (kind == .target) self.list.?.sampled_targets |= @as(u64, 1) << @as(u6, @intCast(resource.slot));
         if (comptime dmabuf_enabled and kind == .texture) {
             if (resource.foreign != null) {
@@ -4357,7 +4353,7 @@ pub const Recording = struct {
     pub fn fillLogical(self: Recording, geometry: render.Geometry, local: render.FractionalRect, color: render.Rgb) Error!void {
         const impl = try self.writable();
         const rect = (try geometry.project(impl.list.?.extent, local)) orelse return;
-        try impl.append(.{ .fill = .{ .rect = rect, .color = color } }, 0, null);
+        (try impl.reserveCommand()).* = .{ .fill = .{ .rect = rect, .color = color } };
     }
 
     /// Project one rounded fill or inset border and admit exactly one
@@ -4369,10 +4365,11 @@ pub const Recording = struct {
         if (style.opacity == 0) return;
         const shape = p.shape;
         if (style.opacity == 255 and style.stroke == null and (shape.rx == 0 or shape.ry == 0)) {
-            return impl.append(.{ .fill = .{ .rect = p.visible, .color = style.color } }, 0, null);
+            (try impl.reserveCommand()).* = .{ .fill = .{ .rect = p.visible, .color = style.color } };
+            return;
         }
         const m: Sampling.Mapping = .{ .source = .{ shape.bounds.x, shape.bounds.y, @intCast(shape.bounds.width), @intCast(shape.bounds.height) }, .destination = .{ @intCast(shape.rx), @intCast(shape.ry), @intCast(shape.inset_x), @intCast(shape.inset_y) }, .linear_filter = 0, .source_format = 0, .opacity = style.opacity, .tint = Tiles.packColor(style.color) };
-        try impl.append(.{ .rounded = .{ .rect = p.visible, .mapping = m } }, 0, null);
+        (try impl.reserveCommand()).* = .{ .rounded = .{ .rect = p.visible, .mapping = m } };
         impl.list.?.has_rounding = true;
     }
 

@@ -750,6 +750,10 @@ test "owned list admits once, protects sources, and consumes its exact lease" {
     var right = left;
     right.destination.x = 2;
     try list.sample(b, geometry, right, white, false);
+    // A visible zero-opacity mapping consumes neither a command nor
+    // coordinates, even with both capacities exhausted.
+    invisible.destination = left.destination;
+    try list.sample(a, geometry, invisible, white, false);
     try std.testing.expectError(error.CommandBudget, list.sample(a, geometry, left, white, false));
     // Both valid samples exactly fill the coordinate capacity.
     try list.submit();
