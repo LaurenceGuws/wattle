@@ -1436,23 +1436,51 @@ test "source send deadlines, closed peers and stale identities do not affect sib
         try p.keymap();
         try p.focus(s, 1);
         try p.key(2, true);
-        try clip.publish(try p.deliveredTrigger(s), &.{"abc"}, &one_representation);
+        // One bounded send step must leave a suffix, even on a large pipe.
+        const old = try t.allocator.alloc(u8, platform.transfer.quantum + 1);
+        defer t.allocator.free(old);
+        @memset(old, 'x');
+        try clip.publish(try p.deliveredTrigger(s), &.{old}, &one_representation);
         const source = try p.published(2, &one_representation);
-        const stalled = try p.sendRequest(source, "text/plain");
-        defer proof.close(stalled);
-        const first_job = (try clip.sendInterest(0)).?;
-        defer cancelSend(clip, first_job.id);
-        try t.expectError(error.Timeout, clip.stepSend(first_job.id, first_job.deadline_ns, false));
-        try verifyEof(stalled);
         const broken = try p.sendRequest(source, "text/plain");
         proof.close(broken);
-        const next = (try clip.sendInterest(0)).?;
-        defer cancelSend(clip, next.id);
-        try t.expect(first_job.id.serial != next.id.serial);
-        try t.expectError(error.StaleSend, clip.cancelSend(first_job.id));
-        try t.expectError(error.PeerClosed, clip.stepSend(next.id, try api.wait.nowNs(), true));
-        try t.expectEqual(@as(usize, 3), clip.retainedBytes());
-        const fd = try p.sendRequest(source, "text/plain");
+        const broken_id = (try clip.sendInterest(0)).?.id;
+        defer cancelSend(clip, broken_id);
+        const stalled = try p.sendRequest(source, "text/plain");
+        defer proof.close(stalled);
+        const slow = (try clip.sendInterest(1)).?.id;
+        defer cancelSend(clip, slow);
+        const progress = try clip.stepSend(slow, try api.wait.nowNs(), true);
+        try t.expect(progress == .bytes and progress.bytes > 0 and progress.bytes < old.len);
+        const deadline = (try clip.sendInterest(1)).?.deadline_ns;
+
+        try p.key(3, false);
+        try clip.publish(try p.deliveredTrigger(s), &.{"next"}, &one_representation);
+        const replacement = try p.published(3, &one_representation);
+        try p.cancelSource(source);
+        try t.expectError(error.PeerClosed, clip.stepSend(broken_id, try api.wait.nowNs(), true));
+        try t.expectEqual(old.len + 4, clip.retainedBytes());
+
+        // Reuse the failed peer's slot while the cancelled source still
+        // owes bytes. Neither stale cancellation nor expiry can target it.
+        const fresh = try p.sendRequest(replacement, "text/plain");
+        defer proof.close(fresh);
+        const next = (try clip.sendInterest(0)).?.id;
+        defer cancelSend(clip, next);
+        try t.expect(broken_id.serial != next.serial);
+        try t.expectError(error.StaleSend, clip.cancelSend(broken_id));
+        try t.expectError(error.StaleSend, clip.stepSend(broken_id, deadline, true));
+        try t.expect((try clip.stepSend(slow, deadline - 1, false)) == .idle);
+        try t.expectEqual(old.len + 4, clip.retainedBytes());
+        try t.expectError(error.Timeout, clip.stepSend(slow, deadline, false));
+        try t.expectEqual(@as(usize, 4), clip.retainedBytes());
+        var prefix: [platform.transfer.quantum]u8 = undefined;
+        try t.expectEqual(progress.bytes, linux.read(stalled, &prefix, prefix.len));
+        try t.expectEqualSlices(u8, old[0..progress.bytes], prefix[0..progress.bytes]);
+        try verifyEof(stalled);
+        try drainSend(clip, next, fresh, "next");
+
+        const fd = try p.sendRequest(replacement, "text/plain");
         defer proof.close(fd);
         const last = (try clip.sendInterest(0)).?;
         defer cancelSend(clip, last.id);
@@ -1462,7 +1490,7 @@ test "source send deadlines, closed peers and stale identities do not affect sib
         if (p.display.advance(interest)) |_| return error.ExpectedConnectionFailure else |_| {}
         try t.expectError(error.ConnectionFailed, clip.stepSend(last.id, try api.wait.nowNs(), true));
         try verifyEof(fd);
-        try t.expectEqual(@as(usize, 3), clip.retainedBytes());
+        try t.expectEqual(@as(usize, 4), clip.retainedBytes());
     }
     try t.expectEqual(before, try proof.fdCount());
 }
