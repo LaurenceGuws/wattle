@@ -806,3 +806,36 @@ test "packed Q16 coordinate tables preserve the frozen scalar expression" {
         }
     }
 }
+
+test "unit sampling preserves uncut mapping and falls back for unrepresentable physical edges" {
+    const extent: render.Extent = .{ .width = 12, .height = 14 };
+    const root = try render.Geometry.root(extent, .{
+        .logical = .{ .width = 8, .height = 8 },
+        .physical = .{ .x = 2, .y = 3, .width = 8, .height = 8 },
+    });
+    const child = try root.child(extent, .{ .x = 1, .y = 2, .width = 4, .height = 4 });
+    const draw: render.FractionalRect = .{ .x = -4, .y = -1, .width = 7, .height = 8 };
+    const projected = (try child.samplingProjection(extent, draw)).?;
+    try std.testing.expectEqual(render.Rect{ .x = -1, .y = 4, .width = 7, .height = 8 }, projected.integral.?);
+    try std.testing.expectEqual(render.Rect{ .x = 3, .y = 5, .width = 3, .height = 4 }, projected.visible);
+    try std.testing.expectEqual((try child.project(extent, draw)).?, projected.visible);
+
+    var wide = draw;
+    wide.width = std.math.maxInt(i32);
+    wide.x = -1;
+    const oversized = (try child.samplingProjection(extent, wide)).?;
+    try std.testing.expect(oversized.integral == null);
+    try std.testing.expectEqual((try child.project(extent, wide)).?, oversized.visible);
+
+    var fractional = draw;
+    fractional.x += 0.5;
+    const exact = (try child.samplingProjection(extent, fractional)).?;
+    try std.testing.expect(exact.integral == null);
+    try std.testing.expectEqual((try child.project(extent, fractional)).?, exact.visible);
+    const scaled = try render.Geometry.root(extent, .{ .logical = root.viewport.logical, .physical = extent.bounds() });
+    try std.testing.expect((try scaled.samplingProjection(extent, draw)).?.integral == null);
+
+    const outside = try root.child(extent, .{ .x = 20, .y = 0, .width = 2, .height = 2 });
+    fractional.width = std.math.nan(f64);
+    try std.testing.expectError(error.InvalidGeometry, outside.samplingProjection(extent, fractional));
+}

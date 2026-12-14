@@ -17,6 +17,11 @@ rounded independently as position and width. Ordinary rectangular fills use no a
 Target clear still covers the whole target, including any viewport bars.
 `Geometry` exposes this mapping and nested clipping without borrowing pixel
 storage. Project to a compact physical rectangle before issuing GPU fills.
+For sampled draws, `samplingProjection` keeps the full translated destination
+separate from visible coverage. At unit scale, `integral` holds the unclipped
+physical rectangle when all edges are integral and fit the signed pixel range.
+Clipping never shifts the source origin. Scaled, fractional and oversized
+destinations retain the exact logical mapping.
 
 A rejected operation does not write pixels. Successful CPU operations write
 immediately; later failure is not a rollback. Row padding and trailing bytes

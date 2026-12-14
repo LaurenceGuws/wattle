@@ -371,8 +371,32 @@ pub const Geometry = struct {
         try extent.validate();
         try self.validateBounds(extent.bounds());
         const absolute = try local.translated(self.bounds);
-        const visible = self.projectAbsolute(absolute) orelse return null;
-        return .{ .viewport = self.viewport, .absolute = absolute, .visible = visible };
+        const clip = self.clip orelse return null;
+        const vp = self.viewport;
+        // At unit scale an integral destination clips exactly in logical
+        // pixels. Keep the uncut physical origin for the texture mapping.
+        if (vp.logical.width == vp.physical.width and vp.logical.height == vp.physical.height and
+            absolute.x == @trunc(absolute.x) and absolute.y == @trunc(absolute.y) and
+            absolute.width == @trunc(absolute.width) and absolute.height == @trunc(absolute.height))
+        {
+            const rect: Rect = .{
+                .x = @intFromFloat(absolute.x),
+                .y = @intFromFloat(absolute.y),
+                .width = @intFromFloat(absolute.width),
+                .height = @intFromFloat(absolute.height),
+            };
+            const visible = rect.intersect(clip) orelse return null;
+            return .{
+                .viewport = vp,
+                .absolute = absolute,
+                .visible = try visible.translated(vp.physical),
+                // A clipped draw can be visible even if its far edge
+                // would exceed the compact physical representation.
+                .integral = rect.translated(vp.physical) catch null,
+            };
+        }
+        const visible = vp.projectClipped(absolute, clip) orelse return null;
+        return .{ .viewport = vp, .absolute = absolute, .visible = visible };
     }
 
     // Same exact pixel-centre edge as Viewport.edge, extended to signed
@@ -436,6 +460,8 @@ pub const RoundedPaint = struct {
 
 /// Exact geometry for a visible sampled destination.
 pub const SamplingProjection = struct {
+    /// Unclipped physical destination for integral unit-scale sampling.
+    integral: ?Rect = null,
     viewport: Viewport,
     absolute: FractionalRect,
     visible: Rect,

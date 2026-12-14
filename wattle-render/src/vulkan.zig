@@ -2859,27 +2859,12 @@ const State = struct {
                 if (self.options.mapping_coordinates == 0) return error.MappingUnavailable;
                 var projection = (try logical.geometry.samplingProjection(self.list.?.extent, logical.rect)) orelse return;
                 if (sample.clip) |clip| projection.visible = projection.visible.intersect(clip) orelse return;
-                const visible = projection.visible;
-                entry.rect = visible;
-                const viewport = projection.viewport;
-                const destination = projection.absolute;
-                // An integral, one-to-one crop under a unit-scale viewport
-                // maps every visible pixel centre to its corresponding
-                // source texel centre. Preserve the original destination,
-                // not the clipped rectangle. All other mappings retain Q16.
-                const x = destination.x + @as(f64, @floatFromInt(viewport.physical.x));
-                const y = destination.y + @as(f64, @floatFromInt(viewport.physical.y));
-                if (!fractional and viewport.logical.width == viewport.physical.width and
-                    viewport.logical.height == viewport.physical.height and
-                    destination.width == @as(f64, @floatFromInt(oriented.width)) and
-                    destination.height == @as(f64, @floatFromInt(oriented.height)) and
-                    destination.x == @trunc(destination.x) and destination.y == @trunc(destination.y) and
-                    x >= @as(f64, std.math.minInt(i32)) and
-                    y >= @as(f64, std.math.minInt(i32)) and
-                    x + destination.width <= @as(f64, std.math.maxInt(i32)) and
-                    y + destination.height <= @as(f64, std.math.maxInt(i32)))
+                entry.rect = projection.visible;
+                if (!fractional and projection.integral != null and
+                    projection.integral.?.width == oriented.width and projection.integral.?.height == oriented.height)
                 {
-                    entry.mapping.destination = .{ @intFromFloat(x), @intFromFloat(y), @intCast(oriented.width), @intCast(oriented.height) };
+                    const rect = projection.integral.?;
+                    entry.mapping.destination = .{ rect.x, rect.y, @intCast(rect.width), @intCast(rect.height) };
                 } else {
                     projection_for_axes = projection;
                 }
