@@ -160,3 +160,13 @@ test "64K command ceiling admits the complete ordered grid and refuses overflow 
         try std.testing.expectEqualSlices(u8, &expected, bytes[index * 4 ..][0..4]);
     }
 }
+
+test "GPU registry constructor rolls back every host allocation" {
+    try support.checkInitRollback(.{
+        .extent = .{ .width = 16, .height = 16 },
+        .max_textures = 3,
+        .max_texture_bytes = 4096,
+        .max_allocation_bytes = 1024 * 1024,
+        .max_commands = 1,
+    });
+}

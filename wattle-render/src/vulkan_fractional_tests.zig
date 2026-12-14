@@ -3,7 +3,6 @@ const render = @import("wattle_render");
 const vulkan = @import("vulkan");
 const support = @import("vulkan_test_support.zig");
 const retire = support.retire;
-const compute = @import("proof_selection").compute;
 
 test "exact logical sampling with fractional viewport nested clips and mixed physical draws" {
     const allocator = std.testing.allocator;
@@ -188,11 +187,7 @@ test "mapping capacity admission and preparation allocation rollback" {
     };
     try std.testing.expectError(error.MappingBudget, support.init(std.testing.allocator, options));
     options.mapping_coordinates = 64;
-    // State, registry, prepared-list and mapped-axis allocations roll back independently.
-    for (0..if (compute) 6 else 4) |index| {
-        var allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = index });
-        try std.testing.expectError(error.OutOfMemory, support.init(allocator.allocator(), options));
-    }
+    try support.checkInitRollback(options);
 }
 
 test "ordered fills overwrite earlier samples and later blends see the fill" {

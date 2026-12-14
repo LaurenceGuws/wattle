@@ -9,6 +9,15 @@ pub fn init(allocator: std.mem.Allocator, options: vulkan.Options) vulkan.Error!
     return vulkan.Offscreen.init(allocator, selected);
 }
 
+/// Check every host allocation for the selected executor and options.
+pub fn checkInitRollback(options: vulkan.Options) !void {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, initAndRetire, .{options});
+}
+
+fn initAndRetire(allocator: std.mem.Allocator, options: vulkan.Options) !void {
+    retire(try init(allocator, options));
+}
+
 /// Fail a proof rather than conceal a live GPU owner.
 pub fn retire(owner: *vulkan.Offscreen) void {
     owner.deinit() catch |err| {

@@ -973,16 +973,3 @@ test "glyph-sized texture capacity and aggregate budget retire and reuse exactly
     try std.testing.expectEqual(@as(u64, 0), tight.info().texture_bytes);
     try std.testing.expectError(error.WrongOwner, tight.destroyTexture(handles[0]));
 }
-
-test "GPU registry constructor rollback covers both Zig allocations" {
-    for (0..2) |index| {
-        var allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = index });
-        try std.testing.expectError(error.OutOfMemory, support.init(allocator.allocator(), .{
-            .extent = .{ .width = 16, .height = 16 },
-            .max_textures = 3,
-            .max_texture_bytes = 4096,
-            .max_allocation_bytes = 1024 * 1024,
-            .max_commands = 1,
-        }));
-    }
-}

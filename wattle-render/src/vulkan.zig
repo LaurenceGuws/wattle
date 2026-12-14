@@ -1991,7 +1991,7 @@ const Tiles = struct {
         width: u32,
         height: u32,
         columns: u32,
-        commands: u32,
+        coordinates: u32,
         headers: u32,
         links: u32,
         background: u32,
@@ -2162,12 +2162,40 @@ const Tiles = struct {
         axis.writeCoordinatesFromCentres(centres[start..][0..output.len], output);
     }
 
-    fn prepare(impl: *State, commands: []const Prepared, coordinate_count: u32, load: Load) Error!Work {
+    // Encode into cached storage at admission. The command prefix is
+    // followed by the exact coordinate table, tile headers and links.
+    inline fn encode(self: *Tiles, index: usize, op: Prepared) void {
+        const record = self.work[index * record_words ..][0..record_words];
+        const rect = switch (op) {
+            inline else => |value| value.rect,
+        };
+        record[0..4].* = .{ @intCast(rect.x), @intCast(rect.y), rect.width, rect.height };
+        switch (op) {
+            .fill => |fill| {
+                @memset(record[4..], 0);
+                record[4] = std.math.maxInt(u32);
+                record[6] = packColor(fill.color);
+            },
+            .rounded => |shape| {
+                record[4..8].* = .{ std.math.maxInt(u32) - 1, shape.mapping.opacity, shape.mapping.tint, 0 };
+                record[8..12].* = @bitCast(shape.mapping.source);
+                record[12..16].* = @bitCast(shape.mapping.destination);
+            },
+            .sample => |sample| {
+                const m = sample.mapping;
+                record[4..8].* = .{ sample.slot, m.linear_filter | (m.source_format << 2) | (m.opacity << 8), m.tint, 0 };
+                record[8..12].* = @bitCast(m.source);
+                record[12..16].* = @bitCast(m.destination);
+            },
+        }
+    }
+
+    fn prepare(impl: *State, command_count: usize, coordinate_count: u32, load: Load) Error!Work {
         const size = impl.target().extent;
         const cells = grid(size);
         const count: usize = @as(usize, cells.width) * cells.height;
-        const command_start: usize = coordinate_count;
-        const header_start = command_start + commands.len * record_words;
+        const coordinate_start = command_count * record_words;
+        const header_start = coordinate_start + coordinate_count;
         const link_start = header_start + count * 2;
         const capacity: usize = @intCast(workBytes(impl.options, size) / 4);
         std.debug.assert(capacity * 4 <= impl.transfer.capacity and link_start <= capacity);
@@ -2178,50 +2206,25 @@ const Tiles = struct {
             @memset(headers, 0);
             var total: usize = 0;
             var axis_index: usize = 0;
-            for (commands, 0..) |*op, index| {
-                const rect = switch (op.*) {
-                    .fill => |fill| fill.rect,
-                    .sample => |sample| sample.rect,
-                    .rounded => |shape| shape.rect,
-                };
-                const x: u32 = @intCast(rect.x);
-                const y: u32 = @intCast(rect.y);
+            for (0..command_count) |index| {
+                const record = words[index * record_words ..][0..record_words];
+                const x, const y, const width, const height = record[0..4].*;
                 const left = x / side;
-                const right = (x + rect.width - 1) / side;
+                const right = (x + width - 1) / side;
                 const top = y / side;
-                const bottom = (y + rect.height - 1) / side;
+                const bottom = (y + height - 1) / side;
                 const entries = @as(usize, right - left + 1) * (bottom - top + 1);
                 if (entries > max_links - total or entries > capacity - link_start - count - total) return error.CommandBudget;
                 total += entries;
                 for (top..bottom + 1) |row| {
                     for (left..right + 1) |col| headers[(row * cells.width + col) * 2 + 1] += 1;
                 }
-                const record = words[command_start + index * record_words ..][0..record_words];
-                record[0..4].* = .{ x, y, rect.width, rect.height };
-                switch (op.*) {
-                    .fill => |fill| {
-                        @memset(record[4..], 0);
-                        record[4] = std.math.maxInt(u32);
-                        record[6] = packColor(fill.color);
-                    },
-                    .rounded => |shape| {
-                        record[4..8].* = .{ std.math.maxInt(u32) - 1, shape.mapping.opacity, shape.mapping.tint, 0 };
-                        record[8..12].* = @bitCast(shape.mapping.source);
-                        record[12..16].* = @bitCast(shape.mapping.destination);
-                    },
-                    .sample => |sample| {
-                        const m = sample.mapping;
-                        record[4..8].* = .{ sample.slot, m.linear_filter | (m.source_format << 2) | (m.opacity << 8), m.tint, 0 };
-                        record[8..12].* = @bitCast(m.source);
-                        record[12..16].* = @bitCast(m.destination);
-                        if (m.linear_filter & 2 != 0) {
-                            const axes = impl.axes[axis_index];
-                            axis_index += 1;
-                            const start: usize = @intCast(m.destination[3]);
-                            impl.tiles.writeAxis(0, axes.mapping.horizontal, axes.x, words[start..][0..rect.width]);
-                            impl.tiles.writeAxis(1, axes.mapping.vertical, axes.y, words[start + rect.width ..][0..rect.height]);
-                        }
-                    },
+                if (record[4] < image_slots and record[5] & 2 != 0) {
+                    const axes = impl.axes[axis_index];
+                    axis_index += 1;
+                    const start = coordinate_start + record[15];
+                    impl.tiles.writeAxis(0, axes.mapping.horizontal, axes.x, words[start..][0..width]);
+                    impl.tiles.writeAxis(1, axes.mapping.vertical, axes.y, words[start + width ..][0..height]);
                 }
             }
             std.debug.assert(axis_index == impl.list.?.axis_count);
@@ -2242,16 +2245,10 @@ const Tiles = struct {
             }
             std.debug.assert(offset == total);
             const links = words[link_start..][0..total];
-            for (commands, 0..) |*op, index| {
-                const rect = switch (op.*) {
-                    .fill => |fill| fill.rect,
-                    .sample => |sample| sample.rect,
-                    .rounded => |shape| shape.rect,
-                };
-                const x: u32 = @intCast(rect.x);
-                const y: u32 = @intCast(rect.y);
-                for (y / side..(y + rect.height - 1) / side + 1) |row| {
-                    for (x / side..(x + rect.width - 1) / side + 1) |col| {
+            for (0..command_count) |index| {
+                const x, const y, const width, const height = words[index * record_words ..][0..4].*;
+                for (y / side..(y + height - 1) / side + 1) |row| {
+                    for (x / side..(x + width - 1) / side + 1) |col| {
                         const tile = (row * cells.width + col) * 2;
                         links[headers[tile] + headers[tile + 1]] = @intCast(index);
                         headers[tile + 1] += 1;
@@ -2263,7 +2260,7 @@ const Tiles = struct {
                     .width = size.width,
                     .height = size.height,
                     .columns = cells.width,
-                    .commands = @intCast(command_start),
+                    .coordinates = @intCast(coordinate_start),
                     .headers = @intCast(header_start),
                     .links = @intCast(link_start),
                     .background = switch (load) {
@@ -2749,19 +2746,27 @@ const State = struct {
 
     // Reserve only after all fallible validation. The caller initializes
     // the returned command before any other list operation.
-    fn reserveCommand(self: *State) Error!*Prepared {
+    fn reserveCommand(self: *State) Error!usize {
         const active = &self.list.?;
         if (active.load == null) return error.ImageUnavailable;
-        if (active.used == self.prepared.len) return error.CommandBudget;
-        const command = &self.prepared[active.used];
+        if (active.used == self.options.max_commands) return error.CommandBudget;
+        const command = active.used;
         active.used += 1;
         return command;
+    }
+
+    inline fn putCommand(self: *State, index: usize, op: Prepared) void {
+        if (compute_enabled and self.options.compute_tiles) {
+            self.tiles.encode(index, op);
+        } else {
+            self.prepared[index] = op;
+        }
     }
 
     fn admitFill(self: *State, fill: Fill) Error!void {
         try fill.rect.validate();
         const visible = fill.rect.intersect(self.list.?.extent.bounds()) orelse return;
-        (try self.reserveCommand()).* = .{ .fill = .{ .rect = visible, .color = fill.color } };
+        self.putCommand(try self.reserveCommand(), .{ .fill = .{ .rect = visible, .color = fill.color } });
     }
 
     const TargetSample = struct {
@@ -2905,7 +2910,7 @@ const State = struct {
                 active.axis_count += 1;
             }
         }
-        command.* = .{ .sample = entry };
+        self.putCommand(command, .{ .sample = entry });
         if (kind == .target) self.list.?.sampled_targets |= @as(u64, 1) << @as(u6, @intCast(resource.slot));
         if (comptime dmabuf_enabled and kind == .texture) {
             if (resource.foreign != null) {
@@ -3211,7 +3216,7 @@ pub const Offscreen = opaque {
             if (transfer_bytes > impl.device.properties.limits.maxStorageBufferRange) return error.MappingBudget;
         }
         const axis_capacity = @min(options.max_commands, options.mapping_coordinates / 2);
-        impl.prepared = try allocator.alloc(Prepared, options.max_commands);
+        if (!options.compute_tiles) impl.prepared = try allocator.alloc(Prepared, options.max_commands);
         if (axis_capacity != 0) impl.axes = try allocator.alloc(MappedAxes, axis_capacity);
         impl.cold = try ColdUploads.init(allocator, options.cold_upload_bytes, options.max_textures);
         impl.texture_memory = try TextureMemory.init(allocator, options.texture_pool_bytes, options.max_textures);
@@ -4343,7 +4348,7 @@ pub const Recording = struct {
     pub fn fillLogical(self: Recording, geometry: render.Geometry, local: render.FractionalRect, color: render.Rgb) Error!void {
         const impl = try self.writable();
         const rect = (try geometry.project(impl.list.?.extent, local)) orelse return;
-        (try impl.reserveCommand()).* = .{ .fill = .{ .rect = rect, .color = color } };
+        impl.putCommand(try impl.reserveCommand(), .{ .fill = .{ .rect = rect, .color = color } });
     }
 
     /// Project one rounded fill or inset border and admit exactly one
@@ -4355,11 +4360,11 @@ pub const Recording = struct {
         if (style.opacity == 0) return;
         const shape = p.shape;
         if (style.opacity == 255 and style.stroke == null and (shape.rx == 0 or shape.ry == 0)) {
-            (try impl.reserveCommand()).* = .{ .fill = .{ .rect = p.visible, .color = style.color } };
+            impl.putCommand(try impl.reserveCommand(), .{ .fill = .{ .rect = p.visible, .color = style.color } });
             return;
         }
         const m: Sampling.Mapping = .{ .source = .{ shape.bounds.x, shape.bounds.y, @intCast(shape.bounds.width), @intCast(shape.bounds.height) }, .destination = .{ @intCast(shape.rx), @intCast(shape.ry), @intCast(shape.inset_x), @intCast(shape.inset_y) }, .linear_filter = 0, .source_format = 0, .opacity = style.opacity, .tint = Tiles.packColor(style.color) };
-        (try impl.reserveCommand()).* = .{ .rounded = .{ .rect = p.visible, .mapping = m } };
+        impl.putCommand(try impl.reserveCommand(), .{ .rounded = .{ .rect = p.visible, .mapping = m } });
         impl.list.?.has_rounding = true;
     }
 
@@ -4405,7 +4410,7 @@ pub const Recording = struct {
                 continue;
             };
             const visible = try clipped.translated(vp.physical);
-            (try impl.reserveCommand()).* = .{ .sample = .{
+            impl.putCommand(try impl.reserveCommand(), .{ .sample = .{
                 .rect = visible,
                 .slot = texture.slot,
                 .mapping = .{
@@ -4416,7 +4421,7 @@ pub const Recording = struct {
                     .opacity = item.opacity,
                     .tint = Tiles.packColor(item.tint),
                 },
-            } };
+            } });
         }
     }
 
@@ -4478,7 +4483,7 @@ pub const Recording = struct {
         const active = impl.list.?;
         const load = active.load orelse return error.ImageUnavailable;
         if (active.coordinates > impl.options.mapping_coordinates) return error.MappingBudget;
-        impl.list.?.work = try Tiles.prepare(impl, impl.prepared[0..active.used], active.coordinates, load);
+        impl.list.?.work = try Tiles.prepare(impl, active.used, active.coordinates, load);
     }
 
     /// Abandon the list even after a failed or pending cold upload.
@@ -4500,9 +4505,8 @@ pub const Recording = struct {
         if (load == .preserve and !impl.target().ready) return error.ImageUnavailable;
         const coordinate_count = active.coordinates;
         if (coordinate_count > impl.options.mapping_coordinates) return error.MappingBudget;
-        const commands = impl.prepared[0..active.used];
         if (compute_enabled and impl.options.compute_tiles) {
-            const work = active.work orelse try Tiles.prepare(impl, commands, coordinate_count, load);
+            const work = active.work orelse try Tiles.prepare(impl, active.used, coordinate_count, load);
             return Tiles.submit(impl, work);
         }
         try recordRaster(impl, null);

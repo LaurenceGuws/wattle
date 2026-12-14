@@ -214,7 +214,11 @@ and `texture_pool_memory_type` the committed type (null if absent).
 Fill-only raster owners do not create a sampling pipeline or descriptor pool.
 The owner reserves one caller-sized prepared command list (at most 65,536
 operations) for both direct borrowed command lists and retained-frame
-recording. The ceiling does not increase an existing caller's reservation. Admission resolves the exact texture identity, crop, clipped
+recording. Raster stores prepared operations. Compute encodes each
+operation directly into the command prefix of its cached host work buffer.
+Preparation appends mapped coordinates, tile headers and painter-ordered
+links. The previous dispatch can still own the separate GPU transfer buffer.
+Admission resolves the exact texture identity, crop, clipped
 coverage and shader inputs once; no caller geometry borrow survives
 admission. A list interleaves opaque fills and sampled textures in
 painter order. Invisible operations still validate before becoming

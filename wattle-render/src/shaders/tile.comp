@@ -15,7 +15,7 @@ layout(std430,set=0,binding=2) readonly buffer Work {
 layout(push_constant) uniform Frame {
     uvec2 extent;
     uint columns;
-    uint commands;
+    uint coordinates;
     uint headers;
     uint links;
     uint background;
@@ -66,7 +66,7 @@ void applyPair(inout uvec3 rgb,inout uvec3 next_rgb,uvec2 p,bool left,bool right
     uvec3 extent=oriented.xxy;
     uvec3 edge,nearest;
     if (mapped) {
-        uint offset=dest.w;
+        uint offset=frame.coordinates+dest.w;
         edge=uvec3(work.words[offset+position.x],work.words[offset+position.y],work.words[offset+(dest.z&65535u)+position.z]);
         nearest=min(edge>>16u,extent-1u);
     } else {
@@ -127,7 +127,7 @@ void main() {
         if (valid_next) next_rgb=imageLoad(target_image,ivec2(next)).bgr;
     }
     for (uint i=0u;i<count;++i) {
-        uint c=frame.commands+work.words[frame.links+begin+i]*16u;
+        uint c=work.words[frame.links+begin+i]*16u;
         uvec2 origin=uvec2(work.words[c],work.words[c+1u]);
         uvec2 size=uvec2(work.words[c+2u],work.words[c+3u]);
         bool left=all(lessThan(p-origin,size));

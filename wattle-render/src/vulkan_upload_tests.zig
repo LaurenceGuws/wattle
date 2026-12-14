@@ -2,7 +2,6 @@ const std = @import("std");
 const render = @import("wattle_render");
 const vulkan = @import("vulkan");
 const support = @import("vulkan_test_support.zig");
-const compute = @import("proof_selection").compute;
 
 test "cold uploads copy exact rows preserve abort and compact cancellation across resize" {
     for ([_]u64{ 0, 64 * 1024 }) |pool_bytes| {
@@ -135,13 +134,7 @@ test "cold reservation constructor and exact admission failure roll back" {
         .composite = true,
         .max_allocation_bytes = 4 * 1024 * 1024,
     };
-    // State, registry, command list, cold bytes and entries; compute
-    // adds cached work and centre table.
-    for (0..if (compute) 7 else 5) |index| {
-        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = index });
-        try std.testing.expectError(error.OutOfMemory, support.init(failing.allocator(), options));
-        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
-    }
+    try support.checkInitRollback(options);
     options.cold_upload_bytes = 7;
     try std.testing.expectError(error.TextureBudget, support.init(std.testing.allocator, options));
     options.cold_upload_bytes = 8;
@@ -265,11 +258,7 @@ test "shared texture arena participates in constructor budget and rollback" {
         .max_allocation_bytes = 4 * 1024 * 1024,
         .texture_pool_bytes = 64 * 1024,
     };
-    for (0..if (compute) 6 else 4) |index| {
-        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = index });
-        try std.testing.expectError(error.OutOfMemory, support.init(failing.allocator(), options));
-        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
-    }
+    try support.checkInitRollback(options);
     var tight = options;
     tight.max_allocation_bytes = options.texture_pool_bytes;
     try std.testing.expectError(error.MemoryBudget, support.init(std.testing.allocator, tight));
