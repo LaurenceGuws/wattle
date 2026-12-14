@@ -222,6 +222,15 @@ no-ops. Direct lists admit their entire input count; incremental lists
 count visible operations. Logical fills use the shared Geometry
 projection. Capture is a separate diagnostic transfer.
 
+Vulkan `Canvas.drawTextureMasks` draws an ordered slice of integer alpha8
+crops from one texture. Each destination has the crop's logical size.
+The frame checks the lease, texture and canvas once for the run and
+validates every crop, including invisible ones. At unit scale the visible
+rectangle keeps the original sampling origin. Other projections use the
+ordinary nearest sampler. Each visible nontransparent mask consumes one
+command. A rejected run restores the previous command and coordinate
+counts. The slice is borrowed only for the call.
+
 An exact owner/serial recording lease controls the prepared list. Clear
 selects a complete replacement image; preserve selects the initialized
 contents of the exact current target. Both discard earlier queued drawing

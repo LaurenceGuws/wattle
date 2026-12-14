@@ -82,6 +82,12 @@ const State = struct {
         return info;
     }
 
+    // Check logical revocation before the recording validates identity and storage.
+    fn checkRevocation(self: *State, texture: render.Texture) render.Error!void {
+        if (texture.owner_identity == self.gpu.identity() and texture.slot < self.retired.len and
+            self.retired[texture.slot] != null) return error.StaleTexture;
+    }
+
     fn revoke(self: *State, texture: render.Texture) void {
         std.debug.assert(self.retired[texture.slot] == null);
         self.retired[texture.slot] = texture;
@@ -586,11 +592,7 @@ pub const Frame = struct {
     /// Record one explicit physical operation through the exact live lease.
     pub fn drawPhysical(self: Frame, operation: PhysicalCommand) vulkan.Error!void {
         const impl = try self.recording();
-        if (operation == .sample) {
-            const texture = operation.sample.texture;
-            if (texture.owner_identity == impl.gpu.identity() and texture.slot < impl.retired.len and
-                impl.retired[texture.slot] != null) return error.StaleTexture;
-        }
+        if (operation == .sample) try impl.checkRevocation(operation.sample.texture);
         try impl.active.?.list.?.drawPhysical(operation);
     }
 
@@ -787,6 +789,16 @@ pub const Canvas = struct {
         try impl.active.?.list.?.sampleTarget(target, self.geometry(), options);
     }
 
+    /// One unscaled coverage mask in a shared texture.
+    pub const Mask = vulkan.Recording.Mask;
+
+    /// Draw a checked run of nearest one-to-one masks in painter order.
+    pub fn drawTextureMasks(self: Canvas, texture: render.Texture, items: []const Mask) vulkan.Error!void {
+        const impl = try self.live();
+        try impl.checkRevocation(texture);
+        try impl.active.?.list.?.masks(texture, self.geometry(), items);
+    }
+
     /// Record one tinted retained coverage texture.
     pub fn drawTextureMask(self: Canvas, texture: render.Texture, options: render.Sample, tint: render.Rgb) vulkan.Error!void {
         try self.sample(texture, options, tint, true);
@@ -794,10 +806,7 @@ pub const Canvas = struct {
 
     fn sample(self: Canvas, texture: render.Texture, options: render.Sample, tint: render.Rgb, mask: bool) vulkan.Error!void {
         const impl = try self.live();
-        // Logical revocation belongs to the frame owner; the underlying
-        // list resolves the actual image identity and admits geometry.
-        if (texture.owner_identity == impl.gpu.identity() and texture.slot < impl.retired.len and
-            impl.retired[texture.slot] != null) return error.StaleTexture;
+        try impl.checkRevocation(texture);
         try impl.active.?.list.?.sample(texture, self.geometry(), options, tint, mask);
     }
 };
@@ -1554,4 +1563,93 @@ test "completed target sampling borrows exact storage through frame retirement" 
     try disabled_frame.clear(background);
     try std.testing.expectError(error.BackendUnavailable, (try disabled_frame.canvas()).drawTarget(disabled_target, sample));
     try disabled_frame.abort();
+}
+
+test "mask runs match ordered draws and roll back invalid crops, geometry and command overflow" {
+    const variants: []const bool = if (@import("executor_selection").compute_enabled) &.{ false, true } else &.{false};
+    const black: render.Rgb = .{ .red = 0, .green = 0, .blue = 0 };
+    const red: render.Rgb = .{ .red = 255, .green = 0, .blue = 0 };
+    const green: render.Rgb = .{ .red = 0, .green = 255, .blue = 0 };
+    for (variants) |compute| {
+        const owner = try Renderer.init(std.testing.allocator, .{
+            .extent = .{ .width = 8, .height = 4 },
+            .max_commands = 2,
+            .max_textures = 2,
+            .max_texture_bytes = 4,
+            .mapping_coordinates = 10,
+            .composite = true,
+            .compute_tiles = compute,
+            .max_allocation_bytes = 4 * 1024 * 1024,
+        });
+        defer owner.deinit() catch |err| std.debug.panic("mask retirement {t}", .{err});
+        const alpha = try owner.createTexture(try render.PixelView.init(&.{ 32, 64, 144, 255 }, .{
+            .extent = .{ .width = 4, .height = 1 },
+            .stride_bytes = 4,
+            .max_bytes = 4,
+            .format = .alpha8,
+        }));
+        const color = try owner.createTexture(try render.PixelView.init(&.{ 32, 64, 144, 255 }, .{
+            .extent = .{ .width = 1, .height = 1 },
+            .stride_bytes = 4,
+            .max_bytes = 4,
+            .format = .rgba8,
+        }));
+        const a: Canvas.Mask = .{ .source = .{ .x = 1, .y = 0, .width = 3, .height = 1 }, .x = -1, .y = 0, .tint = red };
+        const b: Canvas.Mask = .{ .source = .{ .x = 0, .y = 0, .width = 2, .height = 1 }, .x = 1, .y = 0, .opacity = 183, .tint = green };
+        var wrong = b;
+        wrong.x = 40;
+        wrong.source.x = 3;
+        var hidden = a;
+        hidden.x = 50;
+        var transparent = b;
+        transparent.opacity = 0;
+        var overflow = a;
+        overflow.x = std.math.maxInt(i32);
+        // Unit, integral, fractional up/down and asymmetric projection.
+        for ([_][3]u32{ .{ 6, 6, 2 }, .{ 6, 3, 2 }, .{ 5, 4, 3 }, .{ 6, 4, 3 }, .{ 7, 4, 3 }, .{ 5, 6, 2 } }) |size| {
+            const vp: render.Viewport = .{ .logical = .{ .width = size[1], .height = 2 }, .physical = .{ .x = 1, .y = 1, .width = size[0], .height = size[2] } };
+            var captures: [2][128]u8 = undefined;
+            for (&captures, 0..) |*pixels, index| {
+                const frame = try owner.begin(vp);
+                try frame.clear(black);
+                const canvas = try (try frame.canvas()).child(.{ .x = 0, .y = 0, .width = 3, .height = 1 });
+                if (index == 0) {
+                    for ([_]Canvas.Mask{ a, b }) |m| try canvas.drawTextureMask(alpha, .{
+                        .destination = .{
+                            .x = @floatFromInt(m.x),
+                            .y = @floatFromInt(m.y),
+                            .width = @floatFromInt(m.source.width),
+                            .height = 1,
+                        },
+                        .source = m.source,
+                        .filter = .nearest,
+                        .opacity = m.opacity,
+                    }, m.tint);
+                } else {
+                    try std.testing.expectError(error.FormatMismatch, canvas.drawTextureMasks(color, &.{a}));
+                    try std.testing.expectError(error.InvalidSourceRegion, canvas.drawTextureMasks(alpha, &.{ a, wrong }));
+                    try std.testing.expectError(error.InvalidGeometry, canvas.drawTextureMasks(alpha, &.{ a, overflow }));
+                    try std.testing.expectError(error.CommandBudget, canvas.drawTextureMasks(alpha, &.{ a, b, a }));
+                    var forged = canvas;
+                    forged.clip.?.x = -1;
+                    try std.testing.expectError(error.InvalidGeometry, forged.drawTextureMasks(alpha, &.{a}));
+                    try canvas.drawTextureMasks(alpha, &.{});
+                    try canvas.drawTextureMasks(alpha, &.{ a, hidden, transparent, b });
+                }
+                try frame.end();
+                try std.testing.expectError(error.StaleFrame, canvas.drawTextureMasks(alpha, &.{a}));
+                try owner.capture(try render.Target.init(pixels, .{ .width_px = 8, .height_px = 4, .stride_bytes = 32, .max_bytes = 128 }));
+            }
+            try std.testing.expectEqualSlices(u8, &captures[0], &captures[1]);
+            try std.testing.expect(!std.mem.eql(u8, captures[1][0..4], captures[1][36..40]));
+        }
+        const last = try owner.begin(null);
+        try last.clear(black);
+        const canvas = try last.canvas();
+        try canvas.drawTextureMasks(alpha, &.{a});
+        try owner.destroyTexture(alpha);
+        try std.testing.expectError(error.StaleTexture, canvas.drawTextureMasks(alpha, &.{a}));
+        try last.end();
+        try owner.destroyTexture(color);
+    }
 }

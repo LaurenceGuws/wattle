@@ -86,7 +86,8 @@ pub const Rect = struct {
             self.right() > maximum or self.bottom() > maximum) return error.InvalidGeometry;
     }
 
-    fn translated(self: Rect, origin: Rect) Error!Rect {
+    /// Translate without clipping and check both signed edges.
+    pub fn translated(self: Rect, origin: Rect) Error!Rect {
         try self.validate();
         const result: Rect = .{
             .x = std.math.add(i32, origin.x, self.x) catch return error.InvalidGeometry,

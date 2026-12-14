@@ -2361,6 +2361,22 @@ pub const TextureFormat = union(enum) {
     pixels: render.PixelFormat,
     dmabuf: DmaBufFormat,
 
+    // Shared by general texture samples and integral mask runs.
+    fn sampleCode(self: TextureFormat) u32 {
+        return switch (self) {
+            .pixels => |pixels| switch (pixels) {
+                .xrgb8888 => 0,
+                .rgba8 => 1,
+                .alpha8 => 2,
+                .argb8888_premultiplied => 3,
+            },
+            .dmabuf => |external| switch (external) {
+                .xrgb8888 => 0,
+                .argb8888_premultiplied, .abgr8888_premultiplied => 3,
+            },
+        };
+    }
+
     fn bytesPerPixel(self: TextureFormat) usize {
         return switch (self) {
             .pixels => |pixels| pixels.bytesPerPixel(),
@@ -2791,20 +2807,9 @@ const State = struct {
                 .source = .{ crop.x, crop.y, @intCast(crop.width), @intCast(crop.height) },
                 .destination = undefined,
                 .linear_filter = @as(u32, @intFromBool(sample.filter == .linear)) | (@as(u32, @backingInt(transform)) << 16),
-                .source_format = if (kind == .target) 0 else switch (resource.format) {
-                    .pixels => |pixels| switch (pixels) {
-                        .xrgb8888 => 0,
-                        .rgba8 => 1,
-                        .alpha8 => 2,
-                        .argb8888_premultiplied => 3,
-                    },
-                    .dmabuf => |external| switch (external) {
-                        .xrgb8888 => 0,
-                        .argb8888_premultiplied, .abgr8888_premultiplied => 3,
-                    },
-                },
+                .source_format = if (kind == .target) 0 else resource.format.sampleCode(),
                 .opacity = sample.opacity,
-                .tint = @as(u32, sample.tint.red) << 16 | @as(u32, sample.tint.green) << 8 | sample.tint.blue,
+                .tint = Tiles.packColor(sample.tint),
             },
         };
         // Normalize representable integral physical destinations without
@@ -4356,6 +4361,63 @@ pub const Recording = struct {
         const m: Sampling.Mapping = .{ .source = .{ shape.bounds.x, shape.bounds.y, @intCast(shape.bounds.width), @intCast(shape.bounds.height) }, .destination = .{ @intCast(shape.rx), @intCast(shape.ry), @intCast(shape.inset_x), @intCast(shape.inset_y) }, .linear_filter = 0, .source_format = 0, .opacity = style.opacity, .tint = Tiles.packColor(style.color) };
         (try impl.reserveCommand()).* = .{ .rounded = .{ .rect = p.visible, .mapping = m } };
         impl.list.?.has_rounding = true;
+    }
+
+    /// One nearest, unscaled alpha crop. Destination size is the crop size.
+    pub const Mask = struct {
+        source: render.Rect,
+        x: i32,
+        y: i32,
+        tint: render.Rgb,
+        opacity: u8 = 255,
+    };
+
+    /// Append an ordered atlas run. No borrowed storage survives the call.
+    /// Restore all list counters on failure, including mapped fallback axes.
+    pub fn masks(self: Recording, texture: render.Texture, geometry: render.Geometry, items: []const Mask) Error!void {
+        const impl = try self.writable();
+        const active = &impl.list.?;
+        const resource = try impl.resources.lookup(texture);
+        if (!resource.ready and !resource.staged) return error.TextureUnavailable;
+        if (resource.format != .pixels or resource.format.pixels != .alpha8) return error.FormatMismatch;
+        if (impl.options.mapping_coordinates == 0) return error.MappingUnavailable;
+        try geometry.validate(active.extent);
+        const vp = geometry.viewport;
+        const unit = vp.logical.width == vp.physical.width and vp.logical.height == vp.physical.height;
+        const saved = active.*;
+        errdefer active.* = saved;
+        for (items) |item| {
+            if (!impl.options.composite and item.opacity != 255) return error.CompositeUnavailable;
+            const src = try resource.extent.crop(item.source);
+            const local: render.Rect = .{ .x = item.x, .y = item.y, .width = src.width, .height = src.height };
+            const absolute = try local.translated(geometry.bounds);
+            const clipped = absolute.intersect(geometry.clip orelse continue) orelse continue;
+            if (item.opacity == 0) continue;
+            // A clipped draw may fit even if its uncut physical edge does not.
+            const integral = if (unit) absolute.translated(vp.physical) catch null else null;
+            const dest = integral orelse {
+                try self.sample(texture, geometry, .{
+                    .source = src,
+                    .destination = render.FractionalRect.fromRect(local),
+                    .filter = .nearest,
+                    .opacity = item.opacity,
+                }, item.tint, true);
+                continue;
+            };
+            const visible = try clipped.translated(vp.physical);
+            (try impl.reserveCommand()).* = .{ .sample = .{
+                .rect = visible,
+                .slot = texture.slot,
+                .mapping = .{
+                    .source = .{ src.x, src.y, @intCast(src.width), @intCast(src.height) },
+                    .destination = .{ dest.x, dest.y, @intCast(src.width), @intCast(src.height) },
+                    .linear_filter = 0,
+                    .source_format = resource.format.sampleCode(),
+                    .opacity = item.opacity,
+                    .tint = Tiles.packColor(item.tint),
+                },
+            } };
+        }
     }
 
     /// Admit a logical retained draw once. Geometry is validated here;
