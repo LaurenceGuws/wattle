@@ -2,8 +2,9 @@
 
 Immediate-mode UI composition over the exact wattle-render module.
 Uses Wattle Text (FreeType/HarfBuzz) and embedded Noto
-Sans. No SDL or window dependency. Build from this package root in the
-complete Wattle distribution, or import wattle_ui from Wattle's root.
+Sans. No window dependency. Develop against the sibling packages in the
+Wattle checkout, or consume the standalone UI release with pinned Render,
+Text and Unicode dependencies.
 The original UI source and Noto Sans asset derive from Wayspot `7b16355`;
 the font and its unchanged license are owned here.
 

@@ -18,13 +18,9 @@ manifest=build.zig.zon
 if [[ $package != wattle ]]; then manifest="$package/$manifest"; fi
 version=$(git -C "$repo" show "$revision:$manifest" | sed -n 's/^[[:space:]]*\.version = "\([^"]*\)".*/\1/p')
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.+-]+)?$ ]] || { printf 'invalid package version\n' >&2; exit 1; }
-# UI currently consumes its sibling renderer and the distribution's
-# Text package. Its independently named release uses the complete distribution
-# snapshot, not an incomplete child archive or rewritten dependency manifest.
 scope=child
-case "$package" in wattle|wattle-ui) scope=distribution ;; esac
+if [[ $package == wattle ]]; then scope=distribution; fi
 archive="$package-$version"
-if [[ $package == wattle-ui ]]; then archive+="-distribution"; fi
 mkdir -p -- "$3"
 out=$(cd -- "$3" && pwd -P)
 destination="$out/$archive.tar.gz"
@@ -46,12 +42,47 @@ if [[ $scope == child ]]; then
 else
     git -C "$repo" archive "$revision" | tar -xf - -C "$work/source"
 fi
+release_manifest="$work/source/build.release.zon"
+if [[ $package == wattle-ui && ! -f $release_manifest ]]; then
+    printf 'UI source needs a tracked build.release.zon to ship independently.\n' >&2
+    exit 1
+fi
+if [[ -e $release_manifest || -L $release_manifest ]]; then
+    [[ -f $release_manifest && ! -L $release_manifest ]] || exit 1
+    # Overlays only change dependency sources. Fail closed on an unknown
+    # layout rather than publishing an archive with development paths.
+    python3 -B - "$work/source/build.zig.zon" "$release_manifest" <<'PY_RELEASE'
+from pathlib import Path
+import re
+import sys
+
+def read(path):
+    raw = Path(path).read_text()
+    start, marker, tail = raw.partition("    .dependencies = .{\n")
+    deps, end, rest = tail.partition("    },\n")
+    if not (marker and end):
+        sys.exit(f"{path}: expected a multiline dependency map")
+    names = re.findall(r"(?m)^        \.([a-z0-9_]+) = \.\{", deps)
+    if len(names) != len(set(names)):
+        sys.exit(f"{path}: duplicate dependency names")
+    return start + rest, set(names), deps
+
+dev, dev_names, _ = read(sys.argv[1])
+release, release_names, deps = read(sys.argv[2])
+if dev != release or dev_names != release_names:
+    sys.exit("release manifest may only change dependency sources")
+pin = r'        \.[a-z0-9_]+ = \.\{ \.url = "https://[^" ]+", \.hash = "[A-Za-z0-9._+-]+" \},'
+if any(not re.fullmatch(pin, line) for line in deps.splitlines()):
+    sys.exit("release manifest dependencies must be HTTPS archives pinned by Zig hash")
+PY_RELEASE
+    mv -- "$release_manifest" "$work/source/build.zig.zon"
+fi
 # Independent of wall clock, umask, checkout timestamps and output directory.
 # Git archive supplies tracked file contents and executable bits. tar's
 # explicit mode normalizes permission bits but preserves executable files.
 tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner --mode='u+rwX,go+rX,go-w' -cf - -C "$work/source" . | gzip -n -9 > "$work/archive.tar.gz"
 hash=$(zig fetch "$work/archive.tar.gz")
-[[ $hash =~ ^(wattle|wattle_render|wattle_image|wattle_unicode|wattle_text|wattle_window|wattle_platform)-[A-Za-z0-9._+-]+$ ]] || { printf 'unexpected Zig package hash: %s\n' "$hash" >&2; exit 1; }
+[[ $hash =~ ^(wattle|wattle_render|wattle_image|wattle_unicode|wattle_text|wattle_ui|wattle_window|wattle_platform)-[A-Za-z0-9._+-]+$ ]] || { printf 'unexpected Zig package hash: %s\n' "$hash" >&2; exit 1; }
 # A same-filesystem hard-link admission fails rather than replacing an
 # existing archive, including if another release process won the race.
 ln -- "$work/archive.tar.gz" "$destination"

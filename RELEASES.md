@@ -24,18 +24,17 @@ installed binary or remote repository.
 ./tools/package-release wattle HEAD /path/to/new-evidence
 ```
 
-Render, image, Unicode, text, window and platform are independent
-child archives with the exact root Git ignore policy. Render and window
-include the exact committed shared `utils/` development sources for
-their standalone diagnostic builds. No production module depends on
-them. UI presently needs
-its sibling Render and Text packages; a UI release therefore
-uses the exact root distribution archive with the UI's independent release
-name/version. Its Zig hash is the distribution hash, not a fabricated UI
-child hash. Consumers select `ui` from that distribution. No manifest
-rewriting or unsupported archive layout. Root and UI distribution archives
-include the project source, while the selected build acquires only the
-external dependencies needed by the selected modules.
+Each child has its own source archive. Render and Window include the
+committed shared `utils/` files needed by their diagnostic builds, not by
+production modules. The root remains an integration distribution.
+
+UI's development `build.zig.zon` selects sibling Render, Text and Unicode
+packages. At release time the packager stages the same committed UI source
+and installs `build.release.zon` as the archive's `build.zig.zon`. An overlay
+may only change dependency sources and must pin HTTPS archives by Zig hash.
+The checkout is never edited. Publish and verify the leaf assets before the
+UI asset, then build the UI archive with fresh checkout-relative `zig-pkg`
+and no sibling checkouts.
 
 ## Admission and publication
 
