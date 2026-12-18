@@ -12,35 +12,30 @@ pub fn build(b: *std.Build) void {
         std.log.err("Wattle selection: DMA-BUF protocol ownership requires the Linux Zig-wire transport", .{});
         std.process.exit(1);
     }
-    const base_protocols = [_]std.Build.LazyPath{
-        b.path("protocols/wlr-layer-shell-unstable-v1.xml"),
-        dep.namedLazyPath("wayland-protocols").path(b, "stable/viewporter/viewporter.xml"),
-        dep.namedLazyPath("wayland-protocols").path(b, "staging/fractional-scale/fractional-scale-v1.xml"),
-        dep.namedLazyPath("wayland-protocols").path(b, "stable/tablet/tablet-v2.xml"),
-        dep.namedLazyPath("wayland-protocols").path(b, "staging/cursor-shape/cursor-shape-v1.xml"),
-        dep.namedLazyPath("wayland-protocols").path(b, "unstable/text-input/text-input-unstable-v3.xml"),
-        dep.namedLazyPath("wayland-protocols").path(b, "unstable/primary-selection/primary-selection-unstable-v1.xml"),
-        dep.namedLazyPath("wayland-protocols").path(b, "staging/xdg-activation/xdg-activation-v1.xml"),
-    };
-    const extra_protocols = base_protocols ++ [_]std.Build.LazyPath{
-        dep.namedLazyPath("wayland-protocols").path(b, "stable/linux-dmabuf/linux-dmabuf-v1.xml"),
-        dep.namedLazyPath("wayland-protocols").path(b, "staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml"),
-    };
-    const protocols = @import("wayland").addProtocols(b, dep, .{
+    const wire = dep.module("protocol");
+    const bindings = b.createModule(.{
+        .root_source_file = b.path("protocols/bindings.zig"),
         .target = target,
         .optimize = optimize,
-        .extra = if (dmabuf_enabled) &extra_protocols else &base_protocols,
     });
+    bindings.addImport("protocol", wire);
+    const protocols = if (dmabuf_enabled) bindings else b.createModule(.{
+        .root_source_file = b.path("src/protocols.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "bindings", .module = bindings }},
+    });
+    addBindingMaintenance(b, dep);
     // Export the pinned protocol XML needed by existing C consumers.
     b.addNamedLazyPath("xdg-shell.xml", dep.namedLazyPath("wayland-protocols").path(b, "stable/xdg-shell/xdg-shell.xml"));
     const input_enabled = b.option(bool, "input", "Include input/XKB modules and tests") orelse true;
     const test_step = b.step("test", "Run the selected window/transport qualification graph");
+    addTest(b, test_step, bindings);
     const resources = b.createModule(.{ .root_source_file = b.path("src/resources.zig"), .target = target, .optimize = optimize });
     const socket_proof = b.createModule(.{ .root_source_file = b.path("src/socket_test_support.zig"), .target = target, .optimize = optimize });
     const xkb = if (input_enabled) b.addTranslateC(.{ .root_source_file = b.path("src/input_abi.h"), .target = target, .optimize = optimize }) else null;
     if (xkb) |translation| translation.linkSystemLibrary("xkbcommon", .{});
     const input_abi = if (xkb) |translation| translation.createModule() else null;
-    const wire = dep.module("protocol");
     const zig_client = dep.module("client");
     const model = b.createModule(.{ .root_source_file = b.path("src/model.zig"), .target = target, .optimize = optimize });
     model.addImport("wire", wire);
@@ -52,7 +47,6 @@ pub fn build(b: *std.Build) void {
     const entries = b.addWriteFiles();
     if (backends != .libwayland) {
         addConsumerModules(b, target, optimize, "native", zig_client, wire, protocols, input_abi, model, entries);
-        test_step.dependOn(&dep.builder.top_level_steps.get("test").?.step);
         for ([_]bool{ false, true }) |libc| {
             const m = testModule(b, "src/transport_tests.zig", target, optimize, zig_client, wire, protocols, libc, resources);
             m.addImport("socket-proof", socket_proof);
@@ -176,7 +170,7 @@ pub fn build(b: *std.Build) void {
     check.dependOn(&format.step);
     check.dependOn(audit);
     check.dependOn(test_step);
-    check.dependOn(&dep.builder.top_level_steps.get("check").?.step);
+    b.step("vendor-check", "Run upstream vendor checks, including scanner tests").dependOn(&dep.builder.top_level_steps.get("check").?.step);
     b.default_step = check;
 }
 
@@ -218,6 +212,39 @@ fn addConsumerModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize:
     input.addImport("window-model", model);
     input.addImport("input-abi", abi);
     input.linkSystemLibrary("xkbcommon", .{});
+}
+
+// One reviewed snapshot serves all release modes. Only these explicit
+// maintainer steps depend on the host scanner.
+fn addBindingMaintenance(b: *std.Build, dep: *std.Build.Dependency) void {
+    const xml = dep.namedLazyPath("wayland-protocols");
+    const generate = b.addRunArtifact(dep.artifact("wayland-scanner"));
+    const generated = generate.addOutputFileArg("bindings.zig");
+    generate.addFileArg(dep.namedLazyPath("wayland-core").path(b, "wayland.xml"));
+    for ([_][]const u8{
+        "stable/xdg-shell/xdg-shell.xml",
+        "stable/viewporter/viewporter.xml",
+        "staging/fractional-scale/fractional-scale-v1.xml",
+        "stable/tablet/tablet-v2.xml",
+        "staging/cursor-shape/cursor-shape-v1.xml",
+        "unstable/text-input/text-input-unstable-v3.xml",
+        "unstable/primary-selection/primary-selection-unstable-v1.xml",
+        "staging/xdg-activation/xdg-activation-v1.xml",
+        "stable/linux-dmabuf/linux-dmabuf-v1.xml",
+        "staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml",
+    }, 0..) |path, index| {
+        // Match the original generator's order: core, XDG, layer shell, extensions.
+        if (index == 1) generate.addFileArg(b.path("protocols/wlr-layer-shell-unstable-v1.xml"));
+        generate.addFileArg(xml.path(b, path));
+    }
+    const update = b.addUpdateSourceFiles();
+    update.addCopyFileToSource(generated, "protocols/bindings.zig");
+    b.step("regenerate-bindings", "Refresh the checked-in Wayland Zig bindings").dependOn(&update.step);
+
+    const compare = b.addSystemCommand(&.{"cmp"});
+    compare.addFileArg(b.path("protocols/bindings.zig"));
+    compare.addFileArg(generated);
+    b.step("verify-bindings", "Compare pinned scanner output with the checked-in bindings").dependOn(&compare.step);
 }
 
 fn optimizeOption(b: *std.Build) std.builtin.OptimizeMode {

@@ -415,3 +415,18 @@ MIT-licensed package. See [LICENSE](LICENSE), [modified transport provenance](ve
 [upstream MIT license](vendor/zig-wayland-native/LICENSES/MIT.txt), and
 [generated protocol notices](protocols/NOTICE.txt). The pinned vendor is a
 qualified local fork, not a byte-identical upstream snapshot.
+
+### Reading and refreshing Zig bindings
+
+[`protocols/bindings.zig`](protocols/bindings.zig) is the single checked-in
+scanner snapshot, including the optional DMA-BUF and DRM syncobj declarations.
+Ordinary builds read it directly. The default Window export reuses the same
+declarations without the optional GPU protocol names. Neither selection
+changes the pinned patched transport or the exported `xdg-shell.xml` path.
+
+From `wattle-window/`, run `zig build regenerate-bindings` to update the
+snapshot, or `zig build verify-bindings` to compare it byte for byte without
+editing the tree. The separate `zig build vendor-check` runs the fork’s own upstream suite.
+The two binding maintenance steps use the vendored scanner, pinned Wayland
+1.26.0 and wayland-protocols 1.49, and the local layer-shell XML. Keep
+[upstream notices](protocols/NOTICE.txt) with the snapshot.
