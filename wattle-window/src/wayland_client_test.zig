@@ -1,5 +1,5 @@
-//! Opt-in, independent SHM lifecycle proof. Requests are the small fixed
-//! subset below from wayland.xml and xdg-shell.xml, not vendor bindings.
+//! Opt-in SHM and clipboard proofs. The small request set below comes
+//! from the protocol XML, not vendor bindings.
 //! It never discovers a desktop: only the supplied disposable socket is read.
 const std = @import("std");
 const testing = std.testing;
@@ -25,6 +25,18 @@ const toplevel_type: Interface = .{ .name = "xdg_toplevel", .events = &.{ .{}, .
 const pool_type: Interface = .{ .name = "wl_shm_pool", .events = &.{} };
 const buffer_type: Interface = .{ .name = "wl_buffer", .events = &.{.{ .payload_size = 0 }} };
 
+const seat_type: Interface = .{ .name = "wl_seat", .events = &.{.{ .payload_size = 4 }} };
+const manager_type: Interface = .{ .name = "ext_data_control_manager_v1", .events = &.{} };
+const offer_type: Interface = .{ .name = "ext_data_control_offer_v1", .events = &.{.{}} };
+const device_type: Interface = .{ .name = "ext_data_control_device_v1", .events = &.{
+    .{ .payload_size = 4, .introduces = .{ .interface = &offer_type } },
+    .{ .payload_size = 4 },
+    .{ .payload_size = 0 },
+    .{ .payload_size = 4 },
+} };
+const source_type: Interface = .{ .name = "ext_data_control_source_v1", .events = &.{ .{ .descriptors = 1 }, .{ .payload_size = 0 } } };
+const clipboard_mime = "text/plain;charset=utf-8";
+
 const width = 64;
 const height = 48;
 const format_xrgb8888 = 1;
@@ -34,6 +46,8 @@ const Fixture = struct {
     compositor_name: ?u32 = null,
     shm_name: ?u32 = null,
     wm_name: ?u32 = null,
+    seat_name: ?u32 = null,
+    manager_name: ?u32 = null,
     objects: objects.Table = .{},
     released: bool = false,
     xrgb: bool = false,
@@ -74,11 +88,15 @@ const Fixture = struct {
         return handle;
     }
 
-    fn next(self: *Fixture) !wire.Message {
+    const Packet = struct { frame: wire.Message, descriptor_count: u8 };
+
+    fn next(self: *Fixture, descriptors: []linux.fd_t) !Packet {
         for (0..16) |_| {
             if (try self.rx.peek()) |event| {
-                try testing.expectEqual(@as(u8, 0), try self.objects.descriptorCount(event));
-                return (try self.rx.take(&.{})) orelse error.FixtureIncompleteFrame;
+                const count = try self.objects.descriptorCount(event);
+                if (count > descriptors.len) return error.FixtureUnexpectedDescriptor;
+                if (try self.rx.take(descriptors[0..count])) |frame|
+                    return .{ .frame = frame, .descriptor_count = count };
             }
             switch (try self.rx.advance()) {
                 .progress => {},
@@ -107,10 +125,11 @@ const Fixture = struct {
     fn until(self: *Fixture, stage: Stage) !void {
         for (0..128) |_| {
             if (self.ready(stage)) return;
-            const frame = try self.next();
-            const event = switch (try self.objects.dispatch(frame, 0)) {
+            const packet = try self.next(&.{});
+            const event = switch (try self.objects.dispatch(packet.frame, packet.descriptor_count)) {
                 .message => |message| message,
                 .discarded, .deleted => continue,
+                .orphan => return error.FixtureUnexpectedOrphan,
             };
             var body: wire.Reader = .{ .bytes = event.payload };
             if (event.interface == &registry_type) {
@@ -122,6 +141,8 @@ const Fixture = struct {
                 if (std.mem.eql(u8, interface, compositor_type.name)) self.compositor_name = name;
                 if (std.mem.eql(u8, interface, shm_type.name)) self.shm_name = name;
                 if (std.mem.eql(u8, interface, wm_type.name)) self.wm_name = name;
+                if (std.mem.eql(u8, interface, seat_type.name)) self.seat_name = name;
+                if (std.mem.eql(u8, interface, manager_type.name)) self.manager_name = name;
             } else if (event.interface == &callback_type) {
                 try testing.expectEqual(@as(usize, 4), event.payload.len);
             } else if (event.interface == &shm_type) {
@@ -218,4 +239,108 @@ test "owned client configures, presents and retires a real SHM buffer on the pri
     for ([_]Handle{ pool, buffer, toplevel, xdg_surface, surface }) |handle| {
         try testing.expect(!fixture.objects.tracked(handle));
     }
+}
+
+test "compositor-created clipboard offer transfers an exact payload and retires at sync" {
+    if (!@import("builtin").link_libc) return error.SkipZigTest;
+    const path = std.mem.span(getenv("WATTLE_SHM_PROOF_SOCKET") orelse return error.SkipZigTest);
+    const address = try std.Io.net.UnixAddress.init(path);
+    const stream = try address.connect(testing.io);
+    var fixture: Fixture = .{ .rx = socket.Receive.init(stream.socket.handle) };
+    defer fixture.rx.deinit();
+
+    const registry = try fixture.objects.create(&registry_type, 1);
+    const startup = try fixture.objects.createSync();
+    try fixture.request(display, 1, &.{registry.id}, &.{}); // get_registry
+    try fixture.request(display, 0, &.{startup.id}, &.{}); // sync
+    try fixture.until(.{ .deleted = startup });
+    const seat = try fixture.bind(registry, fixture.seat_name orelse return error.MissingSeat, &seat_type);
+    const manager = try fixture.bind(registry, fixture.manager_name orelse return error.MissingDataControl, &manager_type);
+    const device = try fixture.objects.create(&device_type, 1);
+    const source = try fixture.objects.create(&source_type, 1);
+    try fixture.request(manager, 1, &.{ device.id, seat.id }, &.{}); // get_data_device
+    try fixture.request(manager, 0, &.{source.id}, &.{}); // create_data_source
+    var bytes: [80]u8 = undefined;
+    var advertise = try wire.Builder.init(&bytes, source.id, 0);
+    try advertise.string(clipboard_mime);
+    try fixture.send(advertise.finish(), &.{});
+    try fixture.request(device, 0, &.{source.id}, &.{}); // set_selection
+
+    var announced: ?Handle = null;
+    var advertised_mime = false;
+    const offer = found: {
+        for (0..64) |_| {
+            const packet = try fixture.next(&.{});
+            const message = switch (try fixture.objects.dispatch(packet.frame, packet.descriptor_count)) {
+                .message => |message| message,
+                .discarded, .deleted => continue,
+                .orphan => return error.FixtureUnexpectedOrphan,
+            };
+            var payload: wire.Reader = .{ .bytes = message.payload };
+            if (message.interface == &device_type and message.opcode == 0) {
+                announced = message.introduced orelse return error.MissingClipboardOffer;
+                try testing.expect(announced.?.id >= objects.server_id_base);
+                try testing.expectEqual(announced.?.id, try payload.word());
+            } else if (message.interface == &offer_type) {
+                try testing.expectEqual(announced orelse return error.MissingClipboardOffer, message.object);
+                const mime = (try payload.string()) orelse return error.MissingMime;
+                advertised_mime = advertised_mime or std.mem.eql(u8, mime, clipboard_mime);
+            } else if (message.interface == &device_type and message.opcode == 1) {
+                const id = try payload.word();
+                if (id == 0) continue; // Initial empty selection.
+                const handle = try fixture.objects.resolve(id, &offer_type);
+                try testing.expectEqual(announced orelse return error.MissingClipboardOffer, handle);
+                try testing.expect(advertised_mime);
+                break :found handle;
+            }
+        }
+        return error.MissingClipboardSelection;
+    };
+
+    var pipe: [2]linux.fd_t = undefined;
+    if (linux.errno(linux.pipe2(&pipe, .{ .CLOEXEC = true, .NONBLOCK = true })) != .SUCCESS)
+        return error.FixturePipe;
+    defer close(pipe[0]);
+    {
+        defer close(pipe[1]);
+        var receive = try wire.Builder.init(&bytes, try fixture.objects.requestId(offer), 0);
+        try receive.string(clipboard_mime);
+        try fixture.send(receive.finish(), &.{pipe[1]});
+    }
+
+    const contents = "Wattle owned clipboard transport";
+    const written = for (0..64) |_| {
+        var rights: [1]linux.fd_t = undefined;
+        const packet = try fixture.next(&rights);
+        defer for (rights[0..packet.descriptor_count]) |fd| close(fd);
+        const message = switch (try fixture.objects.dispatch(packet.frame, packet.descriptor_count)) {
+            .message => |message| message,
+            .discarded, .deleted => continue,
+            .orphan => return error.FixtureUnexpectedOrphan,
+        };
+        if (message.interface != &source_type or message.opcode != 0) continue;
+        try testing.expectEqual(source, message.object);
+        try testing.expectEqual(@as(u8, 1), packet.descriptor_count);
+        var payload: wire.Reader = .{ .bytes = message.payload };
+        try testing.expectEqualStrings(clipboard_mime, (try payload.string()) orelse return error.MissingMime);
+        try testing.expect(payload.exhausted());
+        try testing.expectEqual(contents.len, linux.write(rights[0], contents.ptr, contents.len));
+        break true;
+    } else false;
+    try testing.expect(written);
+    var received: [contents.len + 1]u8 = undefined;
+    try testing.expectEqual(contents.len, linux.read(pipe[0], &received, received.len));
+    try testing.expectEqualStrings(contents, received[0..contents.len]);
+
+    try fixture.destroy(offer, 1);
+    try fixture.request(device, 0, &.{0}, &.{}); // clear selection on this private server
+    try fixture.destroy(device, 1);
+    try fixture.destroy(source, 1);
+    try fixture.destroy(manager, 2);
+    const fence = try fixture.objects.createSync();
+    try testing.expect(fixture.objects.tracked(offer));
+    try fixture.request(display, 0, &.{fence.id}, &.{}); // sync
+    try fixture.until(.{ .deleted = fence });
+    try testing.expect(!fixture.objects.tracked(offer));
+    try testing.expectError(error.InvalidObject, fixture.objects.requestId(offer));
 }

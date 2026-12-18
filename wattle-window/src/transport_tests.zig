@@ -20,7 +20,7 @@ const drainPeer = proof.drainPeer;
 
 test {
     testing.refAllDecls(@import("wayland_wire.zig"));
-    testing.refAllDecls(@import("wayland_shm_test.zig"));
+    testing.refAllDecls(@import("wayland_client_test.zig"));
 }
 
 test "kernel backpressure transfers exact bytes and 64 independently owned descriptor copies once" {
