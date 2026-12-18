@@ -18,6 +18,10 @@ const sendFragment = proof.sendFragment;
 
 const drainPeer = proof.drainPeer;
 
+test {
+    testing.refAllDecls(@import("wayland_wire.zig"));
+}
+
 test "kernel backpressure transfers exact bytes and 64 independently owned descriptor copies once" {
     const before = try fdCount();
     {
