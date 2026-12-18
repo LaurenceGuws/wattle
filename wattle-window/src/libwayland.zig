@@ -53,6 +53,8 @@ fn abiInterface(iface: *const Interface) ?*const c.wl_interface {
         .{ zwp.TextInputManagerV3, &c.zwp_text_input_manager_v3_interface },
         .{ zwp.TextInputV3, &c.zwp_text_input_v3_interface },
         .{ xdg.WmBase, &c.xdg_wm_base_interface },
+        .{ xdg.Positioner, &c.xdg_positioner_interface },
+        .{ xdg.Popup, &c.xdg_popup_interface },
         .{ xdg.ActivationV1, &c.xdg_activation_v1_interface },
         .{ xdg.ActivationTokenV1, &c.xdg_activation_token_v1_interface },
         .{ xdg.Surface, &c.xdg_surface_interface },

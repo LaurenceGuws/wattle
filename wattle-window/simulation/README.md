@@ -25,7 +25,7 @@ Binaries: `zig-out/bin/wattle-window-sim-{native,libwayland,all}`
 scenario; the combined simulator first selects a transport, or `mixed`
 for two independent connections in one domain. Scenarios: `topology`,
 `immutable`, `input` (optional `compose`), `cursor` (`prefer_shape` or
-`shm`), `ime`, `activation`.
+`shm`), `ime`, `activation`, and opt-in `popup`.
 
 ## Private live fixture
 
@@ -54,6 +54,12 @@ on CPU-only builds. `immutable`: four CPU-only immutable lanes.
 receipts. The controller owns independent raster/editor oracles. Immutable
 covers repeated replacement while fullscreen-occluded, reveal, density,
 output retirement/replug and exact backing/FD retirement.
+
+For the input-enabled popup witness, run `controller/popup_live.py`
+with the same fixture environment, `--binary`, `--out`, and (for an
+`all` binary) `--backend native|libwayland`. It checks actual popup
+pixels and pointer clicks before and after reposition, then checks
+that only the popup disappears.
 
 The shared reactor services one display or a Zig/libwayland pair,
 alongside unrelated readiness and absolute deadlines. Retire every C preparation before unrelated work;

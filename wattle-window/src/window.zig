@@ -173,6 +173,24 @@ fn model(comptime client: type, comptime Input: type) type {
             name_len: usize = 0,
         };
 
+        /// Desired popup placement in the parent's logical coordinate space.
+        pub const PopupPlacement = struct {
+            x: i32,
+            y: i32,
+            width: u32,
+            height: u32,
+            anchor: xdg.Positioner.Anchor = .bottom,
+            gravity: xdg.Positioner.Gravity = .bottom,
+            constraints: xdg.Positioner.ConstraintAdjustment = .{ .slide_x = true, .flip_y = true, .slide_y = true },
+
+            fn validate(p: PopupPlacement, parent: Extent) !void {
+                if (p.x < 0 or p.y < 0 or p.width == 0 or p.height == 0 or
+                    @as(u64, @intCast(p.x)) + p.width > parent.width or
+                    @as(u64, @intCast(p.y)) + p.height > parent.height)
+                    return error.InvalidPopupAnchor;
+            }
+        };
+
         /// Explicit upstream role and placement policy for a new surface.
         pub const Role = union(enum) {
             toplevel: struct { title: [:0]const u8, app_id: [:0]const u8 },
@@ -185,6 +203,8 @@ fn model(comptime client: type, comptime Input: type) type {
                 keyboard: zwlr.LayerSurfaceV1.KeyboardInteractivity,
                 margin: [4]i32,
             },
+            /// One non-grabbing, pointer-only child of a mapped layer on this display.
+            layer_popup: struct { parent: *Surface, placement: PopupPlacement },
         };
 
         /// Stable connection, discovery state, optional input and bounded surface owner.
@@ -856,7 +876,7 @@ fn model(comptime client: type, comptime Input: type) type {
                     try c.setListener(d.shm.?, d, onShm);
                     d.manager_names[1] = g.name;
                 } else if (std.mem.eql(u8, g.interface, "xdg_wm_base") and d.wm == null) {
-                    d.wm = try registry.bind(req, g.name, xdg.WmBase, 1);
+                    d.wm = try registry.bind(req, g.name, xdg.WmBase, @min(g.version, 3));
                     try c.setListener(d.wm.?, {}, onWm);
                     d.manager_names[2] = g.name;
                 } else if (std.mem.eql(u8, g.interface, "zwlr_layer_shell_v1") and d.layers == null) {
@@ -1040,6 +1060,11 @@ fn model(comptime client: type, comptime Input: type) type {
             xdg_surface: ?xdg.Surface = null,
             toplevel: ?xdg.Toplevel = null,
             layer: ?zwlr.LayerSurfaceV1 = null,
+            layer_keyboard: bool = false,
+            popup: ?xdg.Popup = null,
+            popup_parent: ?*Surface = null,
+            popup_token: u32 = 0,
+            popup_waiting_for: ?u32 = null,
             buffers: [max_buffers]Buffer = @splat(.{}),
             callback: ?wl.Callback = null,
             dirty: bool = true,
@@ -1093,6 +1118,16 @@ fn model(comptime client: type, comptime Input: type) type {
                         if (@backingInt(l.keyboard) > 1 or @backingInt(l.level) > 3 or l.exclusive_zone < -1)
                             return error.InvalidLayerPolicy;
                     },
+                    .layer_popup => |popup| {
+                        if (d.wm == null) return error.RoleUnavailable;
+                        const parent = popup.parent;
+                        for (d.surfaces) |entry| {
+                            if (entry == parent) break;
+                        } else return error.InvalidPopupParent;
+                        if (parent.layer == null or parent.layer_keyboard or parent.closed or parent.presents == 0) return error.InvalidPopupParent;
+                        if (parent.popupChild() != null) return error.PopupChildLive;
+                        try popup.placement.validate(parent.logical orelse return error.NotConfigured);
+                    },
                 }
                 var index: ?usize = null;
                 for (d.surfaces[0..d.limits.surfaces], 0..) |slot, i| {
@@ -1119,6 +1154,7 @@ fn model(comptime client: type, comptime Input: type) type {
                 if (comptime Input != void) d.input.register(slot, s.surface, switch (role) {
                     .toplevel => true,
                     .layer => |l| l.keyboard != .none,
+                    .layer_popup => false,
                 });
                 return s;
             }
@@ -1227,10 +1263,93 @@ fn model(comptime client: type, comptime Input: type) type {
                         try s.layer.?.setAnchor(req, l.anchor);
                         try s.layer.?.setExclusiveZone(req, l.exclusive_zone);
                         try s.layer.?.setKeyboardInteractivity(req, l.keyboard);
+                        s.layer_keyboard = l.keyboard != .none;
                         try s.layer.?.setMargin(req, l.margin[0], l.margin[1], l.margin[2], l.margin[3]);
+                    },
+                    .layer_popup => |popup| {
+                        const p = try s.positioner(requested, popup.placement);
+                        s.xdg_surface = try d.wm.?.getXdgSurface(req, s.surface);
+                        try d.conn.setListener(s.xdg_surface.?, s, onXdg);
+                        s.popup = try s.xdg_surface.?.getPopup(req, null, p);
+                        try d.conn.setListener(s.popup.?, s, onPopup);
+                        // Layer shell assigns the parent before the popup's first commit.
+                        try popup.parent.layer.?.getPopup(req, s.popup.?);
+                        try p.destroy(req);
+                        s.popup_parent = popup.parent;
                     },
                 }
                 try s.surface.commit(req);
+            }
+
+            fn popupChild(s: *const Surface) ?*Surface {
+                for (s.display.surfaces) |entry| {
+                    if (entry) |child| if (child.popup_parent == s) return child;
+                }
+                return null;
+            }
+
+            fn positioner(s: *Surface, requested: Extent, placement: PopupPlacement) !xdg.Positioner {
+                const req = s.display.conn.requests();
+                const p = try s.display.wm.?.createPositioner(req);
+                try p.setSize(req, @intCast(requested.width), @intCast(requested.height));
+                try p.setAnchorRect(req, placement.x, placement.y, @intCast(placement.width), @intCast(placement.height));
+                try p.setAnchor(req, placement.anchor);
+                try p.setGravity(req, placement.gravity);
+                try p.setConstraintAdjustment(req, placement.constraints);
+                return p;
+            }
+
+            /// Reposition an already mapped popup (XDG v3). No new frame is
+            /// admitted until the compositor configures the latest token.
+            pub fn repositionPopup(s: *Surface, requested: Extent, placement: PopupPlacement) !void {
+                const d = s.display;
+                try d.available();
+                const popup = s.popup orelse return error.RoleUnavailable;
+                const parent = s.popup_parent orelse return error.InvalidPopupParent;
+                if (s.closed or parent.closed or s.presents == 0) return error.PopupUnavailable;
+                const req = d.conn.requests();
+                const version = req.versionOf(protocol.handle(popup)) orelse return error.PopupUnavailable;
+                if (version < 3) return error.PopupRepositionUnavailable;
+                try placement.validate(parent.logical orelse return error.NotConfigured);
+                // zig-audit: acknowledge discard
+                // reason: Bound requested logical geometry before allocating the positioner.
+                _ = try requested.layout(d.limits.max_side, d.limits.max_buffer_bytes);
+                const token = std.math.add(u32, s.popup_token, 1) catch return error.PopupTokenLimit;
+                s.queuePopupReposition(popup, requested, placement, token) catch |err| {
+                    d.conn.abandon(err);
+                    return err;
+                };
+                s.popup_token = token;
+                s.popup_waiting_for = token;
+                s.pending = null;
+                s.logical = null;
+                s.requested = requested;
+                s.dirty = true;
+            }
+
+            fn queuePopupReposition(s: *Surface, popup: xdg.Popup, requested: Extent, placement: PopupPlacement, token: u32) !void {
+                const req = s.display.conn.requests();
+                const p = try s.positioner(requested, placement);
+                try popup.reposition(req, p, token);
+                try p.destroy(req);
+            }
+
+            fn onPopup(s: *Surface, c: *client.Connection, _: xdg.Popup, e: xdg.Popup.Event) !void {
+                if (s.closed) return;
+                switch (e) {
+                    .configure => |hint| {
+                        if (s.popup_waiting_for != null) return;
+                        if (hint.width <= 0 or hint.height <= 0) return error.InvalidExtent;
+                        s.pending = .{ .width = @intCast(hint.width), .height = @intCast(hint.height) };
+                    },
+                    .repositioned => |hint| {
+                        if (s.popup_waiting_for == hint.token) s.popup_waiting_for = null;
+                    },
+                    .popup_done => {
+                        s.closed = true;
+                        if (comptime Input != void) try s.display.input.forget(c, s.index);
+                    },
+                }
             }
 
             fn admit(s: *const Surface, logical: Extent, scale: u32) !Layout {
@@ -1249,6 +1368,10 @@ fn model(comptime client: type, comptime Input: type) type {
 
             fn onXdg(s: *Surface, c: *client.Connection, object: xdg.Surface, e: xdg.Surface.Event) !void {
                 if (s.closed) return;
+                if (s.popup != null and s.pending == null) {
+                    // Ack superseded configure batches without publishing geometry.
+                    return object.ackConfigure(c.requests(), e.configure.serial);
+                }
                 const extent = geometry.resolve(s.pending orelse .{ .width = 0, .height = 0 }, s.logical orelse s.requested);
                 // zig-audit: acknowledge discard
                 // reason: Validate configure geometry before ack; the actual buffer layout is admitted again at paint.
@@ -1303,7 +1426,11 @@ fn model(comptime client: type, comptime Input: type) type {
                     },
                     .closed => {
                         s.closed = true;
-                        if (comptime Input != void) try s.display.input.forget(s.display.conn, s.index);
+                        if (s.popupChild()) |child| {
+                            child.closed = true;
+                            if (comptime Input != void) try s.display.input.forget(c, child.index);
+                        }
+                        if (comptime Input != void) try s.display.input.forget(c, s.index);
                     },
                 }
             }
@@ -1735,6 +1862,7 @@ fn model(comptime client: type, comptime Input: type) type {
             pub fn destroy(s: *Surface) !void {
                 const d = s.display;
                 if (d.driving or d.painting) return error.Reentrant;
+                if (s.popupChild() != null) return error.PopupChildLive;
                 if (has_dmabuf and s.dma != null) return error.BuffersLive;
                 if (comptime @hasDecl(client.Connection, "wsiPinned")) {
                     if (d.conn.wsiPinned(s.surface)) return error.SurfaceBorrowed;
@@ -1770,6 +1898,10 @@ fn model(comptime client: type, comptime Input: type) type {
                 if (s.toplevel) |top| {
                     try c.clearListener(top);
                     try top.destroy(req);
+                }
+                if (s.popup) |popup| {
+                    try c.clearListener(popup);
+                    try popup.destroy(req);
                 }
                 if (s.xdg_surface) |xs| {
                     try c.clearListener(xs);

@@ -41,6 +41,19 @@ private WSI ABI seam; the direct Zig transport offers opt-in explicit
 DMA-BUF qualification. These are private renderer integration seams,
 not a public GPU API or complete Wayland protocol implementation.
 
+### Layer-parented popup
+
+Use `Window.Surface.create` with `.layer_popup` for one non-grabbing child
+of a mapped, non-keyboard-interactive layer on the same display. The
+positioner takes a rectangle in parent-local logical coordinates. The
+compositor owns final placement; Window acknowledges the configure before
+drawing. Popup input routes by its own surface, not by the parent.
+
+`repositionPopup` requires advertised XDG shell v3. New geometry becomes
+drawable only after the latest reposition token and configure are received.
+Destroy the popup before its parent. Compositor dismissal retires popup input;
+the caller still consumes the local surface with `destroy`.
+
 ## Build and consume
 
 Zig 0.17.0 on Linux. The input-enabled build requires xkbcommon development

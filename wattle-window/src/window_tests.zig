@@ -87,11 +87,15 @@ const TestPeer = struct {
     }
 
     fn discover(f: *TestPeer, fractional: bool) !void {
+        return f.discoverVersion(fractional, 1);
+    }
+
+    fn discoverVersion(f: *TestPeer, fractional: bool, wm_version: u32) !void {
         const d = f.display;
         try testing.expect(!d.ready());
         try f.global(1, "wl_compositor", 6);
         try f.global(2, "wl_shm", 1);
-        try f.global(3, "xdg_wm_base", 1);
+        try f.global(3, "xdg_wm_base", wm_version);
         try f.global(4, "zwlr_layer_shell_v1", 1);
         try f.global(5, "wp_viewporter", 1);
         if (fractional) try f.global(6, "wp_fractional_scale_manager_v1", 1);
@@ -159,6 +163,105 @@ fn requestCount(d: *Display, object: protocol.ObjectId, opcode: u16) usize {
         offset += header.size;
     }
     return count;
+}
+
+fn requestOffset(d: *Display, object: protocol.ObjectId, opcode: u16) !usize {
+    const bytes = d.conn.testSession().pending().bytes;
+    var offset: usize = 0;
+    while (offset < bytes.len) {
+        const header = protocol.wire.Header.decode(bytes[offset..][0..8]);
+        if (header.object == object and header.opcode == opcode) return offset;
+        offset += header.size;
+    }
+    return error.MissingWireRequest;
+}
+
+fn popupConfigure(f: *TestPeer, popup: *Surface, width: i32, height: i32) !void {
+    try f.event(popup.popup.?.id, &xdg.Popup.interface, 0, &.{ .{ .int = 0 }, .{ .int = 0 }, .{ .int = width }, .{ .int = height } });
+}
+
+test "layer popup parents before its empty commit; acknowledges and fences the latest reposition" {
+    var f: TestPeer = .{};
+    try f.init(test_limits);
+    defer f.deinit();
+    try f.discoverVersion(true, 3);
+    const d = f.display;
+    const parent = try f.layer();
+    defer if (d.surfaces[0] == parent) parent.destroy() catch |err| std.debug.panic("popup fixture retirement: {t}", .{err});
+    const extent: Extent = .{ .width = 8, .height = 6 };
+    const placement: window.PopupPlacement = .{ .x = 2, .y = 0, .width = 4, .height = 8 };
+    const role: window.Role = .{ .layer_popup = .{ .parent = parent, .placement = placement } };
+    try testing.expectError(error.InvalidPopupParent, Surface.create(d, extent, role));
+    try f.event(parent.layer.?.id, &zwlr.LayerSurfaceV1.interface, 0, &.{ .{ .uint = 2 }, .{ .uint = 8 }, .{ .uint = 8 } });
+    try testing.expectEqual(Draw.presented, try parent.draw(@as(u32, 2), paintSolid));
+    const outside: window.Role = .{ .layer_popup = .{ .parent = parent, .placement = .{ .x = 5, .y = 0, .width = 4, .height = 8 } } };
+    try testing.expectError(error.InvalidPopupAnchor, Surface.create(d, extent, outside));
+    const popup = try Surface.create(d, extent, role);
+    defer if (d.surfaces[1] == popup) popup.destroy() catch |err| std.debug.panic("popup fixture retirement: {t}", .{err});
+    try testing.expectError(error.PopupChildLive, Surface.create(d, extent, role));
+    try testing.expectError(error.PopupChildLive, parent.destroy());
+
+    const create_at = try requestOffset(d, popup.xdg_surface.?.id, 2);
+    const parent_at = try requestOffset(d, parent.layer.?.id, 5);
+    const commit_at = try requestOffset(d, popup.surface.id, 6);
+    try testing.expect(create_at < parent_at and parent_at < commit_at);
+    const bytes = d.conn.testSession().pending().bytes;
+    try testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, bytes[create_at + 12 ..][0..4], @import("builtin").cpu.arch.endian()));
+    try testing.expectEqual(@backingInt(popup.popup.?.id), std.mem.readInt(u32, bytes[parent_at + 8 ..][0..4], @import("builtin").cpu.arch.endian()));
+    try testing.expectEqual(@as(usize, 0), requestCount(d, popup.popup.?.id, 1)); // no grab
+    try testing.expectEqual(Draw.not_configured, try popup.draw(@as(u32, 3), paintSolid));
+    try popupConfigure(&f, popup, 8, 6);
+    try testing.expectEqual(Draw.not_configured, try popup.draw(@as(u32, 3), paintSolid));
+    try f.topAck(popup, 3);
+    try testing.expectEqual(Draw.presented, try popup.draw(@as(u32, 3), paintSolid));
+    try f.frame(popup);
+    try f.release(popup.buffers[0].object.?);
+
+    try popup.repositionPopup(.{ .width = 7, .height = 5 }, placement);
+    try popup.repositionPopup(.{ .width = 6, .height = 4 }, placement);
+    try f.event(popup.popup.?.id, &xdg.Popup.interface, 2, &.{.{ .uint = 1 }});
+    try popupConfigure(&f, popup, 7, 5);
+    try f.topAck(popup, 4);
+    try testing.expectEqual(Draw.not_configured, try popup.draw(@as(u32, 4), paintSolid));
+    try f.event(popup.popup.?.id, &xdg.Popup.interface, 2, &.{.{ .uint = 2 }});
+    try popupConfigure(&f, popup, 6, 4);
+    try testing.expectEqual(Draw.not_configured, try popup.draw(@as(u32, 4), paintSolid));
+    try f.topAck(popup, 5);
+    try testing.expectEqual(Extent{ .width = 6, .height = 4 }, popup.logical.?);
+    try testing.expectEqual(Draw.presented, try popup.draw(@as(u32, 4), paintSolid));
+    try f.event(popup.popup.?.id, &xdg.Popup.interface, 1, &.{});
+    try testing.expect(popup.closed and !parent.closed);
+    const popup_id = popup.popup.?.id;
+    const shell_id = popup.xdg_surface.?.id;
+    try popup.destroy();
+    try testing.expect((try requestOffset(d, popup_id, 0)) < (try requestOffset(d, shell_id, 0)));
+    try parent.destroy();
+    try testing.expectEqual(@as(usize, 0), d.mapped_bytes);
+}
+
+test "XDG v1 popup maps but refuses reposition without mutating its state" {
+    var f: TestPeer = .{};
+    try f.init(test_limits);
+    defer f.deinit();
+    try f.discover(false);
+    const d = f.display;
+    const parent = try f.layer();
+    defer if (d.surfaces[0] == parent) parent.destroy() catch |err| std.debug.panic("popup fixture retirement: {t}", .{err});
+    try f.event(parent.layer.?.id, &zwlr.LayerSurfaceV1.interface, 0, &.{ .{ .uint = 2 }, .{ .uint = 8 }, .{ .uint = 8 } });
+    try testing.expectEqual(Draw.presented, try parent.draw(@as(u32, 2), paintSolid));
+    const placement: window.PopupPlacement = .{ .x = 0, .y = 0, .width = 8, .height = 8 };
+    const extent: Extent = .{ .width = 8, .height = 6 };
+    const popup = try Surface.create(d, extent, .{ .layer_popup = .{ .parent = parent, .placement = placement } });
+    defer if (d.surfaces[1] == popup) popup.destroy() catch |err| std.debug.panic("popup fixture retirement: {t}", .{err});
+    try popupConfigure(&f, popup, 8, 6);
+    try f.topAck(popup, 3);
+    try testing.expectEqual(Draw.presented, try popup.draw(@as(u32, 3), paintSolid));
+    try testing.expectError(error.PopupRepositionUnavailable, popup.repositionPopup(extent, placement));
+    try testing.expectEqual(extent, popup.logical.?);
+    try f.event(parent.layer.?.id, &zwlr.LayerSurfaceV1.interface, 1, &.{});
+    try testing.expect(parent.closed and popup.closed);
+    try popup.destroy();
+    try parent.destroy();
 }
 
 fn paintSolid(color: u32, frame: Frame) !void {
