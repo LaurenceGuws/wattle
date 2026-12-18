@@ -882,6 +882,36 @@ const DmaPeer = struct {
     }
 };
 
+test "direct DMA-BUF keeps logical configure distinct from fractional export extent" {
+    if (comptime !@hasDecl(protocols.zwp, "LinuxDmabufV1")) return error.SkipZigTest;
+    const node = testing.environ.getPosix("WATTLE_TEST_DRM_NODE") orelse return error.SkipZigTest;
+    var f: TestPeer = .{};
+    var limits = test_limits;
+    limits.dmabuf = .{ .render_node = node, .max_import_bytes = 8192 };
+    try f.init(limits);
+    defer f.deinit();
+    // zig-audit: acknowledge discard
+    // reason: Discovery admits the real node; this test creates no exports.
+    _ = try DmaPeer.discover(&f);
+    try f.global(6, "wp_viewporter", 1);
+    try f.global(7, "wp_fractional_scale_manager_v1", 1);
+    const s = try Surface.createDmaBuf(f.display, .{ .width = 15, .height = 13 }, .{
+        .toplevel = .{ .title = "Fractional DMA-BUF", .app_id = "fixture" },
+    });
+    defer if (s.dma != null) s.retireDmaBuf() catch |err| std.debug.panic("fractional role retirement: {t}", .{err});
+    try testing.expectError(error.NotReady, s.dmabufLayout());
+    try f.topConfigure(s, 15, 13);
+    try f.topAck(s, 3);
+    try testing.expectEqual(Extent{ .width = 15, .height = 13 }, (try s.dmabufLayout()).extent);
+    try f.scale(s, 180);
+    try testing.expectEqual(Extent{ .width = 15, .height = 13 }, s.logical.?);
+    try testing.expectEqual(Extent{ .width = 23, .height = 20 }, (try s.dmabufLayout()).extent);
+    try f.scale(s, 210);
+    try testing.expectEqual(Extent{ .width = 26, .height = 23 }, (try s.dmabufLayout()).extent);
+    try f.scale(s, 240);
+    try testing.expectEqual(Extent{ .width = 30, .height = 26 }, (try s.dmabufLayout()).extent);
+}
+
 test "wire feedback replacement and async import refusal retain exact ownership" {
     if (comptime !@hasDecl(protocols.zwp, "LinuxDmabufV1")) return error.SkipZigTest;
     // The caller explicitly admits the real DRM node. Ordinary CPU-only

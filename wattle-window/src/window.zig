@@ -1093,6 +1093,7 @@ fn model(comptime client: type, comptime Input: type) type {
             releases: u64 = 0,
             presents: u64 = 0,
             buffer_scale: i32 = 1,
+            dma_viewport_destination: ?Extent = null,
             // Exactly one publication owner; no SHM/WSI mixing.
             mode: enum { cpu, wsi, dmabuf } = .cpu,
             dma: if (has_dmabuf) ?*Dma.Role else void = if (has_dmabuf) null else {},
@@ -1261,7 +1262,7 @@ fn model(comptime client: type, comptime Input: type) type {
                 const req = d.conn.requests();
                 s.surface = try d.compositor.?.createSurface(req);
                 try d.conn.setListener(s.surface, s, onSurface);
-                if ((s.mode == .cpu or s.mode == .wsi) and d.viewporter != null and d.fractional_manager != null) {
+                if (d.viewporter != null and d.fractional_manager != null) {
                     s.viewport = try d.viewporter.?.getViewport(req, s.surface);
                     s.fractional = try d.fractional_manager.?.getFractionalScale(req, s.surface);
                     try d.conn.setListener(s.fractional.?, s, onFractional);
@@ -1716,6 +1717,15 @@ fn model(comptime client: type, comptime Input: type) type {
                 return role.release(s.display.dma.?, id, deadline);
             }
 
+            /// Physical export layout for the current logical configure and scale.
+            pub fn dmabufLayout(s: *const Surface) !Layout {
+                if (comptime !has_dmabuf) return error.BackendUnavailable;
+                if (s.mode != .dmabuf or s.closed or s.dma == null) return error.RoleUnavailable;
+                const logical = s.logical orelse return error.NotReady;
+                if (s.viewport == null and s.scale % scale_unit != 0) return error.UnsupportedScale;
+                return s.admit(logical, s.scale);
+            }
+
             /// Publish a completed or pending GPU write with explicit points.
             /// No foreign WSI, SHM or internal blocking dispatch.
             pub fn presentDmaBuf(s: *Surface, offer: DmaBufOffer, id: DmaBufId, write: DmaBufWrite, completion_fd: i32) !void {
@@ -1723,19 +1733,33 @@ fn model(comptime client: type, comptime Input: type) type {
                 const d = s.display;
                 try d.available();
                 const role = try s.dmaRole();
-                if (s.closed or s.callback != null or s.scale != scale_unit) return error.InvalidFrame;
-                const logical = s.logical orelse return error.NotReady;
-                const points = try role.prepare(d.dma.?, offer, id, write, logical, completion_fd, try client.wait.nowNs());
+                if (s.closed or s.callback != null) return error.InvalidFrame;
+                const layout = try s.dmabufLayout();
+                const logical = s.logical.?;
+                const fractional = s.scale % scale_unit != 0;
+                const destination: ?Extent = if (fractional) logical else null;
+                const buffer_scale: i32 = if (fractional) 1 else @intCast(s.scale / scale_unit);
+                const points = try role.prepare(d.dma.?, offer, id, write, layout.extent, completion_fd, try client.wait.nowNs());
                 errdefer d.conn.abandon(error.PartialPresent);
                 const req = d.conn.requests();
+                if (buffer_scale != s.buffer_scale) try s.surface.setBufferScale(req, buffer_scale);
+                if (!std.meta.eql(s.dma_viewport_destination, destination)) {
+                    const vp = s.viewport.?;
+                    if (destination) |size| {
+                        try vp.setDestination(req, @intCast(size.width), @intCast(size.height));
+                    } else try vp.setDestination(req, -1, -1);
+                }
                 if (s.xdg_surface) |xs| try xs.setWindowGeometry(req, 0, 0, @intCast(logical.width), @intCast(logical.height));
                 const cb = try s.surface.frame(req);
                 try d.conn.setListener(cb, s, onFrame);
                 s.callback = cb;
                 try role.attach(d.conn, id, points);
-                try s.surface.damageBuffer(req, 0, 0, @intCast(logical.width), @intCast(logical.height));
+                try s.surface.damageBuffer(req, 0, 0, @intCast(layout.extent.width), @intCast(layout.extent.height));
                 try s.surface.commit(req);
                 role.committed(id, write, points);
+                s.buffer_scale = buffer_scale;
+                s.dma_viewport_destination = destination;
+                s.last_layout = layout;
                 s.presents += 1;
                 s.dirty = false;
             }
