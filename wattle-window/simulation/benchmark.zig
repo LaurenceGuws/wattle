@@ -113,7 +113,7 @@ const Caller = struct {
             try s.owner.advance(interest);
         } else {
             // zig-audit: acknowledge discard
-            // reason: Ordered callback identities witness completed work; native turn progress counters are not a second completion oracle.
+            // reason: Ordered callback identities witness completed work; Zig turn progress counters are not a second completion oracle.
             _ = try s.owner.advance(interest);
         }
     }
@@ -159,7 +159,7 @@ const Caller = struct {
             .fd_move => {
                 for (0..work.units()) |_| {
                     // Both callers create exactly one fresh CLOEXEC owning
-                    // slot. Native may transfer it directly; C may duplicate
+                    // slot. Zig may transfer it directly; C may duplicate
                     // internally, but both must consume this same source.
                     const rc = linux.fcntl(fd, linux.F.DUPFD_CLOEXEC, 0);
                     if (linux.errno(rc) != .SUCCESS) return error.Duplicate;

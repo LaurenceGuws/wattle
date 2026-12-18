@@ -221,7 +221,7 @@ pub fn Model(comptime client: type) type {
             feedback: Feedback = .{},
             limit_bytes: u64,
             imported_bytes: u64 = 0,
-            // Borrowed from the exact native transport owner until close.
+            // Borrowed from the exact Zig wire transport owner until close.
             transport_fd: ?i32 = null,
             terminal: bool = false,
 

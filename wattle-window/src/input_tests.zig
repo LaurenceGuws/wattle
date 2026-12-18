@@ -1,4 +1,4 @@
-//! Experimental native CPU role owner. No product policy, renderer,
+//! Wayland CPU role owner. No product policy, renderer,
 //! background thread, blocking dispatch or implicit repaint scheduling.
 const std = @import("std");
 const linux = std.os.linux;
@@ -111,7 +111,7 @@ const TestPeer = struct {
     }
 };
 
-// Self-contained keymap from accepted Wayspot native_surface_test.zig.
+// Self-contained keymap from accepted Wayspot surface_test.zig.
 const input_keymap = "xkb_keymap { xkb_keycodes { minimum=8; maximum=255; <AC01>=38; <AC02>=39; <TAB>=23; <LFSH>=50; <LCTL>=37; }; xkb_types { type \"ONE_LEVEL\" { modifiers=None; level_name[Level1]=\"Any\"; }; type \"TWO_LEVEL\" { modifiers=Shift; map[Shift]=Level2; level_name[Level1]=\"Base\"; level_name[Level2]=\"Shift\"; }; }; xkb_compatibility {}; xkb_symbols { key <AC01> { type=\"TWO_LEVEL\", [ a, A ] }; key <AC02> { type=\"ONE_LEVEL\", [ dead_acute ] }; key <TAB> { type=\"ONE_LEVEL\", [ Tab ] }; key <LFSH> { type=\"ONE_LEVEL\", [ Shift_L ] }; key <LCTL> { type=\"ONE_LEVEL\", [ Control_L ] }; modifier_map Shift { <LFSH> }; modifier_map Control { <LCTL> }; }; };\x00";
 
 fn addSeat(f: *TestPeer, global: u32, name: [:0]const u8) !wl.Seat {

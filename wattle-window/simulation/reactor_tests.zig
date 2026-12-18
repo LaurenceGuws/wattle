@@ -102,9 +102,9 @@ fn exercise(comptime Api: type) !void {
     try testing.expectEqual(before, try fixture.fdCount());
 }
 
-test "native caller pipe, timer, timeout, interruption and EOF" {
-    if (comptime !opts.native) return error.SkipZigTest;
-    try exercise(@import("native-cpu"));
+test "Zig transport caller pipe, timer, timeout, interruption and EOF" {
+    if (comptime !opts.zig) return error.SkipZigTest;
+    try exercise(@import("zig-cpu"));
 }
 test "libwayland caller pipe, timer, timeout, interruption and EOF" {
     if (comptime !opts.libwayland) return error.SkipZigTest;

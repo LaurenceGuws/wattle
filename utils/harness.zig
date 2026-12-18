@@ -2,7 +2,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 
-/// Track requested Zig allocation bytes, excluding native-library heaps.
+/// Track requested Zig allocation bytes, excluding external-library heaps.
 pub const Tracker = struct {
     backing: std.mem.Allocator,
     live: usize = 0,
@@ -76,7 +76,7 @@ pub fn clock(id: linux.clockid_t) !u64 {
 pub fn stage(name: []const u8, tracker: *const Tracker, payload: ?usize) !void {
     var line: [512]u8 = undefined;
     // Preserve the last v2 wire field for frozen reference executables.
-    // Native has no separate external allocator counter.
+    // The Wattle lane has no separate external allocator counter.
     const external_allocations: i32 = -1;
     const payload_bytes: i64 = if (payload) |bytes| @intCast(bytes) else -1;
     try writeAll(try std.fmt.bufPrint(&line, "{s} {d} {d} {d} {d} {d} {d}\n", .{ name, tracker.live, tracker.peak, tracker.allocations, tracker.frees, payload_bytes, external_allocations }));

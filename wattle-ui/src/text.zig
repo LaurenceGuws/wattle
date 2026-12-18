@@ -35,7 +35,7 @@ pub fn PainterFor(comptime Owner: type, comptime DrawingCanvas: type) type {
     // A stable caller-serialized text owner. Destroy it before its renderer;
     // texture handles remain private. Drawing borrows a live managed canvas.
     // zig-audit: acknowledge opaque_type
-    // reason: A stable non-copyable ownership boundary for native font and renderer handles.
+    // reason: A stable non-copyable ownership boundary for font and renderer handles.
     return opaque {
         const PainterType = @This();
         /// Exact drawing canvas for this painter specialization.
@@ -277,7 +277,7 @@ pub fn PainterFor(comptime Owner: type, comptime DrawingCanvas: type) type {
                 for (run.glyphs) |glyph| {
                     const cached = try self.cachedGlyph(run.face_index, glyph.id);
                     if (cached.texture) |texture| {
-                        // Keep the established f32 pen geometry; the native canvas
+                        // Keep the established f32 pen geometry; the CPU canvas
                         // then projects the represented edges through its viewport.
                         const left = x + (unit(pen_x + glyph.x_offset) + @as(f32, @floatFromInt(cached.left))) / self.logical_scale;
                         const top = y + (@as(f32, @floatFromInt(self.metrics.baseline)) -
@@ -463,7 +463,7 @@ fn nextScalar(bytes: []const u8, offset: usize) !usize {
     return offset + length;
 }
 
-test "native text owner shapes and paints actual glyph coverage" {
+test "text owner shapes and paints actual glyph coverage" {
     const testing = std.testing;
     const renderer = try render.Renderer.init(testing.allocator, .{
         .limits = .{ .max_textures = glyph_cache_capacity, .max_texture_bytes = text.max_raster_bytes, .max_total_texture_bytes = 1024 * 1024 },
@@ -497,7 +497,7 @@ test "native text owner shapes and paints actual glyph coverage" {
     try testing.expectError(error.StaleFrame, painter.draw(canvas, "x", .{ .red = 1, .green = 2, .blue = 3 }, 0, 0));
 }
 
-test "native text clipping and exact owner admission precede glyph creation" {
+test "text clipping and exact owner admission precede glyph creation" {
     const limits: render.Limits = .{ .max_textures = 192, .max_texture_bytes = 65536, .max_total_texture_bytes = 1024 * 1024 };
     const renderer = try render.Renderer.init(std.testing.allocator, .{ .limits = limits });
     defer renderer.deinit();
@@ -562,7 +562,7 @@ test "wrapping advances at scalar boundaries without dropping the shaping cap ta
     try std.testing.expectError(error.TextTooLong, painter.width(&bytes));
 }
 
-test "native cache eviction remains bounded and failed upload leaves reusable storage" {
+test "cache eviction remains bounded and failed upload leaves reusable storage" {
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     const renderer = try render.Renderer.init(failing.allocator(), .{
         .limits = .{ .max_textures = glyph_cache_capacity, .max_texture_bytes = 65536, .max_total_texture_bytes = 1024 * 1024 },
@@ -619,7 +619,7 @@ fn allocationProof(allocator: std.mem.Allocator) !void {
     try frame.end();
 }
 
-test "all Zig-owned native text construction and upload allocation failures unwind" {
+test "all Zig-owned text construction and upload allocation failures unwind" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationProof, .{});
 }
 
@@ -665,7 +665,7 @@ test "retained glyph draw matches the original borrowed Howl Text mask at fracti
     try std.testing.expectEqual(raster.pixels.len, renderer.usage().texture_bytes);
 }
 
-test "invalid font size and density fail before native resources or allocations" {
+test "invalid font size and density fail before acquiring resources or allocations" {
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     const renderer = try render.Renderer.init(std.testing.allocator, .{ .limits = .{ .max_textures = 1, .max_texture_bytes = 65536, .max_total_texture_bytes = 65536 } });
     defer renderer.deinit();

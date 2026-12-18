@@ -69,7 +69,7 @@ pub fn build(b: *std.Build) void {
     };
     benchmark.addSteps(b, target, optimize, b.path("bench"), utils_dir, null, benchmark.Options.read(b));
     const tests = b.addTest(.{ .root_module = module, .use_llvm = true, .use_lld = false });
-    const test_step = b.step("test", "Execute native physical-pixel proofs");
+    const test_step = b.step("test", "Execute physical-pixel proofs");
     test_step.dependOn(&b.addRunArtifact(tests).step);
 
     if (selection.gpu()) {

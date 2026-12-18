@@ -6,7 +6,7 @@ const linux = std.os.linux;
 pub const Result = enum { progress, control, timeout, interrupted };
 
 /// Service at most two independent displays and one unrelated descriptor.
-/// In the mixed scenario A is native and B is C. Never prepare two C reads:
+/// In the mixed scenario A uses Zig and B uses libwayland. Never prepare two C reads:
 /// advance consumes and dispatches together, so a second live C lease would
 /// overlap callbacks. Caller owns the absolute deadline and repeat policy.
 /// A and B are the selected public package API types, not erased handles.
@@ -37,7 +37,7 @@ pub fn turn(
     if (dispatched != 0) return .progress;
 
     var ia: ?A.client.Owner.Interest = if (a) |d| try d.interest() else null;
-    defer if (ia) |token| a.?.cancel(token) catch |err| std.debug.panic("sim native wait retirement: {t}", .{err});
+    defer if (ia) |token| a.?.cancel(token) catch |err| std.debug.panic("sim Zig wait retirement: {t}", .{err});
     var ib: ?B.client.Owner.Interest = if (b) |d| try d.interest() else null;
     defer if (ib) |token| b.?.cancel(token) catch |err| std.debug.panic("sim alternate wait retirement: {t}", .{err});
     var fds = [_]linux.pollfd{

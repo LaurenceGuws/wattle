@@ -1,11 +1,11 @@
 //! Exercise the public module graph, not direct imports of implementation files.
 const std = @import("std");
-const native = @import("native-cpu");
+const zig_client = @import("zig-cpu");
 const lib = @import("lib-cpu");
 const fixture = @import("socket-proof");
 const testing = std.testing;
 
-fn open(comptime api: type, domain: *native.Domain, fd: *native.wire.Fd) !*api.Window.Display {
+fn open(comptime api: type, domain: *zig_client.Domain, fd: *zig_client.wire.Fd) !*api.Window.Display {
     var limits: api.Window.Limits = .{
         .surfaces = 1,
         .buffers_per_surface = 2,
@@ -26,7 +26,7 @@ fn exercise(comptime a_api: type, comptime b_api: type) !void {
     try testing.expect(a_api.Domain == b_api.Domain);
     const before = try fixture.fdCount();
     {
-        var domain = native.Domain.init(2);
+        var domain = zig_client.Domain.init(2);
         defer domain.deinit() catch |err| std.debug.panic("package fixture domain retirement: {t}", .{err});
         const a_pair = try fixture.sockets();
         defer fixture.close(a_pair[1]);
@@ -41,8 +41,8 @@ fn exercise(comptime a_api: type, comptime b_api: type) !void {
         const b = try open(b_api, &domain, &b_fd);
         defer b.destroy() catch |err| std.debug.panic("package fixture display retirement: {t}", .{err});
         try testing.expectEqual(@as(usize, 2), domain.count);
-        try testing.expectEqual(@as(native.wire.Fd, -1), a_fd);
-        try testing.expectEqual(@as(native.wire.Fd, -1), b_fd);
+        try testing.expectEqual(@as(zig_client.wire.Fd, -1), a_fd);
+        try testing.expectEqual(@as(zig_client.wire.Fd, -1), b_fd);
         const a_interest = try a.interest();
         const b_interest = try b.interest();
         try testing.expect(a_interest.occurrence != b_interest.occurrence);
@@ -55,24 +55,24 @@ fn exercise(comptime a_api: type, comptime b_api: type) !void {
 }
 
 test "public CPU modules coexist in one binary and one canonical domain" {
-    try exercise(native, lib);
+    try exercise(zig_client, lib);
 }
 
 test "public input and CPU specializations share one model identity" {
     if (comptime !@import("selection").input) return error.SkipZigTest;
-    const ni = @import("native-input");
+    const ni = @import("zig-input");
     const li = @import("lib-input");
     try testing.expect(ni.input.Event == li.input.Event);
     try testing.expect(ni.ime.Event == li.ime.Event);
     try testing.expect(ni.cursor.Focus == li.cursor.Focus);
     try exercise(ni, li);
-    try exercise(native, li);
+    try exercise(zig_client, li);
     try exercise(ni, lib);
 }
 
 test "CPU-only modules refuse optional input authorities before consuming a socket" {
     const before = try fixture.fdCount();
-    inline for (.{ native, lib }) |api| {
+    inline for (.{ zig_client, lib }) |api| {
         for (0..4) |feature| {
             const sockets = try fixture.sockets();
             defer fixture.close(sockets[1]);

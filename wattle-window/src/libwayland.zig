@@ -1,15 +1,15 @@
 //! Libwayland backend for the explicitly admitted role and input subset.
-//! Native proxies own the wire connection. Adapter slots are local handles,
+//! Libwayland proxies own the wire connection. Adapter slots are local handles,
 //! not Wayland IDs. No second raw Session or encoder is constructed.
 const std = @import("std");
 const linux = std.os.linux;
 const resources = @import("resources");
 const protocol = @import("wire");
-const native = @import("native-client");
-const socket = native.socket;
-const claims = native.claims;
-/// Caller-owned poll and monotonic deadline helpers shared with the native transport.
-pub const wait = native.wait;
+const zig_client = @import("zig-client");
+const socket = zig_client.socket;
+const claims = zig_client.claims;
+/// Caller-owned poll and monotonic deadline helpers shared with the Zig wire transport.
+pub const wait = zig_client.wait;
 const c = @import("role-abi");
 const wl = @import("protocols").wl;
 const xdg = @import("protocols").xdg;
@@ -82,9 +82,9 @@ fn metadataMatches(iface: *const Interface, abi: *const c.wl_interface) bool {
         abi.event_count != iface.events.len) return false;
     for ([_]bool{ false, true }) |events| {
         const list = if (events) iface.events else iface.requests;
-        const native_list = if (events) abi.events else abi.methods;
+        const abi_list = if (events) abi.events else abi.methods;
         for (list, 0..) |sig, opcode| {
-            const msg = native_list[opcode];
+            const msg = abi_list[opcode];
             if (!std.mem.eql(u8, sig.name, std.mem.span(msg.name))) return false;
             const signature = std.mem.span(msg.signature);
             var n: usize = 0;
@@ -345,11 +345,11 @@ const State = struct {
             if (s.domain.ownsNumber(fd.number())) return error.DescriptorAliased;
             try socket.fd_ops.validate(fd.number(), fd == .move);
         }
-        var native_args: [sig.args.len]c.wl_argument = undefined;
+        var abi_args: [sig.args.len]c.wl_argument = undefined;
         var arrays: [sig.args.len]c.wl_array = undefined;
         inline for (sig.args, 0..) |spec, i| {
             const arg = checked.wire_args[i];
-            native_args[i] = switch (comptime spec.kind) {
+            abi_args[i] = switch (comptime spec.kind) {
                 .int => .{ .i = arg.int },
                 .uint => .{ .u = arg.uint },
                 .fixed => .{ .f = @backingInt(arg.fixed) },
@@ -368,7 +368,7 @@ const State = struct {
             };
         }
         const flags: u32 = if (sig.destructor and !retain_destructor) c.WL_MARSHAL_FLAG_DESTROY else 0;
-        const created = c.wl_proxy_marshal_array_flags(entry.proxy.?, opcode, child_abi, child_version, flags, &native_args);
+        const created = c.wl_proxy_marshal_array_flags(entry.proxy.?, opcode, child_abi, child_version, flags, &abi_args);
         // libwayland consumes a destructor proxy even on marshal failure.
         if (sig.destructor and !retain_destructor) s.discard(@backingInt(object.id));
         if (child) |h| {
@@ -463,7 +463,7 @@ const State = struct {
         return 0;
     }
 
-    fn deliver(s: *State, proxy: Proxy, opcode: u32, native_args: [*c]c.wl_argument, unadmitted: *?Proxy) !void {
+    fn deliver(s: *State, proxy: Proxy, opcode: u32, abi_args: [*c]c.wl_argument, unadmitted: *?Proxy) !void {
         const index = s.slotFor(proxy) orelse return error.InvalidObject;
         const entry = s.entries.items[index];
         const iface = entry.iface.?;
@@ -489,7 +489,7 @@ const State = struct {
         var args: [protocol.wire.max_args]protocol.Arg = undefined;
         var stamps: [protocol.wire.max_args]u64 = @splat(0);
         for (sig.args, 0..) |spec, i| {
-            const a = native_args[i];
+            const a = abi_args[i];
             args[i] = switch (spec.kind) {
                 .int => .{ .int = a.i },
                 .uint => .{ .uint = a.u },
@@ -551,7 +551,7 @@ const State = struct {
             // The erased listener owns all delivered descriptors, even
             // if typed conversion or the handler subsequently fails.
             for (sig.args, 0..) |spec, i| if (spec.kind == .fd) {
-                native_args[i].h = -1;
+                abi_args[i].h = -1;
             };
             try listener(entry.context, s.borrow(), .{
                 .object = @fromBackingInt(@as(u32, @intCast(index))),
@@ -990,12 +990,12 @@ pub const Connection = opaque {
     }
 };
 
-/// The shared native/C socket and descriptor ownership domain.
+/// The shared Zig/libwayland socket and descriptor ownership domain.
 pub const Domain = claims.Domain;
 
 /// Single-reactor owner, stable address. Same borrowed lifetime contract
 /// as the internal transport. libwayland's private copies/queues remain
-/// libwayland-owned, not an introspected native descriptor table.
+/// libwayland-owned, not an introspected Zig wire descriptor table.
 pub const Owner = struct {
     anchor: ?*Owner = null,
     state: ?*State = null,
@@ -1182,7 +1182,7 @@ fn sync(conn: *Connection) !wl.Callback {
     return (wl.Display{ .id = .display, .stamp = req.display().stamp }).sync(req);
 }
 
-test "generated native and C metadata agree for all admitted role and input interfaces" {
+test "generated Zig and C metadata agree for all admitted role and input interfaces" {
     inline for (.{ wl.Display, wl.Registry, wl.Callback, wl.Compositor, wl.Surface, wl.Region, wl.Shm, wl.ShmPool, wl.Buffer, wl.Output, wl.Seat, wl.Keyboard, wl.Pointer, wl.DataDeviceManager, wl.DataDevice, wl.DataOffer, wl.DataSource, zwp.PrimarySelectionDeviceManagerV1, zwp.PrimarySelectionDeviceV1, zwp.PrimarySelectionOfferV1, zwp.PrimarySelectionSourceV1, wp.CursorShapeManagerV1, wp.CursorShapeDeviceV1, zwp.TextInputManagerV3, zwp.TextInputV3, xdg.WmBase, xdg.ActivationV1, xdg.ActivationTokenV1, xdg.Surface, xdg.Toplevel, zwlr.LayerShellV1, zwlr.LayerSurfaceV1, wp.Viewporter, wp.Viewport, wp.FractionalScaleManagerV1, wp.FractionalScaleV1 }) |T| {
         try testing.expect(metadataMatches(&T.interface, abiInterface(&T.interface).?));
     }

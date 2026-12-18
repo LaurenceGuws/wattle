@@ -1,31 +1,31 @@
-//! Owns reusable native font loading, metrics, shaping, and alpha rasterization.
+//! Owns reusable font loading, metrics, shaping, and alpha rasterization.
 
 const std = @import("std");
 
-const c = @import("native_c");
+const c = @import("font_abi");
 
 // Public bounds, failures, and owned text values.
 
 /// Bounds fallback sources supplied by one construction config.
 pub const max_fallbacks: u8 = 24;
-/// Bounds each copied font path to 4,096 bytes before native library access.
+/// Bounds each copied font path to 4,096 bytes before external library access.
 pub const max_font_path_bytes: usize = 4_096;
-/// Bounds each owned in-memory font before any copy or native access.
+/// Bounds each owned in-memory font before any copy or library access.
 pub const max_font_bytes: usize = 32 * 1024 * 1024;
 /// Bounds aggregate copied font data in one in-memory font set.
 pub const max_font_set_bytes: usize = 64 * 1024 * 1024;
-/// Bounds one shaping call before native library ingestion.
+/// Bounds one shaping call before external library ingestion.
 pub const max_codepoints: u32 = 65_536;
 /// Bounds one HarfBuzz result before allocation.
 pub const max_glyphs: u32 = 65_536;
 /// Bounds one owned alpha mask to sixteen MiB.
 pub const max_raster_bytes: usize = 16 * 1024 * 1024;
-// Four bytes per output pixel allow ordinary native row padding while keeping
+// Four bytes per output pixel allow ordinary row padding while keeping
 // the external bitmap finite before its pointer becomes a slice.
 const max_source_bitmap_bytes: usize = max_raster_bytes * 4;
 const PixelMode = @TypeOf(@as(c.FT_Bitmap, undefined).pixel_mode);
 
-/// Names construction failures before a complete native font set exists.
+/// Names construction failures before a complete font set exists.
 pub const InitError = error{
     OutOfMemory,
     InvalidConfig,
@@ -50,10 +50,10 @@ pub const ShapeError = error{
     MissingGlyph,
 };
 
-/// Names invalid or unavailable reusable native shaping storage.
+/// Names invalid or unavailable reusable shaping storage.
 pub const ShapeBufferInitError = error{ InvalidCapacity, HarfBuzzBuffer };
 
-/// Names failures while producing one owned native glyph alpha mask.
+/// Names failures while producing one owned glyph alpha mask.
 pub const RasterError = error{
     OutOfMemory,
     InvalidRaster,
@@ -93,7 +93,7 @@ pub const Size = union(enum) {
 };
 
 /// Borrows one bounded NUL-free primary path, up to 24 bounded NUL-free
-/// fallback paths, and one exact native size during construction.
+/// fallback paths, and one exact FreeType size during construction.
 pub const Config = struct {
     /// Borrows the required primary font path for construction only.
     primary: []const u8,
@@ -104,7 +104,7 @@ pub const Config = struct {
 };
 
 /// Identifies one on-demand file face, including its index inside a collection.
-/// The caller lends the path until admission returns; the native owner copies it.
+/// The caller lends the path until admission returns; the font owner copies it.
 pub const FallbackFile = struct {
     path: []const u8,
     collection_index: u32 = 0,
@@ -114,7 +114,7 @@ pub const FallbackFile = struct {
 pub const AppendError = InitError || error{ InvalidText, TextTooLong };
 
 /// Borrows font bytes only during construction. A successful FontSet owns
-/// independent copies, retained until the corresponding native faces close.
+/// independent copies, retained until the corresponding FreeType faces close.
 pub const MemoryConfig = struct {
     /// Required primary font data, bounded by max_font_bytes.
     primary: []const u8,
@@ -125,7 +125,7 @@ pub const MemoryConfig = struct {
 };
 
 /// Describes validated nonzero font-derived text geometry. Decoration lines
-/// use native font metrics when valid and bounded configured fallbacks otherwise.
+/// use font metrics when valid and bounded configured fallbacks otherwise.
 pub const Metrics = struct {
     /// Reports the nonzero nominal horizontal advance in pixels.
     advance_width: u16,
@@ -157,7 +157,7 @@ pub const Text = struct {
 
 /// Records one exact HarfBuzz glyph, source cluster, and 26.6 position.
 pub const Glyph = struct {
-    /// Identifies the selected native face glyph.
+    /// Identifies the selected FreeType face glyph.
     id: u32,
     /// Retains the caller's source identity for this glyph.
     cluster: u32,
@@ -173,12 +173,12 @@ pub const Glyph = struct {
 
 /// Owns one bounded reusable HarfBuzz buffer for synchronous shaping.
 pub const ShapeBuffer = struct {
-    /// Owns the nonempty native buffer until `deinit`.
+    /// Owns the nonempty HarfBuzz buffer until `deinit`.
     handle: *c.hb_buffer_t,
     /// Bounds accepted input scalars and retained shaping output.
     capacity: u32,
 
-    /// Requests native storage once for up to `capacity` shaped glyphs.
+    /// Requests storage once for up to `capacity` shaped glyphs.
     /// HarfBuzz owns its internal allocation behavior; the library rejects
     /// input or output beyond this accepted ceiling.
     pub fn init(capacity: u32) ShapeBufferInitError!ShapeBuffer {
@@ -190,7 +190,7 @@ pub const ShapeBuffer = struct {
         return .{ .handle = handle, .capacity = capacity };
     }
 
-    /// Releases the sole native buffer and invalidates the owner.
+    /// Releases the sole HarfBuzz buffer and invalidates the owner.
     pub fn deinit(self: *ShapeBuffer) void {
         c.hb_buffer_destroy(self.handle);
         self.* = undefined;
@@ -249,7 +249,7 @@ pub const DetailedShapeError = ShapeError || error{
     AliasedStorage,
 };
 
-/// Exact native ligature-caret query failures.
+/// Exact ligature-caret query failures.
 pub const CaretError = error{
     InvalidFace,
     InvalidGlyphIdentity,
@@ -274,7 +274,7 @@ const ItemDetail = struct {
     script: c.hb_script_t,
 };
 
-fn nativeDirection(direction: Direction) c.hb_direction_t {
+fn harfbuzzDirection(direction: Direction) c.hb_direction_t {
     return switch (direction) {
         .left_to_right => c.HB_DIRECTION_LTR,
         .right_to_left => c.HB_DIRECTION_RTL,
@@ -323,7 +323,7 @@ const FontStorage = union(enum) {
     }
 };
 
-/// Native colour is converted to straight RGBA; alpha-only callers keep Raster.
+/// FreeType colour is converted to straight RGBA; alpha-only callers keep Raster.
 pub const RasterFormat = enum { alpha8, rgba8 };
 /// Owns one raster with an explicit bytes-per-pixel contract.
 pub const GlyphRaster = struct {
@@ -386,10 +386,10 @@ fn openFace(library: c.FT_Library, storage: FontStorage, collection_index: u32, 
     return .{ .storage = storage, .ft = ft, .hb = hb, .scale = scale, .collection_index = collection_index };
 }
 
-// Native font construction, shaping, and rasterization.
+// Font construction, shaping, and rasterization.
 
 /// Owns copied paths or font data, one FT library, and initialized FT/HB faces in fallback
-/// order. Its mutable native faces support one exclusive caller at a time;
+/// order. Its mutable FreeType faces support one exclusive caller at a time;
 /// methods borrow the owner for the call, and returned values retain no owner
 /// state.
 pub const FontSet = struct {
@@ -405,14 +405,14 @@ pub const FontSet = struct {
     size: Size,
 
     /// Copies and transactionally opens the complete config. Invalid config,
-    /// native initialization, metrics, and allocation failures release all
+    /// font library initialization, metrics, and allocation failures release all
     /// staged state.
     pub fn init(allocator: std.mem.Allocator, config: Config) InitError!FontSet {
         try validateConfig(config);
         return initSources(false, allocator, config.primary, config.fallbacks, config.size);
     }
 
-    /// Copies each font before creating its memory-backed native face. Native
+    /// Copies each font before creating its memory-backed FreeType face. Font
     /// faces are destroyed before their byte copies on every cleanup path.
     pub fn initMemory(allocator: std.mem.Allocator, config: MemoryConfig) InitError!FontSet {
         try validateMemoryConfig(config);
@@ -460,7 +460,7 @@ pub const FontSet = struct {
     }
 
     /// Tries one file only after a missing sequence has been observed.
-    /// Keeps native face indices stable; an unsupported, repeated, or over-limit
+    /// Keeps FreeType face indices stable; an unsupported, repeated, or over-limit
     /// source is not retained. Admission does not change terminal metrics.
     pub fn appendFallback(self: *FontSet, source: FallbackFile, codepoints: []const u32) AppendError!bool {
         try validateCodepoints(codepoints);
@@ -504,7 +504,7 @@ pub const FontSet = struct {
         self.* = undefined;
     }
 
-    /// Exclusively borrows the native faces to shape one validated sequence
+    /// Exclusively borrows the FreeType faces to shape one validated sequence
     /// with exact whole-sequence variants preferred over nominal base fallback.
     /// The returned run borrows the
     /// initialized prefix of `glyph_storage`; insufficient storage leaves that
@@ -518,7 +518,7 @@ pub const FontSet = struct {
         return self.shapeImpl(false, buffer, text, glyph_storage, {});
     }
 
-    /// Shape a single horizontal segment and return exact native direction
+    /// Shape a single horizontal segment and return exact shaping direction
     /// and monotone cluster intervals. Caller labels need not be unique.
     /// This is not itemization, grapheme segmentation or bidi layout.
     pub fn shapeDetailed(
@@ -639,7 +639,7 @@ pub const FontSet = struct {
         );
         try requireHbBuffer(buffer.handle);
         if (detailed) {
-            if (detail.direction) |direction| c.hb_buffer_set_direction(buffer.handle, nativeDirection(direction));
+            if (detail.direction) |direction| c.hb_buffer_set_direction(buffer.handle, harfbuzzDirection(direction));
         }
         if (contextual) {
             c.hb_buffer_set_script(buffer.handle, detail.script);
@@ -669,7 +669,7 @@ pub const FontSet = struct {
                 if (infos[i].codepoint == 0) return error.InvalidGlyphIdentity;
             } else try validateGlyphInfo(infos[i], text.clusters.len);
         }
-        // Preflight every scaled native position before touching caller storage.
+        // Preflight every scaled HarfBuzz position before touching caller storage.
         // Shape errors retain the public all-or-nothing destination contract.
         if (face.scale.numerator != face.scale.denominator) {
             for (0..position_count) |i| {
@@ -764,7 +764,7 @@ pub const FontSet = struct {
         if (face_index >= self.faces.len) return error.InvalidFace;
         const face = self.faces[face_index];
         if (glyph_id == 0 or @as(i64, glyph_id) >= face.ft.*.num_glyphs) return error.InvalidGlyphIdentity;
-        const dir = nativeDirection(direction);
+        const dir = harfbuzzDirection(direction);
         var count: c_uint = 0;
         const total = c.hb_ot_layout_get_ligature_carets(face.hb, dir, glyph_id, 0, &count, null);
         if (total > max_ligature_carets) return error.CaretLimit;
@@ -829,7 +829,7 @@ pub const FontSet = struct {
     }
 
     /// Rasterizes intrinsic colour when available, otherwise the ordinary alpha
-    /// mask. Native bitmap strikes are scaled to this FontSet's requested size.
+    /// mask. FreeType bitmap strikes are scaled to this FontSet's requested size.
     pub fn rasterizeGlyph(
         self: *FontSet,
         allocator: std.mem.Allocator,
@@ -842,7 +842,7 @@ pub const FontSet = struct {
     }
 
     /// Fits substantial glyph overflow by re-rasterizing scalable outlines.
-    /// Caller-selected small overhang keeps its native hinting. The exact original
+    /// Caller-selected small overhang keeps its FreeType hinting. The exact original
     /// FT_Size is restored before return, including every failure path.
     pub fn rasterizeGlyphFitted(
         self: *FontSet,
@@ -863,7 +863,7 @@ pub const FontSet = struct {
         if (current_width <= @as(u32, maximum_width) + tolerated_overflow)
             return rasterizeLoaded(allocator, slot, face.scale, true);
         if (ft.*.face_flags & c.FT_FACE_FLAG_SCALABLE == 0) {
-            // Native bitmap strikes cannot be re-hinted. Filter their complete
+            // FreeType bitmap strikes cannot be re-hinted. Filter their complete
             // premultiplied raster to the requested extent instead.
             return rasterizeLoaded(allocator, slot, .{
                 .numerator = maximum_width,
@@ -876,7 +876,7 @@ pub const FontSet = struct {
         if (c.FT_New_Size(ft, &fitted) != 0) return error.GlyphLoad;
         defer if (c.FT_Done_Size(fitted) != 0)
             // zig-audit: acknowledge panic
-            // reason: This native size was created by this call; failing to retire it violates exclusive FontSet ownership.
+            // reason: This FreeType size was created by this call; failing to retire it violates exclusive FontSet ownership.
             @panic("FreeType rejected an owned temporary glyph size");
         defer if (c.FT_Activate_Size(original) != 0)
             // zig-audit: acknowledge panic
@@ -919,7 +919,7 @@ pub const FontSet = struct {
     }
 };
 
-// Native raster, font metrics, and external-library validation.
+// Glyph raster, font metrics, and external-library validation.
 
 fn rasterizeFace(
     allocator: std.mem.Allocator,
@@ -1743,7 +1743,7 @@ test "metrics and placement reject every narrowing boundary" {
     ));
 }
 
-test "native metric extraction is stable without allocator input" {
+test "metric extraction is stable without allocator input" {
     const fonts = @import("test_fonts");
     var set = try FontSet.init(std.testing.allocator, .{
         .primary = fonts.primary_font,
@@ -1858,11 +1858,11 @@ test "symbol glyph natural raster preserves source overhang" {
     });
     defer set.deinit();
     const glyph_id = c.FT_Get_Char_Index(set.faces[0].ft, 0xf303);
-    var native = try set.rasterize(std.testing.allocator, 0, glyph_id);
-    defer native.deinit();
+    var mask = try set.rasterize(std.testing.allocator, 0, glyph_id);
+    defer mask.deinit();
     try std.testing.expect(
-        native.left < 0 or
-            @as(i32, native.left) + native.width > set.metrics.advance_width,
+        mask.left < 0 or
+            @as(i32, mask.left) + mask.width > set.metrics.advance_width,
     );
 }
 

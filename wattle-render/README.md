@@ -723,7 +723,7 @@ keeps a protocol read active or grants permission to sample its contents.
 The source retirement receipt is CPU-observed completion, not a Wayland
 release event or an exported asynchronous source-release fence. The
 caller must own the surface occurrence, all readers and release merger.
-Concurrent foreign readers, pending native acquires, arbitrary
+Concurrent foreign readers, incomplete acquire fences, arbitrary
 multi-plane formats, cross-device import and physical compositor
 integration remain unqualified. Same-device external source admission
 is exercised by the colocated GPU tests; actual client composition

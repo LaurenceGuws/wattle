@@ -1,4 +1,4 @@
-//! Concrete native UI composition. Application state and presentation belong
+//! Concrete UI composition. Application state and presentation belong
 //! to the caller. The CPU painter uses the renderer's exact Canvas.
 const render = @import("wattle_render");
 /// The exact independent bounded editing module.

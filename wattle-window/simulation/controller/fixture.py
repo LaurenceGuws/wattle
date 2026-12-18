@@ -69,9 +69,9 @@ class Fixture:
                     stdin=subprocess.DEVNULL,stdout=log,stderr=log,start_new_session=True)
             wait(lambda:self.server.poll() is None and (runtime/"snowman-command-wayland-0.sock").is_socket(),"private compositor startup")
             if gpu_render_node is not None:
-                native=base/"lib/snowman/dev/libwlroots-0.20-snowman.so"
+                expected_library=base/"lib/snowman/dev/libwlroots-0.20-snowman.so"
                 mappings={line.split(maxsplit=5)[-1].strip() for line in Path(f"/proc/{self.server.pid}/maps").read_text().splitlines() if "libwlroots-0.20-snowman.so" in line}
-                require(mappings=={str(native)},f"unexpected native mappings {mappings}")
+                require(mappings=={str(expected_library)},f"unexpected backend mappings {mappings}")
             self.env["WAYLAND_DISPLAY"]="wayland-0"
             self.env["WATTLE_SIM_RUNTIME"]=str(runtime)
         except BaseException:

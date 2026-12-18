@@ -55,8 +55,8 @@ receipts. The controller owns independent raster/editor oracles. Immutable
 covers repeated replacement while fullscreen-occluded, reveal, density,
 output retirement/replug and exact backing/FD retirement.
 
-The shared reactor services one display or native+C, unrelated readiness
-and absolute deadlines. Retire every C preparation before unrelated work;
+The shared reactor services one display or a Zig/libwayland pair,
+alongside unrelated readiness and absolute deadlines. Retire every C preparation before unrelated work;
 no general multi-C claim. Socket tests cover interrupted waits, timeout,
 peer closure and resource retirement. These transport scenarios are diagnostic consumers, not proof of a
 migrated C application. The separate single-output, explicit render-node

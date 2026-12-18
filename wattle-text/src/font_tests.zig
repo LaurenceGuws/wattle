@@ -1,4 +1,4 @@
-//! Proves selected native text capability with deterministic licensed fonts.
+//! Proves selected text capability with deterministic licensed fonts.
 
 const std = @import("std");
 const text = @import("wattle_text");
@@ -146,7 +146,7 @@ test "OpenType shaping preserves caller clusters and applies substitutions" {
     try std.testing.expect(substituted);
 }
 
-test "font configuration validates every path before allocation or native access" {
+test "font configuration validates every path before allocation or library access" {
     var overflow: [text.max_fallbacks + 1][]const u8 = undefined;
     @memset(&overflow, fonts.symbol_font);
     try std.testing.expectError(error.InvalidConfig, text.FontSet.init(
@@ -345,7 +345,7 @@ test "font set raster owns a bounded alpha mask" {
     try std.testing.expect(has_partial_alpha);
 }
 
-test "font metrics use native lines and bitmap fonts use bounded fallbacks" {
+test "font metrics use font line metrics and bitmap fonts use bounded fallbacks" {
     const scalable = try text.FontSet.init(std.testing.allocator, .{
         .primary = fonts.primary_font,
         .size = .{ .pixels = 18 },
@@ -580,7 +580,7 @@ test "caller glyph capacity is exact and leaves short storage unchanged" {
     try std.testing.expectEqual(@intFromPtr(complete[0..].ptr), @intFromPtr(run.glyphs.ptr));
 }
 
-test "raster allocation failures preserve reusable native faces" {
+test "raster allocation failures preserve reusable FreeType faces" {
     const set = try text.FontSet.init(std.testing.allocator, .{
         .primary = fonts.primary_font,
         .size = .{ .pixels = 16 },
@@ -682,7 +682,7 @@ fn memoryConstruction(allocator: std.mem.Allocator, bytes: []const u8) !void {
     try std.testing.expect(set.metrics().line_height > 0);
 }
 
-test "memory fonts preserve native path metrics and survive caller overwrite" {
+test "memory fonts preserve path metrics and survive caller overwrite" {
     const original = try loadMemoryFixture(std.testing.allocator);
     defer std.testing.allocator.free(original);
     const memory = try text.FontSet.initMemory(std.testing.allocator, .{ .primary = original, .size = .{ .pixels = 20 } });
@@ -741,7 +741,7 @@ test "memory font fallback allocation failure unwinds already opened faces" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, memoryFallbackConstruction, .{bytes});
 }
 
-test "memory font byte ceilings reject before copy or native access" {
+test "memory font byte ceilings reject before copy or library access" {
     // These bytes need not be initialized: the complete config is rejected by
     // lengths before either copying the data or passing it to FreeType.
     const oversized = try std.testing.allocator.alloc(u8, text.max_font_bytes + 1);
@@ -805,13 +805,13 @@ test "memory fallback owns its bytes and preserves variation glyphs and masks" {
     const input: text.Text = .{ .codepoints = &.{ '0', 0xfe00 }, .clusters = &.{ 41, 41 } };
     var left: [8]text.Glyph = undefined;
     var right: [8]text.Glyph = undefined;
-    const native_run = try path.shape(shaper, input, &left);
+    const path_run = try path.shape(shaper, input, &left);
     const memory_run = try memory.shape(shaper, input, &right);
-    try std.testing.expectEqual(@as(u8, 1), native_run.face_index);
-    try std.testing.expectEqual(native_run.face_index, memory_run.face_index);
-    try std.testing.expectEqualDeep(native_run.glyphs, memory_run.glyphs);
-    for (native_run.glyphs) |glyph| {
-        var lhs = try path.rasterize(std.testing.allocator, native_run.face_index, glyph.id);
+    try std.testing.expectEqual(@as(u8, 1), path_run.face_index);
+    try std.testing.expectEqual(path_run.face_index, memory_run.face_index);
+    try std.testing.expectEqualDeep(path_run.glyphs, memory_run.glyphs);
+    for (path_run.glyphs) |glyph| {
+        var lhs = try path.rasterize(std.testing.allocator, path_run.face_index, glyph.id);
         defer lhs.deinit();
         var rhs = try memory.rasterize(std.testing.allocator, memory_run.face_index, glyph.id);
         defer rhs.deinit();
@@ -862,12 +862,12 @@ test "intrinsic colour is straight RGBA while the alpha API keeps its contract" 
 }
 
 test "fixed bitmap fallback scales shaping and raster to requested pixels" {
-    const native = try text.FontSet.init(std.testing.allocator, .{
+    const path_fonts = try text.FontSet.init(std.testing.allocator, .{
         .primary = fonts.primary_font,
         .fallbacks = &.{fonts.mono_font},
         .size = .{ .pixels = 8 },
     });
-    defer native.deinit();
+    defer path_fonts.deinit();
     const small = try text.FontSet.init(std.testing.allocator, .{
         .primary = fonts.primary_font,
         .fallbacks = &.{fonts.mono_font},
@@ -875,8 +875,8 @@ test "fixed bitmap fallback scales shaping and raster to requested pixels" {
     });
     defer small.deinit();
     const cp: u21 = 0x41;
-    const id = try native.glyphForCodepoint(1, cp);
-    var before = try native.rasterize(std.testing.allocator, 1, id);
+    const id = try path_fonts.glyphForCodepoint(1, cp);
+    var before = try path_fonts.rasterize(std.testing.allocator, 1, id);
     defer before.deinit();
     var after = try small.rasterize(std.testing.allocator, 1, id);
     defer after.deinit();

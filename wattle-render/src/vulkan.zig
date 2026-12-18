@@ -1295,7 +1295,7 @@ const Image = struct {
             .image = self.handle,
             .viewType = vk.VK_IMAGE_VIEW_TYPE_2D,
             .format = image_format,
-            // Native little-endian XRGB is stored as B,G,R,X. Use the
+            // Little-endian XRGB is stored as B,G,R,X. Use the
             // standard RGBA integer format with an exact component swizzle.
             .components = if (kind == .texture and (kind.texture == .xrgb8888 or kind.texture == .argb8888_premultiplied))
                 .{ .r = vk.VK_COMPONENT_SWIZZLE_B, .g = vk.VK_COMPONENT_SWIZZLE_G, .b = vk.VK_COMPONENT_SWIZZLE_R, .a = if (kind.texture == .xrgb8888) vk.VK_COMPONENT_SWIZZLE_ONE else vk.VK_COMPONENT_SWIZZLE_IDENTITY }

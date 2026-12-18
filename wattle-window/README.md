@@ -2,12 +2,12 @@
 
 A Linux Wayland client foundation for Zig 0.17.0. Independent of Wattle's
 renderer, image decoder and UI components. One semantic window model with
-explicit native Zig or libwayland transport per connection, no implicit
+explicit choice of Zig wire transport or libwayland per connection, no implicit
 fallback or live transport switch.
 
 ## Supported scope
 
-- Bounded native connection, object/descriptor ownership and typed generated
+- Bounded connection, object/descriptor ownership and typed generated
   requests; a separate C adapter with exact prepared-read retirement.
 - XDG toplevel and layer-shell roles, scale and viewport geometry, release-
   fenced mutable XRGB8888 CPU buffers and independent immutable background
@@ -17,11 +17,11 @@ fallback or live transport switch.
 - Optional selected-seat pointer/keyboard, XKB compose/repeat, cursor and
   text-input-v3 transactions, and optional XDG activation v1 requests.
   No application editor or hidden worker.
-- Explicit CPU-only and input-enabled module selections. The native-only
+- Explicit CPU-only and input-enabled module selections. The Zig-only
   link graph excludes libwayland-client; CPU-only excludes XKB runtime.
 
 Pre-release CPU API. The libwayland transport additionally provides a
-private WSI ABI seam; the native Zig transport offers opt-in explicit
+private WSI ABI seam; the direct Zig transport offers opt-in explicit
 DMA-BUF qualification. These are private renderer integration seams,
 not a public GPU API or complete Wayland protocol implementation.
 
@@ -29,7 +29,7 @@ not a public GPU API or complete Wayland protocol implementation.
 
 Zig 0.17.0 on Linux. The input-enabled build requires xkbcommon development
 headers/library. The libwayland selection additionally requires the Wayland
-client development headers/library (qualified with 1.26.0). Native CPU-only
+client development headers/library (qualified with 1.26.0). Zig CPU-only
 requires neither. The exact upstream protocol inputs and XML parser are
 content-hashed dependencies of the vendored source. Generated protocol
 C metadata is included; no system wayland-scanner invocation in normal
@@ -318,7 +318,7 @@ after an accepted enqueue. The owner retains the admitted geometry
 until settlement; a later configure or scale change remains dirty.
 Abandon after GPU obligations retire is
 terminal for the role, preventing unbounded uncommitted callbacks.
-Recreate the role rather than silently reuse it. Native Zig transport
+Recreate the role rather than silently reuse it. Direct Zig transport
 refuses the WSI role; it does not fabricate libwayland objects. The
 actual private XDG qualification is documented by Zoo.
 
@@ -326,7 +326,7 @@ actual private XDG qualification is documented by Zoo.
 
 Select `-Ddmabuf=true` in this child (`-Dwindow-dmabuf=true` at
 the distribution root). This is independent of renderer selection. This adds linux-dmabuf v4
-and linux-drm-syncobj v1 on the native Zig transport. It adds no
+and linux-drm-syncobj v1 on the direct Zig transport. It adds no
 libdrm, libwayland or Vulkan link dependency to that transport.
 The caller supplies an explicit DRM render node, chooses the transfer
 bridge (temporary binary syncobj) or the timeline-point FD bridge

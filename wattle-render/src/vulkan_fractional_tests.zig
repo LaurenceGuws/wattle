@@ -592,7 +592,7 @@ test "dependency groups close at bounded capacity and preserve nonadjacent overl
     try std.testing.expectEqualSlices(u8, &.{ 128, 128, 255, 0 }, bytes[128 * 4 ..][0..4]);
 }
 
-test "integer source formats preserve every byte and native XRGB channel order" {
+test "integer source formats preserve every byte and host-endian XRGB channel order" {
     const allocator = std.testing.allocator;
     const extent: render.Extent = .{ .width = 256, .height = 3 };
     const source_extent: render.Extent = .{ .width = 256, .height = 1 };

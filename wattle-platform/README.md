@@ -130,7 +130,7 @@ buffers have separate ownership.
 
 Retire all local reads before `close`; it consumes the owner on either
 returned retirement variant. The exact device borrow survives until
-its protocol objects retire or the connection is poisoned. The native
+its protocol objects retire or the connection is poisoned. The Zig
 transport has explicit late-child disposal for independently introduced
 offers arriving on a released device before its ordered delete_id.
 Libwayland retains the released parent and late children through an

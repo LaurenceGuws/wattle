@@ -33,7 +33,7 @@ UI scene see Zoo in the full distribution.
 - `-Ddrawing-bench-repeats=N`: 1..20, default 5.
 - `-Ddrawing-bench-cpu=N`, `-Ddrawing-bench-controller-cpu=N`: explicit
   affinity, otherwise choose from the allowed CPUs.
-- `-Ddrawing-bench-baseline=PATH`: same native workload protocol, exact
+- `-Ddrawing-bench-baseline=PATH`: same Wattle workload protocol, exact
   pixel equality required. `-Ddrawing-bench-reference=PATH`: independent
   reference, pixel differences reported. Both may be supplied together.
 

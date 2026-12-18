@@ -1,4 +1,4 @@
-//! Experimental native CPU role owner. No product policy, renderer,
+//! Wayland CPU role owner. No product policy, renderer,
 //! background thread, blocking dispatch or implicit repaint scheduling.
 const std = @import("std");
 const linux = std.os.linux;

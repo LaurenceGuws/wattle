@@ -20,7 +20,7 @@ pub fn build(b: *std.Build) void {
     });
 
     const contract = b.createModule(.{
-        .root_source_file = b.path("src/native_test.zig"),
+        .root_source_file = b.path("src/font_tests.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -38,12 +38,12 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    // Both test roots borrow the same immutable native link recipe. All build
+    // Both test roots borrow the same immutable font library link recipe. All build
     // allocations live in the Build arena; neither root mutates this list.
     engine_contract.link_objects = module.link_objects;
     engine_contract.link_libc = module.link_libc;
     engine_contract.link_libcpp = module.link_libcpp;
-    engine_contract.addImport("native_c", module.import_table.get("native_c").?);
+    engine_contract.addImport("font_abi", module.import_table.get("font_abi").?);
     engine_contract.addImport("test_fonts", test_fonts);
     const engine_tests = b.addTest(.{
         .name = "wattle-text-engine",
@@ -65,7 +65,7 @@ pub fn build(b: *std.Build) void {
         .use_lld = false,
     });
 
-    const check = b.step("check", "Compile native text shaping and rasterization proofs");
+    const check = b.step("check", "Compile text shaping and rasterization proofs");
     const audit = b.step("audit", "Audit every owned Zig source file");
     const zig_audit = b.addSystemCommand(&.{ "zig-audit", "check" });
     zig_audit.setCwd(b.path("."));
@@ -76,7 +76,7 @@ pub fn build(b: *std.Build) void {
     check.dependOn(&engine_tests.step);
     check.dependOn(&generated_tests.step);
 
-    const test_step = b.step("test", "Run native text shaping and rasterization proofs");
+    const test_step = b.step("test", "Run text shaping and rasterization proofs");
     test_step.dependOn(&b.addRunArtifact(tests).step);
     test_step.dependOn(&b.addRunArtifact(contract_tests).step);
     test_step.dependOn(&b.addRunArtifact(engine_tests).step);
@@ -182,14 +182,14 @@ pub fn addModule(
         );
     }
 
-    const native_c = nativeCModule(b, target, optimize);
+    const font_abi = fontAbiModule(b, target, optimize);
     const module = b.addModule("wattle_text", .{
         .root_source_file = package_root.path(b, "src/text.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     });
-    module.addImport("native_c", native_c);
+    module.addImport("font_abi", font_abi);
     module.linkSystemLibrary("freetype", .{});
     module.linkSystemLibrary("harfbuzz", .{});
     return module;
@@ -231,13 +231,13 @@ fn testFontModule(b: *std.Build) *std.Build.Module {
     });
 }
 
-fn nativeCModule(
+fn fontAbiModule(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
 ) *std.Build.Module {
     const headers = b.addWriteFiles();
-    const header = headers.add("howl-text-native.h",
+    const header = headers.add("wattle-text-font-abi.h",
         \\#include <ft2build.h>
         \\#include <freetype/freetype.h>
         \\#include <freetype/ftsizes.h>

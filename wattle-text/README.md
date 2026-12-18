@@ -58,7 +58,7 @@ unchanged on admission failure. The detailed path refuses unsupported
 direction, empty or incomplete cluster partition, nonmonotone groups,
 overlapping input/output or insufficient capacity. It does not allocate
 extra retained state or extend ordinary glyph records. These spans
-express native shaping groups, not Unicode grapheme boundaries, script
+express HarfBuzz shaping groups, not Unicode grapheme boundaries, script
 itemization, individual ligature-component positions, or bidi line
 ordering. A caller must itemize an actual multi-run line separately.
 
@@ -309,7 +309,7 @@ Generated-glyph provenance is documented in `LICENSES/generated-glyphs.txt`.
 ## Intrinsic colour glyphs
 
 The alpha-only rasterize API keeps its byte contract. rasterizeGlyph returns an
-explicit alpha8 or straight-RGBA raster. Native premultiplied BGRA is filtered
+explicit alpha8 or straight-RGBA raster. FreeType premultiplied BGRA is filtered
 before conversion, so translucent edges keep their colour. Both source bitmap
 extents and output byte counts are validated before copying.
 
@@ -317,7 +317,7 @@ Non-scalable bitmap fonts select the nearest available strike when the requested
 size is unavailable. Shaping positions, raster dimensions and bearings share the
 same scale. Terminal allocation and clipping remain caller/output policy. rasterizeGlyphFitted can
 re-rasterize scalable outlines to a caller-supplied width and overflow allowance;
-a temporary native size restores the exact original shaping size on every exit. Colour format
+a temporary FreeType size restores the exact original shaping size on every exit. Colour format
 availability follows the configured FreeType build: COLRv0 needs no image codec;
 CBDT/PNG fonts additionally require FreeType PNG support.
 
@@ -326,16 +326,16 @@ CBDT/PNG fonts additionally require FreeType PNG support.
 `FontSet.initMemory(allocator, MemoryConfig)` complements the existing path-based
 constructor. It copies the primary and ordered fallback font bytes into the
 opaque owner; callers may release or overwrite their input immediately after
-construction. Native faces close before their copied font storage is released,
+construction. FreeType faces close before their copied font storage is released,
 on both successful teardown and partial-construction failure.
 
-Memory input is bounded before any allocation or native access: one required
+Memory input is bounded before any allocation or library access: one required
 nonempty primary, at most 24 fallbacks, at most 32 MiB per font and 64 MiB total
-copied font data. Those limits do not include the separate native library
+copied font data. Those limits do not include the separate external library
 allocations. Sizing, metrics, fallback selection, shaping and natural rasterization
 share the same engine as path loading. This is not a second browser text engine.
 
-Native proofs compare path/memory metrics, source clusters, glyphs, variation
+Font proofs compare path/memory metrics, source clusters, glyphs, variation
 fallback and alpha masks after destroying the caller's input. They exercise
 configuration limits and every Zig allocation-failure point, including cleanup
 of already-opened fallback faces. C-library allocation failure is not exhaustively
@@ -350,13 +350,13 @@ not download the optional upstream dependencies. A consuming build can request
 passes machine-local source mirrors or modifies a dependency cache.
 
 Bundled Wasm is **memory-only** and uses `FontSet.initMemory`; FreeType
-filesystem streams are disabled there. Native bundled builds also support
+filesystem streams are disabled there. Bundled host builds also support
 `FontSet.init` with caller-selected filesystem paths, matching the ordinary
 system-backed module. Environment configuration and HarfBuzz file/mmap loading
 and threading remain disabled. Both configurations retain the actual
 FreeType/HarfBuzz shaping and rasterization implementations.
 
-Run the native path/memory ownership proofs against both dependency selections:
+Run the path/memory ownership proofs against both dependency selections:
 
 ```sh
 zig build check test -Doptimize=ReleaseSafe
@@ -379,7 +379,7 @@ zig build text-check
 zig build text-web
 ```
 
-`text-check` builds the same upstream revisions natively and for Wasm, then
+`text-check` builds the same upstream revisions for the host and Wasm, then
 compares metadata and every raster byte. `text-web` creates a **local-only**
 font/raster test site at `text/zig-out/text-web/`. It is not the terminal client,
 an installed PWA or a public font distribution.
@@ -390,7 +390,7 @@ output, explicit bad-descriptor/nonseekable errors and real host entropy, but no
 filesystem. It recreates memory views after Wasm calls because libc can grow
 linear memory. The proof uses 64 MiB initial memory and a 96 MiB maximum; these
 are coarse canary budgets, not a finished terminal footprint or an
-allocation-free promise. Fifty repeated font lifetimes must reproduce the native
+allocation-free promise. Fifty repeated font lifetimes must reproduce the host
 result without increasing warmed-up linear memory.
 
 Dependency notices are retained in `LICENSES/bundled-dependencies.txt` and copied

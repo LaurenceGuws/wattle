@@ -127,7 +127,7 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("native", type=Path)
     parser.add_argument("--reference", type=Path, help="Frozen executable using the same workload protocol; report pixel differences")
-    parser.add_argument("--require-reference-match", action="store_true", help="Require exact native/reference capture equality")
+    parser.add_argument("--require-reference-match", action="store_true", help="Require exact Wattle/reference capture equality")
     parser.add_argument("--zig", type=Path, required=True)
     parser.add_argument("--optimize", required=True)
     parser.add_argument("--target", required=True)
@@ -228,7 +228,7 @@ def main():
     if "baseline" in names:
         for scenario in scenarios:
             require(summary[scenario]["pixels_vs_baseline"]["identical"],
-                    f"native pixel regression in {scenario}; evidence retained at {output}")
+                    f"Wattle pixel regression in {scenario}; evidence retained at {output}")
     if args.require_reference_match:
         for scenario in scenarios:
             require(summary[scenario]["pixels"]["identical"],

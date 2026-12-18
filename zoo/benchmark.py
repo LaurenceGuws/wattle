@@ -33,8 +33,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--baseline", type=Path, help="Frozen Wattle executable; require exact final pixels")
-    parser.add_argument("--sdl-vulkan", type=Path, help="SDL3 native Vulkan GPU reference; report pixel differences")
-    parser.add_argument("--sdl-software", type=Path, help="SDL3 native software reference; report pixel differences")
+    parser.add_argument("--sdl-vulkan", type=Path, help="SDL3 Vulkan GPU reference; report pixel differences")
+    parser.add_argument("--sdl-software", type=Path, help="SDL3 software reference; report pixel differences")
     parser.add_argument("--reference", type=Path, help="Matched second renderer; require exact final capture equality")
     resize = parser.add_mutually_exclusive_group()
     resize.add_argument("--resize", action="store_true", help="Alternate half/full target extent each frame")
@@ -92,7 +92,7 @@ def main():
     identity = {
         "schema": "wattle.zoo-bench/v1", "complete": False, "binaries": identities,
         "sdl_libraries": libraries,
-        "sdl_pixel_policy": "native SDL filter/blend; report RGB differences, do not relax Wattle exact gates",
+        "sdl_pixel_policy": "SDL filter/blend; report RGB differences, do not relax Wattle exact gates",
         "seed": args.seed, "frames": args.frames, "extent": extent, "doses": args.doses,
         "repeats": args.repeats, "affinity_allowed": allowed, "benchmark_cpu": cpu,
         "controller_cpu": controller, "platform": platform.platform(),

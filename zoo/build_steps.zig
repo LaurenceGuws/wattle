@@ -63,8 +63,8 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     root.addImport("wattle_ui", ui.?);
     const reactor = b.createModule(.{ .root_source_file = b.path("wattle-window/simulation/reactor.zig"), .target = target, .optimize = optimize });
     const fixture = b.createModule(.{ .root_source_file = b.path("wattle-window/simulation/private.zig"), .target = target, .optimize = optimize });
-    if (window) |native| {
-        root.addImport("window", native);
+    if (window) |zig_window| {
+        root.addImport("window", zig_window);
         root.addImport("reactor", reactor);
         root.addImport("private_fixture", fixture);
     }

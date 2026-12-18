@@ -22,7 +22,7 @@ pub const Options = struct {
             .repeats = b.option(u32, "drawing-bench-repeats", "Timing repetitions per workload/backend (1..20, default 5)") orelse 5,
             .cpu = b.option(u32, "drawing-bench-cpu", "Logical CPU for benchmark processes"),
             .controller_cpu = b.option(u32, "drawing-bench-controller-cpu", "Logical CPU for the measurement controller"),
-            .baseline = b.option([]const u8, "drawing-bench-baseline", "Frozen native benchmark executable for exact-pixel A/B"),
+            .baseline = b.option([]const u8, "drawing-bench-baseline", "Frozen Wattle benchmark executable for exact-pixel A/B"),
             .reference = b.option([]const u8, "drawing-bench-reference", "Frozen comparison executable; report pixel differences without requiring equality"),
             .cwd = b.option(std.Build.LazyPath, "drawing-bench-cwd", "Owning measurement invocation directory") orelse b.path("."),
         };
@@ -39,15 +39,15 @@ pub fn addSteps(
     ui_source: ?std.Build.LazyPath,
     options: Options,
 ) void {
-    const native_module = b.modules.get("wattle_render") orelse return;
+    const render_module = b.modules.get("wattle_render") orelse return;
     const ui_module = b.modules.get("wattle_ui");
     if (target.result.os.tag != .linux or b.graph.host.result.os.tag != .linux or
         target.result.cpu.arch != b.graph.host.result.cpu.arch) return;
     const workloads = options.workloads;
-    const compile = b.step("drawing-bench-build", "Compile the selected native LLVM benchmark executable");
+    const compile = b.step("drawing-bench-build", "Compile the selected LLVM benchmark executable");
     if (workloads == .ui and (ui_module == null or ui_source == null)) {
         compile.dependOn(&b.addFail("UI benchmark requires the ui package selection").step);
-        b.step("drawing-bench", "Measure native CPU, full RAM accounting and pixels").dependOn(compile);
+        b.step("drawing-bench", "Measure Wattle CPU, full RAM accounting and pixels").dependOn(compile);
         return;
     }
     const runner = measurementCommand(b, target, optimize, bench_dir);
@@ -58,7 +58,7 @@ pub fn addSteps(
         .optimize = optimize,
         .strip = true,
     });
-    root.addImport("wattle_render", native_module);
+    root.addImport("wattle_render", render_module);
     root.addImport("harness", b.createModule(.{ .root_source_file = utils_dir.path(b, "harness.zig"), .target = target, .optimize = optimize }));
     if (workloads == .ui) root.addImport("wattle_ui", ui_module.?);
     const exe = b.addExecutable(.{
@@ -75,7 +75,7 @@ pub fn addSteps(
     if (options.controller_cpu) |cpu| runner.addArgs(&.{ "--controller-cpu", b.fmt("{d}", .{cpu}) });
     if (options.baseline) |baseline| runner.addArgs(&.{ "--baseline-native", baseline });
     if (options.reference) |reference| runner.addArgs(&.{ "--reference", reference });
-    const bench = b.step("drawing-bench", "Measure native CPU, full RAM accounting and pixels");
+    const bench = b.step("drawing-bench", "Measure Wattle CPU, full RAM accounting and pixels");
     bench.dependOn(compile);
     bench.dependOn(&runner.step);
 }

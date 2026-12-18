@@ -1,4 +1,4 @@
-//! Pinned FreeType/HarfBuzz builds for native and memory-only Wasm consumers.
+//! Pinned FreeType/HarfBuzz builds for host and memory-only Wasm consumers.
 const std = @import("std");
 
 /// Adds the real text engine with target-built C/C++ dependencies. No source
@@ -27,7 +27,7 @@ pub fn addModule(
     const ftmod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
     ftmod.addIncludePath(ft_include);
     ftmod.addIncludePath(package_root.path(b, "config"));
-    // Native FontSet.init opens caller-selected paths; Wasm uses initMemory.
+    // On the host, FontSet.init opens caller-selected paths; Wasm uses initMemory.
     ftmod.addCSourceFiles(.{
         .root = ft_root,
         .files = &.{
@@ -61,7 +61,7 @@ pub fn addModule(
         "-DHB_NO_MMAP", "-DHB_NO_OPEN",    "-DHB_NO_SETLOCALE", "-DHB_NO_GETENV",  "-DHB_NO_ATEXIT",
     } });
     const hblib = b.addLibrary(.{ .name = "howl-harfbuzz", .linkage = .static, .root_module = hbmod });
-    const translated = b.addTranslateC(.{ .root_source_file = package_root.path(b, "config/native.h"), .target = target, .optimize = optimize });
+    const translated = b.addTranslateC(.{ .root_source_file = package_root.path(b, "config/font_abi.h"), .target = target, .optimize = optimize });
     // MinGW enables fortified CRT inline bodies in optimized translation.
     // This Zig pin translates two unused wide-string secure wrappers into
     // invalid Zig. The translated module is declarations only; the actual
@@ -79,7 +79,7 @@ pub fn addModule(
         .link_libc = true,
         .link_libcpp = true,
     });
-    module.addImport("native_c", translated.createModule());
+    module.addImport("font_abi", translated.createModule());
     module.linkLibrary(hblib);
     module.linkLibrary(ftlib);
     // The pinned WASI libc has the real jump runtime, but needs LLVM 22's tag.

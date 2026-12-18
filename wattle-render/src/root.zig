@@ -1,4 +1,4 @@
-//! Native CPU drawing with checked logical mapping. All storage is borrowed from the caller.
+//! CPU drawing with checked logical mapping. All storage is borrowed from the caller.
 const std = @import("std");
 const sampling = @import("sampling.zig");
 const renderer = @import("renderer.zig");
@@ -822,7 +822,7 @@ test "pixel centre edge mapping remains exact at admitted extreme extents" {
 
 test {
     // zig-audit: acknowledge discard
-    // reason: Discover the separate native pixel proof root, not a runtime value.
+    // reason: Discover the separate pixel proof root, not a runtime value.
     _ = @import("drawing_tests.zig");
     // zig-audit: acknowledge discard
     // reason: Include internal sampling-kernel equivalence proofs.

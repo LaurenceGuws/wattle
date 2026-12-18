@@ -48,7 +48,7 @@ try:
             require(d["presents"]==d["frames"]==d["releases"] and d["presents"]>0,"pacing")
             require((d["scale"],d["width"],d["height"])==((120,128,64) if n=="a" else (180,192,96)),"scale/layout")
             if n=="a" and stage=="reopened":
-                require(d["stamp"]!=stamps["a"],"new native occurrence")
+                require(d["stamp"]!=stamps["a"],"new Zig occurrence")
                 stamps["a"]=d["stamp"]
             else:require(d["stamp"]==stamps.setdefault(n,d["stamp"]),"surviving role stamp")
             state[n]=d

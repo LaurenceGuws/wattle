@@ -54,19 +54,19 @@ fn scene(root: ui.Canvas, painter: *ui.Painter, iteration: usize) !void {
     try painter.drawWrapped(footer, body, rgb(190, 192, 202), 4, 2, 520, 40);
 }
 
-const NativeDrawing = struct {
+const Drawing = struct {
     renderer: *render.Renderer,
     painter: *ui.Painter,
     target: render.Target,
     viewport: render.Viewport,
 
     /// Report exact renderer-owned glyph payload.
-    pub fn payload(self: NativeDrawing) ?usize {
+    pub fn payload(self: Drawing) ?usize {
         return self.renderer.usage().texture_bytes;
     }
 
-    /// Draw a complete synchronous native UI frame.
-    pub fn draw(self: NativeDrawing, iteration: usize) !void {
+    /// Draw a complete synchronous UI frame.
+    pub fn draw(self: Drawing, iteration: usize) !void {
         const frame = try self.renderer.begin(self.target, self.viewport);
         errdefer frame.abort() catch |err| std.log.err("benchmark frame abort failed: {t}", .{err});
         try frame.clear(rgb(18, 18, 24));
@@ -88,7 +88,7 @@ fn exercise(tracker: *harness.Tracker, allocator: std.mem.Allocator, extent: Ext
     defer renderer.deinit();
     const painter = try ui.Painter.init(allocator, renderer, .{ .font_size = 16, .scale = extent.scale() });
     defer painter.deinit();
-    try harness.measure(NativeDrawing, tracker, pixels, rounds, .{
+    try harness.measure(Drawing, tracker, pixels, rounds, .{
         .renderer = renderer,
         .painter = painter,
         .target = target,

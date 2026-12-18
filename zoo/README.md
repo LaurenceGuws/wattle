@@ -169,7 +169,7 @@ The render node is explicit, never selected by a physical-session fallback.
 Controller, compositor and client use distinct admitted CPUs (defaults
 0, 3 and 11; override with the corresponding `--*-cpu` flags).
 Every run starts a fresh private GLES2 headless compositor, verifies
-its loaded native library and retires exact child processes. Python,
+its loaded SDL library and retires exact child processes. Python,
 NumPy, grim and Linux procfs are diagnostic dependencies only.
 
 All three lanes use the same libwayland transport, scene, seed and
@@ -384,7 +384,7 @@ For explicit extents and doses:
     python -B zoo/benchmark.py --binary zig-out/bin/wattle-zoo-vulkan --baseline /path/to/previous-vulkan-executable --reference zig-out/bin/wattle-zoo --sdl-vulkan zig-out/bin/wattle-zoo-sdl-vulkan --sdl-software zig-out/bin/wattle-zoo-sdl-software --width 3840 --height 2160 --doses 0 64 1024 4096 --frames 20 --repeats 3
 
 The baseline and CPU reference are exact-raster gates. SDL references
-must be repeatable within each lane, but their native filtering, geometry
+must be repeatable within each lane, but their filtering, geometry
 rasterization and blending do not implement Wattle's exact Q16,
 alpha-aware, single-rounding contract. Report differing RGB pixels,
 maximum/mean channel error and unused-byte differences separately; do not
@@ -393,7 +393,7 @@ a timing comparison. Only the unused XRGB byte is normalized at SDL
 diagnostic capture, outside timing. Same image decode, raster generator,
 sprite sequence, shared geometry/clip and actual UI painter; alpha8
 coverage expands once to white RGBA at SDL upload and the video texture
-uses SDL's streaming lock/copy/unlock. Native SDL filter/alpha/tint states
+uses SDL's streaming lock/copy/unlock. SDL filter/alpha/tint states
 and scissor clipping are retained, not a second Wattle rasterizer.
 
 SDL software owns an offscreen surface. SDL Vulkan explicitly requests a
@@ -402,7 +402,7 @@ SDL GPU renderer and render-target texture, and completes each frame using
 SDL_RenderPresent followed by SDL_WaitForGPUIdle. No window, compositor,
 vsync, implicit driver fallback or diagnostic readback in timed work.
 The device-wide idle call is the public SDL completion boundary, not a
-swapchain or asynchronous throughput benchmark. SDL native waits have no
+swapchain or asynchronous throughput benchmark. SDL waits have no
 caller deadline; the existing external child-process deadline bounds the
 diagnostic. SDL lanes currently refuse resize, live and async flags.
 No SDL dependency is linked into CPU/Vulkan Wattle executables or public

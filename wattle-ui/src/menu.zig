@@ -112,7 +112,7 @@ test "menu row geometry and navigation share half-open bounds" {
     try std.testing.expectEqual(@as(?usize, null), menu.at(0, 0));
 }
 
-test "native menu paints enabled and disabled row state through the exact inherited clip" {
+test "menu paints enabled and disabled row state through the exact inherited clip" {
     const renderer = try render.Renderer.init(std.testing.allocator, .{
         .limits = .{ .max_textures = @import("text.zig").glyph_cache_capacity, .max_texture_bytes = 65536, .max_total_texture_bytes = 1024 * 1024 },
     });

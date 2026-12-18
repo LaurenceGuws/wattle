@@ -141,7 +141,7 @@ pub const TextField = struct {
     }
 };
 
-test "native committed and composition presentation matches direct drawing at six densities" {
+test "committed and composition presentation matches direct drawing at six densities" {
     const testing = std.testing;
     const field: TextField = .{ .bounds = .{ .x = 8, .y = 46, .width = 704, .height = 36 } };
     for ([_]i32{ 0, 2, 5, 8 }) |offset| try testing.expect(TextField.boundary("é漢字", offset));

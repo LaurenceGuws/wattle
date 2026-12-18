@@ -2,7 +2,7 @@
 //! returned tight straight-RGBA8 allocation belongs to the caller.
 const std = @import("std");
 const png = @import("png.zig");
-const native = @import("stb.zig");
+const stb = @import("stb.zig");
 const jpeg = @import("jpeg.zig");
 const bmp = @import("bmp.zig");
 const tga = @import("tga.zig");
@@ -51,7 +51,7 @@ pub const Image = struct {
     pixels: []u8,
     format: PixelFormat = .rgba8,
     allocator: std.mem.Allocator,
-    storage: []align(native.alignment) u8,
+    storage: []align(stb.alignment) u8,
 
     /// Composite straight RGBA over the supplied opaque matte and convert
     /// in place to native-endian 0x00RRGGBB. Repeat conversion is refused.
@@ -60,7 +60,7 @@ pub const Image = struct {
         const count = @as(usize, self.width) * self.height;
         std.debug.assert(self.pixels.len == count * 4);
         // An opaque group is a channel permutation, not blending.
-        // Vector byte shuffles preserve the exact native XRGB layout on
+        // Vector byte shuffles preserve the exact host-endian XRGB layout on
         // either endian and avoid a separate opacity scan of the image.
         const group = 8;
         const Bytes = @Vector(group * 4, u8);
@@ -157,7 +157,7 @@ pub fn decode(allocator: std.mem.Allocator, format: Format, encoded: []const u8,
         .pnm => try pnm.inspect(encoded, limits),
         .gif => try gif.inspect(encoded, limits),
     };
-    return native.decode(allocator, format, encoded, limits, geometry);
+    return stb.decode(allocator, format, encoded, limits, geometry);
 }
 
 test {

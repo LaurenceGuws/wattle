@@ -2,7 +2,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const t = std.testing;
-const native = @import("native-client");
+const zig_client = @import("zig-client");
 const lib = @import("lib-client");
 const wire = @import("wire");
 const wl = @import("protocols").wl;
@@ -23,13 +23,13 @@ fn expectClosed(fd: Fd) !void {
 }
 
 test "one actual domain rejects same socket and dup aliases across both backends" {
-    try t.expect(native.Domain == lib.Domain);
-    try t.expect(native.Owner.Interest == lib.Owner.Interest);
+    try t.expect(zig_client.Domain == lib.Domain);
+    try t.expect(zig_client.Owner.Interest == lib.Owner.Interest);
     const before = try proof.fdCount();
     {
-        var domain = native.Domain.init(2);
+        var domain = zig_client.Domain.init(2);
         defer domain.deinit() catch |err| std.debug.panic("fixture retirement: {t}", .{err});
-        var raw: native.Owner = .{};
+        var raw: zig_client.Owner = .{};
         defer raw.close() catch |err| std.debug.panic("fixture retirement: {t}", .{err});
         var alt: lib.Owner = .{};
         defer alt.close() catch |err| std.debug.panic("fixture retirement: {t}", .{err});
@@ -49,7 +49,7 @@ test "one actual domain rejects same socket and dup aliases across both backends
         defer proof.close(b[1]);
         var bf = b[0];
         const cb = try alt.adopt(&domain, t.allocator, &bf, .{});
-        var second_raw: native.Owner = .{};
+        var second_raw: zig_client.Owner = .{};
         defer second_raw.close() catch |err| std.debug.panic("fixture retirement: {t}", .{err});
         same = b[0];
         try t.expectError(error.DuplicateSocket, second_raw.adopt(&domain, t.allocator, &same, .{}));
@@ -61,7 +61,7 @@ test "one actual domain rejects same socket and dup aliases across both backends
         try t.expectError(error.DomainBusy, domain.deinit());
         // Shared stamp allocator must distinguish independent backends.
         try t.expect(ca.requests().display().stamp != cb.requests().display().stamp);
-        const ra = try registry(native, ca);
+        const ra = try registry(zig_client, ca);
         const rb = try registry(lib, cb);
         try t.expectError(error.InvalidObject, ra.bind(cb.requests(), 1, wl.Shm, 1));
         try t.expectError(error.InvalidObject, rb.bind(ca.requests(), 1, wl.Shm, 1));
@@ -87,9 +87,9 @@ test "one actual domain rejects same socket and dup aliases across both backends
 test "mixed domain protects raw queued and unread descriptors from alternate admission" {
     const before = try proof.fdCount();
     {
-        var domain = native.Domain.init(3);
+        var domain = zig_client.Domain.init(3);
         defer domain.deinit() catch |err| std.debug.panic("fixture retirement: {t}", .{err});
-        var raw: native.Owner = .{};
+        var raw: zig_client.Owner = .{};
         defer raw.close() catch |err| std.debug.panic("fixture retirement: {t}", .{err});
         var alt: lib.Owner = .{};
         defer alt.close() catch |err| std.debug.panic("fixture retirement: {t}", .{err});
@@ -103,7 +103,7 @@ test "mixed domain protects raw queued and unread descriptors from alternate adm
         var bf = b[0];
         const ca = try raw.adopt(&domain, t.allocator, &af, .{});
         const cb = try alt.adopt(&domain, t.allocator, &bf, .{});
-        const ra = try registry(native, ca);
+        const ra = try registry(zig_client, ca);
         const rb = try registry(lib, cb);
         const sa = try ra.bind(ca.requests(), 1, wl.Shm, 1);
         const sb = try rb.bind(cb.requests(), 1, wl.Shm, 1);
@@ -158,9 +158,9 @@ test "mixed domain protects raw queued and unread descriptors from alternate adm
 test "mixed domain aggregate capacity, allocation failure and stale readiness on backend switch" {
     const before = try proof.fdCount();
     {
-        var domain = native.Domain.init(1);
+        var domain = zig_client.Domain.init(1);
         defer domain.deinit() catch |err| std.debug.panic("fixture retirement: {t}", .{err});
-        var raw: native.Owner = .{};
+        var raw: zig_client.Owner = .{};
         defer raw.close() catch |err| std.debug.panic("fixture retirement: {t}", .{err});
         var alt: lib.Owner = .{};
         defer alt.close() catch |err| std.debug.panic("fixture retirement: {t}", .{err});
@@ -212,7 +212,7 @@ test "mixed domain aggregate capacity, allocation failure and stale readiness on
 }
 
 fn rejectInteriorNul(comptime backend: type) !void {
-    var domain = native.Domain.init(1);
+    var domain = zig_client.Domain.init(1);
     defer domain.deinit() catch |err| std.debug.panic("fixture retirement: {t}", .{err});
     var owner: backend.Owner = .{};
     defer owner.close() catch |err| std.debug.panic("fixture retirement: {t}", .{err});
@@ -231,8 +231,8 @@ fn rejectInteriorNul(comptime backend: type) !void {
     try top.setTitle(req, "one");
 }
 
-test "R4 native checked string rejects interior NUL" {
-    try rejectInteriorNul(native);
+test "R4 Zig checked string rejects interior NUL" {
+    try rejectInteriorNul(zig_client);
 }
 test "R4 libwayland checked string rejects interior NUL" {
     try rejectInteriorNul(lib);
@@ -241,7 +241,7 @@ test "R4 libwayland checked string rejects interior NUL" {
 /// Check both encoders against the same independently constructed
 /// byte stream. Refused requests must leave no wire publication.
 fn admittedTranscript(comptime backend: type, result: []u8) !usize {
-    var domain = native.Domain.init(1);
+    var domain = zig_client.Domain.init(1);
     defer domain.deinit() catch |err| std.debug.panic("fixture retirement: {t}", .{err});
     var owner: backend.Owner = .{};
     defer owner.close() catch |err| std.debug.panic("fixture retirement: {t}", .{err});
@@ -296,15 +296,15 @@ fn admittedTranscript(comptime backend: type, result: []u8) !usize {
     return count;
 }
 
-test "native and libwayland admit identical actual request bytes after shared negative cases" {
+test "Zig and libwayland admit identical actual request bytes after shared negative cases" {
     var a: [1024]u8 = undefined;
     var b: [1024]u8 = undefined;
-    const alen = try admittedTranscript(native, &a);
+    const alen = try admittedTranscript(zig_client, &a);
     const blen = try admittedTranscript(lib, &b);
     try t.expectEqualSlices(u8, a[0..alen], b[0..blen]);
     // Explicit independent words: get_registry, compositor bind, wm bind,
     // create_surface, get_xdg_surface, get_toplevel, title, null attach,
-    // commit. Native byte order is checked by the actual word values.
+    // commit. Host byte order is checked by the actual word values.
     var expected: [172]u8 = undefined;
     var used: usize = 0;
     const Oracle = struct {

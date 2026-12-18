@@ -138,7 +138,7 @@ pub fn Owner(comptime client: type) type {
             // reason: Exact stable caller-owned listener context; transport checks its concrete type.
             ctx: anytype,
             // zig-audit: acknowledge anytype
-            // reason: Native and C adapter listener thunks retain the caller's concrete typed event signature.
+            // reason: Zig and C adapter listener thunks retain the caller's concrete typed event signature.
             comptime listener: anytype,
         ) !void {
             if (p.object != null) return error.ImeAlreadyAttached;

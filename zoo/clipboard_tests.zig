@@ -715,7 +715,7 @@ test "bounded metadata is lazy, complete, and retired under pressure" {
         if (comptime is_c) {
             // C exposes only NUL-terminated strings, not original
             // encoded lengths. Empty names are invalid on both paths;
-            // malformed embedded-NUL wire rejection is native-only.
+            // malformed embedded-NUL wire rejection is Zig transport only.
             try p.introduce(second, &.{""});
         } else {
             try p.introduce(second, &.{});

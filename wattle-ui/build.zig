@@ -5,7 +5,7 @@ const text_build = @import("wattle_text");
 /// The exact renderer build-selection vocabulary, not a second selector.
 pub const BackendSet = render_build.BackendSet;
 
-/// Export native UI, the exact renderer module and the exact Text module.
+/// Export UI, the exact renderer module and the exact Text module.
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = optimizeOption(b);

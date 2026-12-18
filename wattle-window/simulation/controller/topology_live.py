@@ -146,7 +146,7 @@ try:
         else:require(windows==[],"window retirement")
         monitors=f.call("monitor","list")
         output_records=f.call("output","list")
-        require({m["name"] for m in monitors if m["enabled"]}==expected_active,"native topology")
+        require({m["name"] for m in monitors if m["enabled"]}==expected_active,"Zig topology")
         if cmd=="o":require(len(monitors)==2 and next(m for m in monitors if m["name"]==B)["id"]==2,"connected disabled monitor preserved")
         captures={}
         for name in sorted(expected_active):

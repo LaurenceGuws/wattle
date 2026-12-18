@@ -1,21 +1,21 @@
 //! Two simultaneous real role owners, one domain, one caller-owned wait set.
 const std = @import("std");
 const linux = std.os.linux;
-const native_api = @import("native-cpu");
+const zig_api = @import("zig-cpu");
 const lib_api = @import("lib-cpu");
-const native = native_api.client;
+const zig_client = zig_api.client;
 const lib = lib_api.client;
 const h = @import("harness");
 const reactor = @import("reactor.zig");
-const wait = native.wait;
-const Raw = native_api.Window;
+const wait = zig_client.wait;
+const Raw = zig_api.Window;
 const Lib = lib_api.Window;
 const extent: Raw.Extent = .{ .width = 128, .height = 64 };
 const a_color: u32 = 0x0011cc55;
 const b_color: u32 = 0x00cc9933;
 
 fn pump(a: ?*Raw.Display, b: ?*Lib.Display, deadline: u64, control: bool) !?u8 {
-    return switch (try reactor.turn(native_api, lib_api, a, b, deadline, if (control) 0 else -1, false)) {
+    return switch (try reactor.turn(zig_api, lib_api, a, b, deadline, if (control) 0 else -1, false)) {
         .timeout => error.Timeout,
         .control => try h.readByte(),
         .interrupted, .progress => null,
@@ -82,7 +82,7 @@ fn describe(comptime W: type, s: *W.Surface, name: []const u8) !void {
 /// Run the finite mixed-domain scenario with distinct live owners.
 pub fn run(init: std.process.Init) !void {
     var tracker: h.Tracker = .{ .backing = std.heap.c_allocator };
-    var domain = native.Domain.init(2);
+    var domain = zig_client.Domain.init(2);
     defer domain.deinit() catch |err| std.debug.panic("sim owner retirement: {t}", .{err});
     try h.stage("cold", &tracker, 0);
     if (try h.readByte() != 's') return error.Command;
@@ -130,7 +130,7 @@ pub fn run(init: std.process.Init) !void {
     const next_deadline = (try wait.nowNs()) + 3 * std.time.ns_per_s;
     while (!a.?.ready()) if (try pump(a, b, next_deadline, false) != null) return error.UnexpectedControl;
     if (a.?.conn.requests().display().stamp == original_display) return error.OwnerAlias;
-    if (a.?.conn.requests().versionOf(native_api.wire.handle(original_output)) != null) return error.StaleOutput;
+    if (a.?.conn.requests().versionOf(zig_api.wire.handle(original_output)) != null) return error.StaleOutput;
     sa = try layer(Raw, a.?, "HEADLESS-2", "mixed-native-reopened");
     if (sa.?.surface.stamp == old_a_stamp) return error.SurfaceRecreated;
     try settle(a, b, sa, sb, 0x009933cc);

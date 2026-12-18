@@ -325,7 +325,7 @@ test "immutable layer exact wire and server-owned backing survive replacement wi
     try t.expectEqual(before, try proof.fdCount());
 }
 
-test "native partial immutable pool request failure preserves exact cause and retires moved descriptor" {
+test "Zig transport partial immutable pool request failure preserves exact cause and retires moved descriptor" {
     if (comptime is_c) return error.SkipZigTest;
     const before = try proof.fdCount();
     {
@@ -344,7 +344,7 @@ test "native partial immutable pool request failure preserves exact cause and re
     try t.expectEqual(before, try proof.fdCount());
 }
 
-test "native partial immutable publication poisons without consuming the uncommitted candidate" {
+test "Zig transport partial immutable publication poisons without consuming the uncommitted candidate" {
     if (comptime is_c) return error.SkipZigTest;
     const before = try proof.fdCount();
     {

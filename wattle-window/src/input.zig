@@ -629,7 +629,7 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
         fn onIme(p: *Self, conn: *client.Connection, object: zwp.TextInputV3, event: zwp.TextInputV3.Event) !void {
             const owner = p.text_input orelse return error.ImeUnavailable;
             if (owner.object == null or owner.object.?.stamp != object.stamp) return error.ImeObjectOccurrence;
-            // Native dead occurrence and C zombie/null normalization are
+            // Zig dead occurrence and C zombie/null normalization are
             // both nonoperable. Never admit a retired or ineligible target.
             switch (event) {
                 inline .enter, .leave => |e| if (!p.target(e.surface, true)) return,

@@ -375,7 +375,7 @@ test {
     _ = @import("scene.zig");
     if (use_sdl) {
         // zig-audit: acknowledge discard
-        // reason: Include independent native SDL raster expectations.
+        // reason: Include independent SDL raster expectations.
         _ = @import("sdl_tests.zig");
     }
     if (use_gpu) {

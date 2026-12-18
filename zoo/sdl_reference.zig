@@ -1,5 +1,5 @@
 //! Benchmark-only SDL3 reference. Same scene, geometry and text producer,
-//! native SDL filtering/blending and actual completed offscreen frames.
+//! SDL filtering/blending and actual completed offscreen frames.
 const std = @import("std");
 const render = @import("wattle_render");
 const sdl = @import("sdl_abi");
@@ -41,7 +41,7 @@ fn frect(value: render.Rect) sdl.SDL_FRect {
     return .{ .x = @floatFromInt(value.x), .y = @floatFromInt(value.y), .w = @floatFromInt(value.width), .h = @floatFromInt(value.height) };
 }
 
-/// One caller-serialized reference owner per process. SDL owns its native
+/// One caller-serialized reference owner per process. SDL owns its renderer
 /// allocations; the bounded registry counts logical source bytes only.
 pub const Renderer = struct {
     allocator: std.mem.Allocator,
@@ -59,7 +59,7 @@ pub const Renderer = struct {
     ready: bool = false,
     failed: bool = false,
 
-    /// Admit the exact named native SDL renderer with no window.
+    /// Admit the exact named SDL renderer with no window.
     pub fn init(allocator: std.mem.Allocator, size: render.Extent, limits: render.Limits, backend: Backend) Error!*Renderer {
         try size.validate();
         if (size.width > 4096 or size.height > 4096) return error.InvalidExtent;
@@ -140,7 +140,7 @@ pub const Renderer = struct {
         return self.create(source, false);
     }
 
-    /// The changing raster uses SDL's native streaming texture interface.
+    /// The changing raster uses SDL's streaming texture interface.
     pub fn createStreamingTexture(self: *Renderer, source: render.PixelView) Error!render.Texture {
         return self.create(source, true);
     }
@@ -291,7 +291,7 @@ pub const Frame = struct {
         return Canvas.init(self, self.geometry);
     }
 
-    /// Complete native SDL rendering before reporting a frame.
+    /// Complete SDL rendering before reporting a frame.
     pub fn end(self: Frame) Error!void {
         try self.validate();
         try self.owner.complete();
@@ -308,7 +308,7 @@ pub const Frame = struct {
     }
 };
 
-/// Same geometry and painter inputs as the native Zoo, using SDL's own
+/// Same geometry and painter inputs as the Wattle Zoo, using SDL's own
 /// floating destination, filter, blend and scissor rasterization.
 pub const Canvas = struct {
     frame: Frame,
@@ -360,12 +360,12 @@ pub const Canvas = struct {
         try check(sdl.SDL_RenderFillRect(owner.renderer, &area));
     }
 
-    /// Draw retained colour via native SDL sampling.
+    /// Draw retained colour via SDL sampling.
     pub fn drawTexture(self: Canvas, handle: render.Texture, options: render.Sample) Error!void {
         try self.sample(handle, options, .{ .red = 255, .green = 255, .blue = 255 }, false);
     }
 
-    /// Draw retained coverage via native SDL texture tint and alpha blend.
+    /// Draw retained coverage via SDL texture tint and alpha blend.
     pub fn drawTextureMask(self: Canvas, handle: render.Texture, options: render.Sample, tint: render.Rgb) Error!void {
         try self.sample(handle, options, tint, true);
     }
