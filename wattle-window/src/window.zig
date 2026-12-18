@@ -116,8 +116,9 @@ fn model(comptime client: type, comptime Input: type) type {
         const Layout = geometry.Layout;
         const scale_unit = geometry.scale_unit;
 
-        const max_outputs = 32;
-        const max_surfaces = 8;
+        /// Maximum independently addressable outputs on a connection.
+        pub const output_capacity = 32;
+        const max_surfaces = @import("input.zig").target_capacity;
         const max_buffers = 4;
 
         /// Representation limits; caller chooses the actual admitted scope.
@@ -158,14 +159,21 @@ fn model(comptime client: type, comptime Input: type) type {
         /// One live output occurrence, never a reusable registry name.
         pub const OutputId = enum(u64) { _ };
 
-        /// Committed physical pixels, in the output's presentation orientation.
-        pub const OutputInfo = struct { id: OutputId, pixels: ?Extent };
+        /// Committed output identity, pixels and scale. Name borrows the
+        /// display only until its next dispatch or retirement.
+        pub const OutputInfo = struct {
+            id: OutputId,
+            pixels: ?Extent,
+            scale: u32,
+            name: []const u8,
+        };
 
         const Output = struct {
             global: u32,
             object: wl.Output,
             scale: u32 = scale_unit,
             pending_scale: u32 = scale_unit,
+            ready: bool = false,
             mode: ?Extent = null,
             transform: ?wl.Output.Transform = null,
             pixels: ?Extent = null,
@@ -224,7 +232,7 @@ fn model(comptime client: type, comptime Input: type) type {
             fractional_manager: ?wp.FractionalScaleManagerV1 = null,
             manager_names: [6]?u32 = @splat(null),
             activation: ?*ActivationState = null,
-            outputs: [max_outputs]?Output = @splat(null),
+            outputs: [output_capacity]?Output = @splat(null),
             surfaces: [max_surfaces]?*Surface = @splat(null),
             xrgb: bool = false,
             mapped_bytes: usize = 0,
@@ -769,10 +777,12 @@ fn model(comptime client: type, comptime Input: type) type {
             }
 
             /// Snapshot each live output's current committed facts, in slot order.
-            pub fn outputSnapshot(d: *const Display) [max_outputs]?OutputInfo {
-                var result: [max_outputs]?OutputInfo = @splat(null);
-                for (d.outputs, &result) |slot, *entry| {
-                    if (slot) |output| entry.* = .{ .id = @fromBackingInt(@intCast(output.object.stamp)), .pixels = output.pixels };
+            pub fn outputSnapshot(d: *const Display) [output_capacity]?OutputInfo {
+                var result: [output_capacity]?OutputInfo = @splat(null);
+                for (&d.outputs, &result) |*slot, *entry| {
+                    const output = if (slot.*) |*live| live else continue;
+                    if (!output.ready) continue;
+                    entry.* = .{ .id = @fromBackingInt(output.object.stamp), .pixels = output.pixels, .scale = output.scale, .name = output.name[0..output.name_len] };
                 }
                 return result;
             }
@@ -801,6 +811,14 @@ fn model(comptime client: type, comptime Input: type) type {
             fn outputIndex(d: *const Display, object: wl.Output) ?usize {
                 for (d.outputs, 0..) |slot, i| {
                     if (slot) |output| if (output.object.stamp == object.stamp) return i;
+                }
+                return null;
+            }
+
+            /// Resolve a live occurrence for layer creation without exposing the registry.
+            pub fn outputObject(d: *const Display, id: OutputId) ?wl.Output {
+                for (d.outputs) |slot| {
+                    if (slot) |output| if (output.object.stamp == @backingInt(id)) return output.object;
                 }
                 return null;
             }
@@ -930,6 +948,7 @@ fn model(comptime client: type, comptime Input: type) type {
                         output.name_len = hint.name.len;
                     },
                     .done => {
+                        output.ready = true;
                         if (output.mode) |mode| if (output.transform) |transform| {
                             output.pixels = switch (transform) {
                                 .@"90", .@"270", .flipped_90, .flipped_270 => .{ .width = mode.height, .height = mode.width },
@@ -1053,7 +1072,7 @@ fn model(comptime client: type, comptime Input: type) type {
             scale: u32 = scale_unit,
             fractional_preferred: ?u32 = null,
             integer_preferred: ?u32 = null,
-            entered: std.StaticBitSet(max_outputs) = .empty,
+            entered: std.StaticBitSet(output_capacity) = .empty,
             viewport: ?wp.Viewport = null,
             fractional: ?wp.FractionalScaleV1 = null,
             surface: wl.Surface = undefined,

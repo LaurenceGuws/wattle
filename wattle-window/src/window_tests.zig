@@ -399,6 +399,20 @@ test "retired busy layer has no callbacks into freed context and preserves sibli
     try testing.expectEqual(Draw.presented, try top.draw(@as(u32, 3), paintSolid));
 }
 
+test "one shell role per output plus three transients fits the caller bound" {
+    var f: TestPeer = .{};
+    var limits = test_limits;
+    limits.surfaces = window.output_capacity + 3;
+    try f.init(limits);
+    defer f.deinit();
+    try f.discover(false);
+    for (0..limits.surfaces) |_| {
+        const layer = try f.layer();
+        try testing.expect(!layer.closed);
+    }
+    try testing.expectError(error.SurfaceLimit, f.layer());
+}
+
 test "output snapshot commits transformed mode at done and retires the exact occurrence" {
     var f: TestPeer = .{};
     try f.init(test_limits);
@@ -426,6 +440,11 @@ test "output snapshot commits transformed mode at done and retires the exact occ
     try f.event(@fromBackingInt(2), &wl.Registry.interface, 1, &.{.{ .uint = 7 }});
     try testing.expect(f.display.outputSnapshot()[0] == null);
     try f.global(7, "wl_output", 4);
+    try testing.expect(f.display.outputSnapshot()[0] == null);
+    const replacement = f.display.outputs[0].?.object;
+    try f.event(replacement.id, &wl.Output.interface, 4, &.{.{ .string = "replacement" }});
+    try f.event(replacement.id, &wl.Output.interface, 2, &.{});
+    try testing.expectEqualStrings("replacement", f.display.outputSnapshot()[0].?.name);
     try testing.expect(f.display.outputSnapshot()[0].?.id != initial.id);
     try testing.expect(f.display.outputSnapshot()[0].?.pixels == null);
 }

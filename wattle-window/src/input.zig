@@ -243,6 +243,8 @@ const Repeat = struct { press: Press, deadline: u64, interval: u64 };
 
 const Masks = struct { depressed: u32 = 0, latched: u32 = 0, locked: u32 = 0, group: u32 = 0 };
 const Seat = struct { global: u32, object: wl.Seat, caps: wl.Seat.Capability = .{} };
+/// At most one target per output plus transient shell roles.
+pub const target_capacity = 35;
 const Target = struct { surface: wl.Surface, keyboard: bool };
 
 fn same(a: wl.Surface, b: wl.Surface) bool {
@@ -260,7 +262,7 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
         selected: ?wl.Seat = null,
         keyboard: ?wl.Keyboard = null,
         pointer: ?wl.Pointer = null,
-        targets: [8]?Target = @splat(null),
+        targets: [target_capacity]?Target = @splat(null),
         keyboard_focus: ?wl.Surface = null,
         // A leave/enter of the same surface must invalidate an older
         // authorization. Saturation permanently refuses fresh authority.
