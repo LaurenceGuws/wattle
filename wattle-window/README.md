@@ -77,7 +77,10 @@ The four exports are `wattle_window_native`, `wattle_window_libwayland`,
 `wattle_window_native_cpu`, and `wattle_window_libwayland_cpu`. The build
 option `-Dbackends=native|libwayland|all` selects the transport graph;
 `-Dinput=false` excludes input modules and tests. CPU entrypoints export
-connection/domain, generated protocols, geometry, Window and Immutable.
+connection/domain, generated protocols, geometry, `Window`, `LayerSurface` and `StaticBuffer`. A noninteractive
+`LayerSurface` binds to one caller-selected output and stacking layer.
+`StaticBuffer` prepares single-use XRGB8888 pixels for publication; which
+pixels to show and when to replace them remain application policy.
 Input entrypoints additionally export selected-seat input, IME and cursor
 facts. Keep one owning connection/domain; borrow typed APIs, retire exact
 readiness interests and preserve buffer/role ownership. A persistent caller

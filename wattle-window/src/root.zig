@@ -25,5 +25,7 @@ pub const keysyms = @import("input-abi");
 /// Cursor choice and exact pointer-focus authority for input consumers.
 pub const cursor = model.cursor;
 
-/// Independent immutable CPU layer and buffer publication.
-pub const Immutable = model.Immutable(client);
+/// A noninteractive layer-shell role bound to one output.
+pub const LayerSurface = model.LayerSurface(client);
+/// Single-use SHM pixels; replace the buffer rather than repainting it.
+pub const StaticBuffer = model.StaticBuffer(client);

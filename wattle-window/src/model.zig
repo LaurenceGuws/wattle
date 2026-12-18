@@ -12,5 +12,7 @@ pub const ime = @import("ime.zig");
 /// Shared cursor choice and focus types.
 pub const cursor = @import("cursor.zig");
 
-/// Independent immutable background presentation factory.
-pub const Immutable = @import("immutable.zig").Model;
+/// Output-bound layer-shell role factory.
+pub const LayerSurface = @import("layer_surface.zig").LayerSurface;
+/// Single-use SHM buffer factory.
+pub const StaticBuffer = @import("static_buffer.zig").StaticBuffer;

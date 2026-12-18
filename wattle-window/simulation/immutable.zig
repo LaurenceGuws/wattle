@@ -8,8 +8,8 @@ pub fn Scenario(comptime api: type) type {
     return struct {
         const Display = api.Window.Display;
         const Extent = api.geometry.Extent;
-        const Layer = api.Immutable.Layer;
-        const Buffer = api.Immutable.Buffer;
+        const Layer = api.LayerSurface;
+        const Buffer = api.StaticBuffer;
         const wl = api.protocols.wl;
         const zwlr = api.protocols.zwlr;
         const client = api.client;
@@ -44,7 +44,7 @@ pub fn Scenario(comptime api: type) type {
             fn create(slot: *Slot, d: *Display, out: wl.Output) !void {
                 if (slot.layer != null or slot.output != null) return error.RoleLive;
                 slot.* = .{ .output = out };
-                slot.layer = try Layer.create(d.conn, d.compositor.?, d.layers orelse return error.LayerShellMissing, d.viewporter orelse return error.ViewporterMissing, out, "wattle-immutable-sim");
+                slot.layer = try Layer.create(d.conn, d.compositor.?, d.layers orelse return error.LayerShellMissing, d.viewporter orelse return error.ViewporterMissing, out, .background, "wattle-immutable-sim");
                 d.conn.setListener(slot.layer.?.role, slot, event) catch |err| {
                     d.conn.abandon(err);
                     return err;

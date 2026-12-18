@@ -296,6 +296,37 @@ test "retired busy layer has no callbacks into freed context and preserves sibli
     try testing.expectEqual(Draw.presented, try top.draw(@as(u32, 3), paintSolid));
 }
 
+test "output snapshot commits transformed mode at done and retires the exact occurrence" {
+    var f: TestPeer = .{};
+    try f.init(test_limits);
+    defer f.deinit();
+    try f.discover(false);
+    const object = f.display.outputs[0].?.object;
+    const initial = f.display.outputSnapshot()[0].?;
+    try testing.expect(initial.pixels == null);
+    try f.event(object.id, &wl.Output.interface, 1, &.{ .{ .uint = 1 }, .{ .int = 1920 }, .{ .int = 1080 }, .{ .int = 60000 } });
+    try f.event(object.id, &wl.Output.interface, 2, &.{});
+    try testing.expect(f.display.outputSnapshot()[0].?.pixels == null);
+    for (0..8) |transform| {
+        const before = f.display.outputSnapshot()[0].?;
+        try f.event(object.id, &wl.Output.interface, 0, &.{ .{ .int = 0 }, .{ .int = 0 }, .{ .int = 0 }, .{ .int = 0 }, .{ .int = 0 }, .{ .string = "test" }, .{ .string = "panel" }, .{ .int = @intCast(transform) } });
+        try testing.expectEqual(before, f.display.outputSnapshot()[0].?);
+        try f.event(object.id, &wl.Output.interface, 2, &.{});
+        const after = f.display.outputSnapshot()[0].?;
+        try testing.expectEqual(initial.id, after.id);
+        try testing.expectEqual(@as(u32, if (transform % 2 == 0) 1920 else 1080), after.pixels.?.width);
+        try testing.expectEqual(@as(u32, if (transform % 2 == 0) 1080 else 1920), after.pixels.?.height);
+    }
+    try f.event(object.id, &wl.Output.interface, 1, &.{ .{ .uint = 0 }, .{ .int = 800 }, .{ .int = 600 }, .{ .int = 60000 } });
+    try f.event(object.id, &wl.Output.interface, 2, &.{});
+    try testing.expectEqual(@as(u32, 1080), f.display.outputSnapshot()[0].?.pixels.?.width);
+    try f.event(@fromBackingInt(2), &wl.Registry.interface, 1, &.{.{ .uint = 7 }});
+    try testing.expect(f.display.outputSnapshot()[0] == null);
+    try f.global(7, "wl_output", 4);
+    try testing.expect(f.display.outputSnapshot()[0].?.id != initial.id);
+    try testing.expect(f.display.outputSnapshot()[0].?.pixels == null);
+}
+
 test "integer output properties commit at done; removed output and late leave preserve role" {
     var f: TestPeer = .{};
     try f.init(test_limits);

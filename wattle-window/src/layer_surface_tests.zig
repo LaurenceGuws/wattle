@@ -7,7 +7,8 @@ const protocols = @import("protocols");
 const wl = protocols.wl;
 const wp = protocols.wp;
 const zwlr = protocols.zwlr;
-const immutable = @import("immutable.zig").Model(client);
+const LayerSurface = @import("layer_surface.zig").LayerSurface(client);
+const StaticBuffer = @import("static_buffer.zig").StaticBuffer(client);
 const geometry = @import("geometry.zig");
 const proof = @import("socket-proof");
 const t = std.testing;
@@ -165,8 +166,8 @@ const Peer = struct {
         }
     }
 
-    fn createLayer(p: *Peer, layer: *immutable.Layer) !struct { surface: u32, role: u32, viewport: u32 } {
-        layer.* = try immutable.Layer.create(p.conn, p.comp, p.shell, p.viewporter, p.output, "immutable-test");
+    fn createLayer(p: *Peer, layer: *LayerSurface) !struct { surface: u32, role: u32, viewport: u32 } {
+        layer.* = try LayerSurface.create(p.conn, p.comp, p.shell, p.viewporter, p.output, .background, "immutable-test");
         try p.conn.setListener(layer.role, layer, configure);
         try p.flush();
         const surface = try word(try p.request(p.comp_id, 0), 0);
@@ -192,11 +193,11 @@ const Peer = struct {
         return .{ .surface = surface, .role = role, .viewport = viewport };
     }
 
-    fn prepare(p: *Peer, value: u8) !struct { buffer: immutable.Buffer, id: u32 } {
+    fn prepare(p: *Peer, value: u8) !struct { buffer: StaticBuffer, id: u32 } {
         const extent: geometry.Extent = .{ .width = 4, .height = 2 };
         const pixels: [32]u8 = @splat(value);
         const old_count = p.count;
-        const buffer = try immutable.Buffer.prepare(p.conn, p.shm, t.io, extent, 4096, &pixels);
+        const buffer = try StaticBuffer.prepare(p.conn, p.shm, t.io, extent, 4096, &pixels);
         try p.flush();
         try t.expectEqual(old_count + 1, p.count);
         const pool_request = try p.request(p.shm_id, 0);
@@ -216,7 +217,7 @@ fn word(bytes: []const u8, index: usize) !u32 {
     if (index >= bytes.len / 4) return error.TruncatedWord;
     return std.mem.readInt(u32, bytes[index * 4 ..][0..4], endian);
 }
-fn configure(layer: *immutable.Layer, conn: *client.Connection, role: zwlr.LayerSurfaceV1, event: zwlr.LayerSurfaceV1.Event) !void {
+fn configure(layer: *LayerSurface, conn: *client.Connection, role: zwlr.LayerSurfaceV1, event: zwlr.LayerSurfaceV1.Event) !void {
     switch (event) {
         .configure => |g| try layer.acknowledge(conn, role, g.serial, g.width, g.height),
         .closed => return error.UnexpectedClose,
@@ -251,11 +252,11 @@ test "immutable layer exact wire and server-owned backing survive replacement wi
         var p: Peer = .{};
         try p.init();
         defer p.deinit();
-        var layer: immutable.Layer = undefined;
+        var layer: LayerSurface = undefined;
         const ids = try p.createLayer(&layer);
         const logical: geometry.Extent = .{ .width = 3, .height = 2 };
         const first = try p.prepare(0x11);
-        var candidate: ?immutable.Buffer = first.buffer;
+        var candidate: ?StaticBuffer = first.buffer;
         try t.expectError(error.ImmutableConfigure, layer.publish(p.conn, &candidate, logical));
         try t.expect(candidate != null and layer.buffer == null);
         try p.flush();
@@ -296,7 +297,7 @@ test "immutable layer exact wire and server-owned backing survive replacement wi
         try p.flush();
         try t.expectEqual(@as(usize, 0), (try p.request(third.id, 0)).len);
         try p.end();
-        try t.expectError(error.ImmutableLength, immutable.Buffer.prepare(p.conn, p.shm, t.io, .{ .width = 4, .height = 2 }, 4096, "short"));
+        try t.expectError(error.ImmutableLength, StaticBuffer.prepare(p.conn, p.shm, t.io, .{ .width = 4, .height = 2 }, 4096, "short"));
         try p.flush();
         try p.end();
         try t.expectEqual(@as(usize, 3), p.count);
@@ -336,7 +337,7 @@ test "Zig transport partial immutable pool request failure preserves exact cause
         try t.expectEqual(@as(usize, 0), raw.queuedBytes());
         raw.limits.outgoing_bytes = 16;
         const pixels: [32]u8 = @splat(0x55);
-        try t.expectError(error.CapacityExceeded, immutable.Buffer.prepare(p.conn, p.shm, t.io, .{ .width = 4, .height = 2 }, 4096, &pixels));
+        try t.expectError(error.CapacityExceeded, StaticBuffer.prepare(p.conn, p.shm, t.io, .{ .width = 4, .height = 2 }, 4096, &pixels));
         try t.expectEqual(@as(usize, 1), raw.pending().fds.len);
         try t.expect((p.conn.failure() orelse return error.ExpectedFailure) == error.CapacityExceeded);
         try t.expectError(error.ConnectionFailed, p.conn.flushSome());
@@ -351,14 +352,14 @@ test "Zig transport partial immutable publication poisons without consuming the 
         var p: Peer = .{};
         try p.init();
         defer p.deinit();
-        var layer: immutable.Layer = undefined;
+        var layer: LayerSurface = undefined;
         const ids = try p.createLayer(&layer);
         try p.event(ids.role, &zwlr.LayerSurfaceV1.interface, 0, &.{ .{ .uint = 7 }, .{ .uint = 3 }, .{ .uint = 2 } });
         try p.flush();
         try t.expectEqual(@as(u32, 7), try word(try p.request(ids.role, 6), 0));
         try p.end();
         const first = try p.prepare(0x11);
-        var candidate: ?immutable.Buffer = first.buffer;
+        var candidate: ?StaticBuffer = first.buffer;
         const logical: geometry.Extent = .{ .width = 3, .height = 2 };
         try layer.publish(p.conn, &candidate, logical);
         try p.flush();

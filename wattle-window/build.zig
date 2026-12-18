@@ -70,9 +70,9 @@ pub fn build(b: *std.Build) void {
             addTest(b, test_step, testModule(b, "src/dmabuf.zig", target, optimize, zig_client, wire, protocols, false, resources));
             addTest(b, test_step, testModule(b, "src/drm_sync.zig", target, optimize, zig_client, wire, protocols, false, resources));
         }
-        const immutable_test = testModule(b, "src/immutable_tests.zig", target, optimize, zig_client, wire, protocols, false, resources);
-        immutable_test.addImport("socket-proof", socket_proof);
-        addTest(b, test_step, immutable_test);
+        const layer_surface_test = testModule(b, "src/layer_surface_tests.zig", target, optimize, zig_client, wire, protocols, false, resources);
+        layer_surface_test.addImport("socket-proof", socket_proof);
+        addTest(b, test_step, layer_surface_test);
         if (input_abi) |abi| {
             const m = testModule(b, "src/input_tests.zig", target, optimize, zig_client, wire, protocols, true, resources);
             m.addImport("input-abi", abi);
@@ -97,9 +97,9 @@ pub fn build(b: *std.Build) void {
         lib.linkSystemLibrary("wayland-client", .{});
         addConsumerModules(b, target, optimize, "libwayland", lib, wire, protocols, input_abi, model, entries);
         addTest(b, test_step, lib);
-        const immutable_test = testModule(b, "src/immutable_tests.zig", target, optimize, lib, wire, protocols, true, resources);
-        immutable_test.addImport("socket-proof", socket_proof);
-        addTest(b, test_step, immutable_test);
+        const layer_surface_test = testModule(b, "src/layer_surface_tests.zig", target, optimize, lib, wire, protocols, true, resources);
+        layer_surface_test.addImport("socket-proof", socket_proof);
+        addTest(b, test_step, layer_surface_test);
         if (input_abi) |xkb_abi| addImeTest(b, test_step, target, optimize, lib, wire, protocols, socket_proof, xkb_abi, true, resources);
         if (backends == .all) {
             const mixed = b.createModule(.{ .root_source_file = b.path("src/mixed_tests.zig"), .target = target, .optimize = optimize, .link_libc = true });

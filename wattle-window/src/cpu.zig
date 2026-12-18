@@ -15,5 +15,7 @@ pub const Domain = client.Domain;
 /// Caller-owned polling and monotonic deadlines.
 pub const wait = client.wait;
 
-/// Independent immutable CPU layer and buffer publication.
-pub const Immutable = model.Immutable(client);
+/// A noninteractive layer-shell role bound to one output.
+pub const LayerSurface = model.LayerSurface(client);
+/// Single-use SHM pixels; replace the buffer rather than repainting it.
+pub const StaticBuffer = model.StaticBuffer(client);

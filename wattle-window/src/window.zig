@@ -22,6 +22,8 @@ pub fn InputModel(comptime client: type, comptime xkb: type) type {
 }
 
 fn model(comptime client: type, comptime Input: type) type {
+    const LayerSurface = @import("layer_surface.zig").LayerSurface(client);
+    const StaticBuffer = @import("static_buffer.zig").StaticBuffer(client);
     const has_dmabuf = @hasDecl(protocols.zwp, "LinuxDmabufV1") and !@hasDecl(client.Connection, "WsiHandles");
     const Dma = if (has_dmabuf) direct.Model(client) else struct {
         const Role = void;
@@ -153,11 +155,20 @@ fn model(comptime client: type, comptime Input: type) type {
             }
         };
 
+        /// One live output occurrence, never a reusable registry name.
+        pub const OutputId = enum(u64) { _ };
+
+        /// Committed physical pixels, in the output's presentation orientation.
+        pub const OutputInfo = struct { id: OutputId, pixels: ?Extent };
+
         const Output = struct {
             global: u32,
             object: wl.Output,
             scale: u32 = scale_unit,
             pending_scale: u32 = scale_unit,
+            mode: ?Extent = null,
+            transform: ?wl.Output.Transform = null,
+            pixels: ?Extent = null,
             name: [96]u8 = undefined,
             name_len: usize = 0,
         };
@@ -737,6 +748,36 @@ fn model(comptime client: type, comptime Input: type) type {
                 d.allocator.destroy(d);
             }
 
+            /// Snapshot each live output's current committed facts, in slot order.
+            pub fn outputSnapshot(d: *const Display) [max_outputs]?OutputInfo {
+                var result: [max_outputs]?OutputInfo = @splat(null);
+                for (d.outputs, &result) |slot, *entry| {
+                    if (slot) |output| entry.* = .{ .id = @fromBackingInt(@intCast(output.object.stamp)), .pixels = output.pixels };
+                }
+                return result;
+            }
+
+            /// Create a noninteractive full-output layer in caller-owned stable storage.
+            pub fn createLayerSurface(d: *Display, layer: *LayerSurface, id: OutputId, placement: LayerSurface.Placement, namespace: [:0]const u8) !void {
+                try d.available();
+                if (!d.ready()) return error.NotConfigured;
+                for (d.outputs) |slot| {
+                    const output = slot orelse continue;
+                    if (output.object.stamp != @backingInt(id)) continue;
+                    layer.* = try LayerSurface.create(d.conn, d.compositor.?, d.layers orelse return error.RequiredGlobals, d.viewporter orelse return error.RequiredGlobals, output.object, placement, namespace);
+                    try layer.listen(d.conn);
+                    return;
+                }
+                return error.InvalidOutput;
+            }
+
+            /// Prepare XRGB pixels without touching any displayed layer.
+            pub fn prepareStaticBuffer(d: *Display, io: std.Io, extent: Extent, max_bytes: usize, bytes: []const u8) !StaticBuffer {
+                try d.available();
+                if (!d.ready()) return error.NotConfigured;
+                return StaticBuffer.prepare(d.conn, d.shm.?, io, extent, max_bytes, bytes);
+            }
+
             fn outputIndex(d: *const Display, object: wl.Output) ?usize {
                 for (d.outputs, 0..) |slot, i| {
                     if (slot) |output| if (output.object.stamp == object.stamp) return i;
@@ -857,6 +898,11 @@ fn model(comptime client: type, comptime Input: type) type {
                 const i = d.outputIndex(object) orelse return error.InvalidOutput;
                 const output = &d.outputs[i].?;
                 switch (event) {
+                    .geometry => |hint| output.transform = hint.transform,
+                    .mode => |hint| {
+                        if (hint.flags.current and hint.width > 0 and hint.height > 0)
+                            output.mode = .{ .width = @intCast(hint.width), .height = @intCast(hint.height) };
+                    },
                     .scale => |hint| output.pending_scale = try geometry.integerScale(hint.factor),
                     .name => |hint| {
                         if (hint.name.len > output.name.len) return error.OutputNameLimit;
@@ -864,6 +910,12 @@ fn model(comptime client: type, comptime Input: type) type {
                         output.name_len = hint.name.len;
                     },
                     .done => {
+                        if (output.mode) |mode| if (output.transform) |transform| {
+                            output.pixels = switch (transform) {
+                                .@"90", .@"270", .flipped_90, .flipped_270 => .{ .width = mode.height, .height = mode.width },
+                                else => mode,
+                            };
+                        };
                         if (output.scale != output.pending_scale) {
                             output.scale = output.pending_scale;
                             try d.refresh();
