@@ -5,8 +5,10 @@ const std = @import("std");
 const testing = std.testing;
 
 const endian = @import("builtin").cpu.arch.endian();
-const header_size = 8;
-const max_message_size = std.math.maxInt(u16) & ~@as(u16, 3);
+/// Bytes occupied by the sender ID and combined size/opcode word.
+pub const header_size = 8;
+/// Largest aligned frame representable in the 16-bit length field.
+pub const max_message_size: usize = std.math.maxInt(u16) & ~@as(u16, 3);
 
 /// One complete frame borrowing the caller's input buffer.
 pub const Message = struct {
