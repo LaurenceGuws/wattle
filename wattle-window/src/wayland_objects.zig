@@ -161,6 +161,13 @@ pub const Table = struct {
         return handle.id;
     }
 
+    /// Resolve the protocol interface of an exact live occurrence for a typed request.
+    pub fn interfaceOf(self: *const Table, handle: Handle) error{InvalidObject}!*const Interface {
+        const slot = self.entry(handle) orelse return error.InvalidObject;
+        if (slot.retired_at != null) return error.InvalidObject;
+        return slot.interface;
+    }
+
     /// After sending a destructor, fence the object without freeing its ID.
     pub fn retire(self: *Table, handle: Handle) error{ InvalidObject, IncarnationLimit }!void {
         if (handle.id == display.id) return error.InvalidObject;

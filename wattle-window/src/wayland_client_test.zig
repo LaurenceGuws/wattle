@@ -7,6 +7,7 @@ const linux = std.os.linux;
 const wire = @import("wayland_wire.zig");
 const socket = @import("wayland_socket.zig");
 const objects = @import("wayland_objects.zig");
+const clipboard = @import("wayland_clipboard.zig");
 const Handle = objects.Handle;
 const Interface = objects.Interface;
 
@@ -25,16 +26,6 @@ const toplevel_type: Interface = .{ .name = "xdg_toplevel", .events = &.{ .{}, .
 const pool_type: Interface = .{ .name = "wl_shm_pool", .events = &.{} };
 const buffer_type: Interface = .{ .name = "wl_buffer", .events = &.{.{ .payload_size = 0 }} };
 
-const seat_type: Interface = .{ .name = "wl_seat", .events = &.{.{ .payload_size = 4 }} };
-const manager_type: Interface = .{ .name = "ext_data_control_manager_v1", .events = &.{} };
-const offer_type: Interface = .{ .name = "ext_data_control_offer_v1", .events = &.{.{}} };
-const device_type: Interface = .{ .name = "ext_data_control_device_v1", .events = &.{
-    .{ .payload_size = 4, .introduces = .{ .interface = &offer_type } },
-    .{ .payload_size = 4 },
-    .{ .payload_size = 0 },
-    .{ .payload_size = 4 },
-} };
-const source_type: Interface = .{ .name = "ext_data_control_source_v1", .events = &.{ .{ .descriptors = 1 }, .{ .payload_size = 0 } } };
 const clipboard_mime = "text/plain;charset=utf-8";
 
 const width = 64;
@@ -62,6 +53,16 @@ const Fixture = struct {
 
     fn send(self: *Fixture, bytes: []const u8, descriptors: []const linux.fd_t) !void {
         var tx = try socket.Send.init(bytes, descriptors);
+        try self.flush(&tx);
+    }
+
+    fn sendClipboard(self: *Fixture, encoded: clipboard.Request) !void {
+        var tx = try encoded.pending();
+        try self.flush(&tx);
+        try encoded.sent(&self.objects, tx);
+    }
+
+    fn flush(self: *Fixture, tx: *socket.Send) !void {
         for (0..16) |_| {
             if (tx.complete()) return;
             if (try tx.advance(self.rx.socket) == 0) try self.wait(linux.POLL.OUT);
@@ -141,8 +142,8 @@ const Fixture = struct {
                 if (std.mem.eql(u8, interface, compositor_type.name)) self.compositor_name = name;
                 if (std.mem.eql(u8, interface, shm_type.name)) self.shm_name = name;
                 if (std.mem.eql(u8, interface, wm_type.name)) self.wm_name = name;
-                if (std.mem.eql(u8, interface, seat_type.name)) self.seat_name = name;
-                if (std.mem.eql(u8, interface, manager_type.name)) self.manager_name = name;
+                if (std.mem.eql(u8, interface, clipboard.seat.name)) self.seat_name = name;
+                if (std.mem.eql(u8, interface, clipboard.manager.name)) self.manager_name = name;
             } else if (event.interface == &callback_type) {
                 try testing.expectEqual(@as(usize, 4), event.payload.len);
             } else if (event.interface == &shm_type) {
@@ -254,17 +255,21 @@ test "compositor-created clipboard offer transfers an exact payload and retires 
     try fixture.request(display, 1, &.{registry.id}, &.{}); // get_registry
     try fixture.request(display, 0, &.{startup.id}, &.{}); // sync
     try fixture.until(.{ .deleted = startup });
-    const seat = try fixture.bind(registry, fixture.seat_name orelse return error.MissingSeat, &seat_type);
-    const manager = try fixture.bind(registry, fixture.manager_name orelse return error.MissingDataControl, &manager_type);
-    const device = try fixture.objects.create(&device_type, 1);
-    const source = try fixture.objects.create(&source_type, 1);
-    try fixture.request(manager, 1, &.{ device.id, seat.id }, &.{}); // get_data_device
-    try fixture.request(manager, 0, &.{source.id}, &.{}); // create_data_source
+    const seat = try fixture.bind(registry, fixture.seat_name orelse return error.MissingSeat, &clipboard.seat);
+    const manager = try fixture.bind(registry, fixture.manager_name orelse return error.MissingDataControl, &clipboard.manager);
     var bytes: [80]u8 = undefined;
-    var advertise = try wire.Builder.init(&bytes, source.id, 0);
-    try advertise.string(clipboard_mime);
-    try fixture.send(advertise.finish(), &.{});
-    try fixture.request(device, 0, &.{source.id}, &.{}); // set_selection
+    const device = blk: {
+        const creation = try clipboard.getDevice(&fixture.objects, manager, seat, &bytes);
+        try fixture.sendClipboard(creation.request);
+        break :blk creation.handle;
+    };
+    const source = blk: {
+        const creation = try clipboard.createSource(&fixture.objects, manager, &bytes);
+        try fixture.sendClipboard(creation.request);
+        break :blk creation.handle;
+    };
+    try fixture.sendClipboard(try clipboard.advertise(&fixture.objects, source, clipboard_mime, &bytes));
+    try fixture.sendClipboard(try clipboard.setSelection(&fixture.objects, device, .clipboard, source, &bytes));
 
     var announced: ?Handle = null;
     var advertised_mime = false;
@@ -276,22 +281,26 @@ test "compositor-created clipboard offer transfers an exact payload and retires 
                 .discarded, .deleted => continue,
                 .orphan => return error.FixtureUnexpectedOrphan,
             };
-            var payload: wire.Reader = .{ .bytes = message.payload };
-            if (message.interface == &device_type and message.opcode == 0) {
-                announced = message.introduced orelse return error.MissingClipboardOffer;
-                try testing.expect(announced.?.id >= objects.server_id_base);
-                try testing.expectEqual(announced.?.id, try payload.word());
-            } else if (message.interface == &offer_type) {
-                try testing.expectEqual(announced orelse return error.MissingClipboardOffer, message.object);
-                const mime = (try payload.string()) orelse return error.MissingMime;
-                advertised_mime = advertised_mime or std.mem.eql(u8, mime, clipboard_mime);
-            } else if (message.interface == &device_type and message.opcode == 1) {
-                const id = try payload.word();
-                if (id == 0) continue; // Initial empty selection.
-                const handle = try fixture.objects.resolve(id, &offer_type);
-                try testing.expectEqual(announced orelse return error.MissingClipboardOffer, handle);
-                try testing.expect(advertised_mime);
-                break :found handle;
+            const event = clipboard.decode(&fixture.objects, message) catch |err| switch (err) {
+                error.NotClipboardEvent => continue,
+                else => return err,
+            };
+            switch (event) {
+                .new_offer => |object| {
+                    announced = object;
+                    try testing.expect(object.id >= objects.server_id_base);
+                },
+                .mime => |mime| {
+                    try testing.expectEqual(announced orelse return error.MissingClipboardOffer, message.object);
+                    advertised_mime = advertised_mime or std.mem.eql(u8, mime, clipboard_mime);
+                },
+                .selection => |maybe_handle| if (maybe_handle) |handle| {
+                    try testing.expectEqual(announced orelse return error.MissingClipboardOffer, handle);
+                    try testing.expect(advertised_mime);
+                    break :found handle;
+                },
+                .finished => return error.FixtureDeviceFinished,
+                else => {},
             }
         }
         return error.MissingClipboardSelection;
@@ -303,9 +312,7 @@ test "compositor-created clipboard offer transfers an exact payload and retires 
     defer close(pipe[0]);
     {
         defer close(pipe[1]);
-        var receive = try wire.Builder.init(&bytes, try fixture.objects.requestId(offer), 0);
-        try receive.string(clipboard_mime);
-        try fixture.send(receive.finish(), &.{pipe[1]});
+        try fixture.sendClipboard(try clipboard.receive(&fixture.objects, offer, clipboard_mime, pipe[1], &bytes));
     }
 
     const contents = "Wattle owned clipboard transport";
@@ -318,12 +325,17 @@ test "compositor-created clipboard offer transfers an exact payload and retires 
             .discarded, .deleted => continue,
             .orphan => return error.FixtureUnexpectedOrphan,
         };
-        if (message.interface != &source_type or message.opcode != 0) continue;
+        const event = clipboard.decode(&fixture.objects, message) catch |err| switch (err) {
+            error.NotClipboardEvent => continue,
+            else => return err,
+        };
+        const mime = switch (event) {
+            .send => |mime| mime,
+            else => continue,
+        };
         try testing.expectEqual(source, message.object);
         try testing.expectEqual(@as(u8, 1), packet.descriptor_count);
-        var payload: wire.Reader = .{ .bytes = message.payload };
-        try testing.expectEqualStrings(clipboard_mime, (try payload.string()) orelse return error.MissingMime);
-        try testing.expect(payload.exhausted());
+        try testing.expectEqualStrings(clipboard_mime, mime);
         try testing.expectEqual(contents.len, linux.write(rights[0], contents.ptr, contents.len));
         break true;
     } else false;
@@ -332,11 +344,10 @@ test "compositor-created clipboard offer transfers an exact payload and retires 
     try testing.expectEqual(contents.len, linux.read(pipe[0], &received, received.len));
     try testing.expectEqualStrings(contents, received[0..contents.len]);
 
-    try fixture.destroy(offer, 1);
-    try fixture.request(device, 0, &.{0}, &.{}); // clear selection on this private server
-    try fixture.destroy(device, 1);
-    try fixture.destroy(source, 1);
-    try fixture.destroy(manager, 2);
+    try fixture.sendClipboard(try clipboard.destroy(&fixture.objects, offer, &bytes));
+    try fixture.sendClipboard(try clipboard.setSelection(&fixture.objects, device, .clipboard, null, &bytes));
+    for ([_]Handle{ device, source, manager }) |handle|
+        try fixture.sendClipboard(try clipboard.destroy(&fixture.objects, handle, &bytes));
     const fence = try fixture.objects.createSync();
     try testing.expect(fixture.objects.tracked(offer));
     try fixture.request(display, 0, &.{fence.id}, &.{}); // sync

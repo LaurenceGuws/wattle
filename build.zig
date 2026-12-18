@@ -11,7 +11,7 @@ const drawing_bench = render_build.benchmark;
 const zoo = @import("zoo/build_steps.zig");
 
 /// Select independent child roots; UI includes the exact renderer it uses.
-const Package = enum { render, image, unicode, text, ui, window, platform };
+const Package = enum { render, image, unicode, text, ui, window, platform, wayland_client };
 
 /// Forward selected child modules and their exact owned qualification graphs.
 pub fn build(b: *std.Build) void {
@@ -96,6 +96,17 @@ pub fn build(b: *std.Build) void {
     if (selected.contains(.image)) {
         const image = b.dependency("wattle_image", .{ .target = target, .optimize = optimize });
         compose(b, image, test_step, audit, check, false);
+    }
+    if (target.result.os.tag == .linux and (selected.contains(.window) or selected.contains(.wayland_client))) {
+        // The owned client has no Window, scanner or vendor imports. It is
+        // also available when Window is not selected by the consumer.
+        const client = b.addModule("wattle_wayland_client", .{
+            .root_source_file = b.path("wattle-window/src/wayland_client.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        const owned_test = b.addTest(.{ .name = "wattle-wayland-client", .root_module = client, .use_llvm = true, .use_lld = false });
+        test_step.dependOn(&b.addRunArtifact(owned_test).step);
     }
     if (selected.contains(.window)) {
         const window = b.dependency("wattle_window", .{ .target = target, .optimize = optimize, .backends = window_backends, .input = window_input, .dmabuf = window_dmabuf });

@@ -5,6 +5,21 @@ renderer, image decoder and UI components. One semantic window model with
 explicit choice of Zig wire transport or libwayland per connection, no implicit
 fallback or live transport switch.
 
+## Owned Wayland client
+
+Select `-Dpackages=wayland_client` from the Wattle distribution to use only
+its protocol layer. The separate
+`wattle_wayland_client` module exposes owned wire framing, socket and object
+lifetimes, and ext-data-control requests and events. Selecting just
+`wayland_client` does not build Window or its vendor transport. This API
+does not yet choose a display, run an event loop, or own clipboard payloads.
+
+A caller supplies request storage, advances the nonblocking send, then
+reports completion before dispatching other events. It keeps attached
+FDs open through the first successful send and owns descriptors taken
+from the receive queue. Clipboard event text borrows the current frame;
+copy it if it must live past the next socket read.
+
 ## Supported scope
 
 - Bounded connection, object/descriptor ownership and typed generated
