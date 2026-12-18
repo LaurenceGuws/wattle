@@ -4,12 +4,24 @@ const std = @import("std");
 const objects = @import("wayland_objects.zig");
 const wire = @import("wayland_wire.zig");
 const socket = @import("wayland_socket.zig");
+const Connection = @import("wayland_connection.zig").Connection;
 const Handle = objects.Handle;
 const Table = objects.Table;
 const Fd = std.os.linux.fd_t;
 
-/// The version-1 seat interface, sufficient for the clipboard connection.
-pub const seat: objects.Interface = .{ .name = "wl_seat", .events = &.{.{ .payload_size = 4 }} };
+/// Seat events required for exact seat-name selection (name since version 2).
+pub const seat: objects.Interface = .{ .name = "wl_seat", .events = &.{ .{ .payload_size = 4 }, .{ .since = 2 } } };
+/// Read the name of this seat, or null for its capabilities event.
+pub fn seatName(message: @FieldType(objects.Event, "message")) !?[]const u8 {
+    if (message.interface != &seat) return error.InvalidObject;
+    if (message.opcode == 0) return null;
+    if (message.opcode != 1) return error.InvalidSeatEvent;
+    var body: wire.Reader = .{ .bytes = message.payload };
+    const name = (try body.string()) orelse return error.InvalidSeatEvent;
+    if (name.len == 0 or !body.exhausted()) return error.InvalidSeatEvent;
+    return name;
+}
+
 /// Registry name and event metadata for the clipboard manager.
 pub const manager: objects.Interface = .{ .name = "ext_data_control_manager_v1", .events = &.{} };
 /// Data offer metadata for compositor-created objects.
@@ -35,6 +47,22 @@ pub const Request = struct {
     /// Borrow the encoded request and descriptors for nonblocking transmission.
     pub fn pending(self: *const Request) !socket.Send {
         return socket.Send.init(self.bytes, self.descriptors[0..self.descriptor_count]);
+    }
+
+    /// Queue a copy immediately, before other events can change its object.
+    /// For a destructor, fence further requests once the send queue owns it.
+    pub fn enqueue(self: *const Request, connection: *Connection) !void {
+        if (self.retired) |handle| {
+            const sender = try connection.objects.requestId(handle);
+            var bytes = self.bytes;
+            const frame = (try wire.Message.take(&bytes)) orelse return error.InvalidRequestFrame;
+            if (frame.object != sender or bytes.len != 0) return error.InvalidRequestFrame;
+        }
+        try connection.queue(self.bytes, self.descriptors[0..self.descriptor_count]);
+        if (self.retired) |handle| connection.objects.retire(handle) catch |err| {
+            connection.failed = true;
+            return err;
+        };
     }
 
     /// Fence a destructor only after the entire request was accepted by the socket.

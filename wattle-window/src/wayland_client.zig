@@ -7,6 +7,8 @@ pub const wire = @import("wayland_wire.zig");
 pub const socket = @import("wayland_socket.zig");
 /// Client and compositor object lifetimes and event admission.
 pub const objects = @import("wayland_objects.zig");
+/// Socket, send queue and event dispatch driven by the application poll loop.
+pub const Connection = @import("wayland_connection.zig").Connection;
 /// Typed version-1 ext-data-control requests and events.
 pub const clipboard = @import("wayland_clipboard.zig");
 

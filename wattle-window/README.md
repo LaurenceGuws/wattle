@@ -10,15 +10,16 @@ fallback or live transport switch.
 Select `-Dpackages=wayland_client` from the Wattle distribution to use only
 its protocol layer. The separate
 `wattle_wayland_client` module exposes owned wire framing, socket and object
-lifetimes, and ext-data-control requests and events. Selecting just
-`wayland_client` does not build Window or its vendor transport. This API
-does not yet choose a display, run an event loop, or own clipboard payloads.
+lifetimes, a caller-driven connection, and ext-data-control requests and
+events. Selecting just `wayland_client` does not build Window or its vendor
+transport. The caller supplies the socket pathname or adopts a descriptor,
+owns its poll loop, and owns clipboard payload storage.
 
-A caller supplies request storage, advances the nonblocking send, then
-reports completion before dispatching other events. It keeps attached
-FDs open through the first successful send and owns descriptors taken
-from the receive queue. Clipboard event text borrows the current frame;
-copy it if it must live past the next socket read.
+The connection copies queued request bytes and duplicates attached FDs
+before enqueue returns. The caller may release the original storage and
+FDs at that point. Descriptors taken from the receive queue transfer to
+the caller. Clipboard event text borrows the current frame; copy it if it
+must live past the next socket read.
 
 ## Supported scope
 

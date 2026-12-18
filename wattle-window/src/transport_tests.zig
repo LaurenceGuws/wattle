@@ -1404,3 +1404,67 @@ test "owned receive leaves room for a right arriving after a maximum-size frame"
     try expectMarker(right[0], 31);
     try testing.expectEqual(@as(u16, 1), (try rx.take(&.{})).?.opcode);
 }
+
+test "owned connection queues bytes and descriptor copies atomically" {
+    const Connection = @import("wayland_connection.zig").Connection;
+    const codec = @import("wayland_wire.zig");
+    const before = try fdCount();
+    {
+        const pair = try sockets();
+        defer proof.close(pair[1]);
+        var connection = Connection.adopt(pair[0]);
+        defer connection.deinit();
+        var body: [12]u8 = undefined;
+        var build = try codec.Builder.init(&body, 1, 0);
+        try build.word(2);
+        {
+            const fd = try marker(82);
+            defer proof.close(fd);
+            try testing.expectError(error.DuplicateDescriptor, connection.queue(build.finish(), &.{ fd, -1 }));
+            try testing.expect(!connection.wantsWrite());
+            try testing.expectEqual(before + 3, try fdCount());
+            try connection.queue(build.finish(), &.{fd});
+        }
+        @memset(&body, 0);
+        try testing.expect(connection.wantsWrite());
+        try testing.expectEqual(@as(usize, 12), try connection.flush());
+        try testing.expect(!connection.wantsWrite());
+        var bytes: [12]u8 = undefined;
+        var rights: [1]Fd = undefined;
+        var count: usize = 0;
+        defer for (rights[0..count]) |received| proof.close(received);
+        try testing.expectEqual(@as(usize, 12), try proof.receiveFragment(pair[1], &bytes, &rights, &count));
+        try testing.expectEqual(@as(usize, 1), count);
+        try expectMarker(rights[0], 82);
+        const words = [_]u32{ 1, 12 << 16, 2 };
+        try testing.expectEqualSlices(u8, std.mem.asBytes(&words), &bytes);
+    }
+    try testing.expectEqual(before, try fdCount());
+}
+
+test "owned connection preserves a frame if the descriptor output is too short" {
+    const Connection = @import("wayland_connection.zig").Connection;
+    const owned = @import("wayland_objects.zig");
+    const source: owned.Interface = .{ .name = "fixture_source", .events = &.{.{ .descriptors = 1, .payload_size = 0 }} };
+    const before = try fdCount();
+    {
+        const pair = try sockets();
+        defer proof.close(pair[1]);
+        var connection = Connection.adopt(pair[0]);
+        defer connection.deinit();
+        const object = try connection.objects.create(&source, 1);
+        const words = [_]u32{ object.id, 8 << 16 };
+        const sent = try marker(17);
+        defer proof.close(sent);
+        try sendFragment(pair[1], std.mem.asBytes(&words), &.{sent});
+        try testing.expectEqual(.progress, try connection.read());
+        try testing.expectError(error.DescriptorOutputTooSmall, connection.next(&.{}));
+        var rights: [1]Fd = undefined;
+        const event = (try connection.next(&rights)).?;
+        try testing.expectEqual(@as(usize, 1), event.descriptor_count);
+        defer proof.close(rights[0]);
+        try testing.expectEqual(object, event.value.message.object);
+        try expectMarker(rights[0], 17);
+    }
+    try testing.expectEqual(before, try fdCount());
+}

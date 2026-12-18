@@ -5,7 +5,7 @@ const std = @import("std");
 const testing = std.testing;
 const linux = std.os.linux;
 const wire = @import("wayland_wire.zig");
-const socket = @import("wayland_socket.zig");
+const runtime = @import("wayland_connection.zig");
 const objects = @import("wayland_objects.zig");
 const clipboard = @import("wayland_clipboard.zig");
 const Handle = objects.Handle;
@@ -33,73 +33,69 @@ const height = 48;
 const format_xrgb8888 = 1;
 
 const Fixture = struct {
-    rx: socket.Receive,
+    connection: runtime.Connection,
     compositor_name: ?u32 = null,
     shm_name: ?u32 = null,
     wm_name: ?u32 = null,
     seat_name: ?u32 = null,
     manager_name: ?u32 = null,
-    objects: objects.Table = .{},
+    named_seat: bool = false,
     released: bool = false,
     xrgb: bool = false,
     configures: usize = 0,
 
     fn wait(self: *Fixture, events: i16) !void {
-        var fds: [1]linux.pollfd = .{.{ .fd = self.rx.socket, .events = events, .revents = 0 }};
+        var fds: [1]linux.pollfd = .{.{ .fd = self.connection.fd(), .events = events, .revents = 0 }};
         const result = linux.poll(&fds, fds.len, 750);
         if (linux.errno(result) != .SUCCESS or result != 1 or fds[0].revents & events == 0)
             return error.FixtureSocketNotReady;
     }
 
     fn send(self: *Fixture, bytes: []const u8, descriptors: []const linux.fd_t) !void {
-        var tx = try socket.Send.init(bytes, descriptors);
-        try self.flush(&tx);
+        try self.connection.queue(bytes, descriptors);
+        try self.flush();
     }
 
     fn sendClipboard(self: *Fixture, encoded: clipboard.Request) !void {
-        var tx = try encoded.pending();
-        try self.flush(&tx);
-        try encoded.sent(&self.objects, tx);
+        try encoded.enqueue(&self.connection);
+        try self.flush();
     }
 
-    fn flush(self: *Fixture, tx: *socket.Send) !void {
+    fn flush(self: *Fixture) !void {
         for (0..16) |_| {
-            if (tx.complete()) return;
-            if (try tx.advance(self.rx.socket) == 0) try self.wait(linux.POLL.OUT);
+            if (!self.connection.wantsWrite()) return;
+            if (try self.connection.flush() == 0) try self.wait(linux.POLL.OUT);
         }
-        if (!tx.complete()) return error.FixtureShortWrite;
+        if (self.connection.wantsWrite()) return error.FixtureShortWrite;
     }
 
     fn request(self: *Fixture, object: Handle, opcode: u16, words: []const u32, descriptors: []const linux.fd_t) !void {
         var storage: [64]u8 = undefined;
-        var request_bytes = try wire.Builder.init(&storage, try self.objects.requestId(object), opcode);
+        var request_bytes = try wire.Builder.init(&storage, try self.connection.objects.requestId(object), opcode);
         for (words) |word| try request_bytes.word(word);
         try self.send(request_bytes.finish(), descriptors);
     }
 
     fn bind(self: *Fixture, registry: Handle, name: u32, interface: *const Interface) !Handle {
-        const handle = try self.objects.create(interface, 1);
+        return self.bindVersion(registry, name, interface, 1);
+    }
+
+    fn bindVersion(self: *Fixture, registry: Handle, name: u32, interface: *const Interface, version: u32) !Handle {
+        const handle = try self.connection.objects.create(interface, version);
         var storage: [64]u8 = undefined;
-        var request_bytes = try wire.Builder.init(&storage, try self.objects.requestId(registry), 0);
+        var request_bytes = try wire.Builder.init(&storage, try self.connection.objects.requestId(registry), 0);
         try request_bytes.word(name);
         try request_bytes.string(interface.name);
-        try request_bytes.word(1);
+        try request_bytes.word(version);
         try request_bytes.word(handle.id);
         try self.send(request_bytes.finish(), &.{});
         return handle;
     }
 
-    const Packet = struct { frame: wire.Message, descriptor_count: u8 };
-
-    fn next(self: *Fixture, descriptors: []linux.fd_t) !Packet {
+    fn next(self: *Fixture, descriptors: []linux.fd_t) !runtime.Event {
         for (0..16) |_| {
-            if (try self.rx.peek()) |event| {
-                const count = try self.objects.descriptorCount(event);
-                if (count > descriptors.len) return error.FixtureUnexpectedDescriptor;
-                if (try self.rx.take(descriptors[0..count])) |frame|
-                    return .{ .frame = frame, .descriptor_count = count };
-            }
-            switch (try self.rx.advance()) {
+            if (try self.connection.next(descriptors)) |event| return event;
+            switch (try self.connection.read()) {
                 .progress => {},
                 .blocked => try self.wait(linux.POLL.IN),
                 .closed => return error.FixtureDisconnected,
@@ -110,16 +106,17 @@ const Fixture = struct {
 
     fn destroy(self: *Fixture, handle: Handle, opcode: u16) !void {
         try self.request(handle, opcode, &.{}, &.{});
-        try self.objects.retire(handle);
+        try self.connection.objects.retire(handle);
     }
 
-    const Stage = union(enum) { deleted: Handle, configured, released };
+    const Stage = union(enum) { deleted: Handle, configured, released, named_seat };
 
     fn ready(self: *const Fixture, stage: Stage) bool {
         return switch (stage) {
-            .deleted => |handle| !self.objects.tracked(handle),
+            .deleted => |handle| !self.connection.objects.tracked(handle),
             .configured => self.configures != 0 and self.xrgb,
             .released => self.released,
+            .named_seat => self.named_seat,
         };
     }
 
@@ -127,7 +124,7 @@ const Fixture = struct {
         for (0..128) |_| {
             if (self.ready(stage)) return;
             const packet = try self.next(&.{});
-            const event = switch (try self.objects.dispatch(packet.frame, packet.descriptor_count)) {
+            const event = switch (packet.value) {
                 .message => |message| message,
                 .discarded, .deleted => continue,
                 .orphan => return error.FixtureUnexpectedOrphan,
@@ -144,6 +141,11 @@ const Fixture = struct {
                 if (std.mem.eql(u8, interface, wm_type.name)) self.wm_name = name;
                 if (std.mem.eql(u8, interface, clipboard.seat.name)) self.seat_name = name;
                 if (std.mem.eql(u8, interface, clipboard.manager.name)) self.manager_name = name;
+            } else if (event.interface == &clipboard.seat) {
+                if (try clipboard.seatName(event)) |name| {
+                    try testing.expectEqualStrings("seat0", name);
+                    self.named_seat = true;
+                }
             } else if (event.interface == &callback_type) {
                 try testing.expectEqual(@as(usize, 4), event.payload.len);
             } else if (event.interface == &shm_type) {
@@ -178,24 +180,22 @@ fn close(fd: linux.fd_t) void {
 test "owned client configures, presents and retires a real SHM buffer on the private compositor" {
     if (!@import("builtin").link_libc) return error.SkipZigTest;
     const path = std.mem.span(getenv("WATTLE_SHM_PROOF_SOCKET") orelse return error.SkipZigTest);
-    const address = try std.Io.net.UnixAddress.init(path);
-    const stream = try address.connect(testing.io);
-    var fixture: Fixture = .{ .rx = socket.Receive.init(stream.socket.handle) };
-    defer fixture.rx.deinit();
+    var fixture: Fixture = .{ .connection = try runtime.Connection.connect(testing.io, path) };
+    defer fixture.connection.deinit();
 
-    const registry = try fixture.objects.create(&registry_type, 1);
-    const startup = try fixture.objects.create(&callback_type, 1);
+    const registry = try fixture.connection.objects.create(&registry_type, 1);
+    const startup = try fixture.connection.objects.create(&callback_type, 1);
     try fixture.request(display, 1, &.{registry.id}, &.{}); // get_registry
     try fixture.request(display, 0, &.{startup.id}, &.{}); // sync
     try fixture.until(.{ .deleted = startup });
     const compositor = try fixture.bind(registry, fixture.compositor_name orelse return error.MissingCompositor, &compositor_type);
     try testing.expectEqual(startup.id, compositor.id);
-    try testing.expectError(error.InvalidObject, fixture.objects.requestId(startup));
+    try testing.expectError(error.InvalidObject, fixture.connection.objects.requestId(startup));
     const shm = try fixture.bind(registry, fixture.shm_name orelse return error.MissingShm, &shm_type);
     const wm_base = try fixture.bind(registry, fixture.wm_name orelse return error.MissingXdgShell, &wm_type);
-    const surface = try fixture.objects.create(&surface_type, 1);
-    const xdg_surface = try fixture.objects.create(&xdg_surface_type, 1);
-    const toplevel = try fixture.objects.create(&toplevel_type, 1);
+    const surface = try fixture.connection.objects.create(&surface_type, 1);
+    const xdg_surface = try fixture.connection.objects.create(&xdg_surface_type, 1);
+    const toplevel = try fixture.connection.objects.create(&toplevel_type, 1);
 
     try fixture.request(compositor, 0, &.{surface.id}, &.{}); // create_surface
     try fixture.request(wm_base, 2, &.{ xdg_surface.id, surface.id }, &.{}); // get_xdg_surface
@@ -203,8 +203,8 @@ test "owned client configures, presents and retires a real SHM buffer on the pri
     try fixture.request(surface, 6, &.{}, &.{}); // initial bufferless commit
     try fixture.until(.configured);
 
-    const pool = try fixture.objects.create(&pool_type, 1);
-    const buffer = try fixture.objects.create(&buffer_type, 1);
+    const pool = try fixture.connection.objects.create(&pool_type, 1);
+    const buffer = try fixture.connection.objects.create(&buffer_type, 1);
     {
         const size = width * height * @sizeOf(u32);
         const rc = linux.memfd_create("wattle-shm-proof", linux.MFD.CLOEXEC);
@@ -220,7 +220,7 @@ test "owned client configures, presents and retires a real SHM buffer on the pri
         try fixture.destroy(pool, 1); // the buffer keeps its backing
     }
 
-    const frame_callback = try fixture.objects.create(&callback_type, 1);
+    const frame_callback = try fixture.connection.objects.create(&callback_type, 1);
     try fixture.request(surface, 3, &.{frame_callback.id}, &.{}); // frame
     try fixture.request(surface, 1, &.{ buffer.id, 0, 0 }, &.{}); // attach
     try fixture.request(surface, 2, &.{ 0, 0, width, height }, &.{}); // damage
@@ -234,54 +234,53 @@ test "owned client configures, presents and retires a real SHM buffer on the pri
     try fixture.destroy(toplevel, 0); // destroy toplevel
     try fixture.destroy(xdg_surface, 0); // destroy role
     try fixture.destroy(surface, 0); // destroy surface
-    const teardown = try fixture.objects.create(&callback_type, 1);
+    const teardown = try fixture.connection.objects.create(&callback_type, 1);
     try fixture.request(display, 0, &.{teardown.id}, &.{}); // sync
     try fixture.until(.{ .deleted = teardown });
     for ([_]Handle{ pool, buffer, toplevel, xdg_surface, surface }) |handle| {
-        try testing.expect(!fixture.objects.tracked(handle));
+        try testing.expect(!fixture.connection.objects.tracked(handle));
     }
 }
 
 test "compositor-created clipboard offer transfers an exact payload and retires at sync" {
     if (!@import("builtin").link_libc) return error.SkipZigTest;
     const path = std.mem.span(getenv("WATTLE_SHM_PROOF_SOCKET") orelse return error.SkipZigTest);
-    const address = try std.Io.net.UnixAddress.init(path);
-    const stream = try address.connect(testing.io);
-    var fixture: Fixture = .{ .rx = socket.Receive.init(stream.socket.handle) };
-    defer fixture.rx.deinit();
+    var fixture: Fixture = .{ .connection = try runtime.Connection.connect(testing.io, path) };
+    defer fixture.connection.deinit();
 
-    const registry = try fixture.objects.create(&registry_type, 1);
-    const startup = try fixture.objects.createSync();
+    const registry = try fixture.connection.objects.create(&registry_type, 1);
+    const startup = try fixture.connection.objects.createSync();
     try fixture.request(display, 1, &.{registry.id}, &.{}); // get_registry
     try fixture.request(display, 0, &.{startup.id}, &.{}); // sync
     try fixture.until(.{ .deleted = startup });
-    const seat = try fixture.bind(registry, fixture.seat_name orelse return error.MissingSeat, &clipboard.seat);
+    const seat = try fixture.bindVersion(registry, fixture.seat_name orelse return error.MissingSeat, &clipboard.seat, 5);
+    try fixture.until(.named_seat);
     const manager = try fixture.bind(registry, fixture.manager_name orelse return error.MissingDataControl, &clipboard.manager);
     var bytes: [80]u8 = undefined;
     const device = blk: {
-        const creation = try clipboard.getDevice(&fixture.objects, manager, seat, &bytes);
+        const creation = try clipboard.getDevice(&fixture.connection.objects, manager, seat, &bytes);
         try fixture.sendClipboard(creation.request);
         break :blk creation.handle;
     };
     const source = blk: {
-        const creation = try clipboard.createSource(&fixture.objects, manager, &bytes);
+        const creation = try clipboard.createSource(&fixture.connection.objects, manager, &bytes);
         try fixture.sendClipboard(creation.request);
         break :blk creation.handle;
     };
-    try fixture.sendClipboard(try clipboard.advertise(&fixture.objects, source, clipboard_mime, &bytes));
-    try fixture.sendClipboard(try clipboard.setSelection(&fixture.objects, device, .clipboard, source, &bytes));
+    try fixture.sendClipboard(try clipboard.advertise(&fixture.connection.objects, source, clipboard_mime, &bytes));
+    try fixture.sendClipboard(try clipboard.setSelection(&fixture.connection.objects, device, .clipboard, source, &bytes));
 
     var announced: ?Handle = null;
     var advertised_mime = false;
     const offer = found: {
         for (0..64) |_| {
             const packet = try fixture.next(&.{});
-            const message = switch (try fixture.objects.dispatch(packet.frame, packet.descriptor_count)) {
+            const message = switch (packet.value) {
                 .message => |message| message,
                 .discarded, .deleted => continue,
                 .orphan => return error.FixtureUnexpectedOrphan,
             };
-            const event = clipboard.decode(&fixture.objects, message) catch |err| switch (err) {
+            const event = clipboard.decode(&fixture.connection.objects, message) catch |err| switch (err) {
                 error.NotClipboardEvent => continue,
                 else => return err,
             };
@@ -312,7 +311,7 @@ test "compositor-created clipboard offer transfers an exact payload and retires 
     defer close(pipe[0]);
     {
         defer close(pipe[1]);
-        try fixture.sendClipboard(try clipboard.receive(&fixture.objects, offer, clipboard_mime, pipe[1], &bytes));
+        try fixture.sendClipboard(try clipboard.receive(&fixture.connection.objects, offer, clipboard_mime, pipe[1], &bytes));
     }
 
     const contents = "Wattle owned clipboard transport";
@@ -320,12 +319,12 @@ test "compositor-created clipboard offer transfers an exact payload and retires 
         var rights: [1]linux.fd_t = undefined;
         const packet = try fixture.next(&rights);
         defer for (rights[0..packet.descriptor_count]) |fd| close(fd);
-        const message = switch (try fixture.objects.dispatch(packet.frame, packet.descriptor_count)) {
+        const message = switch (packet.value) {
             .message => |message| message,
             .discarded, .deleted => continue,
             .orphan => return error.FixtureUnexpectedOrphan,
         };
-        const event = clipboard.decode(&fixture.objects, message) catch |err| switch (err) {
+        const event = clipboard.decode(&fixture.connection.objects, message) catch |err| switch (err) {
             error.NotClipboardEvent => continue,
             else => return err,
         };
@@ -344,14 +343,14 @@ test "compositor-created clipboard offer transfers an exact payload and retires 
     try testing.expectEqual(contents.len, linux.read(pipe[0], &received, received.len));
     try testing.expectEqualStrings(contents, received[0..contents.len]);
 
-    try fixture.sendClipboard(try clipboard.destroy(&fixture.objects, offer, &bytes));
-    try fixture.sendClipboard(try clipboard.setSelection(&fixture.objects, device, .clipboard, null, &bytes));
+    try fixture.sendClipboard(try clipboard.destroy(&fixture.connection.objects, offer, &bytes));
+    try fixture.sendClipboard(try clipboard.setSelection(&fixture.connection.objects, device, .clipboard, null, &bytes));
     for ([_]Handle{ device, source, manager }) |handle|
-        try fixture.sendClipboard(try clipboard.destroy(&fixture.objects, handle, &bytes));
-    const fence = try fixture.objects.createSync();
-    try testing.expect(fixture.objects.tracked(offer));
+        try fixture.sendClipboard(try clipboard.destroy(&fixture.connection.objects, handle, &bytes));
+    const fence = try fixture.connection.objects.createSync();
+    try testing.expect(fixture.connection.objects.tracked(offer));
     try fixture.request(display, 0, &.{fence.id}, &.{}); // sync
     try fixture.until(.{ .deleted = fence });
-    try testing.expect(!fixture.objects.tracked(offer));
-    try testing.expectError(error.InvalidObject, fixture.objects.requestId(offer));
+    try testing.expect(!fixture.connection.objects.tracked(offer));
+    try testing.expectError(error.InvalidObject, fixture.connection.objects.requestId(offer));
 }
