@@ -5,7 +5,7 @@ window API. No production module imports these utilities.
 
 ## Build
 
-From `wattle-window/`, select `native`, `libwayland` and `all` in separate
+From `wattle-window/`, select `wattle`, `libwayland` and `all` in separate
 builds for the complete matrix:
 
 ```sh

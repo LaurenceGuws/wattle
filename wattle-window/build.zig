@@ -1,6 +1,6 @@
 const std = @import("std");
 /// Compile only the selected transport implementations.
-pub const BackendSet = enum { all, native, libwayland };
+pub const BackendSet = enum { all, wattle, libwayland };
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -76,7 +76,7 @@ pub fn build(b: *std.Build) void {
             addImeTest(b, test_step, target, optimize, zig_client, wire, protocols, socket_proof, abi, false, resources);
         }
     }
-    if (backends != .native) {
+    if (backends != .wattle) {
         const abi = b.addTranslateC(.{ .root_source_file = b.path("src/role_abi.h"), .target = target, .optimize = optimize });
         abi.addIncludePath(b.path("protocols"));
         abi.linkSystemLibrary("wayland-client", .{});
@@ -108,14 +108,14 @@ pub fn build(b: *std.Build) void {
     }
     if (backends == .all) {
         const selection = b.createModule(.{ .root_source_file = b.path("src/package_selection_tests.zig"), .target = target, .optimize = optimize, .link_libc = true });
-        selection.addImport("zig-cpu", b.modules.get("wattle_window_native_cpu").?);
+        selection.addImport("zig-cpu", b.modules.get("wattle_window_cpu").?);
         selection.addImport("lib-cpu", b.modules.get("wattle_window_libwayland_cpu").?);
         selection.addImport("socket-proof", socket_proof);
         const opts = b.addOptions();
         opts.addOption(bool, "input", input_enabled);
         selection.addOptions("selection", opts);
         if (input_enabled) {
-            selection.addImport("zig-input", b.modules.get("wattle_window_native").?);
+            selection.addImport("zig-input", b.modules.get("wattle_window").?);
             selection.addImport("lib-input", b.modules.get("wattle_window_libwayland").?);
         }
         addTest(b, test_step, selection);
@@ -130,29 +130,29 @@ pub fn build(b: *std.Build) void {
     const sim_module = b.createModule(.{ .root_source_file = b.path("simulation/main.zig"), .target = target, .optimize = optimize, .link_libc = true });
     const sim_options = b.addOptions();
     sim_options.addOption(bool, "zig", backends != .libwayland);
-    sim_options.addOption(bool, "libwayland", backends != .native);
+    sim_options.addOption(bool, "libwayland", backends != .wattle);
     sim_options.addOption(bool, "input", input_enabled);
     sim_module.addOptions("selection", sim_options);
     sim_module.addImport("harness", harness);
     if (backends != .libwayland) {
-        sim_module.addImport("zig-cpu", b.modules.get("wattle_window_native_cpu").?);
-        if (input_enabled) sim_module.addImport("zig-input", b.modules.get("wattle_window_native").?);
+        sim_module.addImport("zig-cpu", b.modules.get("wattle_window_cpu").?);
+        if (input_enabled) sim_module.addImport("zig-input", b.modules.get("wattle_window").?);
     }
-    if (backends != .native) {
+    if (backends != .wattle) {
         sim_module.addImport("lib-cpu", b.modules.get("wattle_window_libwayland_cpu").?);
         if (input_enabled) sim_module.addImport("lib-input", b.modules.get("wattle_window_libwayland").?);
     }
     const sim_test_module = b.createModule(.{ .root_source_file = b.path("simulation/reactor_tests.zig"), .target = target, .optimize = optimize, .link_libc = true });
     sim_test_module.addOptions("selection", sim_options);
     sim_test_module.addImport("socket-proof", socket_proof);
-    if (backends != .libwayland) sim_test_module.addImport("zig-cpu", b.modules.get("wattle_window_native_cpu").?);
-    if (backends != .native) sim_test_module.addImport("lib-cpu", b.modules.get("wattle_window_libwayland_cpu").?);
+    if (backends != .libwayland) sim_test_module.addImport("zig-cpu", b.modules.get("wattle_window_cpu").?);
+    if (backends != .wattle) sim_test_module.addImport("lib-cpu", b.modules.get("wattle_window_libwayland_cpu").?);
     addTest(b, test_step, sim_test_module);
-    const sim_exe = b.addExecutable(.{ .name = b.fmt("wattle-window-sim-{s}{s}", .{ @tagName(backends), if (input_enabled) "" else "-cpu" }), .root_module = sim_module, .use_llvm = true, .use_lld = false });
+    const sim_exe = b.addExecutable(.{ .name = b.fmt("wattle-window-sim-{s}{s}", .{ if (backends == .wattle) "native" else @tagName(backends), if (input_enabled) "" else "-cpu" }), .root_module = sim_module, .use_llvm = true, .use_lld = false });
     sim.dependOn(&b.addInstallArtifact(sim_exe, .{}).step);
     const bench = b.step("bench-build", "Build opt-in matched transport benchmark binaries");
     for ([_][]const u8{ "native", "libwayland" }) |lane| {
-        const selected = b.modules.get(b.fmt("wattle_window_{s}_cpu", .{lane})) orelse continue;
+        const selected = b.modules.get(if (std.mem.eql(u8, lane, "native")) "wattle_window_cpu" else "wattle_window_libwayland_cpu") orelse continue;
         const bench_module = b.createModule(.{ .root_source_file = b.path("simulation/benchmark.zig"), .target = target, .optimize = optimize, .link_libc = true });
         bench_module.addImport("bench-api", selected);
         bench_module.addImport("harness", harness);
@@ -199,13 +199,13 @@ fn addImeTest(b: *std.Build, step: *std.Build.Step, target: std.Build.ResolvedTa
 }
 
 fn addConsumerModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, lane: []const u8, client: *std.Build.Module, wire: *std.Build.Module, protocols: *std.Build.Module, xkb: ?*std.Build.Module, model: *std.Build.Module, entries: *std.Build.Step.WriteFile) void {
-    const cpu = b.addModule(b.fmt("wattle_window_{s}_cpu", .{lane}), .{ .root_source_file = entries.addCopyFile(b.path("src/cpu.zig"), b.fmt("{s}_cpu.zig", .{lane})), .target = target, .optimize = optimize });
+    const cpu = b.addModule(if (std.mem.eql(u8, lane, "native")) "wattle_window_cpu" else "wattle_window_libwayland_cpu", .{ .root_source_file = entries.addCopyFile(b.path("src/cpu.zig"), b.fmt("{s}_cpu.zig", .{lane})), .target = target, .optimize = optimize });
     cpu.addImport("client", client);
     cpu.addImport("wire", wire);
     cpu.addImport("protocols", protocols);
     cpu.addImport("window-model", model);
     const abi = xkb orelse return;
-    const input = b.addModule(b.fmt("wattle_window_{s}", .{lane}), .{ .root_source_file = entries.addCopyFile(b.path("src/root.zig"), b.fmt("{s}_input.zig", .{lane})), .target = target, .optimize = optimize });
+    const input = b.addModule(if (std.mem.eql(u8, lane, "native")) "wattle_window" else "wattle_window_libwayland", .{ .root_source_file = entries.addCopyFile(b.path("src/root.zig"), b.fmt("{s}_input.zig", .{lane})), .target = target, .optimize = optimize });
     input.addImport("client", client);
     input.addImport("wire", wire);
     input.addImport("protocols", protocols);

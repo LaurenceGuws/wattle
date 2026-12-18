@@ -146,7 +146,7 @@ pub fn build(b: *std.Build) void {
             }
         }
     }
-    if (b.modules.get("wattle_platform") == null or (b.modules.get("wattle_window_native") == null and b.modules.get("wattle_window_libwayland") == null))
+    if (b.modules.get("wattle_platform") == null or (b.modules.get("wattle_window") == null and b.modules.get("wattle_window_libwayland") == null))
         clipboard_step.dependOn(&b.addFail("Clipboard tests require Platform and input-enabled Window").step);
     if (target.result.os.tag == .linux) {
         const utility_tests = b.addTest(.{ .root_module = b.createModule(.{

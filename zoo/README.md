@@ -52,7 +52,7 @@ authority refuses before opening a connection. No SDL, GPU or
 clipboard-manager privilege is required.
 
 ```sh
-zig build clipboard-lab-build -Dwindow-backends=native -Doptimize=ReleaseFast
+zig build clipboard-lab-build -Dwindow-backends=wattle -Doptimize=ReleaseFast
 python -B zoo/clipboard_live.py --binary zig-out/bin/wattle-clipboard-lab \
   --fixture-root /path/to/frozen-snowman \
   --fixture-manifest /path/to/four-file-fixture.sha256 \

@@ -11,11 +11,11 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     const render = b.modules.get("wattle_render");
     const image = b.modules.get("wattle_image");
     const ui = b.modules.get("wattle_ui");
-    const window = b.modules.get("wattle_window_native_cpu");
+    const window = b.modules.get("wattle_window_cpu");
     const lab_build = b.step("clipboard-lab-build", "Build the selected private interactive Clipboard Lab transports");
     if (render != null and image != null and ui != null and target.result.os.tag == .linux and
         b.modules.get("wattle_platform") != null and
-        (b.modules.get("wattle_window_native") != null or b.modules.get("wattle_window_libwayland") != null))
+        (b.modules.get("wattle_window") != null or b.modules.get("wattle_window_libwayland") != null))
     {
         for ([_][]const u8{ "native", "libwayland" }) |lane| {
             const selected_window = b.modules.get(b.fmt("wattle_window_{s}", .{lane})) orelse continue;

@@ -67,7 +67,7 @@ builds. Normal build installs no executable and launches no compositor.
 ```sh
 zig build check -Doptimize=ReleaseSafe
 zig build check -Doptimize=ReleaseFast
-zig build test -Dbackends=native -Dinput=false
+zig build test -Dbackends=wattle -Dinput=false
 ```
 
 Run `check` from the source Git checkout; fetched dependency consumers
@@ -80,15 +80,15 @@ manifest. Example module selection from such a pinned dependency:
 const window = b.dependency("wattle_window", .{
     .target = target,
     .optimize = optimize,
-    .backends = .native,
+    .backends = .wattle,
     .input = true,
 });
-app.addImport("wattle_window", window.module("wattle_window_native"));
+app.addImport("wattle_window", window.module("wattle_window"));
 ```
 
-The four exports are `wattle_window_native`, `wattle_window_libwayland`,
-`wattle_window_native_cpu`, and `wattle_window_libwayland_cpu`. The build
-option `-Dbackends=native|libwayland|all` selects the transport graph;
+The four exports are `wattle_window`, `wattle_window_libwayland`,
+`wattle_window_cpu`, and `wattle_window_libwayland_cpu`. The build
+option `-Dbackends=wattle|libwayland|all` selects the transport graph;
 `-Dinput=false` excludes input modules and tests. CPU entrypoints export
 connection/domain, generated protocols, geometry, `Window`, `LayerSurface` and `StaticBuffer`. A noninteractive
 `LayerSurface` binds to one caller-selected output and stacking layer.

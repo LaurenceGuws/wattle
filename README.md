@@ -53,7 +53,7 @@ all and runs `check` in ReleaseSafe. Tests do not require a running compositor.
 zig build check
 zig build check -Doptimize=ReleaseFast
 zig build check -Dpackages=render
-zig build test -Dpackages=window -Dwindow-backends=native -Dwindow-input=false
+zig build test -Dpackages=window -Dwindow-backends=wattle -Dwindow-input=false
 ```
 
 Repeat `-Dpackages=NAME` for multiple selections. UI includes its exact
@@ -90,12 +90,12 @@ const wattle = b.dependency("wattle", .{
     .target = target,
     .optimize = optimize,
     .packages = @as([]const []const u8, &.{ "ui", "image", "window" }),
-    .@"window-backends" = .native,
+    .@"window-backends" = .wattle,
 });
 app.addImport("wattle_render", wattle.module("wattle_render"));
 app.addImport("wattle_ui", wattle.module("wattle_ui"));
 app.addImport("wattle_image", wattle.module("wattle_image"));
-app.addImport("wattle_window", wattle.module("wattle_window_native"));
+app.addImport("wattle_window", wattle.module("wattle_window"));
 ```
 
 Read the selected package README for its API and ownership contract.
