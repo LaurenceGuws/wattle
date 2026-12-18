@@ -5,6 +5,13 @@ renderer, image decoder and UI components. One semantic window model with
 explicit choice of Zig wire transport or libwayland per connection, no implicit
 fallback or live transport switch.
 
+The separate Linux module `wattle_data_control` owns one dedicated clipboard
+control connection and discovers the exact seat by name. Callers drive
+its readiness loop, classify offered MIME types and decide when to receive
+or publish. Offers, sources and round-trip fences are separate lifetime
+tokens. Callers own every delivered send descriptor and their payload
+storage; they never encode or dispatch Wayland requests.
+
 ## Owned Wayland client
 
 Select `-Dpackages=wayland_client` from the Wattle distribution to use only

@@ -31,6 +31,14 @@ pub fn build(b: *std.Build) void {
     const input_enabled = b.option(bool, "input", "Include input/XKB modules and tests") orelse true;
     const test_step = b.step("test", "Run the selected window/transport qualification graph");
     addTest(b, test_step, bindings);
+    if (target.result.os.tag == .linux) {
+        const data_control = b.addModule("wattle_data_control", .{
+            .root_source_file = b.path("src/data_control.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        addTest(b, test_step, data_control);
+    }
     const resources = b.createModule(.{ .root_source_file = b.path("src/resources.zig"), .target = target, .optimize = optimize });
     const socket_proof = b.createModule(.{ .root_source_file = b.path("src/socket_test_support.zig"), .target = target, .optimize = optimize });
     const xkb = if (input_enabled) b.addTranslateC(.{ .root_source_file = b.path("src/input_abi.h"), .target = target, .optimize = optimize }) else null;
