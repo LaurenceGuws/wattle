@@ -1127,13 +1127,34 @@ test "terminal wire loss cannot invent a compositor release" {
         try testing.expectEqual(window.DmaBufStatus.ready, try s.dmabufStatus(id));
         // A synthetic already-completed producer and a controlled peer's
         // accepted buffer exercise the real window/DRM release contract.
-        const write: window.DmaBufWrite = .{ .source = plane.source, .serial = 1 };
-        try s.presentDmaBuf(offer, id, write, -1);
+        const xdg_id = s.xdg_surface.?.id;
+        try s.presentDmaBuf(offer, id, .{ .source = plane.source, .serial = 1 }, -1);
+        try testing.expectEqual(@as(usize, 1), requestCount(d, xdg_id, 3));
         try DmaPeer.flushMetadata(&f);
-        try testing.expect(try peer.?.node.ready(peer.?.handle, 1, 0));
-        try testing.expect(!try peer.?.node.ready(peer.?.handle, 2, 0));
+        try f.frame(s);
+        try peer.?.node.importSyncFile(peer.?.handle, 2, -1);
+        try s.presentDmaBuf(offer, id, .{ .source = plane.source, .serial = 2 }, -1);
+        try testing.expectEqual(@as(usize, 0), requestCount(d, xdg_id, 3));
+        try DmaPeer.flushMetadata(&f);
+        try f.frame(s);
+        try peer.?.node.importSyncFile(peer.?.handle, 4, -1);
+
+        // Change the logical geometry while retaining the same physical buffer.
+        try f.event(s.surface.id, &wl.Surface.interface, 2, &.{.{ .int = 2 }});
+        try f.topConfigure(s, 8, 8);
+        try f.topAck(s, 2);
+        const write: window.DmaBufWrite = .{ .source = plane.source, .serial = 3 };
+        try s.presentDmaBuf(offer, id, write, -1);
+        try testing.expectEqual(@as(usize, 1), requestCount(d, xdg_id, 3));
+        const offset = try requestOffset(d, xdg_id, 3);
+        const bytes = d.conn.testSession().pending().bytes;
+        try testing.expectEqual(@as(u32, 8), std.mem.readInt(u32, bytes[offset + 16 ..][0..4], @import("builtin").cpu.arch.endian()));
+        try testing.expectEqual(@as(u32, 8), std.mem.readInt(u32, bytes[offset + 20 ..][0..4], @import("builtin").cpu.arch.endian()));
+        try DmaPeer.flushMetadata(&f);
+        try testing.expect(try peer.?.node.ready(peer.?.handle, 5, 0));
+        try testing.expect(!try peer.?.node.ready(peer.?.handle, 6, 0));
         const token = (try s.dmabufReleaseInterest(id)) orelse return error.MissingInterest;
-        try testing.expectEqual(@as(u64, 2), token.point);
+        try testing.expectEqual(@as(u64, 6), token.point);
         try testing.expect(!try s.dmabufObserveRelease(token));
         // The peer ceases wire communication but retains its kernel
         // reference. Real socket EOF poisons transport, not the timeline.

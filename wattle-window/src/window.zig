@@ -1094,6 +1094,7 @@ fn model(comptime client: type, comptime Input: type) type {
             presents: u64 = 0,
             buffer_scale: i32 = 1,
             dma_viewport_destination: ?Extent = null,
+            dma_window_geometry: ?Extent = null,
             // Exactly one publication owner; no SHM/WSI mixing.
             mode: enum { cpu, wsi, dmabuf } = .cpu,
             dma: if (has_dmabuf) ?*Dma.Role else void = if (has_dmabuf) null else {},
@@ -1749,7 +1750,12 @@ fn model(comptime client: type, comptime Input: type) type {
                         try vp.setDestination(req, @intCast(size.width), @intCast(size.height));
                     } else try vp.setDestination(req, -1, -1);
                 }
-                if (s.xdg_surface) |xs| try xs.setWindowGeometry(req, 0, 0, @intCast(logical.width), @intCast(logical.height));
+                // XDG geometry is sticky after commit. This role owns all
+                // attached bounds; a scale-only change preserves logical size.
+                if (s.xdg_surface) |xs| {
+                    if (!std.meta.eql(s.dma_window_geometry, @as(?Extent, logical)))
+                        try xs.setWindowGeometry(req, 0, 0, @intCast(logical.width), @intCast(logical.height));
+                }
                 const cb = try s.surface.frame(req);
                 try d.conn.setListener(cb, s, onFrame);
                 s.callback = cb;
@@ -1759,6 +1765,7 @@ fn model(comptime client: type, comptime Input: type) type {
                 role.committed(id, write, points);
                 s.buffer_scale = buffer_scale;
                 s.dma_viewport_destination = destination;
+                if (s.xdg_surface != null) s.dma_window_geometry = logical;
                 s.last_layout = layout;
                 s.presents += 1;
                 s.dirty = false;
