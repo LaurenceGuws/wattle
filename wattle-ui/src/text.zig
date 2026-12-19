@@ -130,6 +130,13 @@ pub fn PainterFor(comptime Owner: type, comptime DrawingCanvas: type) type {
             self.state().reset();
         }
 
+        /// Height of the configured font line in the same logical units as draw.
+        /// Drawing places the font baseline relative to the supplied line top.
+        pub fn lineHeight(self: *PainterType) f32 {
+            const impl = self.state();
+            return @as(f32, @floatFromInt(impl.metrics.line_height)) / impl.logical_scale;
+        }
+
         /// Measure the shaped advance of the first 512 scalars of one line.
         pub fn width(self: *PainterType, bytes: []const u8) !f32 {
             return self.state().width(bytes);
@@ -633,6 +640,12 @@ test "retained glyph draw matches the original borrowed Howl Text mask at fracti
     const painter = try Painter.init(std.testing.allocator, renderer, .{ .font_size = 16, .scale = 1.25 });
     defer painter.deinit();
     const impl = painter.state();
+    try std.testing.expectApproxEqAbs(
+        @as(f32, @floatFromInt(impl.font.metrics().line_height)),
+        painter.lineHeight() * 1.25,
+        0.0001,
+    );
+    try std.testing.expectEqual(@as(u32, 0), renderer.usage().textures);
     const run = try impl.shape("W");
     try std.testing.expectEqual(@as(usize, 1), run.glyphs.len);
     const glyph = run.glyphs[0];
