@@ -31,7 +31,6 @@ const Cluster = struct {
     candidates: Set,
     chosen: ?script.Script,
     unconstrained: bool,
-    emoji: bool,
     level: u8,
     face: u8,
 };
@@ -131,7 +130,7 @@ pub const Plan = struct {
             var unconstrained = true;
             var preferred: ?script.Script = null;
             var level: ?u8 = null;
-            var emoji = false;
+            var prefer_common = false;
             for (self.cp[first..end], resolved.levels[first..end]) |scalar, embedding| {
                 if (embedding == bidi.removed_level) {
                     if (!admitsRemoved(scalar)) return error.UnsupportedFormatting;
@@ -140,9 +139,20 @@ pub const Plan = struct {
                         if (prior != embedding) return error.SplitGraphemeLevel;
                     } else level = embedding;
                 }
-                emoji = emoji or (try unicode.property(scalar)) == .extended_pictographic;
+                prefer_common = prefer_common or (try unicode.property(scalar)) == .extended_pictographic;
                 const p = try script.properties(scalar);
-                if (p.primary == .zzzz) return error.UnknownScript;
+                if (p.primary == .zzzz) {
+                    // Private-use scalars have font-defined glyphs but no
+                    // Unicode script. Treat them as Common for shaping only;
+                    // the exact source, bidi levels and face checks stay intact.
+                    switch (scalar) {
+                        0xe000...0xf8ff, 0xf0000...0xffffd, 0x100000...0x10fffd => {
+                            prefer_common = true;
+                            continue;
+                        },
+                        else => return error.UnknownScript,
+                    }
+                }
                 if (p.extensions.len == 1 and (p.extensions[0] == .zyyy or p.extensions[0] == .zinh)) continue;
                 if (preferred == null and p.primary != .zyyy and p.primary != .zinh) preferred = p.primary;
                 candidates.setIntersection(Set.initMany(p.extensions));
@@ -151,7 +161,7 @@ pub const Plan = struct {
             if (candidates.count() == 0) return error.ConflictingScripts;
             const face = (try font.faceFor(self.scalars[first..end])) orelse return error.MissingGlyph;
             var chosen: ?script.Script = null;
-            if (emoji and unconstrained) {
+            if (prefer_common and unconstrained) {
                 chosen = .zyyy;
             } else if (candidates.count() == 1) {
                 var options = candidates.iterator();
@@ -159,7 +169,7 @@ pub const Plan = struct {
             } else if (preferred) |p| {
                 if (candidates.contains(p)) chosen = p;
             }
-            self.clusters[n] = .{ .start = @intCast(first), .end = @intCast(end), .candidates = candidates, .chosen = chosen, .unconstrained = unconstrained, .emoji = emoji, .level = level orelse return error.UnattachedControl, .face = face };
+            self.clusters[n] = .{ .start = @intCast(first), .end = @intCast(end), .candidates = candidates, .chosen = chosen, .unconstrained = unconstrained, .level = level orelse return error.UnattachedControl, .face = face };
             n += 1;
             first = end;
         }
@@ -167,7 +177,7 @@ pub const Plan = struct {
         // Explicit policy: inherit a compatible previous script within
         // the resolved level; otherwise the next compatible concrete
         // script. Do not resolve a nontrivial ambiguous extension by ID.
-        // Emoji stays Common rather than borrowing text script context.
+        // Emoji and unconstrained private-use glyphs stay Common.
         for (clusters, 0..) |*c, i| {
             if (c.chosen != null) continue;
             if (i > 0 and clusters[i - 1].level == c.level) {

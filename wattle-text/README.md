@@ -133,8 +133,9 @@ font discovery, clipping, keyboard policy, IME or rendering is implied.
 The planner preserves extended graphemes and shaping context, including
 attached joiners removed from bidi ordering. It intersects concrete
 Script_Extensions constraints across each grapheme and selects compatible
-neighboring script context within an embedding level. Common emoji
-remain Common. Same-level paired Common brackets use the opener's
+neighboring script context within an embedding level. Emoji and
+unconstrained private-use glyphs shape as Common, with exact configured
+font coverage. Same-level paired Common brackets use the opener's
 script. Each grapheme uses ordered configured face selection; compatible
 ASCII spaces may reuse an adjacent same-script/level face with exact
 coverage. Printable ASCII with full primary coverage has a direct

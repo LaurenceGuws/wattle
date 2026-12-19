@@ -246,3 +246,29 @@ test "maximum admitted scalar and visual run inventory remains bounded" {
     try testing.expectEqual(@as(u32, input.len), (try value.hitTest(-1)).byte);
     try testing.expectEqual(@as(u32, 0), (try value.hitTest(std.math.maxInt(i64))).byte);
 }
+
+test "private-use icon retains the original glyph and caret boundaries" {
+    const font = try text.FontSet.init(testing.allocator, .{ .primary = fonts.primary_font, .fallbacks = &.{fonts.symbol_font}, .size = .{ .pixels = 20 } });
+    defer font.deinit();
+    const shaper = try text.ShapeBuffer.init(testing.allocator, visual.max_glyphs);
+    defer shaper.deinit();
+    var f: Fixture = .{};
+    try f.init();
+    const value = try f.storage.prepare(font, shaper, &f.scratch, "a\u{ebca}z", .{});
+    const drawing = try value.drawing(font);
+    try testing.expect(try value.complete());
+    try testing.expectEqual(@as(usize, 3), drawing.runs.len);
+    try testing.expectEqualStrings("Zyyy", &drawing.runs[1].script);
+    try testing.expectEqual(try font.glyphForCodepoint(1, 0xebca), drawing.glyphs[drawing.runs[1].glyph_first].id);
+    try testing.expectEqual(@as(u8, 1), drawing.runs[1].face_index);
+    const left = try value.caret(1, .downstream);
+    const right = try value.caret(4, .upstream);
+    try testing.expect(left.x < right.x);
+    try testing.expectEqual(@as(u32, 1), (try value.hitTest(left.x)).byte);
+    try testing.expectEqual(@as(u32, 4), (try value.hitTest(right.x)).byte);
+    var intervals: [1]visual.Interval = undefined;
+    try testing.expectEqualSlices(visual.Interval, &.{.{ .left = left.x, .right = right.x }}, try value.selection(1, 4, &intervals));
+    try testing.expectError(error.UnavailableCaret, value.caret(2, .downstream));
+    try testing.expectError(error.MissingGlyph, f.storage.prepare(font, shaper, &f.scratch, "a\u{10fffd}z", .{}));
+    try testing.expectError(error.UnknownScript, f.storage.prepare(font, shaper, &f.scratch, "a\u{378}z", .{}));
+}
