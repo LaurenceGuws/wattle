@@ -222,6 +222,8 @@ fn model(comptime client: type, comptime Input: type) type {
                 // Opposing anchors let the compositor configure this axis.
                 fill_width: bool = false,
                 fill_height: bool = false,
+                // Opt in to caller-controlled changes after configuration.
+                keyboard_mutable: bool = false,
             },
             /// One non-grabbing, pointer-only child of a mapped layer on this display.
             layer_popup: struct { parent: *Surface, placement: PopupPlacement },
@@ -1142,6 +1144,7 @@ fn model(comptime client: type, comptime Input: type) type {
             toplevel: ?xdg.Toplevel = null,
             layer: ?zwlr.LayerSurfaceV1 = null,
             layer_keyboard: bool = false,
+            layer_keyboard_mutable: bool = false,
             popup: ?xdg.Popup = null,
             popup_parent: ?*Surface = null,
             popup_token: u32 = 0,
@@ -1238,7 +1241,7 @@ fn model(comptime client: type, comptime Input: type) type {
                 d.surfaces[slot] = s;
                 if (comptime Input != void) d.input.register(slot, s.surface, switch (role) {
                     .toplevel => true,
-                    .layer => |l| l.keyboard != .none,
+                    .layer => |l| l.keyboard != .none or l.keyboard_mutable,
                     .layer_popup => false,
                 });
                 return s;
@@ -1353,6 +1356,7 @@ fn model(comptime client: type, comptime Input: type) type {
                         try s.layer.?.setExclusiveZone(req, l.exclusive_zone);
                         try s.layer.?.setKeyboardInteractivity(req, l.keyboard);
                         s.layer_keyboard = l.keyboard != .none;
+                        s.layer_keyboard_mutable = l.keyboard_mutable;
                         try s.layer.?.setMargin(req, l.margin[0], l.margin[1], l.margin[2], l.margin[3]);
                     },
                     .layer_popup => |popup| {
@@ -1368,6 +1372,22 @@ fn model(comptime client: type, comptime Input: type) type {
                     },
                 }
                 try s.surface.commit(req);
+            }
+
+            /// Change the keyboard policy of a configured, opted-in layer.
+            /// The commit requests policy only; the compositor delivers actual
+            /// keyboard enter/leave independently.
+            pub fn setLayerKeyboard(s: *Surface, exclusive: bool) !void {
+                const d = s.display;
+                try d.available();
+                const role = s.layer orelse return error.RoleUnavailable;
+                if (!s.layer_keyboard_mutable or s.closed or s.presents == 0) return error.InvalidLayerPolicy;
+                if (s.layer_keyboard == exclusive) return;
+                if (s.popupChild() != null) return error.PopupChildLive;
+                const req = d.conn.requests();
+                try role.setKeyboardInteractivity(req, if (exclusive) .exclusive else .none);
+                try s.surface.commit(req);
+                s.layer_keyboard = exclusive;
             }
 
             fn popupChild(s: *const Surface) ?*Surface {

@@ -338,6 +338,14 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
             p.* = undefined;
         }
 
+        /// Write the canonical XKB name for a translated key symbol.
+        pub fn keyName(symbol: u32, storage: []u8) ?[]const u8 {
+            if (storage.len == 0) return null;
+            const size = xkb.xkb_keysym_get_name(symbol, storage.ptr, storage.len);
+            if (size <= 0 or size >= storage.len) return null;
+            return storage[0..@intCast(size)];
+        }
+
         /// Admit an exact surface target and its keyboard eligibility.
         pub fn register(p: *Self, slot: usize, surface: wl.Surface, keyboard: bool) void {
             std.debug.assert(slot < p.targets.len and p.targets[slot] == null);
