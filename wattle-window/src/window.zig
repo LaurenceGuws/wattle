@@ -210,6 +210,9 @@ fn model(comptime client: type, comptime Input: type) type {
                 exclusive_zone: i32,
                 keyboard: zwlr.LayerSurfaceV1.KeyboardInteractivity,
                 margin: [4]i32,
+                // Opposing anchors let the compositor configure this axis.
+                fill_width: bool = false,
+                fill_height: bool = false,
             },
             /// One non-grabbing, pointer-only child of a mapped layer on this display.
             layer_popup: struct { parent: *Surface, placement: PopupPlacement },
@@ -1136,7 +1139,9 @@ fn model(comptime client: type, comptime Input: type) type {
                         if (d.layers == null) return error.RoleUnavailable;
                         if (l.output) |target| if (d.outputIndex(target) == null) return error.InvalidOutput;
                         // v1 layer-shell does not admit on_demand keyboard mode.
-                        if (@backingInt(l.keyboard) > 1 or @backingInt(l.level) > 3 or l.exclusive_zone < -1)
+                        if (@backingInt(l.keyboard) > 1 or @backingInt(l.level) > 3 or l.exclusive_zone < -1 or
+                            (l.fill_width and !(l.anchor.left and l.anchor.right)) or
+                            (l.fill_height and !(l.anchor.top and l.anchor.bottom)))
                             return error.InvalidLayerPolicy;
                     },
                     .layer_popup => |popup| {
@@ -1280,7 +1285,11 @@ fn model(comptime client: type, comptime Input: type) type {
                     .layer => |l| {
                         s.layer = try d.layers.?.getLayerSurface(req, s.surface, l.output, l.level, l.namespace);
                         try d.conn.setListener(s.layer.?, s, onLayer);
-                        try s.layer.?.setSize(req, requested.width, requested.height);
+                        try s.layer.?.setSize(
+                            req,
+                            if (l.fill_width) 0 else requested.width,
+                            if (l.fill_height) 0 else requested.height,
+                        );
                         try s.layer.?.setAnchor(req, l.anchor);
                         try s.layer.?.setExclusiveZone(req, l.exclusive_zone);
                         try s.layer.?.setKeyboardInteractivity(req, l.keyboard);
