@@ -44,6 +44,13 @@ consumes at most 512 scalars with 1024 glyph storage. Single-line width/draw
 use that prefix, and wrapped lines split at the scalar cap rather than
 consume unshaped tail text.
 
+With visual layout enabled, `field_line.Cache(bytes)` retains one editable
+line at a stable address. Use its display offsets for caret placement and
+its hit test to recover original byte positions, including across missing
+glyph substitution. Cache storage, font lifetime, and field behavior remain
+caller-owned. `drawVisualPixelAligned` paints those same retained glyphs
+without filtering the cached masks between physical pixels.
+
 Use `drawPixelAligned` for labels that should preserve the native raster on
 the destination grid. It rounds individual glyph origins in the full canvas
 viewport, not logical coordinates, and does not round the shaping advances.

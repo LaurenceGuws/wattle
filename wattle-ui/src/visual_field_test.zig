@@ -228,3 +228,30 @@ test "path painter matches copied font pixels and owns its lifetime" {
     try testing.expectError(error.InvalidTextScale, ui.Painter.initPath(a, r, .{ .font_size = 0, .primary = path }));
     try testing.expectError(error.FontOpen, ui.Painter.initPath(a, r, .{ .font_size = 15, .primary = "/wattle/nonexistent/font.ttf" }));
 }
+
+test "retained field cache shares source caret and hit across a missing grapheme" {
+    const renderer = try render.Renderer.init(testing.allocator, .{ .limits = .{
+        .max_textures = 8,
+        .max_texture_bytes = 65536,
+        .max_total_texture_bytes = 1024 * 1024,
+    } });
+    defer renderer.deinit();
+    const painter = try ui.Painter.init(testing.allocator, renderer, .{ .font_size = 14, .scale = 1.5 });
+    defer painter.deinit();
+    const cache = try testing.allocator.create(ui.field_line.Cache(128));
+    defer testing.allocator.destroy(cache);
+    try cache.init();
+    const source = "a漢e\xcc\x81";
+    const line = try cache.prepare(painter, source);
+    const warm = try cache.prepare(painter, source);
+    try testing.expectEqual(line.generation, warm.generation);
+    const display_at = try cache.displayOffset(4);
+    try testing.expectEqual(@as(u32, 2), display_at);
+    const caret = try warm.caret(display_at, .downstream);
+    try testing.expectEqual(@as(u32, 4), (try cache.hit(painter.logicalPosition(caret.x) * 1.5)).byte);
+    const cold = try cache.prepare(painter, "shorter");
+    try testing.expect(cold.generation != line.generation);
+    try testing.expectError(error.RetiredLayout, line.width());
+    try testing.expectEqual(@as(f32, 10), ui.field_line.reveal(51, 30, 20, 0));
+    try testing.expectEqual(@as(f32, 10), ui.field_line.reveal(51, 24, 20, 10));
+}

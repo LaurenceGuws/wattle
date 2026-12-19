@@ -29,6 +29,8 @@ pub const RowLayout = @import("row_layout.zig").RowLayout;
 pub const Menu = @import("menu.zig").Menu;
 /// Committed and preedit text presentation.
 pub const TextField = @import("text_field.zig").TextField;
+/// Shared retention, source offsets and click mapping for shaped editable lines.
+pub const field_line = @import("field_line.zig");
 /// Explicit display-only missing-grapheme substitution (visual-layout selection).
 pub const display = @import("wattle_ui_display");
 

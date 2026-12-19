@@ -211,13 +211,22 @@ pub fn PainterFor(comptime Owner: type, comptime DrawingCanvas: type) type {
 
         /// Draw the exact retained glyphs and visual pen positions.
         pub fn drawVisual(self: *PainterType, canvas: DrawingCanvas, value: visual.Line, color: render.Rgb, x: f32, y: f32) !void {
+            return self.drawVisualImpl(canvas, value, color, x, y, false);
+        }
+
+        /// Draw the same retained visual line using destination pixel-aligned masks.
+        pub fn drawVisualPixelAligned(self: *PainterType, canvas: DrawingCanvas, value: visual.Line, color: render.Rgb, x: f32, y: f32) !void {
+            return self.drawVisualImpl(canvas, value, color, x, y, true);
+        }
+
+        fn drawVisualImpl(self: *PainterType, canvas: DrawingCanvas, value: visual.Line, color: render.Rgb, x: f32, y: f32, comptime pixel_aligned: bool) !void {
             const impl = self.state();
             try impl.validateCanvas(canvas);
             const drawing = try value.drawing(impl.font);
             if (canvas.clip == null) return;
             try validatePosition(x, y);
             for (drawing.runs) |run| {
-                try impl.drawRun(canvas, .{ .face_index = run.face_index, .glyphs = drawing.glyphs[run.glyph_first..run.glyph_after] }, color, x + self.logicalPosition(run.x), y, false);
+                try impl.drawRun(canvas, .{ .face_index = run.face_index, .glyphs = drawing.glyphs[run.glyph_first..run.glyph_after] }, color, x + self.logicalPosition(run.x), y, pixel_aligned);
             }
         }
 
