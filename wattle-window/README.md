@@ -53,8 +53,11 @@ outside-click dismissal. On dismiss, the caller releases the parent lease.
 
 `repositionPopup` requires advertised XDG shell v3. New geometry becomes
 drawable only after the latest reposition token and configure are received.
-Destroy the popup before its parent. Compositor dismissal retires popup input;
-the caller still consumes the local surface with `destroy`.
+Use `.nested_popup` for one non-grabbing child of a mapped popup on the
+same display. It uses the parent's XDG surface and the same parent-local
+positioner contract. The original layer keeps any explicit keyboard lease.
+Compositor dismissal retires input throughout the popup chain. Destroy
+children before parents to consume the local surfaces.
 
 ## Build and consume
 

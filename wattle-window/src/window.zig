@@ -233,6 +233,11 @@ fn model(comptime client: type, comptime Input: type) type {
                 placement: PopupPlacement,
                 keyboard: enum { pointer_only, parent } = .pointer_only,
             },
+            /// One non-grabbing child of a mapped popup. No new keyboard lease.
+            nested_popup: struct {
+                parent: *Surface,
+                placement: PopupPlacement,
+            },
         };
 
         /// Stable connection, discovery state, optional input and bounded surface owner.
@@ -1227,6 +1232,16 @@ fn model(comptime client: type, comptime Input: type) type {
                         if (parent.popupChild() != null) return error.PopupChildLive;
                         try popup.placement.validate(parent.logical orelse return error.NotConfigured);
                     },
+                    .nested_popup => |popup| {
+                        if (d.wm == null) return error.RoleUnavailable;
+                        const parent = popup.parent;
+                        for (d.surfaces) |entry| {
+                            if (entry == parent) break;
+                        } else return error.InvalidPopupParent;
+                        if (parent.popup == null or parent.closed or parent.presents == 0) return error.InvalidPopupParent;
+                        if (parent.popupChild() != null) return error.PopupChildLive;
+                        try popup.placement.validate(parent.logical orelse return error.NotConfigured);
+                    },
                 }
                 var index: ?usize = null;
                 for (d.surfaces[0..d.limits.surfaces], 0..) |slot, i| {
@@ -1253,7 +1268,7 @@ fn model(comptime client: type, comptime Input: type) type {
                 if (comptime Input != void) d.input.register(slot, s.surface, switch (role) {
                     .toplevel => true,
                     .layer => |l| l.keyboard != .none or l.keyboard_mutable,
-                    .layer_popup => false,
+                    .layer_popup, .nested_popup => false,
                 });
                 return s;
             }
@@ -1370,17 +1385,24 @@ fn model(comptime client: type, comptime Input: type) type {
                         s.layer_keyboard_mutable = l.keyboard_mutable;
                         try s.layer.?.setMargin(req, l.margin[0], l.margin[1], l.margin[2], l.margin[3]);
                     },
-                    .layer_popup => |popup| {
-                        const p = try s.positioner(requested, popup.placement);
+                    .layer_popup, .nested_popup => {
+                        const parent, const placement, const keep_keyboard = switch (role) {
+                            .layer_popup => |popup| .{ popup.parent, popup.placement, popup.keyboard == .parent },
+                            .nested_popup => |popup| .{ popup.parent, popup.placement, false },
+                            // zig-audit: acknowledge unreachable
+                            // reason: This branch only admits the two popup roles.
+                            else => unreachable,
+                        };
+                        const p = try s.positioner(requested, placement);
                         s.xdg_surface = try d.wm.?.getXdgSurface(req, s.surface);
                         try d.conn.setListener(s.xdg_surface.?, s, onXdg);
-                        s.popup = try s.xdg_surface.?.getPopup(req, null, p);
+                        s.popup = try s.xdg_surface.?.getPopup(req, parent.xdg_surface, p);
                         try d.conn.setListener(s.popup.?, s, onPopup);
-                        // Layer shell assigns the parent before the popup's first commit.
-                        try popup.parent.layer.?.getPopup(req, s.popup.?);
+                        // A layer assigns the parent before the popup's first commit.
+                        if (parent.layer) |layer| try layer.getPopup(req, s.popup.?);
                         try p.destroy(req);
-                        s.popup_parent = popup.parent;
-                        s.popup_parent_keyboard = popup.keyboard == .parent;
+                        s.popup_parent = parent;
+                        s.popup_parent_keyboard = keep_keyboard;
                     },
                 }
                 try s.surface.commit(req);
@@ -1466,10 +1488,7 @@ fn model(comptime client: type, comptime Input: type) type {
                     .repositioned => |hint| {
                         if (s.popup_waiting_for == hint.token) s.popup_waiting_for = null;
                     },
-                    .popup_done => {
-                        s.closed = true;
-                        if (comptime Input != void) try s.display.input.forget(c, s.index);
-                    },
+                    .popup_done => try s.closePopupChain(c),
                 }
             }
 
@@ -1545,14 +1564,16 @@ fn model(comptime client: type, comptime Input: type) type {
                         try object.ackConfigure(c.requests(), hint.serial);
                         s.publish(extent);
                     },
-                    .closed => {
-                        s.closed = true;
-                        if (s.popupChild()) |child| {
-                            child.closed = true;
-                            if (comptime Input != void) try s.display.input.forget(c, child.index);
-                        }
-                        if (comptime Input != void) try s.display.input.forget(c, s.index);
-                    },
+                    .closed => try s.closePopupChain(c),
+                }
+            }
+
+            fn closePopupChain(s: *Surface, c: *client.Connection) !void {
+                var next: ?*Surface = s;
+                while (next) |current| : (next = current.popupChild()) {
+                    if (current.closed) continue;
+                    current.closed = true;
+                    if (comptime Input != void) try s.display.input.forget(c, current.index);
                 }
             }
 

@@ -239,6 +239,49 @@ test "layer popup parents before its empty commit; acknowledges and fences the l
     try testing.expectEqual(@as(usize, 0), d.mapped_bytes);
 }
 
+test "nested popup uses its mapped XDG parent and retires child first" {
+    var f: TestPeer = .{};
+    var limits = test_limits;
+    limits.surfaces = 3;
+    try f.init(limits);
+    defer f.deinit();
+    try f.discoverVersion(true, 3);
+    const d = f.display;
+    const layer = try f.layer();
+    const extent: Extent = .{ .width = 8, .height = 6 };
+    const placement: window.PopupPlacement = .{ .x = 7, .y = 0, .width = 1, .height = 6 };
+    try f.event(layer.layer.?.id, &zwlr.LayerSurfaceV1.interface, 0, &.{ .{ .uint = 2 }, .{ .uint = 8 }, .{ .uint = 8 } });
+    try testing.expectEqual(Draw.presented, try layer.draw(@as(u32, 2), paintSolid));
+    try testing.expectError(error.InvalidPopupParent, Surface.create(d, extent, .{ .nested_popup = .{ .parent = layer, .placement = placement } }));
+    const parent = try Surface.create(d, extent, .{ .layer_popup = .{ .parent = layer, .placement = placement } });
+    defer if (d.surfaces[1] == parent) parent.destroy() catch |err| std.debug.panic("parent retirement: {t}", .{err});
+    const role: window.Role = .{ .nested_popup = .{ .parent = parent, .placement = placement } };
+    try testing.expectError(error.InvalidPopupParent, Surface.create(d, extent, role));
+    try popupConfigure(&f, parent, 8, 6);
+    try f.topAck(parent, 3);
+    try testing.expectEqual(Draw.presented, try parent.draw(@as(u32, 3), paintSolid));
+    const child = try Surface.create(d, extent, role);
+    defer if (d.surfaces[2] == child) child.destroy() catch |err| std.debug.panic("child retirement: {t}", .{err});
+    try testing.expectError(error.PopupChildLive, Surface.create(d, extent, role));
+    try testing.expectError(error.PopupChildLive, parent.destroy());
+    const create_at = try requestOffset(d, child.xdg_surface.?.id, 2);
+    const commit_at = try requestOffset(d, child.surface.id, 6);
+    const bytes = d.conn.testSession().pending().bytes;
+    try testing.expect(create_at < commit_at);
+    try testing.expectEqual(@backingInt(parent.xdg_surface.?.id), std.mem.readInt(u32, bytes[create_at + 12 ..][0..4], @import("builtin").cpu.arch.endian()));
+    try testing.expectEqual(@as(usize, 1), requestCount(d, layer.layer.?.id, 5));
+    try testing.expectEqual(@as(usize, 0), requestCount(d, child.popup.?.id, 1));
+    try popupConfigure(&f, child, 8, 6);
+    try f.topAck(child, 4);
+    try testing.expectEqual(Draw.presented, try child.draw(@as(u32, 4), paintSolid));
+    try f.event(parent.popup.?.id, &xdg.Popup.interface, 1, &.{});
+    try testing.expect(child.closed and parent.closed and !layer.closed);
+    try child.destroy();
+    try parent.destroy();
+    try layer.destroy();
+    try testing.expectEqual(@as(usize, 0), d.mapped_bytes);
+}
+
 test "a popup can share an explicitly enabled parent keyboard lease without grabbing" {
     var f: TestPeer = .{};
     try f.init(test_limits);
