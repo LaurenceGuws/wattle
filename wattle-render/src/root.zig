@@ -441,7 +441,7 @@ pub const Geometry = struct {
         if (rx > rounded.max_radius or ry > rounded.max_radius) return error.InvalidGeometry;
         const ix: u32 = if (style.stroke) |w| @intFromFloat(@min(@as(f64, @floatFromInt(width)), @max(1, @round(w * sx)))) else 0;
         const iy: u32 = if (style.stroke) |w| @intFromFloat(@min(@as(f64, @floatFromInt(height)), @max(1, @round(w * sy)))) else 0;
-        return .{ .shape = .{ .bounds = .{ .x = @intCast(x), .y = @intCast(y), .width = width, .height = height }, .rx = rx, .ry = ry, .inset_x = ix, .inset_y = iy }, .visible = visible };
+        return .{ .shape = .{ .bounds = .{ .x = @intCast(x), .y = @intCast(y), .width = width, .height = height }, .rx = rx, .ry = ry, .inset_x = ix, .inset_y = iy, .corner_style = style.corner_style }, .visible = visible };
     }
 
     fn projectAbsolute(self: Geometry, absolute: FractionalRect) ?Rect {
@@ -449,11 +449,20 @@ pub const Geometry = struct {
     }
 };
 
+/// The shape of the curve joining two straight edges at a corner.
+pub const CornerStyle = enum(u1) {
+    /// A quarter-circle in logical space. The default for existing callers.
+    circular,
+    /// A fourth-power superellipse with curvature tending to zero at the joins.
+    continuous,
+};
+
 /// Logical rounded paint. Uniform logical radius, optional positive
 /// inset border, explicit encoded RGB and opacity. Physical radii and
 /// border insets are snapped independently on each viewport axis.
 pub const RoundedPaint = struct {
     radius: f64,
+    corner_style: CornerStyle = .circular,
     stroke: ?f64 = null,
     color: Rgb,
     opacity: u8 = 255,

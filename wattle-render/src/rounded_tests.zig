@@ -15,6 +15,11 @@ fn pointInside(s: rounded.Shape, x: i32, y: i32, sx: u32, sy: u32) bool {
     const ry = @as(i64, s.ry) * 16;
     const dx = if (px < rx) rx - px else @max(0, px - (w - rx));
     const dy = if (py < ry) ry - py else @max(0, py - (h - ry));
+    if (s.corner_style == .continuous) {
+        const qx = @divFloor(@as(i128, dx) * 32768, rx);
+        const qy = @divFloor(@as(i128, dy) * 32768, ry);
+        return qx * qx * qx * qx + qy * qy * qy * qy <= @as(i128, 1) << 60;
+    }
     return @as(i128, dx) * dx * ry * ry + @as(i128, dy) * dy * rx * rx <= @as(i128, rx) * rx * ry * ry;
 }
 
@@ -79,6 +84,11 @@ test "rounded span paint matches exhaustive independent coverage and single blen
             var fill = p;
             fill.inset_x = 0;
             fill.inset_y = 0;
+            try checkPaint(.{ .shape = fill, .visible = visible }, 255);
+            var smooth = p;
+            smooth.corner_style = .continuous;
+            try checkPaint(.{ .shape = smooth, .visible = visible }, 197);
+            fill.corner_style = .continuous;
             try checkPaint(.{ .shape = fill, .visible = visible }, 255);
         }
     }
@@ -146,7 +156,22 @@ test "maximum radius exact coverage across the clipped diagonal and explicit lim
     const p = (try geometry.roundedProjection(extent, large, style)).?;
     try std.testing.expectEqual(@as(u32, 2048), p.shape.rx);
     try checkPaint(p, style.opacity);
+    var smooth = style;
+    smooth.corner_style = .continuous;
+    const outer: render.FractionalRect = .{ .x = -325, .y = -325, .width = 4096, .height = 4096 };
+    try checkPaint((try geometry.roundedProjection(extent, outer, smooth)).?, smooth.opacity);
     const oversized: render.FractionalRect = .{ .x = -600, .y = -600, .width = 5000, .height = 5000 };
     try std.testing.expectError(error.InvalidGeometry, geometry.roundedProjection(extent, oversized, .{ .radius = 2500, .color = ink }));
     try std.testing.expectError(error.InvalidGeometry, geometry.roundedProjection(extent, .{ .x = -1, .y = -1, .width = 8193, .height = 20 }, .{ .radius = 4, .color = ink }));
+}
+
+test "continuous corners change corner coverage without changing straight edges" {
+    const bounds: render.Rect = .{ .x = 0, .y = 0, .width = 80, .height = 80 };
+    const circular: rounded.Shape = .{ .bounds = bounds, .rx = 20, .ry = 20, .inset_x = 0, .inset_y = 0 };
+    var continuous = circular;
+    continuous.corner_style = .continuous;
+    try std.testing.expectEqual(rounded.coverage(circular, 30, 0), rounded.coverage(continuous, 30, 0));
+    try std.testing.expect(rounded.coverage(continuous, 4, 4) > rounded.coverage(circular, 4, 4));
+    try std.testing.expectEqual(@as(u32, 0), rounded.coverage(continuous, 0, 0));
+    try std.testing.expectEqual(rounded.coverage(continuous, 4, 4), rounded.coverage(continuous, 75, 75));
 }

@@ -2177,7 +2177,7 @@ const Tiles = struct {
                 record[6] = packColor(fill.color);
             },
             .rounded => |shape| {
-                record[4..8].* = .{ std.math.maxInt(u32) - 1, shape.mapping.opacity, shape.mapping.tint, 0 };
+                record[4..8].* = .{ std.math.maxInt(u32) - 1, shape.mapping.opacity, shape.mapping.tint, shape.mapping.linear_filter };
                 record[8..12].* = @bitCast(shape.mapping.source);
                 record[12..16].* = @bitCast(shape.mapping.destination);
             },
@@ -4363,7 +4363,7 @@ pub const Recording = struct {
             impl.putCommand(try impl.reserveCommand(), .{ .fill = .{ .rect = p.visible, .color = style.color } });
             return;
         }
-        const m: Sampling.Mapping = .{ .source = .{ shape.bounds.x, shape.bounds.y, @intCast(shape.bounds.width), @intCast(shape.bounds.height) }, .destination = .{ @intCast(shape.rx), @intCast(shape.ry), @intCast(shape.inset_x), @intCast(shape.inset_y) }, .linear_filter = 0, .source_format = 0, .opacity = style.opacity, .tint = Tiles.packColor(style.color) };
+        const m: Sampling.Mapping = .{ .source = .{ shape.bounds.x, shape.bounds.y, @intCast(shape.bounds.width), @intCast(shape.bounds.height) }, .destination = .{ @intCast(shape.rx), @intCast(shape.ry), @intCast(shape.inset_x), @intCast(shape.inset_y) }, .linear_filter = @backingInt(shape.corner_style), .source_format = 0, .opacity = style.opacity, .tint = Tiles.packColor(style.color) };
         impl.putCommand(try impl.reserveCommand(), .{ .rounded = .{ .rect = p.visible, .mapping = m } });
         impl.list.?.has_rounding = true;
     }

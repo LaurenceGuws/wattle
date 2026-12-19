@@ -146,8 +146,9 @@ void main() {
             ivec4 bounds=ivec4(work.words[c+8u],work.words[c+9u],work.words[c+10u],work.words[c+11u]);
             uvec4 params=uvec4(work.words[c+12u],work.words[c+13u],work.words[c+14u],work.words[c+15u]);
             uint opacity=work.words[c+5u];
-            if(left) rgb=roundBlend(rgb,tint,roundCoverage(ivec2(p),bounds,params),opacity);
-            if(right) next_rgb=roundBlend(next_rgb,tint,roundCoverage(ivec2(next),bounds,params),opacity);
+            uint corner_style=work.words[c+7u];
+            if(left) rgb=roundBlend(rgb,tint,roundCoverage(ivec2(p),bounds,params,corner_style),opacity);
+            if(right) next_rgb=roundBlend(next_rgb,tint,roundCoverage(ivec2(next),bounds,params,corner_style),opacity);
             continue;
         }
 #endif

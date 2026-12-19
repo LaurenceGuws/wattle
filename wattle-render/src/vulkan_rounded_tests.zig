@@ -15,8 +15,8 @@ fn scene(canvas: anytype, density_index: usize) !void {
     try canvas.roundedRect(.{ .x = 39, .y = 8, .width = 34, .height = 22 }, .{ .radius = 4, .stroke = 1.25, .color = .{ .red = 241, .green = 61, .blue = 101 }, .opacity = 211 });
     try canvas.fillRect(.{ .x = 2, .y = 18, .width = 21, .height = 3 }, background);
     const clip = try canvas.child(.{ .x = 9, .y = 6, .width = 49, .height = 31 });
-    try clip.roundedRect(.{ .x = -14.5, .y = -9.25, .width = 56.5, .height = 30.5 }, .{ .radius = 11, .stroke = 2, .color = .{ .red = 7, .green = 243, .blue = 79 }, .opacity = 97 });
-    try clip.roundedRect(.{ .x = 18.375, .y = 17.25, .width = 28.5, .height = 24.75 }, .{ .radius = 5.5, .color = background });
+    try clip.roundedRect(.{ .x = -14.5, .y = -9.25, .width = 56.5, .height = 30.5 }, .{ .radius = 11, .corner_style = .continuous, .stroke = 2, .color = .{ .red = 7, .green = 243, .blue = 79 }, .opacity = 97 });
+    try clip.roundedRect(.{ .x = 18.375, .y = 17.25, .width = 28.5, .height = 24.75 }, .{ .radius = 5.5, .corner_style = .continuous, .color = background });
     try canvas.roundedRect(.{ .x = 45.5, .y = 33.5, .width = 21.25, .height = 11.5 }, .{ .radius = 300, .stroke = if (density_index % 2 == 0) 20 else 0.5, .color = ink });
     try canvas.roundedRect(.{ .x = -0.5, .y = 44, .width = 9.5, .height = 8.25 }, .{ .radius = 0, .color = ink });
     try canvas.roundedRect(.{ .x = 67, .y = 45, .width = 7, .height = 8 }, .{ .radius = 3, .color = ink, .opacity = 0 });
@@ -72,6 +72,17 @@ test "rounded-only GPU owner exactly matches CPU at six densities without a text
     try (try large.canvas()).roundedRect(large_rect, large_style);
     try (try render.Canvas.root(cpu)).roundedRect(large_rect, large_style);
     try large.end();
+    try owner.capture(target);
+    try std.testing.expectEqualSlices(u8, &expected, &actual);
+    const continuous = try owner.begin(null);
+    try continuous.clear(background);
+    try cpu.clear(background);
+    var continuous_style = large_style;
+    continuous_style.corner_style = .continuous;
+    const continuous_rect: render.FractionalRect = .{ .x = -325, .y = -325, .width = 4096, .height = 4096 };
+    try (try continuous.canvas()).roundedRect(continuous_rect, continuous_style);
+    try (try render.Canvas.root(cpu)).roundedRect(continuous_rect, continuous_style);
+    try continuous.end();
     try owner.capture(target);
     try std.testing.expectEqualSlices(u8, &expected, &actual);
     try std.testing.expectEqual(@as(u32, 0), owner.usage().textures);

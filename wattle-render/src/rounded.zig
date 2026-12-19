@@ -23,6 +23,7 @@ pub const Shape = struct {
     ry: u32,
     inset_x: u32,
     inset_y: u32,
+    corner_style: render.CornerStyle = .circular,
 
     fn inner(self: Shape) ?Shape {
         if (self.inset_x == 0 and self.inset_y == 0) return null;
@@ -38,6 +39,7 @@ pub const Shape = struct {
             .ry = self.ry -| self.inset_y,
             .inset_x = 0,
             .inset_y = 0,
+            .corner_style = self.corner_style,
         };
     }
 };
@@ -48,11 +50,42 @@ pub const Projection = struct {
     visible: render.Rect,
 };
 
-// Squared radii <= 2^30, products/sum <= 2^61. No approximate
-// inverse square root or driver-dependent floating point coverage.
-fn inside(x: u32, y: u32, rx2: u64, ry2: u64) bool {
-    return @as(u64, x) * x * ry2 + @as(u64, y) * y * rx2 <= rx2 * ry2;
-}
+// Circular coverage remains an exact ellipse predicate. Continuous
+// coverage uses a fixed Q15 normalization, then the exact fourth-power
+// predicate in that representation. Both fit the same 64-bit shader
+// arithmetic, including on devices without shaderInt64.
+const Curve = struct {
+    radius_x: u32,
+    radius_y: u32,
+    squared_x: u64,
+    squared_y: u64,
+    style: render.CornerStyle,
+
+    fn init(shape: Shape) Curve {
+        const x = shape.rx * 16;
+        const y = shape.ry * 16;
+        return .{
+            .radius_x = x,
+            .radius_y = y,
+            .squared_x = @as(u64, x) * x,
+            .squared_y = @as(u64, y) * y,
+            .style = shape.corner_style,
+        };
+    }
+
+    fn inside(curve: Curve, x: u32, y: u32) bool {
+        switch (curve.style) {
+            .circular => return @as(u64, x) * x * curve.squared_y + @as(u64, y) * y * curve.squared_x <= curve.squared_x * curve.squared_y,
+            .continuous => {
+                const nx = (x << 15) / curve.radius_x;
+                const ny = (y << 15) / curve.radius_y;
+                const nx2 = @as(u64, nx) * nx;
+                const ny2 = @as(u64, ny) * ny;
+                return nx2 * nx2 + ny2 * ny2 <= @as(u64, 1) << 60;
+            },
+        }
+    }
+};
 
 fn cornerDistance(index: u32, side: u32) u32 {
     return @min(index, side - 1 - index);
@@ -67,16 +100,15 @@ fn fillCoverage(shape: Shape, x: i32, y: i32) u32 {
     if (dx >= shape.rx or dy >= shape.ry) return samples;
     const near_x = (shape.rx - 1 - dx) * 16 + 1;
     const near_y = (shape.ry - 1 - dy) * 16 + 1;
-    const rx2 = @as(u64, shape.rx * 16) * (shape.rx * 16);
-    const ry2 = @as(u64, shape.ry * 16) * (shape.ry * 16);
-    if (inside(near_x + 14, near_y + 14, rx2, ry2)) return samples;
-    if (!inside(near_x, near_y, rx2, ry2)) return 0;
+    const curve = Curve.init(shape);
+    if (curve.inside(near_x + 14, near_y + 14)) return samples;
+    if (!curve.inside(near_x, near_y)) return 0;
     // Monotone rows: at most eight admitted-count decrements total.
     var n: u32 = 8;
     var count: u32 = 0;
     for (0..8) |row| {
         const sy = near_y + 2 * @as(u32, @intCast(row));
-        while (n != 0 and !inside(near_x + 2 * (n - 1), sy, rx2, ry2)) n -= 1;
+        while (n != 0 and !curve.inside(near_x + 2 * (n - 1), sy)) n -= 1;
         count += n;
     }
     return count;
@@ -112,14 +144,13 @@ fn edge(shape: Shape, dy: u32, comptime full: bool) u32 {
     // coverage is monotone toward the solid centre.
     const offset: u32 = if (full) 15 else 1;
     const sy = (shape.ry - 1 - dy) * 16 + offset;
-    const rx2 = @as(u64, shape.rx * 16) * (shape.rx * 16);
-    const ry2 = @as(u64, shape.ry * 16) * (shape.ry * 16);
+    const curve = Curve.init(shape);
     var left: u32 = 0;
     var right: u32 = shape.rx;
     while (left < right) {
         const mid = left + (right - left) / 2;
         const sx = (shape.rx - 1 - mid) * 16 + offset;
-        if (inside(sx, sy, rx2, ry2)) right = mid else left = mid + 1;
+        if (curve.inside(sx, sy)) right = mid else left = mid + 1;
     }
     return left;
 }

@@ -76,6 +76,13 @@ physical pixel on each axis. A visible rounded shape admits at most
 corner radius; excess refuses before painting. Empty coverage is a
 no-op after ordinary geometry/style validation.
 
+Set `corner_style = .continuous` for a fourth-power superellipse corner,
+or omit it for the original quarter-circle (`.circular`). Radius still
+controls the size of the corner. The continuous curve has curvature
+tending to zero where it meets the straight sides; it is not a larger
+radius or an approximation of any platform's undocumented curve. CPU and
+Vulkan use the same fixed Q15 normalization for its point samples.
+
 Straight edges use the ordinary snapped rectangle coverage. Rounded
 corners use exactly 64 point samples at the odd sixteenth positions
 inside a pixel (an 8x8 grid), not a continuous-area or arbitrary-path
