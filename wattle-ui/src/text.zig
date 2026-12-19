@@ -152,7 +152,15 @@ pub fn PainterFor(comptime Owner: type, comptime DrawingCanvas: type) type {
         pub fn draw(self: *PainterType, canvas: DrawingCanvas, bytes: []const u8, color: render.Rgb, x: f32, y: f32) !void {
             const impl = self.state();
             try impl.validateCanvas(canvas);
-            try impl.draw(canvas, bytes, color, x, y);
+            try impl.draw(canvas, bytes, color, x, y, false);
+        }
+
+        /// Place each cached glyph on the destination pixel grid at its native size.
+        /// Shaped advances and logical measurement are unchanged.
+        pub fn drawPixelAligned(self: *PainterType, canvas: DrawingCanvas, bytes: []const u8, color: render.Rgb, x: f32, y: f32) !void {
+            const impl = self.state();
+            try impl.validateCanvas(canvas);
+            try impl.draw(canvas, bytes, color, x, y, true);
         }
 
         /// Prepare a retained visual line with this exact font owner.
@@ -209,7 +217,7 @@ pub fn PainterFor(comptime Owner: type, comptime DrawingCanvas: type) type {
             if (canvas.clip == null) return;
             try validatePosition(x, y);
             for (drawing.runs) |run| {
-                try impl.drawRun(canvas, .{ .face_index = run.face_index, .glyphs = drawing.glyphs[run.glyph_first..run.glyph_after] }, color, x + self.logicalPosition(run.x), y);
+                try impl.drawRun(canvas, .{ .face_index = run.face_index, .glyphs = drawing.glyphs[run.glyph_first..run.glyph_after] }, color, x + self.logicalPosition(run.x), y, false);
             }
         }
 
@@ -227,7 +235,7 @@ pub fn PainterFor(comptime Owner: type, comptime DrawingCanvas: type) type {
             while (start < bytes.len and @as(f32, @floatFromInt(line)) * step < @as(f32, @floatFromInt(height_px))) : (line += 1) {
                 const result = try impl.nextLine(bytes, start, @floatFromInt(width_px));
                 if (result.end > start) {
-                    try impl.draw(canvas, bytes[start..result.end], color, x, y + @as(f32, @floatFromInt(line)) * step);
+                    try impl.draw(canvas, bytes[start..result.end], color, x, y + @as(f32, @floatFromInt(line)) * step, false);
                 }
                 if (result.next <= start) return error.TextWrapDidNotAdvance;
                 start = result.next;
@@ -270,15 +278,21 @@ pub fn PainterFor(comptime Owner: type, comptime DrawingCanvas: type) type {
                 self.next_victim = 0;
             }
 
-            fn draw(self: *State, canvas: DrawingCanvas, bytes: []const u8, color: render.Rgb, x: f32, y: f32) !void {
+            fn draw(self: *State, canvas: DrawingCanvas, bytes: []const u8, color: render.Rgb, x: f32, y: f32, comptime pixel_aligned: bool) !void {
                 if (bytes.len > max_text_bytes) return error.TextTooLong;
                 if (canvas.clip == null or bytes.len == 0) return;
                 try validatePosition(x, y);
                 const run = try self.shape(bytes);
-                try self.drawRun(canvas, run, color, x, y);
+                try self.drawRun(canvas, run, color, x, y, pixel_aligned);
             }
 
-            fn drawRun(self: *State, canvas: DrawingCanvas, run: text.Run, color: render.Rgb, x: f32, y: f32) !void {
+            fn drawRun(self: *State, canvas: DrawingCanvas, run: text.Run, color: render.Rgb, x: f32, y: f32, comptime pixel_aligned: bool) !void {
+                // The actual buffer mapping may differ from the nominal font scale
+                // by a pixel after viewport rounding. Include the nested canvas origin.
+                const sx = if (pixel_aligned) @as(f64, @floatFromInt(canvas.viewport.physical.width)) / @as(f64, @floatFromInt(canvas.viewport.logical.width)) else 1;
+                const sy = if (pixel_aligned) @as(f64, @floatFromInt(canvas.viewport.physical.height)) / @as(f64, @floatFromInt(canvas.viewport.logical.height)) else 1;
+                const ox: f64 = if (pixel_aligned) @floatFromInt(canvas.bounds.x) else 0;
+                const oy: f64 = if (pixel_aligned) @floatFromInt(canvas.bounds.y) else 0;
                 var pen_x: i64 = 0;
                 var pen_y: i64 = 0;
                 for (run.glyphs) |glyph| {
@@ -290,13 +304,18 @@ pub fn PainterFor(comptime Owner: type, comptime DrawingCanvas: type) type {
                         const top = y + (@as(f32, @floatFromInt(self.metrics.baseline)) -
                             @as(f32, @floatFromInt(cached.top)) - unit(pen_y + glyph.y_offset)) / self.logical_scale;
                         const sampling: render.Sample = .{
-                            .destination = .{
+                            .destination = if (pixel_aligned) .{
+                                .x = @round((ox + left) * sx) / sx - ox,
+                                .y = @round((oy + top) * sy) / sy - oy,
+                                .width = @as(f64, @floatFromInt(cached.width)) / sx,
+                                .height = @as(f64, @floatFromInt(cached.height)) / sy,
+                            } else .{
                                 .x = left,
                                 .y = top,
                                 .width = @as(f32, @floatFromInt(cached.width)) / self.logical_scale,
                                 .height = @as(f32, @floatFromInt(cached.height)) / self.logical_scale,
                             },
-                            .filter = .linear,
+                            .filter = if (pixel_aligned) .nearest else .linear,
                         };
                         switch (cached.format) {
                             .alpha8 => try canvas.drawTextureMask(texture, sampling, color),
@@ -713,4 +732,52 @@ test "renderer budget refusal leaves the painter and its existing glyph usable" 
     painter.reset();
     try painter.draw(canvas, "M", ink, 0, 0);
     try frame.end();
+}
+
+test "pixel-aligned labels preserve the native glyph raster at different canvas phases" {
+    const t = std.testing;
+    const renderer = try render.Renderer.init(t.allocator, .{
+        .limits = .{ .max_textures = 4, .max_texture_bytes = 8192, .max_total_texture_bytes = 8192 },
+    });
+    defer renderer.deinit();
+    for ([_]f32{ 1, 1.5 }) |scale| {
+        const painter = try Painter.init(t.allocator, renderer, .{ .font_size = 14, .scale = scale });
+        defer painter.deinit();
+        const impl = painter.state();
+        const run = try impl.shape("H");
+        var raster = try impl.font.rasterize(t.allocator, run.face_index, run.glyphs[0].id);
+        defer raster.deinit();
+        var pixels: [97 * 61 * 4]u8 = undefined;
+        const physical: render.Extent = if (scale == 1) .{ .width = 64, .height = 40 } else .{ .width = 96, .height = 61 };
+        const target = try render.Target.init(&pixels, .{ .width_px = physical.width, .height_px = physical.height, .stride_bytes = 97 * 4, .max_bytes = pixels.len });
+        const viewport = try render.Viewport.fit(target, .{ .width = 64, .height = 40 });
+        for ([_]i32{ 4, 5 }) |x| {
+            const frame = try renderer.begin(target, viewport);
+            try frame.clear(.{ .red = 0, .green = 0, .blue = 0 });
+            const canvas = try (try frame.canvas()).child(.{ .x = x, .y = 3, .width = 40, .height = 34 });
+            const left = (40 - try painter.width("H")) / 2;
+            const top = (34 - painter.lineHeight()) / 2;
+            try painter.drawPixelAligned(canvas, "H", .{ .red = 255, .green = 255, .blue = 255 }, left, top);
+            try frame.end();
+
+            var ink: [32 * 32]u8 = @splat(0);
+            var first_x: usize = physical.width;
+            var first_y: usize = physical.height;
+            for (0..physical.height) |y| {
+                for (0..physical.width) |col| {
+                    if (pixels[(y * 97 + col) * 4] == 0) continue;
+                    first_x = @min(first_x, col);
+                    first_y = @min(first_y, y);
+                }
+            }
+            try t.expect(first_x < physical.width and first_y < physical.height);
+            const len = @as(usize, raster.width) * raster.height;
+            for (0..raster.height) |row| {
+                for (0..raster.width) |col| {
+                    ink[row * raster.width + col] = pixels[((first_y + row) * 97 + first_x + col) * 4];
+                }
+            }
+            try t.expectEqualSlices(u8, raster.pixels, ink[0..len]);
+        }
+    }
 }

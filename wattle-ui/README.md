@@ -44,6 +44,11 @@ consumes at most 512 scalars with 1024 glyph storage. Single-line width/draw
 use that prefix, and wrapped lines split at the scalar cap rather than
 consume unshaped tail text.
 
+Use `drawPixelAligned` for labels that should preserve the native raster on
+the destination grid. It rounds individual glyph origins in the full canvas
+viewport, not logical coordinates, and does not round the shaping advances.
+Ordinary `draw` retains fractional placement and linear sampling.
+
 The painter retains at most 192 glyph entries, including empty masks.
 Only the renderer owns texture bytes and resource admission budgets.
 Cold glyphs rasterize using the Zig allocator, copy the tight Alpha8 or
