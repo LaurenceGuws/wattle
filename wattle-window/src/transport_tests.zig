@@ -18,11 +18,6 @@ const sendFragment = proof.sendFragment;
 
 const drainPeer = proof.drainPeer;
 
-test {
-    testing.refAllDecls(@import("wayland_wire.zig"));
-    testing.refAllDecls(@import("wayland_client_test.zig"));
-}
-
 test "kernel backpressure transfers exact bytes and 64 independently owned descriptor copies once" {
     const before = try fdCount();
     {
@@ -1232,239 +1227,38 @@ test "descriptor oracle retires every received fd on failed marker validation" {
     try testing.expectEqual(before, try proof.fdCount());
 }
 
-test "owned socket preserves fragmented frames and early or late SCM rights across frame boundaries" {
-    const socket = @import("wayland_socket.zig");
-    const wire = @import("wayland_wire.zig");
-    const before = try fdCount();
+test "pull closes a discarded message's FD before yielding one internal frame" {
+    const baseline = try fdCount();
     {
         const pair = try sockets();
         defer proof.close(pair[1]);
-        var rx = socket.Receive.init(pair[0]);
-        defer rx.deinit();
-        try testing.expectEqual(.blocked, try rx.advance());
+        const fixture = try Fixture.fromFd(testing.allocator, testing.io, pair[0]);
+        defer fixture.deinit();
+        const conn = fixture.conn;
+        const requests = conn.requests();
+        const display: wl.Display = .{ .id = .display, .stamp = requests.display().stamp };
+        const registry = try display.getRegistry(requests);
+        const seat = try registry.bind(requests, 1, wl.Seat, 7);
+        const keyboard = try seat.getKeyboard(requests);
+        try keyboard.release(requests);
+        const sync = try display.sync(requests);
 
-        const first = try marker(33);
-        defer proof.close(first);
-        const second = try marker(77);
-        defer proof.close(second);
-        var bytes: [24]u8 = undefined;
-        var no_rights = try wire.Builder.init(bytes[0..12], 1, 0);
-        try no_rights.word(3);
-        var needs_rights = try wire.Builder.init(bytes[12..24], 7, 2);
-        try needs_rights.word(42);
-
-        var early = try socket.Send.init(no_rights.finish()[0..1], &.{first});
-        try testing.expectEqual(@as(usize, 1), try early.advance(pair[1]));
-        try testing.expect(early.complete());
-        try testing.expectEqual(@as(usize, 0), try early.advance(pair[1]));
-        try testing.expectEqual(.progress, try rx.advance());
-        try testing.expect((try rx.take(&.{})) == null);
-
-        const tail = no_rights.finish()[1..];
-        var middle = try socket.Send.init(tail, &.{});
-        try testing.expectEqual(tail.len, try middle.advance(pair[1]));
-        const frame = needs_rights.finish();
-        try sendFragment(pair[1], frame, &.{});
-        var received: [2]Fd = undefined;
-        while ((try rx.take(&.{})) == null) try testing.expectEqual(.progress, try rx.advance());
-        while ((try rx.peek()) == null) try testing.expectEqual(.progress, try rx.advance());
-        try testing.expect((try rx.take(&received)) == null);
-        try testing.expectEqual(@as(u32, 7), (try rx.peek()).?.object);
-
-        // The second FD arrives with the following frame, but is consumed
-        // using the signature of the frame already waiting at the head.
-        try sendFragment(pair[1], no_rights.finish(), &.{second});
-        try testing.expectEqual(.progress, try rx.advance());
-        const decoded = (try rx.take(&received)).?;
-        defer for (received) |fd| proof.close(fd);
-        try expectMarker(received[0], 33);
-        try expectMarker(received[1], 77);
-        try testing.expectEqual(@as(u16, 2), decoded.opcode);
-        var arguments: wire.Reader = .{ .bytes = decoded.payload };
-        try testing.expectEqual(@as(u32, 42), try arguments.word());
-        try testing.expect((try rx.take(&.{})) != null);
-    }
-    try testing.expectEqual(before, try fdCount());
-}
-
-test "owned socket closes both queued and excess rights when its descriptor budget is exhausted" {
-    const socket = @import("wayland_socket.zig");
-    const before = try fdCount();
-    {
-        const pair = try sockets();
-        defer proof.close(pair[1]);
-        var rx = socket.Receive.init(pair[0]);
-        defer rx.deinit();
-        const fd = try marker(19);
+        const fd = try marker(61);
         defer proof.close(fd);
-        try sendFragment(pair[1], "a", &.{fd});
-        try testing.expectEqual(.progress, try rx.advance());
-        var repeats: [64]Fd = undefined;
-        @memset(&repeats, fd);
-        try sendFragment(pair[1], "b", &repeats);
-        try testing.expectError(error.DescriptorLimit, rx.advance());
-        try testing.expectError(error.ConnectionFailed, rx.peek());
-        try testing.expectEqual(before + 3, try fdCount());
-    }
-    try testing.expectEqual(before, try fdCount());
-}
-
-test "owned socket rejects EOF in a fragmented frame and retires its unclaimed right" {
-    const socket = @import("wayland_socket.zig");
-    const before = try fdCount();
-    {
-        const pair = try sockets();
-        {
-            defer proof.close(pair[1]);
-            const fd = marker(93) catch |err| {
-                proof.close(pair[0]);
-                return err;
-            };
-            defer proof.close(fd);
-            sendFragment(pair[1], "a", &.{fd}) catch |err| {
-                proof.close(pair[0]);
-                return err;
-            };
-        }
-        var rx = socket.Receive.init(pair[0]);
-        defer rx.deinit();
-        try testing.expectEqual(.progress, try rx.advance());
-        try testing.expectError(error.TruncatedStream, rx.advance());
+        var bytes: [32]u8 = undefined;
+        const args: []const protocol.Arg = &.{ .{ .uint = 1 }, .{ .fd = fd }, .{ .uint = 4 } };
+        const size = try protocol.wire.encodedSize(wl.Keyboard.interface.events[0].args, args);
+        protocol.wire.encode(bytes[0..size], keyboard.id, 0, args);
+        const done = [_]u32{ @backingInt(sync.id), 12 << 16, 0 };
+        @memcpy(bytes[size..][0..@sizeOf(@TypeOf(done))], std.mem.asBytes(&done));
+        const before = try fdCount();
+        try sendFragment(pair[1], bytes[0 .. size + @sizeOf(@TypeOf(done))], &.{fd});
+        try testing.expect((try conn.readSome()) == .transferred);
         try testing.expectEqual(before + 1, try fdCount());
+        try testing.expect((try conn.nextFrame()).? == .internal);
+        try testing.expectEqual(before, try fdCount());
+        try testing.expectEqual(sync.id, (try conn.nextFrame()).?.message.object);
+        try testing.expect((try conn.nextFrame()) == null);
     }
-    try testing.expectEqual(before, try fdCount());
-}
-
-test "owned sender sends rights once across real short writes and EAGAIN" {
-    const socket = @import("wayland_socket.zig");
-    const before = try fdCount();
-    {
-        const pair = try sockets();
-        defer proof.close(pair[0]);
-        defer proof.close(pair[1]);
-        const snd: c_int = 2048;
-        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.setsockopt(pair[0], linux.SOL.SOCKET, linux.SO.SNDBUF, std.mem.asBytes(&snd).ptr, @sizeOf(c_int))));
-        const fd = try marker(91);
-        defer proof.close(fd);
-        const body: [32 * 1024]u8 = @splat(0xbd);
-        var tx = try socket.Send.init(&body, &.{fd});
-        const first = try tx.advance(pair[0]);
-        try testing.expect(first > 0 and first < body.len);
-        try testing.expectEqual(@as(usize, 0), try tx.advance(pair[0]));
-        var bytes: [body.len]u8 = undefined;
-        var got_fds: [8]Fd = undefined;
-        var got_count: usize = 0;
-        defer for (got_fds[0..got_count]) |received| proof.close(received);
-        var used: usize = 0;
-        for (0..32) |_| {
-            used += try proof.receiveFragment(pair[1], bytes[used..], &got_fds, &got_count);
-            if (used == bytes.len) break;
-            const sent = try tx.advance(pair[0]);
-            try testing.expect(sent > 0);
-        }
-        try testing.expect(tx.complete());
-        try testing.expectEqual(body.len, used);
-        try testing.expectEqualSlices(u8, &body, &bytes);
-        try testing.expectEqual(@as(usize, 1), got_count);
-        try expectMarker(got_fds[0], 91);
-    }
-    try testing.expectEqual(before, try fdCount());
-}
-
-test "owned receive leaves room for a right arriving after a maximum-size frame" {
-    const socket = @import("wayland_socket.zig");
-    const wire = @import("wayland_wire.zig");
-    const pair = try sockets();
-    defer proof.close(pair[1]);
-    var rx = socket.Receive.init(pair[0]);
-    defer rx.deinit();
-    const fd = try marker(31);
-    defer proof.close(fd);
-    var first: [wire.max_message_size]u8 = undefined;
-    const contents: [wire.max_message_size - wire.header_size - 4]u8 = @splat(7);
-    var frame = try wire.Builder.init(&first, 1, 0);
-    try frame.array(&contents);
-    var tx = try socket.Send.init(frame.finish(), &.{});
-    for (0..64) |_| {
-        if (tx.complete() and (try rx.peek()) != null) break;
-        const sent = try tx.advance(pair[1]);
-        const read = try rx.advance();
-        try testing.expect(sent != 0 or read == .progress);
-    }
-    try testing.expect(tx.complete());
-    var right: [1]Fd = undefined;
-    try testing.expect((try rx.peek()) != null);
-    try testing.expect((try rx.take(&right)) == null);
-    var second: [wire.header_size]u8 = undefined;
-    var next = try wire.Builder.init(&second, 1, 1);
-    try sendFragment(pair[1], next.finish(), &.{fd});
-    try testing.expectEqual(.progress, try rx.advance());
-    try testing.expect((try rx.take(&right)) != null);
-    defer proof.close(right[0]);
-    try expectMarker(right[0], 31);
-    try testing.expectEqual(@as(u16, 1), (try rx.take(&.{})).?.opcode);
-}
-
-test "owned connection queues bytes and descriptor copies atomically" {
-    const Connection = @import("wayland_connection.zig").Connection;
-    const codec = @import("wayland_wire.zig");
-    const before = try fdCount();
-    {
-        const pair = try sockets();
-        defer proof.close(pair[1]);
-        var connection = Connection.adopt(pair[0]);
-        defer connection.deinit();
-        var body: [12]u8 = undefined;
-        var build = try codec.Builder.init(&body, 1, 0);
-        try build.word(2);
-        {
-            const fd = try marker(82);
-            defer proof.close(fd);
-            try testing.expectError(error.DuplicateDescriptor, connection.queue(build.finish(), &.{ fd, -1 }));
-            try testing.expect(!connection.wantsWrite());
-            try testing.expectEqual(before + 3, try fdCount());
-            try connection.queue(build.finish(), &.{fd});
-        }
-        @memset(&body, 0);
-        try testing.expect(connection.wantsWrite());
-        try testing.expectEqual(@as(usize, 12), try connection.flush());
-        try testing.expect(!connection.wantsWrite());
-        var bytes: [12]u8 = undefined;
-        var rights: [1]Fd = undefined;
-        var count: usize = 0;
-        defer for (rights[0..count]) |received| proof.close(received);
-        try testing.expectEqual(@as(usize, 12), try proof.receiveFragment(pair[1], &bytes, &rights, &count));
-        try testing.expectEqual(@as(usize, 1), count);
-        try expectMarker(rights[0], 82);
-        const words = [_]u32{ 1, 12 << 16, 2 };
-        try testing.expectEqualSlices(u8, std.mem.asBytes(&words), &bytes);
-    }
-    try testing.expectEqual(before, try fdCount());
-}
-
-test "owned connection preserves a frame if the descriptor output is too short" {
-    const Connection = @import("wayland_connection.zig").Connection;
-    const owned = @import("wayland_objects.zig");
-    const source: owned.Interface = .{ .name = "fixture_source", .events = &.{.{ .descriptors = 1, .payload_size = 0 }} };
-    const before = try fdCount();
-    {
-        const pair = try sockets();
-        defer proof.close(pair[1]);
-        var connection = Connection.adopt(pair[0]);
-        defer connection.deinit();
-        const object = try connection.objects.create(&source, 1);
-        const words = [_]u32{ object.id, 8 << 16 };
-        const sent = try marker(17);
-        defer proof.close(sent);
-        try sendFragment(pair[1], std.mem.asBytes(&words), &.{sent});
-        try testing.expectEqual(.progress, try connection.read());
-        try testing.expectError(error.DescriptorOutputTooSmall, connection.next(&.{}));
-        var rights: [1]Fd = undefined;
-        const event = (try connection.next(&rights)).?;
-        try testing.expectEqual(@as(usize, 1), event.descriptor_count);
-        defer proof.close(rights[0]);
-        try testing.expectEqual(object, event.value.message.object);
-        try expectMarker(rights[0], 17);
-    }
-    try testing.expectEqual(before, try fdCount());
+    try testing.expectEqual(baseline, try fdCount());
 }

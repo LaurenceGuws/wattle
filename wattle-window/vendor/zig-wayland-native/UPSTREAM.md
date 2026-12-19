@@ -42,3 +42,7 @@ session. Ordinary zombie semantics are unchanged for unselected
 objects. The motivating core case is wl_data_device.release followed
 by an in-flight wl_data_device.data_offer; the offer is independent
 of the device. See Session tests and the distribution Zoo wire proof.
+
+Clipboard selection uses an explicit one-frame pull on its dedicated
+connection. Internal display and discarded object frames still count against
+the caller's budget. Listener dispatch retains its existing drain behavior.

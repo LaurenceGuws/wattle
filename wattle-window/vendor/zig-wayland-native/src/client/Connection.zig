@@ -183,6 +183,29 @@ pub const Connection = opaque {
     pub inline fn dispatchPending(c: *Connection) anyerror!usize {
         return c.inner().dispatchPending();
     }
+    /// Pull one frame on a connection without listeners. A message borrows
+    /// input until the next pull or read and transfers its FDs to the caller.
+    pub fn nextFrame(c: *Connection) anyerror!?protocol.Session.Frame {
+        const state = c.inner();
+        try state.healthy();
+        if (state.dispatching) return error.Reentrant;
+        const decoded = state.session.nextFrame();
+        state.closeDiscarded();
+        const frame = decoded catch |err| {
+            state.poison(err);
+            return err;
+        } orelse return null;
+        if (frame == .message and frame.message.user_fn != null) {
+            for (frame.message.args) |arg| switch (arg) {
+                .fd => |fd| _ = linux.close(fd),
+                else => {},
+            };
+            state.poison(error.ListenerOnPullConnection);
+            return error.ListenerOnPullConnection;
+        }
+        return frame;
+    }
+
     pub inline fn pollInterest(c: *Connection) IoError!linux.pollfd {
         return c.inner().pollInterest();
     }

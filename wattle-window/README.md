@@ -10,23 +10,10 @@ control connection and discovers the exact seat by name. Callers drive
 its readiness loop, classify offered MIME types and decide when to receive
 or publish. Offers, sources and round-trip fences are separate lifetime
 tokens. Callers own every delivered send descriptor and their payload
-storage; they never encode or dispatch Wayland requests.
-
-## Owned Wayland client
-
-Select `-Dpackages=wayland_client` from the Wattle distribution to use only
-its protocol layer. The separate
-`wattle_wayland_client` module exposes owned wire framing, socket and object
-lifetimes, a caller-driven connection, and ext-data-control requests and
-events. Selecting just `wayland_client` does not build Window or its vendor
-transport. The caller supplies the socket pathname or adopts a descriptor,
-owns its poll loop, and owns clipboard payload storage.
-
-The connection copies queued request bytes and duplicates attached FDs
-before enqueue returns. The caller may release the original storage and
-FDs at that point. Descriptors taken from the receive queue transfer to
-the caller. Clipboard event text borrows the current frame; copy it if it
-must live past the next socket read.
+storage; they never encode or dispatch Wayland requests. Clipboard control
+uses the same Wayland transport and checked-in generated bindings as the
+direct Window path. Its one-frame pull charges protocol housekeeping to
+the caller's budget. MIME names borrow input until the next read or pull.
 
 ## Supported scope
 

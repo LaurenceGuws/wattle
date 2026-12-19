@@ -13,6 +13,7 @@ pub fn build(b: *std.Build) void {
         std.process.exit(1);
     }
     const wire = dep.module("protocol");
+    const zig_client = dep.module("client");
     const bindings = b.createModule(.{
         .root_source_file = b.path("protocols/bindings.zig"),
         .target = target,
@@ -36,6 +37,11 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/data_control.zig"),
             .target = target,
             .optimize = optimize,
+            .imports = &.{
+                .{ .name = "zig-client", .module = zig_client },
+                .{ .name = "wire", .module = wire },
+                .{ .name = "bindings", .module = bindings },
+            },
         });
         addTest(b, test_step, data_control);
     }
@@ -44,7 +50,6 @@ pub fn build(b: *std.Build) void {
     const xkb = if (input_enabled) b.addTranslateC(.{ .root_source_file = b.path("src/input_abi.h"), .target = target, .optimize = optimize }) else null;
     if (xkb) |translation| translation.linkSystemLibrary("xkbcommon", .{});
     const input_abi = if (xkb) |translation| translation.createModule() else null;
-    const zig_client = dep.module("client");
     const model = b.createModule(.{ .root_source_file = b.path("src/model.zig"), .target = target, .optimize = optimize });
     model.addImport("wire", wire);
     model.addImport("protocols", protocols);
@@ -240,6 +245,7 @@ fn addBindingMaintenance(b: *std.Build, dep: *std.Build.Dependency) void {
         "staging/xdg-activation/xdg-activation-v1.xml",
         "stable/linux-dmabuf/linux-dmabuf-v1.xml",
         "staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml",
+        "staging/ext-data-control/ext-data-control-v1.xml",
     }, 0..) |path, index| {
         // Match the original generator's order: core, XDG, layer shell, extensions.
         if (index == 1) generate.addFileArg(b.path("protocols/wlr-layer-shell-unstable-v1.xml"));

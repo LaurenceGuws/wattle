@@ -683,137 +683,148 @@ pub fn unreadFds(s: *const Session) []const Fd {
 /// call returns the same one.
 pub fn nextEvent(s: *Session) EventError!?Message {
     if (s.failure) |e| return e;
-    return s.decodeNext() catch |e| {
+    while (try s.nextFrame()) |frame| switch (frame) {
+        .internal => {},
+        .message => |message| return message,
+    };
+    return null;
+}
+
+pub const Frame = union(enum) { internal, message: Message };
+
+/// Consume at most one frame, including protocol housekeeping, so a caller
+/// can charge its event budget for traffic that never reaches a listener.
+pub fn nextFrame(s: *Session) EventError!?Frame {
+    if (s.failure) |e| return e;
+    return s.decodeFrame() catch |e| {
         s.failure = e;
         return e;
     };
 }
 
-fn decodeNext(s: *Session) EventError!?Message {
-    while (true) {
-        const available = s.in.items[s.in_head..];
-        if (available.len < wire.header_size) return null;
-        const header = wire.Header.decode(available[0..wire.header_size]);
-        if (header.size < wire.header_size or header.size > wire.max_message_size or header.size % 4 != 0) return error.InvalidMessage;
-        if (available.len < header.size) return null;
-        const payload = available[wire.header_size..header.size];
+fn decodeFrame(s: *Session) EventError!?Frame {
+    const available = s.in.items[s.in_head..];
+    if (available.len < wire.header_size) return null;
+    const header = wire.Header.decode(available[0..wire.header_size]);
+    if (header.size < wire.header_size or header.size > wire.max_message_size or header.size % 4 != 0) return error.InvalidMessage;
+    if (available.len < header.size) return null;
+    const payload = available[wire.header_size..header.size];
 
-        // A copy: registering an object below can move the entry.
-        const entry = (s.objects.get(header.object) orelse return error.InvalidMessage).*;
-        if (entry.info.state == .reserved) return error.InvalidMessage;
-        if (header.opcode >= entry.interface.events.len) return error.InvalidOpcode;
-        const sig = entry.interface.events[header.opcode];
-        if (sig.since > entry.info.version or sig.args.len > wire.max_args) return error.InvalidMessage;
+    // A copy: registering an object below can move the entry.
+    const entry = (s.objects.get(header.object) orelse return error.InvalidMessage).*;
+    if (entry.info.state == .reserved) return error.InvalidMessage;
+    if (header.opcode >= entry.interface.events.len) return error.InvalidOpcode;
+    const sig = entry.interface.events[header.opcode];
+    if (sig.since > entry.info.version or sig.args.len > wire.max_args) return error.InvalidMessage;
 
-        const fd_count = sig.fdCount();
-        const fds_available = s.in_fds.items[s.in_fds_head..];
-        // The descriptors travel with the first byte of the send that carried
-        // the message, so they may not have been read yet.
-        if (fds_available.len < fd_count) return null;
+    const fd_count = sig.fdCount();
+    const fds_available = s.in_fds.items[s.in_fds_head..];
+    // The descriptors travel with the first byte of the send that carried
+    // the message, so they may not have been read yet.
+    if (fds_available.len < fd_count) return null;
 
-        const args = s.args[0..sig.args.len];
-        try wire.decodeArgs(payload, sig.args, fds_available[0..fd_count], args);
-        // Keep descriptor ownership until all fallible event bookkeeping
-        // succeeds. On failure, connection teardown still owns every fd.
+    const args = s.args[0..sig.args.len];
+    try wire.decodeArgs(payload, sig.args, fds_available[0..fd_count], args);
+    // Keep descriptor ownership until all fallible event bookkeeping
+    // succeeds. On failure, connection teardown still owns every fd.
 
-        // Preserve occurrence stamps for object arguments before any
-        // callback sees them. Unknown references are invalid, except the
-        // diagnostic offending object in wl_display.error.
-        const stamps = s.arg_stamps[0..sig.args.len];
-        for (sig.args, args, stamps) |spec, arg, *stamp| {
-            stamp.* = 0;
-            if (spec.kind != .object or arg.object == .null) continue;
-            if (header.object == .display and header.opcode == core.display_event.@"error") continue;
-            const target = s.objects.get(arg.object) orelse return error.InvalidMessage;
-            if (target.info.state == .reserved) return error.InvalidMessage;
-            if (spec.interface) |expected| if (!interfaceMatches(target.interface, expected)) return error.InvalidMessage;
-            stamp.* = s.stampFor(target);
+    // Preserve occurrence stamps for object arguments before any
+    // callback sees them. Unknown references are invalid, except the
+    // diagnostic offending object in wl_display.error.
+    const stamps = s.arg_stamps[0..sig.args.len];
+    for (sig.args, args, stamps) |spec, arg, *stamp| {
+        stamp.* = 0;
+        if (spec.kind != .object or arg.object == .null) continue;
+        if (header.object == .display and header.opcode == core.display_event.@"error") continue;
+        const target = s.objects.get(arg.object) orelse return error.InvalidMessage;
+        if (target.info.state == .reserved) return error.InvalidMessage;
+        if (spec.interface) |expected| if (!interfaceMatches(target.interface, expected)) return error.InvalidMessage;
+        stamp.* = s.stampFor(target);
+    }
+    // Ordered server new_id may replace a retired server slot, never
+    // a live occurrence. Preserve signatures even for dead parents.
+    for (sig.args, args, stamps) |spec, arg, *stamp| {
+        if (spec.kind != .new_id) continue;
+        const iface = spec.interface orelse return error.InvalidNewId;
+        const identity = try s.nextStamp();
+        const late: ?LateChild = if (entry.info.state == .zombie) for (s.late_children.items) |policy| {
+            if (policy.parent.id == header.object and policy.parent.stamp == s.stampFor(&entry) and policy.event == header.opcode)
+                break policy;
+        } else null else null;
+        try s.objects.insertServer(s.gpa, arg.new_id, .{
+            .interface = iface,
+            .info = .{ .version = @intCast(@min(entry.info.version, iface.version)), .state = if (late != null) .live else entry.info.state },
+            .serial = @truncate(identity),
+        });
+        stamp.* = identity;
+        if (late) |policy| {
+            // The exact freshly introduced child is independent of
+            // its dead parent. Queue its admitted destructor before
+            // discarding the parent event; no listener or FD escapes.
+            s.request(arg.new_id, policy.destroy, &.{}) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.CapacityExceeded => error.CapacityExceeded,
+                else => error.LateChildRetirement,
+            };
         }
-        // Ordered server new_id may replace a retired server slot, never
-        // a live occurrence. Preserve signatures even for dead parents.
-        for (sig.args, args, stamps) |spec, arg, *stamp| {
-            if (spec.kind != .new_id) continue;
-            const iface = spec.interface orelse return error.InvalidNewId;
-            const identity = try s.nextStamp();
-            const late: ?LateChild = if (entry.info.state == .zombie) for (s.late_children.items) |policy| {
-                if (policy.parent.id == header.object and policy.parent.stamp == s.stampFor(&entry) and policy.event == header.opcode)
-                    break policy;
-            } else null else null;
-            try s.objects.insertServer(s.gpa, arg.new_id, .{
-                .interface = iface,
-                .info = .{ .version = @intCast(@min(entry.info.version, iface.version)), .state = if (late != null) .live else entry.info.state },
-                .serial = @truncate(identity),
-            });
-            stamp.* = identity;
-            if (late) |policy| {
-                // The exact freshly introduced child is independent of
-                // its dead parent. Queue its admitted destructor before
-                // discarding the parent event; no listener or FD escapes.
-                s.request(arg.new_id, policy.destroy, &.{}) catch |err| return switch (err) {
-                    error.OutOfMemory => error.OutOfMemory,
-                    error.CapacityExceeded => error.CapacityExceeded,
-                    else => error.LateChildRetirement,
-                };
-            }
-        }
+    }
 
-        if (entry.info.state == .zombie) {
-            try bounded.reserve(&s.discarded_fds, s.gpa, fd_count, s.limits.incoming_fds);
-            s.discarded_fds.appendSliceAssumeCapacity(fds_available[0..fd_count]);
-            s.in_head += header.size;
-            s.in_fds_head += fd_count;
-            if (sig.destructor) s.objects.destroy(header.object);
-            continue;
-        }
-
-        if (header.object == .display) {
-            switch (header.opcode) {
-                core.display_event.@"error" => {
-                    const object = args[0].object;
-                    s.error_message.clearRetainingCapacity();
-                    try bounded.reserve(&s.error_message, s.gpa, args[2].string.?.len, wire.max_message_size);
-                    s.error_message.appendSliceAssumeCapacity(args[2].string.?);
-                    s.protocol_error = .{
-                        .object = object,
-                        .interface = if (s.objects.get(object)) |e| e.interface else null,
-                        .code = args[1].uint,
-                        .message = s.error_message.items,
-                    };
-                    return error.ProtocolError;
-                },
-                core.display_event.delete_id => {
-                    const id: ObjectId = @fromBackingInt(args[0].uint);
-                    if (id == .null or id == .display or id.isServer()) return error.InvalidMessage;
-                    const dead = s.objects.get(id) orelse return error.InvalidMessage;
-                    if (dead.info.state != .zombie) return error.InvalidMessage;
-                    for (s.late_children.items, 0..) |policy, index| {
-                        if (policy.parent.id != id or policy.parent.stamp != s.stampFor(dead)) continue;
-                        _ = s.late_children.swapRemove(index);
-                        break;
-                    }
-                    s.objects.release(id);
-                },
-                else => unreachable,
-            }
-            s.in_head += header.size;
-            s.in_fds_head += fd_count;
-            continue;
-        }
-
+    if (entry.info.state == .zombie) {
+        try bounded.reserve(&s.discarded_fds, s.gpa, fd_count, s.limits.incoming_fds);
+        s.discarded_fds.appendSliceAssumeCapacity(fds_available[0..fd_count]);
         s.in_head += header.size;
         s.in_fds_head += fd_count;
         if (sig.destructor) s.objects.destroy(header.object);
-        return .{
-            .object = header.object,
-            .stamp = s.stampFor(&entry),
-            .interface = entry.interface,
-            .opcode = header.opcode,
-            .args = args,
-            .arg_stamps = stamps,
-            .user_data = entry.user_data,
-            .user_fn = entry.user_fn,
-        };
+        return .internal;
     }
+
+    if (header.object == .display) {
+        switch (header.opcode) {
+            core.display_event.@"error" => {
+                const object = args[0].object;
+                s.error_message.clearRetainingCapacity();
+                try bounded.reserve(&s.error_message, s.gpa, args[2].string.?.len, wire.max_message_size);
+                s.error_message.appendSliceAssumeCapacity(args[2].string.?);
+                s.protocol_error = .{
+                    .object = object,
+                    .interface = if (s.objects.get(object)) |e| e.interface else null,
+                    .code = args[1].uint,
+                    .message = s.error_message.items,
+                };
+                return error.ProtocolError;
+            },
+            core.display_event.delete_id => {
+                const id: ObjectId = @fromBackingInt(args[0].uint);
+                if (id == .null or id == .display or id.isServer()) return error.InvalidMessage;
+                const dead = s.objects.get(id) orelse return error.InvalidMessage;
+                if (dead.info.state != .zombie) return error.InvalidMessage;
+                for (s.late_children.items, 0..) |policy, index| {
+                    if (policy.parent.id != id or policy.parent.stamp != s.stampFor(dead)) continue;
+                    _ = s.late_children.swapRemove(index);
+                    break;
+                }
+                s.objects.release(id);
+            },
+            else => unreachable,
+        }
+        s.in_head += header.size;
+        s.in_fds_head += fd_count;
+        return .internal;
+    }
+
+    s.in_head += header.size;
+    s.in_fds_head += fd_count;
+    if (sig.destructor) s.objects.destroy(header.object);
+    return .{ .message = .{
+        .object = header.object,
+        .stamp = s.stampFor(&entry),
+        .interface = entry.interface,
+        .opcode = header.opcode,
+        .args = args,
+        .arg_stamps = stamps,
+        .user_data = entry.user_data,
+        .user_fn = entry.user_fn,
+    } };
 }
 
 // -- tests -------------------------------------------------------------------

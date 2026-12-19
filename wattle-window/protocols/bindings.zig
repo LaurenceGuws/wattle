@@ -13,6 +13,7 @@
 //   xdg_activation_v1 -- Protocol for requesting activation of surfaces
 //   linux_dmabuf_v1
 //   linux_drm_syncobj_v1 -- protocol for providing explicit synchronization
+//   ext_data_control_v1 -- control data devices
 
 const protocol = @import("protocol");
 
@@ -12630,6 +12631,426 @@ pub const zwp = struct {
         /// Destroys the object.
         pub fn destroy(self: LinuxDmabufFeedbackV1, session: anytype) protocol.Session.RequestError!void {
             try session.requestKnown(protocol.handle(self), &@This().interface, 0, &.{});
+        }
+    };
+};
+
+pub const ext = struct {
+    /// manager to control data devices
+    ///
+    /// This interface is a manager that allows creating per-seat data device
+    /// controls.
+    pub const DataControlManagerV1 = struct {
+        id: protocol.ObjectId,
+        stamp: u64,
+
+        pub const interface: protocol.Interface = .{
+            .name = "ext_data_control_manager_v1",
+            .version = 1,
+            .requests = &.{
+                .{ .name = "create_data_source", .args = &.{
+                    .{ .kind = .new_id, .interface = &ext.DataControlSourceV1.interface },
+                } },
+                .{ .name = "get_data_device", .args = &.{
+                    .{ .kind = .new_id, .interface = &ext.DataControlDeviceV1.interface },
+                    .{ .kind = .object, .interface = &wl.Seat.interface },
+                } },
+                .{ .name = "destroy", .destructor = true },
+            },
+            .events = &.{},
+        };
+
+        /// Everything the compositor can send this object.
+        pub const Event = union(enum) {
+            /// The typed form of an event the session has decoded for an
+            /// object of this interface.
+            pub fn decode(msg: protocol.Message) error{ InvalidOpcode, InvalidObject }!Event {
+                if (!msg.matches(&ext.DataControlManagerV1.interface)) return error.InvalidObject;
+                return switch (msg.opcode) {
+                    else => error.InvalidOpcode,
+                };
+            }
+        };
+
+        /// create a new data source
+        ///
+        /// Create a new data source.
+        ///
+        /// - `id`: data source to create
+        pub fn createDataSource(self: DataControlManagerV1, session: anytype) protocol.Session.RequestError!ext.DataControlSourceV1 {
+            const id = try session.reserveChild(protocol.handle(self), &ext.DataControlSourceV1.interface);
+            errdefer session.abortReservation(id);
+            try session.requestKnown(protocol.handle(self), &@This().interface, 0, &.{
+                .{ .new_id = id },
+            });
+            return .{ .id = id.id, .stamp = id.stamp };
+        }
+
+        /// get a data device for a seat
+        ///
+        /// Create a data device that can be used to manage a seat's selection.
+        pub fn getDataDevice(self: DataControlManagerV1, session: anytype, seat: wl.Seat) protocol.Session.RequestError!ext.DataControlDeviceV1 {
+            const id = try session.reserveChild(protocol.handle(self), &ext.DataControlDeviceV1.interface);
+            errdefer session.abortReservation(id);
+            try session.requestKnown(protocol.handle(self), &@This().interface, 1, &.{
+                .{ .new_id = id },
+                .{ .object = protocol.handle(seat) },
+            });
+            return .{ .id = id.id, .stamp = id.stamp };
+        }
+
+        /// destroy the manager
+        ///
+        /// All objects created by the manager will still remain valid, until their
+        /// appropriate destroy request has been called.
+        ///
+        /// Destroys the object.
+        pub fn destroy(self: DataControlManagerV1, session: anytype) protocol.Session.RequestError!void {
+            try session.requestKnown(protocol.handle(self), &@This().interface, 2, &.{});
+        }
+    };
+
+    /// manage a data device for a seat
+    ///
+    /// This interface allows a client to manage a seat's selection.
+    ///
+    /// When the seat is destroyed, this object becomes inert.
+    pub const DataControlDeviceV1 = struct {
+        id: protocol.ObjectId,
+        stamp: u64,
+
+        pub const interface: protocol.Interface = .{
+            .name = "ext_data_control_device_v1",
+            .version = 1,
+            .requests = &.{
+                .{ .name = "set_selection", .args = &.{
+                    .{ .kind = .object, .nullable = true, .interface = &ext.DataControlSourceV1.interface },
+                } },
+                .{ .name = "destroy", .destructor = true },
+                .{ .name = "set_primary_selection", .args = &.{
+                    .{ .kind = .object, .nullable = true, .interface = &ext.DataControlSourceV1.interface },
+                } },
+            },
+            .events = &.{
+                .{ .name = "data_offer", .args = &.{
+                    .{ .kind = .new_id, .interface = &ext.DataControlOfferV1.interface },
+                } },
+                .{ .name = "selection", .args = &.{
+                    .{ .kind = .object, .nullable = true, .interface = &ext.DataControlOfferV1.interface },
+                } },
+                .{ .name = "finished" },
+                .{ .name = "primary_selection", .args = &.{
+                    .{ .kind = .object, .nullable = true, .interface = &ext.DataControlOfferV1.interface },
+                } },
+            },
+        };
+
+        pub const Error = enum(u32) {
+            /// source given to set_selection or set_primary_selection was already used before
+            used_source = 1,
+            _,
+        };
+
+        /// Everything the compositor can send this object.
+        pub const Event = union(enum) {
+            /// introduce a new ext_data_control_offer
+            ///
+            /// The data_offer event introduces a new ext_data_control_offer object,
+            /// which will subsequently be used in either the
+            /// ext_data_control_device.selection event (for the regular clipboard
+            /// selections) or the ext_data_control_device.primary_selection event (for
+            /// the primary clipboard selections). Immediately following the
+            /// ext_data_control_device.data_offer event, the new data_offer object
+            /// will send out ext_data_control_offer.offer events to describe the MIME
+            /// types it offers.
+            data_offer: struct {
+                id: ext.DataControlOfferV1,
+            },
+            /// advertise new selection
+            ///
+            /// The selection event is sent out to notify the client of a new
+            /// ext_data_control_offer for the selection for this device. The
+            /// ext_data_control_device.data_offer and the ext_data_control_offer.offer
+            /// events are sent out immediately before this event to introduce the data
+            /// offer object. The selection event is sent to a client when a new
+            /// selection is set. The ext_data_control_offer is valid until a new
+            /// ext_data_control_offer or NULL is received. The client must destroy the
+            /// previous selection ext_data_control_offer, if any, upon receiving this
+            /// event. Regardless, the previous selection will be ignored once a new
+            /// selection ext_data_control_offer is received.
+            ///
+            /// The first selection event is sent upon binding the
+            /// ext_data_control_device object.
+            selection: struct {
+                id: ?ext.DataControlOfferV1,
+            },
+            /// this data control is no longer valid
+            ///
+            /// This data control object is no longer valid and should be destroyed by
+            /// the client.
+            finished: struct {},
+            /// advertise new primary selection
+            ///
+            /// The primary_selection event is sent out to notify the client of a new
+            /// ext_data_control_offer for the primary selection for this device. The
+            /// ext_data_control_device.data_offer and the ext_data_control_offer.offer
+            /// events are sent out immediately before this event to introduce the data
+            /// offer object. The primary_selection event is sent to a client when a
+            /// new primary selection is set. The ext_data_control_offer is valid until
+            /// a new ext_data_control_offer or NULL is received. The client must
+            /// destroy the previous primary selection ext_data_control_offer, if any,
+            /// upon receiving this event. Regardless, the previous primary selection
+            /// will be ignored once a new primary selection ext_data_control_offer is
+            /// received.
+            ///
+            /// If the compositor supports primary selection, the first
+            /// primary_selection event is sent upon binding the
+            /// ext_data_control_device object.
+            primary_selection: struct {
+                id: ?ext.DataControlOfferV1,
+            },
+
+            /// The typed form of an event the session has decoded for an
+            /// object of this interface.
+            pub fn decode(msg: protocol.Message) error{ InvalidOpcode, InvalidObject }!Event {
+                if (!msg.matches(&ext.DataControlDeviceV1.interface)) return error.InvalidObject;
+                return switch (msg.opcode) {
+                    0 => .{ .data_offer = .{
+                        .id = .{ .id = msg.args[0].new_id, .stamp = msg.arg_stamps[0] },
+                    } },
+                    1 => .{ .selection = .{
+                        .id = if (msg.args[0].object == .null) null else .{ .id = msg.args[0].object, .stamp = msg.arg_stamps[0] },
+                    } },
+                    2 => .{ .finished = .{} },
+                    3 => .{ .primary_selection = .{
+                        .id = if (msg.args[0].object == .null) null else .{ .id = msg.args[0].object, .stamp = msg.arg_stamps[0] },
+                    } },
+                    else => error.InvalidOpcode,
+                };
+            }
+        };
+
+        /// copy data to the selection
+        ///
+        /// This request asks the compositor to set the selection to the data from
+        /// the source on behalf of the client.
+        ///
+        /// The given source may not be used in any further set_selection or
+        /// set_primary_selection requests. Attempting to use a previously used
+        /// source triggers the used_source protocol error.
+        ///
+        /// To unset the selection, set the source to NULL.
+        pub fn setSelection(self: DataControlDeviceV1, session: anytype, source: ?ext.DataControlSourceV1) protocol.Session.RequestError!void {
+            try session.requestKnown(protocol.handle(self), &@This().interface, 0, &.{
+                .{ .object = protocol.handle(source) },
+            });
+        }
+
+        /// destroy this data device
+        ///
+        /// Destroys the data device object.
+        ///
+        /// Destroys the object.
+        pub fn destroy(self: DataControlDeviceV1, session: anytype) protocol.Session.RequestError!void {
+            try session.requestKnown(protocol.handle(self), &@This().interface, 1, &.{});
+        }
+
+        /// copy data to the primary selection
+        ///
+        /// This request asks the compositor to set the primary selection to the
+        /// data from the source on behalf of the client.
+        ///
+        /// The given source may not be used in any further set_selection or
+        /// set_primary_selection requests. Attempting to use a previously used
+        /// source triggers the used_source protocol error.
+        ///
+        /// To unset the primary selection, set the source to NULL.
+        ///
+        /// The compositor will ignore this request if it does not support primary
+        /// selection.
+        pub fn setPrimarySelection(self: DataControlDeviceV1, session: anytype, source: ?ext.DataControlSourceV1) protocol.Session.RequestError!void {
+            try session.requestKnown(protocol.handle(self), &@This().interface, 2, &.{
+                .{ .object = protocol.handle(source) },
+            });
+        }
+    };
+
+    /// offer to transfer data
+    ///
+    /// The ext_data_control_source object is the source side of a
+    /// ext_data_control_offer. It is created by the source client in a data
+    /// transfer and provides a way to describe the offered data and a way to
+    /// respond to requests to transfer the data.
+    pub const DataControlSourceV1 = struct {
+        id: protocol.ObjectId,
+        stamp: u64,
+
+        pub const interface: protocol.Interface = .{
+            .name = "ext_data_control_source_v1",
+            .version = 1,
+            .requests = &.{
+                .{ .name = "offer", .args = &.{
+                    .{ .kind = .string },
+                } },
+                .{ .name = "destroy", .destructor = true },
+            },
+            .events = &.{
+                .{ .name = "send", .args = &.{
+                    .{ .kind = .string },
+                    .{ .kind = .fd },
+                } },
+                .{ .name = "cancelled" },
+            },
+        };
+
+        pub const Error = enum(u32) {
+            /// offer sent after ext_data_control_device.set_selection
+            invalid_offer = 1,
+            _,
+        };
+
+        /// Everything the compositor can send this object.
+        pub const Event = union(enum) {
+            /// send the data
+            ///
+            /// Request for data from the client. Send the data as the specified MIME
+            /// type over the passed file descriptor, then close it.
+            ///
+            /// - `mime_type`: MIME type for the data
+            /// - `fd`: file descriptor for the data
+            send: struct {
+                mime_type: [:0]const u8,
+                fd: protocol.Fd,
+            },
+            /// selection was cancelled
+            ///
+            /// This data source is no longer valid. The data source has been replaced
+            /// by another data source.
+            ///
+            /// The client should clean up and destroy this data source.
+            cancelled: struct {},
+
+            /// The typed form of an event the session has decoded for an
+            /// object of this interface.
+            pub fn decode(msg: protocol.Message) error{ InvalidOpcode, InvalidObject }!Event {
+                if (!msg.matches(&ext.DataControlSourceV1.interface)) return error.InvalidObject;
+                return switch (msg.opcode) {
+                    0 => .{ .send = .{
+                        .mime_type = msg.args[0].string.?,
+                        .fd = msg.args[1].fd,
+                    } },
+                    1 => .{ .cancelled = .{} },
+                    else => error.InvalidOpcode,
+                };
+            }
+        };
+
+        /// add an offered MIME type
+        ///
+        /// This request adds a MIME type to the set of MIME types advertised to
+        /// targets. Can be called several times to offer multiple types.
+        ///
+        /// Calling this after ext_data_control_device.set_selection is a protocol
+        /// error.
+        ///
+        /// - `mime_type`: MIME type offered by the data source
+        pub fn offer(self: DataControlSourceV1, session: anytype, mime_type: [:0]const u8) protocol.Session.RequestError!void {
+            try session.requestKnown(protocol.handle(self), &@This().interface, 0, &.{
+                .{ .string = mime_type },
+            });
+        }
+
+        /// destroy this source
+        ///
+        /// Destroys the data source object.
+        ///
+        /// Destroys the object.
+        pub fn destroy(self: DataControlSourceV1, session: anytype) protocol.Session.RequestError!void {
+            try session.requestKnown(protocol.handle(self), &@This().interface, 1, &.{});
+        }
+    };
+
+    /// offer to transfer data
+    ///
+    /// A ext_data_control_offer represents a piece of data offered for transfer
+    /// by another client (the source client). The offer describes the different
+    /// MIME types that the data can be converted to and provides the mechanism
+    /// for transferring the data directly from the source client.
+    pub const DataControlOfferV1 = struct {
+        id: protocol.ObjectId,
+        stamp: u64,
+
+        pub const interface: protocol.Interface = .{
+            .name = "ext_data_control_offer_v1",
+            .version = 1,
+            .requests = &.{
+                .{ .name = "receive", .args = &.{
+                    .{ .kind = .string },
+                    .{ .kind = .fd },
+                } },
+                .{ .name = "destroy", .destructor = true },
+            },
+            .events = &.{
+                .{ .name = "offer", .args = &.{
+                    .{ .kind = .string },
+                } },
+            },
+        };
+
+        /// Everything the compositor can send this object.
+        pub const Event = union(enum) {
+            /// advertise offered MIME type
+            ///
+            /// Sent immediately after creating the ext_data_control_offer object.
+            /// One event per offered MIME type.
+            ///
+            /// - `mime_type`: offered MIME type
+            offer: struct {
+                mime_type: [:0]const u8,
+            },
+
+            /// The typed form of an event the session has decoded for an
+            /// object of this interface.
+            pub fn decode(msg: protocol.Message) error{ InvalidOpcode, InvalidObject }!Event {
+                if (!msg.matches(&ext.DataControlOfferV1.interface)) return error.InvalidObject;
+                return switch (msg.opcode) {
+                    0 => .{ .offer = .{
+                        .mime_type = msg.args[0].string.?,
+                    } },
+                    else => error.InvalidOpcode,
+                };
+            }
+        };
+
+        /// request that the data is transferred
+        ///
+        /// To transfer the offered data, the client issues this request and
+        /// indicates the MIME type it wants to receive. The transfer happens
+        /// through the passed file descriptor (typically created with the pipe
+        /// system call). The source client writes the data in the MIME type
+        /// representation requested and then closes the file descriptor.
+        ///
+        /// The receiving client reads from the read end of the pipe until EOF and
+        /// then closes its end, at which point the transfer is complete.
+        ///
+        /// This request may happen multiple times for different MIME types.
+        ///
+        /// - `mime_type`: MIME type desired by receiver
+        /// - `fd`: file descriptor for data transfer
+        pub fn receive(self: DataControlOfferV1, session: anytype, mime_type: [:0]const u8, fd: protocol.SendFd) protocol.Session.RequestError!void {
+            try session.requestKnown(protocol.handle(self), &@This().interface, 0, &.{
+                .{ .string = mime_type },
+                .{ .fd = fd },
+            });
+        }
+
+        /// destroy this offer
+        ///
+        /// Destroys the data offer object.
+        ///
+        /// Destroys the object.
+        pub fn destroy(self: DataControlOfferV1, session: anytype) protocol.Session.RequestError!void {
+            try session.requestKnown(protocol.handle(self), &@This().interface, 1, &.{});
         }
     };
 };
