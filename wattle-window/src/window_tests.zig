@@ -239,6 +239,62 @@ test "layer popup parents before its empty commit; acknowledges and fences the l
     try testing.expectEqual(@as(usize, 0), d.mapped_bytes);
 }
 
+test "a popup can share an explicitly enabled parent keyboard lease without grabbing" {
+    var f: TestPeer = .{};
+    try f.init(test_limits);
+    defer f.deinit();
+    try f.discoverVersion(true, 3);
+    const d = f.display;
+    const extent: Extent = .{ .width = 8, .height = 8 };
+    const placement: window.PopupPlacement = .{ .x = 1, .y = 2, .width = 3, .height = 4, .anchor = .top_left, .gravity = .top_right };
+    const parent = try Surface.create(d, extent, .{ .layer = .{
+        .namespace = "test-popup-keyboard",
+        .level = .top,
+        .anchor = .{ .bottom = true, .left = true },
+        .exclusive_zone = -1,
+        .keyboard = .none,
+        .keyboard_mutable = true,
+        .margin = .{ 0, 0, 0, 0 },
+    } });
+    defer if (d.surfaces[0] == parent) parent.destroy() catch |err| std.debug.panic("parent fixture retirement: {t}", .{err});
+    try f.event(parent.layer.?.id, &zwlr.LayerSurfaceV1.interface, 0, &.{ .{ .uint = 2 }, .{ .uint = 8 }, .{ .uint = 8 } });
+    try testing.expectEqual(Draw.presented, try parent.draw(@as(u32, 2), paintSolid));
+
+    const child_role: window.Role = .{ .layer_popup = .{ .parent = parent, .placement = placement, .keyboard = .parent } };
+    const pointer_role: window.Role = .{ .layer_popup = .{ .parent = parent, .placement = placement } };
+    const keyboard_opcode = 4;
+    const initial = requestCount(d, parent.layer.?.id, keyboard_opcode);
+    {
+        const popup = try Surface.create(d, extent, pointer_role);
+        defer popup.destroy() catch |err| std.debug.panic("pointer popup retirement: {t}", .{err});
+        try testing.expectError(error.PopupChildLive, parent.setLayerKeyboard(true));
+        try testing.expectEqual(initial, requestCount(d, parent.layer.?.id, keyboard_opcode));
+    }
+    {
+        const popup = try Surface.create(d, extent, child_role);
+        defer popup.destroy() catch |err| std.debug.panic("keyboard popup retirement: {t}", .{err});
+        try testing.expectEqual(initial, requestCount(d, parent.layer.?.id, keyboard_opcode));
+        try parent.setLayerKeyboard(true);
+        try parent.setLayerKeyboard(true);
+        try testing.expectEqual(initial + 1, requestCount(d, parent.layer.?.id, keyboard_opcode));
+        try testing.expectEqual(@as(usize, 0), requestCount(d, popup.popup.?.id, 1));
+        try parent.setLayerKeyboard(false);
+        try testing.expectEqual(initial + 2, requestCount(d, parent.layer.?.id, keyboard_opcode));
+        try testing.expect(!popup.closed);
+    }
+
+    try parent.setLayerKeyboard(true);
+    try testing.expectError(error.InvalidPopupParent, Surface.create(d, extent, pointer_role));
+    {
+        const popup = try Surface.create(d, extent, child_role);
+        defer popup.destroy() catch |err| std.debug.panic("keyboard popup retirement: {t}", .{err});
+        try f.event(popup.popup.?.id, &xdg.Popup.interface, 1, &.{});
+        try testing.expect(popup.closed and !parent.closed and parent.layer_keyboard);
+        try parent.setLayerKeyboard(false);
+        try testing.expect(!parent.layer_keyboard);
+    }
+}
+
 test "XDG v1 popup maps but refuses reposition without mutating its state" {
     var f: TestPeer = .{};
     try f.init(test_limits);

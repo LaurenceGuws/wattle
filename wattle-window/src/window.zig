@@ -225,8 +225,14 @@ fn model(comptime client: type, comptime Input: type) type {
                 // Opt in to caller-controlled changes after configuration.
                 keyboard_mutable: bool = false,
             },
-            /// One non-grabbing, pointer-only child of a mapped layer on this display.
-            layer_popup: struct { parent: *Surface, placement: PopupPlacement },
+            /// One non-grabbing child of a mapped layer on this display.
+            /// Pointer events target the child. With .parent, the mutable parent
+            /// may keep its own explicit keyboard lease while the child is live.
+            layer_popup: struct {
+                parent: *Surface,
+                placement: PopupPlacement,
+                keyboard: enum { pointer_only, parent } = .pointer_only,
+            },
         };
 
         /// Stable connection, discovery state, optional input and bounded surface owner.
@@ -1147,6 +1153,7 @@ fn model(comptime client: type, comptime Input: type) type {
             layer_keyboard_mutable: bool = false,
             popup: ?xdg.Popup = null,
             popup_parent: ?*Surface = null,
+            popup_parent_keyboard: bool = false,
             popup_token: u32 = 0,
             popup_waiting_for: ?u32 = null,
             buffers: [max_buffers]Buffer = @splat(.{}),
@@ -1212,7 +1219,11 @@ fn model(comptime client: type, comptime Input: type) type {
                         for (d.surfaces) |entry| {
                             if (entry == parent) break;
                         } else return error.InvalidPopupParent;
-                        if (parent.layer == null or parent.layer_keyboard or parent.closed or parent.presents == 0) return error.InvalidPopupParent;
+                        if (parent.layer == null or parent.closed or parent.presents == 0) return error.InvalidPopupParent;
+                        switch (popup.keyboard) {
+                            .pointer_only => if (parent.layer_keyboard) return error.InvalidPopupParent,
+                            .parent => if (!parent.layer_keyboard_mutable) return error.InvalidLayerPolicy,
+                        }
                         if (parent.popupChild() != null) return error.PopupChildLive;
                         try popup.placement.validate(parent.logical orelse return error.NotConfigured);
                     },
@@ -1369,6 +1380,7 @@ fn model(comptime client: type, comptime Input: type) type {
                         try popup.parent.layer.?.getPopup(req, s.popup.?);
                         try p.destroy(req);
                         s.popup_parent = popup.parent;
+                        s.popup_parent_keyboard = popup.keyboard == .parent;
                     },
                 }
                 try s.surface.commit(req);
@@ -1383,7 +1395,7 @@ fn model(comptime client: type, comptime Input: type) type {
                 const role = s.layer orelse return error.RoleUnavailable;
                 if (!s.layer_keyboard_mutable or s.closed or s.presents == 0) return error.InvalidLayerPolicy;
                 if (s.layer_keyboard == exclusive) return;
-                if (s.popupChild() != null) return error.PopupChildLive;
+                if (s.popupChild()) |child| if (!child.popup_parent_keyboard) return error.PopupChildLive;
                 const req = d.conn.requests();
                 try role.setKeyboardInteractivity(req, if (exclusive) .exclusive else .none);
                 try s.surface.commit(req);

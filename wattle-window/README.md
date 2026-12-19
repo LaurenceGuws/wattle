@@ -38,10 +38,18 @@ not a public GPU API or complete Wayland protocol implementation.
 ### Layer-parented popup
 
 Use `Window.Surface.create` with `.layer_popup` for one non-grabbing child
-of a mapped, non-keyboard-interactive layer on the same display. The
-positioner takes a rectangle in parent-local logical coordinates. The
-compositor owns final placement; Window acknowledges the configure before
-drawing. Popup input routes by its own surface, not by the parent.
+of a mapped layer on the same display. The positioner takes a rectangle in
+parent-local logical coordinates. The compositor owns final placement;
+Window acknowledges the configure before drawing.
+
+The default `.keyboard = .pointer_only` requires a non-keyboard-interactive
+parent. Opt in to `.keyboard = .parent` with a mutable parent layer
+(`.keyboard_mutable = true`) for an anchored surface that needs typing.
+Pointer events still target the child; keyboard enter, leave and key events
+target the parent. The caller explicitly enables and releases the parent's
+keyboard lease with `setLayerKeyboard`, which is allowed while this child
+is live. Popup creation does not request focus, issue an XDG grab, or imply
+outside-click dismissal. On dismiss, the caller releases the parent lease.
 
 `repositionPopup` requires advertised XDG shell v3. New geometry becomes
 drawable only after the latest reposition token and configure are received.
