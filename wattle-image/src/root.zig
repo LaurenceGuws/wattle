@@ -42,6 +42,14 @@ pub const PixelFormat = enum { rgba8, xrgb8888 };
 /// An explicit opaque matte in encoded RGB space.
 pub const Matte = struct { red: u8, green: u8, blue: u8 };
 
+/// The smallest rectangle containing the visible raster, in source pixels.
+pub const AlphaBounds = struct {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+};
+
 /// One uniquely owned, tightly packed top-down image.
 /// Transfer this value, do not copy its ownership. The allocator must
 /// outlive it; its pixels may be read or modified until deinit.
@@ -52,6 +60,45 @@ pub const Image = struct {
     format: PixelFormat = .rgba8,
     allocator: std.mem.Allocator,
     storage: []align(stb.alignment) u8,
+
+    /// Measure current pixels without allocating. Alpha 1 still counts;
+    /// an entirely transparent image has no bounds. XRGB is fully visible.
+    pub fn alphaBounds(self: *const Image) ?AlphaBounds {
+        if (self.format == .xrgb8888)
+            return .{ .x = 0, .y = 0, .width = self.width, .height = self.height };
+        const stride = @as(usize, self.width) * 4;
+        var top: u32 = 0;
+        while (top < self.height and !rowHasAlpha(self.pixels[top * stride ..][0..stride])) : (top += 1) {}
+        if (top == self.height) return null;
+        var bottom = self.height;
+        while (!rowHasAlpha(self.pixels[(bottom - 1) * stride ..][0..stride])) : (bottom -= 1) {}
+
+        var left = self.width;
+        var right: u32 = 0;
+        for (top..bottom) |y| {
+            const row = self.pixels[y * stride ..][0..stride];
+            for (0..left) |x| {
+                if (row[x * 4 + 3] == 0) continue;
+                left = @intCast(x);
+                break;
+            }
+            var x = self.width;
+            while (x > right) : (x -= 1) {
+                if (row[@as(usize, x - 1) * 4 + 3] == 0) continue;
+                right = x;
+                break;
+            }
+            if (left == 0 and right == self.width) break;
+        }
+        return .{ .x = left, .y = top, .width = right - left, .height = bottom - top };
+    }
+
+    fn rowHasAlpha(row: []const u8) bool {
+        for (0..row.len / 4) |x| {
+            if (row[x * 4 + 3] != 0) return true;
+        }
+        return false;
+    }
 
     /// Composite straight RGBA over the supplied opaque matte and convert
     /// in place to native-endian 0x00RRGGBB. Repeat conversion is refused.
@@ -164,4 +211,28 @@ test {
     // zig-audit: acknowledge discard
     // reason: Collect package-level decoder contract tests.
     _ = @import("tests.zig");
+}
+
+test "alpha bounds ignore invisible RGB and preserve every nonzero alpha edge" {
+    const t = std.testing;
+    var bytes: [4 * 3 * 4]u8 align(stb.alignment) = @splat(0);
+    var image: Image = .{
+        .width = 4,
+        .height = 3,
+        .pixels = &bytes,
+        .allocator = t.allocator,
+        .storage = &bytes,
+    };
+    bytes[0] = 255;
+    try t.expect(image.alphaBounds() == null);
+    bytes[4 * 5 + 3] = 1;
+    try t.expectEqual(AlphaBounds{ .x = 1, .y = 1, .width = 1, .height = 1 }, image.alphaBounds().?);
+    bytes[4 * 10 + 3] = 128;
+    try t.expectEqual(AlphaBounds{ .x = 1, .y = 1, .width = 2, .height = 2 }, image.alphaBounds().?);
+    bytes[4 * 3 + 3] = 255;
+    bytes[4 * 8 + 3] = 255;
+    const full: AlphaBounds = .{ .x = 0, .y = 0, .width = 4, .height = 3 };
+    try t.expectEqual(full, image.alphaBounds().?);
+    try image.compositeXrgb(.{ .red = 0, .green = 0, .blue = 0 });
+    try t.expectEqual(full, image.alphaBounds().?);
 }

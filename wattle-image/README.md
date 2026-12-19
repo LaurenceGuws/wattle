@@ -6,6 +6,11 @@ PGM/PPM and GIF static first-frame extraction.
 Other formats are unsupported. No SDL, renderer, UI, font, window,
 filesystem, application-discovery or image encoder dependency.
 
+`Image.alphaBounds()` measures the smallest visible rectangle from the
+current pixels without allocating or mutating the image. Only zero alpha
+is excluded; fully transparent RGBA returns no rectangle. Callers decide
+whether to use the bounds. Decode does not scan for them automatically.
+
 ## Decoder
 
 The exact existing Wayspot vendor pin is retained under vendor/stb with
