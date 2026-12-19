@@ -12,7 +12,8 @@ The renderer's Canvas, Rect, FractionalRect and Rgb are the UI's exact
 types. There is no additional clip or drawing adapter. Layout bounds are
 integer logical geometry with checked signed edges. RowLayout admits whole
 rows, a positive pitch and a smaller paint gap; the caller preserves the
-admitted layout value. Menu owns hover/navigation geometry, not actions.
+admitted layout value. RowRange clamps the visible interval without retaining
+selection, hover, or input policy. Callers compose and paint their own rows.
 TextField owns committed/preedit presentation and logical caret geometry,
 not editor state or platform requests. Components borrow a live frame.
 
@@ -198,9 +199,9 @@ The existing CPU Painter, Canvas and widget APIs retain their concrete
 types. `PainterFor(Owner, Canvas)` specializes the same shaping, raster,
 cache and composition implementation against a retained drawing owner.
 The owner must implement immediate logical texture revocation even if
-physical retirement is deferred. TextField.drawWith and Menu.drawRowWith
-consume the exact specialized painter/canvas pair; their CPU methods
-delegate to the same bodies. The opt-in Vulkan Zoo uses this path.
+physical retirement is deferred. TextField.drawWith and caller-composed rows
+use the exact specialized painter/canvas pair on either drawing owner.
+The opt-in Vulkan Zoo uses this path.
 Reset within a recorded frame preserves earlier glyph references through
 submission; new draws cannot use revoked handles. Recorded and immediate
 frame lifetimes remain distinct; no public GPU renderer selection, icon

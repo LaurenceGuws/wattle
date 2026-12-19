@@ -43,11 +43,16 @@ fn scene(root: ui.Canvas, painter: *ui.Painter, iteration: usize) !void {
         "Image viewer",      "Power options",
     };
     const bounds = rect(8, 90, 704, 27 * labels.len);
-    var menu = try ui.Menu.init(bounds, 27);
-    menu.hovered = iteration % labels.len;
+    const rows = try ui.RowLayout.init(bounds, 27, 0);
     const panel = try root.child(bounds);
     for (labels, 0..) |bytes, index| {
-        try menu.drawRow(panel, painter, index, .{ .label = bytes, .enabled = index != 10, .submenu = index == labels.len - 1 });
+        const slot = rows.row(index) orelse return error.InvalidGeometry;
+        const row = try panel.child(slot);
+        const enabled = index != 10;
+        try row.fill(if (index == iteration % labels.len and enabled) rgb(56, 66, 83) else rgb(30, 34, 44));
+        const caption = try row.child(rect(8, 0, slot.width - 28, slot.height));
+        try label(caption, painter, bytes, if (enabled) rgb(226, 231, 241) else rgb(122, 129, 145), 2, 4);
+        if (index == labels.len - 1) try label(row, painter, ">", rgb(185, 195, 215), @floatFromInt(slot.width - 20), 4);
     }
     const footer = try root.child(rect(8, 476, 704, 40));
     const body = "A bounded native UI keeps its application state and presentation outside the renderer. Shaped text wraps through inherited clipping.";

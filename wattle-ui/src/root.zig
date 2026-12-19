@@ -25,8 +25,8 @@ pub const max_text_bytes = @import("text.zig").max_text_bytes;
 
 /// Fixed row geometry and hit testing.
 pub const RowLayout = @import("row_layout.zig").RowLayout;
-/// Concrete menu navigation and drawing.
-pub const Menu = @import("menu.zig").Menu;
+/// Stateless bounds for a visible window of rows.
+pub const RowRange = @import("row_layout.zig").RowRange;
 /// Committed and preedit text presentation.
 pub const TextField = @import("text_field.zig").TextField;
 /// Shared retention, source offsets and click mapping for shaped editable lines.
@@ -41,9 +41,6 @@ test {
     // zig-audit: acknowledge discard
     // reason: Collect shared row geometry proofs.
     _ = @import("row_layout.zig");
-    // zig-audit: acknowledge discard
-    // reason: Collect menu proofs.
-    _ = @import("menu.zig");
     // zig-audit: acknowledge discard
     // reason: Collect committed and composition text proofs.
     _ = @import("text_field.zig");

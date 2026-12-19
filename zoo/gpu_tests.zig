@@ -27,15 +27,20 @@ fn paint(comptime Owner: type, comptime Painter: type, owner: *Owner, target: re
         try std.testing.expectEqual(before, owner.usage());
     }
     try painter.draw(canvas, "Earlier λ glyphs", .{ .red = 117, .green = 228, .blue = 245 }, 5, 25);
-    var menu = try ui.Menu.init(.{ .x = 0, .y = 0, .width = 144, .height = 27 }, 27);
-    menu.hovered = 0;
-    const panel = try canvas.child(.{ .x = 8, .y = 44, .width = 144, .height = 27 });
-    try menu.drawRowWith(Painter, panel, painter, 0, .{ .label = "Reset cache", .submenu = true });
+    const bounds: ui.Rect = .{ .x = 8, .y = 44, .width = 144, .height = 27 };
+    const rows = try ui.RowLayout.init(bounds, 27, 0);
+    const panel = try canvas.child(bounds);
+    const slot = rows.row(0) orelse return error.InvalidGeometry;
+    const row = try panel.child(slot);
+    try row.fill(.{ .red = 56, .green = 66, .blue = 83 });
+    const caption = try row.child(.{ .x = 8, .y = 0, .width = slot.width - 28, .height = slot.height });
+    try painter.draw(caption, "Reset cache", .{ .red = 226, .green = 231, .blue = 241 }, 2, 4);
+    try painter.draw(row, ">", .{ .red = 185, .green = 195, .blue = 215 }, @floatFromInt(slot.width - 20), 4);
     try frame.end();
     if (Owner == gpu.Renderer) try owner.capture(target);
 }
 
-test "actual painter reset preserves recorded glyphs and shared menu composition" {
+test "actual painter reset preserves recorded glyphs and primitive row composition" {
     const allocator = std.testing.allocator;
     const extent: render.Extent = .{ .width = 204, .height = 131 };
     const pitch = extent.width * 4 + 7;

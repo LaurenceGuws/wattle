@@ -40,6 +40,33 @@ pub const RowLayout = struct {
     }
 };
 
+/// Pure viewport bounds. The caller owns scroll input and selection.
+pub const RowRange = struct {
+    first: usize,
+    len: usize,
+    last_start: usize,
+
+    /// Fit whole items, clamping the zero-based start to the last full viewport.
+    /// Zero capacity or zero items has one empty range at the origin.
+    pub fn fit(total: usize, slots: usize, requested_first: usize) RowRange {
+        const len = @min(total, slots);
+        const last_start = if (len == 0) 0 else total - len;
+        return .{ .first = @min(requested_first, last_start), .len = len, .last_start = last_start };
+    }
+};
+
+test "row range clamps, fits short and empty lists, and avoids endpoint overflow" {
+    const t = std.testing;
+    try t.expectEqual(RowRange{ .first = 3, .len = 4, .last_start = 6 }, RowRange.fit(10, 4, 3));
+    try t.expectEqual(RowRange{ .first = 6, .len = 4, .last_start = 6 }, RowRange.fit(10, 4, 17));
+    try t.expectEqual(RowRange{ .first = 0, .len = 3, .last_start = 0 }, RowRange.fit(3, 4, 2));
+    try t.expectEqual(RowRange{ .first = 0, .len = 0, .last_start = 0 }, RowRange.fit(0, 4, 2));
+    try t.expectEqual(RowRange{ .first = 0, .len = 0, .last_start = 0 }, RowRange.fit(10, 0, 2));
+    const limit = std.math.maxInt(usize);
+    const end = RowRange.fit(limit, 5, limit);
+    try t.expectEqual(limit, end.first + end.len);
+}
+
 test "row paint extent, gap and hit admission use one logical geometry" {
     const list = try RowLayout.init(.{ .x = 8, .y = 90, .width = 696, .height = 420 }, 30, 2);
     try std.testing.expectEqual(@as(usize, 14), list.count());

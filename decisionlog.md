@@ -179,3 +179,10 @@ no parallel production-backend expansion selected by this decision.
 ## Premultiplied export ownership (19 December 2026)
 
 > ok perfect comrade we can continue with premultiplied alpha exports in Wattle, lets reuse our existing export owner and preserve the opaque scanout contract, keep it pragmatic and idiomatic, let me know when you need me
+
+## List geometry, not another widget (20 December 2026)
+
+> maybe we can keep extendable primitives not the widget itself?
+
+Retire the test-only concrete Menu. Keep row rectangles and visible range
+calculation in UI; callers own painting, input, selection and actions.
