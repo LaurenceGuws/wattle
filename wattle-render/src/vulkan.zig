@@ -249,8 +249,9 @@ pub const DmaBufDevice = struct {
     primary: ?u64,
 };
 
-/// One opaque packed XRGB8888 image; no CPU mapping or implicit modifier.
+/// One packed BGRA8 storage image; no CPU mapping or implicit modifier.
 pub const ExportInfo = struct {
+    format: DmaBufFormat = .xrgb8888,
     extent: render.Extent,
     modifier: u64,
     stride: u32,
@@ -1582,6 +1583,7 @@ const ActiveList = struct {
     extent: render.Extent,
     export_id: ?ExportId = null,
     load: ?Load = null,
+    transparent: bool = false,
     used: usize = 0,
     coordinates: u32 = 0,
     axis_count: usize = 0,
@@ -1621,9 +1623,20 @@ const Sampling = struct {
     frame_set: vk.VkDescriptorSet = null,
     pool: vk.VkDescriptorPool = null,
     layout: vk.VkPipelineLayout = null,
-    pipeline: vk.VkPipeline = null,
-    foreign_pipeline: vk.VkPipeline = null,
-    rounded_pipeline: vk.VkPipeline = null,
+    pipelines: PipelineSet = .{},
+    alpha_pipelines: ?PipelineSet = null,
+
+    const PipelineSet = struct {
+        sample: vk.VkPipeline = null,
+        foreign: vk.VkPipeline = null,
+        rounded: vk.VkPipeline = null,
+
+        fn deinit(self: PipelineSet, device: vk.VkDevice) void {
+            if (self.sample != null) vk.vkDestroyPipeline(device, self.sample, null);
+            if (self.foreign != null) vk.vkDestroyPipeline(device, self.foreign, null);
+            if (self.rounded != null) vk.vkDestroyPipeline(device, self.rounded, null);
+        }
+    };
 
     fn init(device: vk.VkDevice, pass: vk.VkRenderPass, count: u32, composite: bool, mapped: bool, rounded_geometry: bool, imports: bool) Error!Sampling {
         var self: Sampling = .{};
@@ -1714,9 +1727,9 @@ const Sampling = struct {
         var layout: vk.VkPipelineLayout = null;
         try checked(vk.vkCreatePipelineLayout(device, &layout_info, null, &layout));
         self.layout = layout;
-        if (count != 0) self.pipeline = try createPipeline(device, pass, layout, composite, mapped, false, false);
-        if (imports) self.foreign_pipeline = try createPipeline(device, pass, layout, composite, mapped, false, true);
-        if (rounded_geometry) self.rounded_pipeline = try createPipeline(device, pass, layout, true, false, true, false);
+        if (count != 0) self.pipelines.sample = try createPipeline(device, pass, layout, composite, mapped, false, false, false);
+        if (imports) self.pipelines.foreign = try createPipeline(device, pass, layout, composite, mapped, false, true, false);
+        if (rounded_geometry) self.pipelines.rounded = try createPipeline(device, pass, layout, true, false, true, false, false);
         return self;
     }
 
@@ -1803,7 +1816,20 @@ const Sampling = struct {
         return module;
     }
 
-    fn createPipeline(device: vk.VkDevice, pass: vk.VkRenderPass, layout: vk.VkPipelineLayout, composite: bool, mapped: bool, rounding: bool, foreign: bool) Error!vk.VkPipeline {
+    // Lazily specialize the same shader programs, layout and descriptor
+    // owner for an explicitly requested alpha destination. Ordinary owners
+    // never allocate these pipelines or execute an alpha-format branch.
+    fn admitAlpha(self: *Sampling, device: vk.VkDevice, pass: vk.VkRenderPass, mapped: bool) Error!void {
+        if (self.alpha_pipelines != null) return;
+        var set: PipelineSet = .{};
+        errdefer set.deinit(device);
+        if (self.pipelines.sample != null) set.sample = try createPipeline(device, pass, self.layout, true, mapped, false, false, true);
+        if (self.pipelines.foreign != null) set.foreign = try createPipeline(device, pass, self.layout, true, mapped, false, true, true);
+        if (self.pipelines.rounded != null) set.rounded = try createPipeline(device, pass, self.layout, true, false, true, false, true);
+        self.alpha_pipelines = set;
+    }
+
+    fn createPipeline(device: vk.VkDevice, pass: vk.VkRenderPass, layout: vk.VkPipelineLayout, composite: bool, mapped: bool, rounding: bool, foreign: bool, alpha: bool) Error!vk.VkPipeline {
         const vertex = try createShader(device, @embedFile("sampled.vert.spv"));
         defer vk.vkDestroyShaderModule(device, vertex, null);
         const fragment = if (rounding) try createShader(device, @embedFile("rounded.frag.spv")) else if (foreign) blk: {
@@ -1817,9 +1843,12 @@ const Sampling = struct {
         else
             (if (composite) try createShader(device, @embedFile("composite.frag.spv")) else try createShader(device, @embedFile("opaque.frag.spv")));
         defer vk.vkDestroyShaderModule(device, fragment, null);
+        const alpha_value: u32 = 1;
+        const alpha_entry: vk.VkSpecializationMapEntry = .{ .constantID = 0, .offset = 0, .size = @sizeOf(u32) };
+        const specialization: vk.VkSpecializationInfo = .{ .mapEntryCount = 1, .pMapEntries = &alpha_entry, .dataSize = @sizeOf(u32), .pData = &alpha_value };
         const stages = [_]vk.VkPipelineShaderStageCreateInfo{
             .{ .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = vk.VK_SHADER_STAGE_VERTEX_BIT, .module = vertex, .pName = "main" },
-            .{ .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = vk.VK_SHADER_STAGE_FRAGMENT_BIT, .module = fragment, .pName = "main" },
+            .{ .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = vk.VK_SHADER_STAGE_FRAGMENT_BIT, .module = fragment, .pName = "main", .pSpecializationInfo = if (alpha) &specialization else null },
         };
         const vertex_input: vk.VkPipelineVertexInputStateCreateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
         const assembly: vk.VkPipelineInputAssemblyStateCreateInfo = .{
@@ -1881,9 +1910,8 @@ const Sampling = struct {
     }
 
     fn deinit(self: *Sampling, device: vk.VkDevice) void {
-        if (self.pipeline != null) vk.vkDestroyPipeline(device, self.pipeline, null);
-        if (self.foreign_pipeline != null) vk.vkDestroyPipeline(device, self.foreign_pipeline, null);
-        if (self.rounded_pipeline != null) vk.vkDestroyPipeline(device, self.rounded_pipeline, null);
+        self.pipelines.deinit(device);
+        if (self.alpha_pipelines) |set| set.deinit(device);
         if (self.layout != null) vk.vkDestroyPipelineLayout(device, self.layout, null);
         if (self.pool != null) vk.vkDestroyDescriptorPool(device, self.pool, null);
         if (self.frame_layout != null) vk.vkDestroyDescriptorSetLayout(device, self.frame_layout, null);
@@ -1891,7 +1919,8 @@ const Sampling = struct {
         if (self.sampler != null) vk.vkDestroySampler(device, self.sampler, null);
     }
 
-    fn record(self: *const Sampling, command: vk.VkCommandBuffer, options: Options, extent: render.Extent, resources: []const ?Resource, commands: []const Prepared) void {
+    fn record(self: *const Sampling, command: vk.VkCommandBuffer, options: Options, extent: render.Extent, resources: []const ?Resource, commands: []const Prepared, alpha: bool) void {
+        const pipelines = if (alpha) self.alpha_pipelines.? else self.pipelines;
         var overlap: Overlap = .{};
         var bound_slot: ?u32 = null;
         var bound: enum { none, sample, foreign, rounded } = .none;
@@ -1919,7 +1948,7 @@ const Sampling = struct {
                 const attachment: vk.VkClearAttachment = .{
                     .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT,
                     .colorAttachment = 0,
-                    .clearValue = clearColor(operation.fill.color),
+                    .clearValue = clearColor(operation.fill.color, alpha),
                 };
                 const area: vk.VkClearRect = .{
                     .rect = .{ .offset = .{ .x = rect.x, .y = rect.y }, .extent = .{ .width = rect.width, .height = rect.height } },
@@ -1936,7 +1965,7 @@ const Sampling = struct {
             vk.vkCmdSetScissor(command, 0, 1, &scissor);
             if (operation.* == .rounded) {
                 if (bound != .rounded) {
-                    vk.vkCmdBindPipeline(command, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, self.rounded_pipeline);
+                    vk.vkCmdBindPipeline(command, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines.rounded);
                     vk.vkCmdBindDescriptorSets(command, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, self.layout, 1, 1, &self.frame_set, 0, null);
                     bound = .rounded;
                     bound_slot = null;
@@ -1948,7 +1977,7 @@ const Sampling = struct {
             const sample = &operation.sample;
             // Admission resolved the same live slot before recording.
             const resource = &resources[sample.slot].?;
-            const pipeline = if (dmabuf_enabled and resource.foreign != null) self.foreign_pipeline else self.pipeline;
+            const pipeline = if (dmabuf_enabled and resource.foreign != null) pipelines.foreign else pipelines.sample;
             const binding: @TypeOf(bound) = if (dmabuf_enabled and resource.foreign != null) .foreign else .sample;
             if (bound != binding) {
                 vk.vkCmdBindPipeline(command, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
@@ -3110,12 +3139,12 @@ const State = struct {
     }
 };
 
-fn clearColor(color: render.Rgb) vk.VkClearValue {
+fn clearColor(color: render.Rgb, alpha: bool) vk.VkClearValue {
     return .{ .color = .{ .float32 = .{
         @as(f32, @floatFromInt(color.red)) / 255,
         @as(f32, @floatFromInt(color.green)) / 255,
         @as(f32, @floatFromInt(color.blue)) / 255,
-        0,
+        if (alpha) 1 else 0,
     } } };
 }
 
@@ -3919,9 +3948,15 @@ pub const Offscreen = opaque {
     /// Private direct attachment capability, with the existing raster
     /// executor and no new renderer or window-system dependency.
     pub fn supportsRenderExport(self: *Offscreen, size: render.Extent, modifier: u64) Error!bool {
+        return self.supportsRenderExportFormat(size, modifier, .xrgb8888);
+    }
+
+    /// ARGB export is admitted only by the source-over raster executor.
+    pub fn supportsRenderExportFormat(self: *Offscreen, size: render.Extent, modifier: u64, pixel_format: DmaBufFormat) Error!bool {
         if (comptime !dmabuf_enabled) return error.PresentationUnavailable;
         const impl = self.state();
         if (impl.device.export_device == null or impl.options.compute_tiles) return false;
+        if (pixel_format == .abgr8888_premultiplied or (pixel_format == .argb8888_premultiplied and !impl.options.composite)) return false;
         try size.validate();
         if (size.width > max_sample_side or size.height > max_sample_side) return error.InvalidExtent;
         return export_image.supportsRender(impl.device.physical, size, modifier, impl.options.composite);
@@ -3956,24 +3991,29 @@ pub const Offscreen = opaque {
         for (impl.exports) |slot| {
             if (slot) |entry| if (std.meta.eql(entry.storage, storage)) return error.AliasedStorage;
         }
-        return self.createExportImage(destination.extent, destination.modifier, impl.pass, destination);
+        return self.createExportImage(destination.extent, destination.modifier, impl.pass, destination, .xrgb8888);
     }
 
     /// Allocate an independently sized exportable raster attachment
     /// for full redraws, including source-over.
     pub fn createRenderExport(self: *Offscreen, size: render.Extent, modifier: u64) Error!ExportId {
+        return self.createRenderExportFormat(size, modifier, .xrgb8888);
+    }
+
+    /// Allocate a typed direct raster export in the existing owner.
+    pub fn createRenderExportFormat(self: *Offscreen, size: render.Extent, modifier: u64, pixel_format: DmaBufFormat) Error!ExportId {
         try self.requireIdle();
         if (self.state().list != null) return error.FrameActive;
-        if (!try self.supportsRenderExport(size, modifier)) return error.FormatUnavailable;
-        return self.createExportImage(size, modifier, self.state().pass, null);
+        if (!try self.supportsRenderExportFormat(size, modifier, pixel_format)) return error.FormatUnavailable;
+        return self.createExportImage(size, modifier, self.state().pass, null, pixel_format);
     }
 
     /// Allocate a separate copy destination inside the existing allocation budget.
     pub fn createExport(self: *Offscreen, size: render.Extent, modifier: u64) Error!ExportId {
-        return self.createExportImage(size, modifier, null, null);
+        return self.createExportImage(size, modifier, null, null, .xrgb8888);
     }
 
-    fn createExportImage(self: *Offscreen, size: render.Extent, modifier: u64, pass: vk.VkRenderPass, imported: ?DmaBufDestination) Error!ExportId {
+    fn createExportImage(self: *Offscreen, size: render.Extent, modifier: u64, pass: vk.VkRenderPass, imported: ?DmaBufDestination, pixel_format: DmaBufFormat) Error!ExportId {
         if (comptime !dmabuf_enabled) return error.PresentationUnavailable;
         const impl = self.state();
         try self.requireIdle();
@@ -3988,10 +4028,18 @@ pub const Offscreen = opaque {
         } else return error.ExportLimit;
         const generation = impl.next_export_generation;
         impl.discardIdleImports();
-        const entry = export_image.Image.init(impl.device.logical, impl.pool, impl.device.memory, size, modifier, impl.targetBudget(), generation, pass, impl.options.composite, imported) catch |err| {
+        var entry = export_image.Image.init(impl.device.logical, impl.pool, impl.device.memory, size, modifier, impl.targetBudget(), generation, pass, impl.options.composite, imported) catch |err| {
             if (err == error.DeviceLost) impl.failed = true;
             return err;
         };
+        errdefer entry.deinit(impl.device.logical, impl.pool);
+        if (pixel_format == .argb8888_premultiplied) {
+            impl.sampling.admitAlpha(impl.device.logical, impl.pass, impl.options.mapping_coordinates != 0) catch |err| {
+                if (err == error.DeviceLost) impl.failed = true;
+                return err;
+            };
+        }
+        entry.info.format = pixel_format;
         impl.exports[slot] = entry;
         impl.next_export_generation += 1;
         impl.export_count += 1;
@@ -4308,9 +4356,19 @@ pub const Recording = struct {
         impl.list.?.axis_count = 0;
         impl.list.?.has_rounding = false;
         impl.list.?.load = .{ .clear = color };
+        impl.list.?.transparent = false;
         impl.list.?.upload = null;
         impl.list.?.sampled_targets = 0;
         impl.list.?.imported_reads = 0;
+    }
+
+    /// Clear to transparent black, only on an explicit ARGB export.
+    pub fn clearTransparent(self: Recording) Error!void {
+        const impl = try self.writable();
+        const id = impl.list.?.export_id orelse return error.PresentationUnavailable;
+        if ((try impl.lookupExport(id)).info.format != .argb8888_premultiplied) return error.FormatUnavailable;
+        try self.clear(.{ .red = 0, .green = 0, .blue = 0 });
+        impl.list.?.transparent = true;
     }
 
     /// Retain the selected completed image and discard earlier unsubmitted
@@ -4598,7 +4656,8 @@ pub const Recording = struct {
         impl.recordCold(coordinate_bytes);
         impl.transitionImportedReads(true);
         const extent = active.extent;
-        const clear_value = if (load == .clear) clearColor(load.clear) else std.mem.zeroes(vk.VkClearValue);
+        const alpha = if (destination) |entry| entry.info.format == .argb8888_premultiplied else false;
+        const clear_value = if (load == .clear) clearColor(load.clear, alpha and !active.transparent) else std.mem.zeroes(vk.VkClearValue);
         const begin: vk.VkRenderPassBeginInfo = .{
             .sType = vk.VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
             .renderPass = if (load == .preserve) impl.preserve_pass else impl.pass,
@@ -4608,7 +4667,7 @@ pub const Recording = struct {
             .pClearValues = if (load == .clear) &clear_value else null,
         };
         vk.vkCmdBeginRenderPass(impl.command, &begin, vk.VK_SUBPASS_CONTENTS_INLINE);
-        impl.sampling.record(impl.command, impl.options, extent, impl.resources.slots, commands);
+        impl.sampling.record(impl.command, impl.options, extent, impl.resources.slots, commands, alpha);
         vk.vkCmdEndRenderPass(impl.command);
         impl.transitionImportedReads(false);
         if (destination) |entry| entry.releaseRender(impl.command, impl.device.family);
@@ -5148,4 +5207,163 @@ test "foreign raster grant retains original backing until exact read retirement"
     try producer.cancelExport(cancelled);
     try producer.destroyExport(id, null);
     try std.testing.expectEqualDeep(internal_extent, producer.targetExtent());
+}
+
+test "typed ARGB export preserves premultiplication across actual external reads" {
+    if (comptime !dmabuf_enabled or !@import("executor_selection").hardware_tests) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const extent: render.Extent = .{ .width = 64, .height = 48 };
+    var admission = try directExportProofAdmission(extent, true);
+    admission.config.max_imports = 1;
+    admission.config.max_images = 2;
+    const options: Options = .{
+        .extent = extent,
+        .max_allocation_bytes = 16 * 1024 * 1024,
+        .max_commands = 8,
+        .max_textures = 2,
+        .max_texture_bytes = 64 * 48 * 4,
+        .composite = true,
+        .rounded_geometry = true,
+        .mapping_coordinates = 128,
+        .dmabuf = admission.config,
+    };
+    const producer = try Offscreen.init(std.testing.allocator, options);
+    defer producer.deinit() catch |err| std.debug.panic("alpha producer retirement: {t}", .{err});
+    const consumer = try Offscreen.init(std.testing.allocator, options);
+    defer consumer.deinit() catch |err| std.debug.panic("alpha reader retirement: {t}", .{err});
+    const format_: DmaBufFormat = .argb8888_premultiplied;
+    try std.testing.expect(try producer.supportsRenderExportFormat(extent, admission.modifier, format_));
+    try std.testing.expect(!try producer.supportsRenderExportFormat(extent, admission.modifier, .abgr8888_premultiplied));
+    try std.testing.expectError(error.FormatUnavailable, producer.createRenderExportFormat(extent, admission.modifier, .abgr8888_premultiplied));
+    const opaque_id = try producer.createRenderExport(extent, admission.modifier);
+    try std.testing.expectEqual(DmaBufFormat.xrgb8888, (try producer.exportInfo(opaque_id)).format);
+    const opaque_list = try producer.beginExportList(opaque_id);
+    try std.testing.expectError(error.FormatUnavailable, opaque_list.clearTransparent());
+    try opaque_list.abort();
+    try producer.destroyExport(opaque_id, null);
+    const ordinary = try producer.beginList();
+    try std.testing.expectError(error.PresentationUnavailable, ordinary.clearTransparent());
+    try ordinary.abort();
+
+    const id = try producer.createRenderExportFormat(extent, admission.modifier, format_);
+    const memory = try producer.exportMemory(id);
+    // zig-audit: acknowledge discard
+    // reason: Close consumes the owned descriptor even on error.
+    defer _ = linux.close(memory.fd);
+    try std.testing.expectEqual(format_, memory.info.format);
+    const tex_extent: render.Extent = .{ .width = 2, .height = 1 };
+    const texture = try producer.allocateTexture(tex_extent, .rgba8);
+    defer producer.destroyTexture(texture) catch |err| std.debug.panic("alpha texture retirement: {t}", .{err});
+    try producer.updateTexture(texture, .{ .x = 0, .y = 0 }, try render.PixelView.init(&.{ 255, 0, 0, 128, 0, 0, 255, 0 }, .{
+        .extent = tex_extent,
+        .stride_bytes = 8,
+        .max_bytes = 8,
+        .format = .rgba8,
+    }));
+    const premul_extent: render.Extent = .{ .width = 1, .height = 1 };
+    const premul = try producer.allocateTexture(premul_extent, .argb8888_premultiplied);
+    defer producer.destroyTexture(premul) catch |err| std.debug.panic("premultiplied texture retirement: {t}", .{err});
+    const premul_word: [1]u32 = .{0x6050280f};
+    try producer.updateTexture(premul, .{ .x = 0, .y = 0 }, try render.PixelView.init(std.mem.sliceAsBytes(&premul_word), .{
+        .extent = premul_extent,
+        .stride_bytes = 4,
+        .max_bytes = 4,
+        .format = .argb8888_premultiplied,
+    }));
+    const black: render.Rgb = .{ .red = 0, .green = 0, .blue = 0 };
+    const white: render.Rgb = .{ .red = 255, .green = 255, .blue = 255 };
+    var coverage_bytes: [64 * 48 * 4]u8 = undefined;
+    const coverage_target = try render.Target.init(&coverage_bytes, .{ .width_px = 64, .height_px = 48, .stride_bytes = 64 * 4, .max_bytes = coverage_bytes.len });
+    try coverage_target.clear(black);
+    try (try render.Canvas.root(coverage_target)).roundedRect(.{ .x = 0, .y = 16, .width = 16, .height = 16 }, .{ .radius = 4, .color = white, .opacity = 128 });
+    var release: ?ExportRelease = null;
+    for (0..2) |round| {
+        const list = try producer.beginExportList(id);
+        if (round == 0) {
+            try list.clear(white);
+            try list.clearTransparent();
+            const nearest: Command = .{ .sample = .{
+                .texture = texture,
+                .source = .{ .x = 0, .y = 0, .width = 1, .height = 1 },
+                .destination = .{ .physical = .{ .x = 0, .y = 0, .width = 16, .height = 16 } },
+            } };
+            try list.drawPhysical(nearest);
+            try list.drawPhysical(nearest);
+            try list.drawPhysical(.{ .sample = .{
+                .texture = texture,
+                .filter = .linear,
+                .destination = .{ .physical = .{ .x = 16, .y = 0, .width = 3, .height = 16 } },
+            } });
+            try list.drawPhysical(.{ .fill = .{ .rect = .{ .x = 32, .y = 0, .width = 16, .height = 16 }, .color = white } });
+            try list.sample(premul, try render.Geometry.root(extent, null), .{
+                .destination = .{ .x = 48.25, .y = 0.25, .width = 15.75, .height = 15.75 },
+                .opacity = 128,
+                .filter = .linear,
+            }, white, false);
+            try list.roundedRect(try render.Geometry.root(extent, null), .{ .x = 0, .y = 16, .width = 16, .height = 16 }, .{ .radius = 4, .color = white, .opacity = 128 });
+        } else {
+            try list.clearTransparent();
+            try list.clear(black);
+            try std.testing.expectError(error.ExportReleaseRequired, list.submitExport(id, null));
+        }
+        const write = try list.submitExport(id, release);
+        const acquire = try producer.exportCompletion(write);
+        defer if (acquire >= 0) {
+            // zig-audit: acknowledge discard
+            // reason: The caller owns the producer sync-file.
+            _ = linux.close(acquire);
+        };
+        try producer.publishExport(write);
+        try producer.finishExport(write);
+        const imported = try consumer.importDmaBuf(.{
+            .binding = null,
+            .format = memory.info.format,
+            .render_device = (try producer.dmabufDevice()).render,
+            .extent = extent,
+            .modifier = memory.info.modifier,
+            .stride = memory.info.stride,
+            .offset = memory.info.offset,
+            .memory_fd = memory.fd,
+            .acquire_fd = acquire,
+        });
+        const sample: Command = .{ .sample = .{
+            .texture = imported,
+            .destination = .{ .physical = extent.bounds() },
+        } };
+        var bytes: [64 * 48 * 4]u8 = undefined;
+        const target = try render.Target.init(&bytes, .{ .width_px = 64, .height_px = 48, .stride_bytes = 64 * 4, .max_bytes = bytes.len });
+        for ([_]render.Rgb{ black, white }, [_]u32{ 0, 255 }) |background, bg| {
+            try consumer.draw(background, &.{sample});
+            try consumer.readback(target);
+            for (0..48) |y| for (0..64) |x| {
+                var a: u32 = 0;
+                var rgb: [3]u32 = @splat(0);
+                if (round == 1) {
+                    a = 255;
+                } else if (y < 16 and x < 16) {
+                    a = 192;
+                    rgb[2] = 192;
+                } else if (y < 16 and x >= 16 and x < 19) {
+                    a = ([_]u32{ 128, 64, 0 })[x - 16];
+                    rgb[2] = a;
+                } else if (y < 16 and x >= 32 and x < 48) {
+                    a = 255;
+                    rgb = @splat(255);
+                } else if (y < 16 and x >= 48) {
+                    a = 48;
+                    rgb = .{ 8, 20, 40 };
+                } else if (y >= 16 and y < 32 and x < 16) {
+                    a = coverage_bytes[(y * 64 + x) * 4];
+                    rgb = @splat(a);
+                }
+                var expected: [4]u8 = @splat(0);
+                for (rgb, 0..) |channel, i| expected[i] = @intCast(channel + (bg * (255 - a) + 127) / 255);
+                try std.testing.expectEqualSlices(u8, &expected, bytes[(y * 64 + x) * 4 ..][0..4]);
+            };
+        }
+        try consumer.releaseImportedTexture(imported);
+        release = .{ .write = write, .fd = -1 };
+    }
+    try producer.destroyExport(id, release);
+    try std.testing.expectEqual(@as(u32, 0), producer.info().export_count);
 }

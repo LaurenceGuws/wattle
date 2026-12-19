@@ -384,6 +384,19 @@ pub const Renderer = opaque {
         return impl.gpu.createRenderExport(size, modifier);
     }
 
+    /// Check typed direct export support; the default remains XRGB.
+    pub fn supportsRenderExportFormat(self: *Renderer, size: render.Extent, modifier: u64, format: DmaBufFormat) vulkan.Error!bool {
+        return self.state().gpu.supportsRenderExportFormat(size, modifier, format);
+    }
+
+    /// Admit a typed direct export under the same shared budget.
+    pub fn createRenderExportFormat(self: *Renderer, size: render.Extent, modifier: u64, format: DmaBufFormat) vulkan.Error!ExportId {
+        const impl = self.state();
+        if (impl.active != null) return error.FrameActive;
+        try impl.requireIdle();
+        return impl.gpu.createRenderExportFormat(size, modifier, format);
+    }
+
     /// Check exact imported raster-attachment capability.
     pub fn supportsRenderImport(self: *Renderer, size: render.Extent, modifier: u64) vulkan.Error!bool {
         return self.state().gpu.supportsRenderImport(size, modifier);
@@ -574,6 +587,12 @@ pub const Frame = struct {
     pub fn clear(self: Frame, color: render.Rgb) vulkan.Error!void {
         const impl = try self.recording();
         try impl.active.?.list.?.clear(color);
+    }
+
+    /// Clear an explicit ARGB export to transparent black.
+    pub fn clearTransparent(self: Frame) vulkan.Error!void {
+        const impl = try self.recording();
+        try impl.active.?.list.?.clearTransparent();
     }
 
     /// Start from the exact completed target image. Like clear, this

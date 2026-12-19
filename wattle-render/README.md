@@ -632,6 +632,19 @@ descriptor is restored to the internal target after the exact producer
 fence. Copy and direct-render destinations remain distinct explicit
 capabilities; neither operation silently substitutes the other.
 
+Direct exports default to XRGB8888, with a zero ignored X byte.
+`supportsRenderExportFormat` and `createRenderExportFormat` also admit
+explicit premultiplied ARGB8888 on a composite raster owner. The exact
+format accompanies the extent and layout in `ExportInfo`. A normal RGB
+clear or fill is opaque in ARGB; `clearTransparent` starts a full redraw
+from transparent black and is refused on ordinary or XRGB targets.
+Sampling, opacity and rounded coverage retain premultiplied source-over
+alpha in that same attachment. The existing raster pipelines specialize
+for alpha only when the first ARGB export is admitted; ordinary raster
+execution does not branch on the destination format. No separate export
+owner, copy or consumer-side alpha repair is required. Copy exports and imported writable
+destinations remain XRGB; ABGR output is not admitted.
+
 A caller that owns fresh, uninitialized packed XRGB8888 DMA-BUF
 storage may instead use `supportsRenderImport` and
 `importRenderExport(DmaBufDestination)`. The caller attests the exact

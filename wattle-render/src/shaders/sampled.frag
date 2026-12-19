@@ -32,6 +32,7 @@ layout(std430, set = 1, binding = 2) readonly buffer Coordinates {
 #endif
 #ifdef WATTLE_COMPOSITE
 layout(input_attachment_index = 0, set = 1, binding = 1) uniform subpassInput prior_image;
+layout(constant_id = 0) const uint alpha_target = 0u;
 #define Channels uvec4
 #else
 #define Channels uvec3
@@ -71,14 +72,14 @@ Channels bytesAt(ivec2 position) {
 }
 
 #ifdef WATTLE_COMPOSITE
-uvec3 priorBytes() {
-    return uvec3(round(subpassLoad(prior_image).rgb * 255.0));
+uvec4 priorBytes() {
+    return uvec4(round(subpassLoad(prior_image) * 255.0));
 }
 
 // Weighted premultiplied colour and coverage are Q32 integers split into
 // two limbs. Always use denominator 255*255, including opacity 255;
 // cancelling the common factor gives the same single round-half-up.
-uvec3 sourceOver(uvec4 high, uvec4 low) {
+uvec4 sourceOver(uvec4 high, uvec4 low) {
     uvec4 carry, weighted_low;
     umulExtended(low, uvec4(mapping.opacity), carry, weighted_low);
     uvec4 weighted_high = high * mapping.opacity + carry;
@@ -87,16 +88,28 @@ uvec3 sourceOver(uvec4 high, uvec4 low) {
     // Background contribution: D - alpha, where D = 65025 * 2^32.
     uint remaining_low = 0u - weighted_low.a;
     uint remaining_high = 65025u - weighted_high.a - uint(weighted_low.a != 0u);
-    uvec3 prior = priorBytes();
+    uvec4 prior = priorBytes();
     uvec3 prior_high, prior_low;
-    umulExtended(prior, uvec3(remaining_low), prior_high, prior_low);
-    prior_high += prior * remaining_high;
+    umulExtended(prior.rgb, uvec3(remaining_low), prior_high, prior_low);
+    prior_high += prior.rgb * remaining_high;
 
     uvec3 combined_low = prior_low + weighted_low.rgb;
     uvec3 combined_high = prior_high + weighted_high.rgb + uvec3(lessThan(combined_low, prior_low));
     // Add D/2 = 32512 * 2^32 + 2^31 before discarding the low limb.
     combined_high += 32512u + (combined_low >> 31u);
-    return combined_high / 65025u;
+    uint alpha = 0u;
+    if (alpha_target != 0u) {
+        // Alpha has the same denominator as RGB after lifting coverage by 255.
+        uint source_high, source_low, dest_high, dest_low;
+        umulExtended(weighted_low.a, 255u, source_high, source_low);
+        source_high += weighted_high.a * 255u;
+        umulExtended(prior.a, remaining_low, dest_high, dest_low);
+        dest_high += prior.a * remaining_high;
+        uint sum_low = source_low + dest_low;
+        uint sum_high = source_high + dest_high + uint(sum_low < dest_low);
+        alpha = (sum_high + 32512u + (sum_low >> 31u)) / 65025u;
+    }
+    return uvec4(combined_high / 65025u, alpha);
 }
 #endif
 
@@ -131,8 +144,12 @@ void main() {
 #ifdef WATTLE_COMPOSITE
         uvec4 weighted = bytesAt(ivec2(nearest)) * mapping.opacity;
         if (weighted.a == 0u) discard;
-        uvec3 rgb = (weighted.rgb + priorBytes() * (65025u - weighted.a) + 32512u) / 65025u;
-        pixel = vec4(vec3(rgb) / 255.0, 0.0);
+        uvec4 prior = priorBytes();
+        uint remaining = 65025u - weighted.a;
+        uvec3 rgb = (weighted.rgb + prior.rgb * remaining + 32512u) / 65025u;
+        uint alpha = alpha_target != 0u
+            ? (weighted.a * 255u + prior.a * remaining + 32512u) / 65025u : 0u;
+        pixel = vec4(uvec4(rgb, alpha)) / 255.0;
 #else
         vec3 rgb = vec3(bytesAt(ivec2(nearest))) / 255.0;
         pixel = vec4(rgb, 0.0);
@@ -157,7 +174,7 @@ void main() {
     Channels low = top_lo + bottom_lo;
     Channels high = top_hi + bottom_hi + Channels(lessThan(low, top_lo));
 #ifdef WATTLE_COMPOSITE
-    pixel = vec4(vec3(sourceOver(high, low)) / 255.0, 0.0);
+    pixel = vec4(sourceOver(high, low)) / 255.0;
 #else
     high += low >> 31u;
     pixel = vec4(vec3(high) / 255.0, 0.0);
