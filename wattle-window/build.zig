@@ -246,6 +246,7 @@ fn addBindingMaintenance(b: *std.Build, dep: *std.Build.Dependency) void {
         "stable/linux-dmabuf/linux-dmabuf-v1.xml",
         "staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml",
         "staging/ext-data-control/ext-data-control-v1.xml",
+        "unstable/xdg-output/xdg-output-unstable-v1.xml",
     }, 0..) |path, index| {
         // Match the original generator's order: core, XDG, layer shell, extensions.
         if (index == 1) generate.addFileArg(b.path("protocols/wlr-layer-shell-unstable-v1.xml"));

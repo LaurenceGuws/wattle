@@ -7,6 +7,7 @@ const protocol = @import("wire");
 const protocols = @import("protocols");
 const wl = protocols.wl;
 const xdg = protocols.xdg;
+const zxdg = protocols.zxdg;
 const zwlr = protocols.zwlr;
 const wp = protocols.wp;
 const geometry = @import("geometry.zig");
@@ -159,11 +160,15 @@ fn model(comptime client: type, comptime Input: type) type {
         /// One live output occurrence, never a reusable registry name.
         pub const OutputId = enum(u64) { _ };
 
-        /// Committed output identity, pixels and scale. Name borrows the
+        /// Authoritative desktop coordinates and dimensions in logical units.
+        pub const LogicalOutput = struct { x: i32, y: i32, width: u32, height: u32 };
+
+        /// Committed output identity, logical geometry, pixels and scale. Name borrows the
         /// display only until its next dispatch or retirement.
         pub const OutputInfo = struct {
             id: OutputId,
             pixels: ?Extent,
+            logical: ?LogicalOutput = null,
             scale: u32,
             name: []const u8,
         };
@@ -177,6 +182,10 @@ fn model(comptime client: type, comptime Input: type) type {
             mode: ?Extent = null,
             transform: ?wl.Output.Transform = null,
             pixels: ?Extent = null,
+            logical_object: ?zxdg.OutputV1 = null,
+            logical_position: ?struct { x: i32, y: i32 } = null,
+            logical_extent: ?Extent = null,
+            logical: ?LogicalOutput = null,
             name: [96]u8 = undefined,
             name_len: usize = 0,
         };
@@ -234,6 +243,8 @@ fn model(comptime client: type, comptime Input: type) type {
             viewporter: ?wp.Viewporter = null,
             fractional_manager: ?wp.FractionalScaleManagerV1 = null,
             manager_names: [6]?u32 = @splat(null),
+            logical_manager: ?zxdg.OutputManagerV1 = null,
+            logical_manager_name: ?u32 = null,
             activation: ?*ActivationState = null,
             outputs: [output_capacity]?Output = @splat(null),
             surfaces: [max_surfaces]?*Surface = @splat(null),
@@ -785,7 +796,7 @@ fn model(comptime client: type, comptime Input: type) type {
                 for (&d.outputs, &result) |*slot, *entry| {
                     const output = if (slot.*) |*live| live else continue;
                     if (!output.ready) continue;
-                    entry.* = .{ .id = @fromBackingInt(output.object.stamp), .pixels = output.pixels, .scale = output.scale, .name = output.name[0..output.name_len] };
+                    entry.* = .{ .id = @fromBackingInt(output.object.stamp), .pixels = output.pixels, .logical = output.logical, .scale = output.scale, .name = output.name[0..output.name_len] };
                 }
                 return result;
             }
@@ -859,11 +870,21 @@ fn model(comptime client: type, comptime Input: type) type {
                                 return;
                             }
                         }
+                        if (d.logical_manager_name == r.name) {
+                            if (d.logical_manager) |manager| try manager.destroy(c.requests());
+                            d.logical_manager = null;
+                            d.logical_manager_name = null;
+                            return;
+                        }
                         for (d.manager_names) |name| if (name == r.name) return error.RequiredGlobalRemoved;
                         if (has_dmabuf) if (d.dma) |dma| if (dma.removed(r.name)) return error.RequiredGlobalRemoved;
                         for (&d.outputs, 0..) |*slot, i| {
                             const out = slot.* orelse continue;
                             if (out.global != r.name) continue;
+                            if (out.logical_object) |logical| {
+                                try c.clearListener(logical);
+                                try logical.destroy(c.requests());
+                            }
                             try c.clearListener(out.object);
                             try out.object.release(c.requests());
                             slot.* = null;
@@ -909,6 +930,10 @@ fn model(comptime client: type, comptime Input: type) type {
                 } else if (std.mem.eql(u8, g.interface, "wp_fractional_scale_manager_v1") and d.fractional_manager == null) {
                     d.fractional_manager = try registry.bind(req, g.name, wp.FractionalScaleManagerV1, 1);
                     d.manager_names[5] = g.name;
+                } else if (std.mem.eql(u8, g.interface, zxdg.OutputManagerV1.interface.name) and d.logical_manager == null and g.version >= 3) {
+                    d.logical_manager = try registry.bind(req, g.name, zxdg.OutputManagerV1, 3);
+                    d.logical_manager_name = g.name;
+                    for (&d.outputs) |*slot| if (slot.*) |*output| try d.attachLogicalOutput(output);
                 } else if (std.mem.eql(u8, g.interface, "wl_output") and g.version >= 3) {
                     for (d.outputs) |slot| if (slot) |out| {
                         if (out.global == g.name) return error.DuplicateOutput;
@@ -918,6 +943,7 @@ fn model(comptime client: type, comptime Input: type) type {
                         const object = try registry.bind(req, g.name, wl.Output, @min(g.version, 4));
                         slot.* = .{ .global = g.name, .object = object };
                         try c.setListener(object, d, onOutput);
+                        try d.attachLogicalOutput(&slot.*.?);
                         return;
                     }
                     return error.OutputLimit;
@@ -933,6 +959,34 @@ fn model(comptime client: type, comptime Input: type) type {
 
             fn onWm(_: void, c: *client.Connection, wm: xdg.WmBase, e: xdg.WmBase.Event) !void {
                 try wm.pong(c.requests(), e.ping.serial);
+            }
+
+            fn attachLogicalOutput(d: *Display, output: *Output) !void {
+                if (output.logical_object != null) return;
+                const manager = d.logical_manager orelse return;
+                const logical = try manager.getXdgOutput(d.conn.requests(), output.object);
+                try d.conn.setListener(logical, d, onLogicalOutput);
+                output.logical_object = logical;
+            }
+
+            fn onLogicalOutput(d: *Display, _: *client.Connection, object: zxdg.OutputV1, event: zxdg.OutputV1.Event) !void {
+                for (&d.outputs) |*slot| {
+                    const output = if (slot.*) |*live| live else continue;
+                    const logical = output.logical_object orelse continue;
+                    if (logical.stamp != object.stamp) continue;
+                    switch (event) {
+                        .logical_position => |position| output.logical_position = .{ .x = position.x, .y = position.y },
+                        .logical_size => |size| {
+                            output.logical_extent = if (size.width > 0 and size.height > 0)
+                                .{ .width = @intCast(size.width), .height = @intCast(size.height) }
+                            else
+                                null;
+                        },
+                        else => {},
+                    }
+                    return;
+                }
+                return error.InvalidOutput;
             }
 
             fn onOutput(d: *Display, _: *client.Connection, object: wl.Output, event: wl.Output.Event) !void {
@@ -952,6 +1006,11 @@ fn model(comptime client: type, comptime Input: type) type {
                     },
                     .done => {
                         output.ready = true;
+                        // xdg-output v3 batches its logical changes with this done fence.
+                        output.logical = if (output.logical_position) |position| blk: {
+                            const extent = output.logical_extent orelse break :blk null;
+                            break :blk .{ .x = position.x, .y = position.y, .width = extent.width, .height = extent.height };
+                        } else null;
                         if (output.mode) |mode| if (output.transform) |transform| {
                             output.pixels = switch (transform) {
                                 .@"90", .@"270", .flipped_90, .flipped_270 => .{ .width = mode.height, .height = mode.width },

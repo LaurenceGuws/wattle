@@ -5,6 +5,8 @@ const bindings = @import("bindings");
 pub const wl = bindings.wl;
 /// Stable XDG shell and XDG activation bindings.
 pub const xdg = bindings.xdg;
+/// Standard logical output bindings.
+pub const zxdg = bindings.zxdg;
 /// Layer-shell bindings.
 pub const zwlr = bindings.zwlr;
 
