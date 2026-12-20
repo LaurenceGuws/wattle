@@ -189,7 +189,7 @@ test "layer popup parents before its empty commit; acknowledges and fences the l
     const parent = try f.layer();
     defer if (d.surfaces[0] == parent) parent.destroy() catch |err| std.debug.panic("popup fixture retirement: {t}", .{err});
     const extent: Extent = .{ .width = 8, .height = 6 };
-    const placement: window.PopupPlacement = .{ .x = 2, .y = 0, .width = 4, .height = 8 };
+    const placement: window.PopupPlacement = .{ .x = 2, .y = 0, .width = 4, .height = 8, .offset = .{ .x = 3, .y = -4 } };
     const role: window.Role = .{ .layer_popup = .{ .parent = parent, .placement = placement } };
     try testing.expectError(error.InvalidPopupParent, Surface.create(d, extent, role));
     try f.event(parent.layer.?.id, &zwlr.LayerSurfaceV1.interface, 0, &.{ .{ .uint = 2 }, .{ .uint = 8 }, .{ .uint = 8 } });
@@ -207,6 +207,12 @@ test "layer popup parents before its empty commit; acknowledges and fences the l
     try testing.expect(create_at < parent_at and parent_at < commit_at);
     const bytes = d.conn.testSession().pending().bytes;
     try testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, bytes[create_at + 12 ..][0..4], @import("builtin").cpu.arch.endian()));
+    const endian = @import("builtin").cpu.arch.endian();
+    const positioner_id: protocol.ObjectId = @fromBackingInt(std.mem.readInt(u32, bytes[create_at + 16 ..][0..4], endian));
+    const offset_at = try requestOffset(d, positioner_id, 6);
+    try testing.expect(offset_at < create_at);
+    try testing.expectEqual(@as(i32, 3), std.mem.readInt(i32, bytes[offset_at + 8 ..][0..4], endian));
+    try testing.expectEqual(@as(i32, -4), std.mem.readInt(i32, bytes[offset_at + 12 ..][0..4], endian));
     try testing.expectEqual(@backingInt(popup.popup.?.id), std.mem.readInt(u32, bytes[parent_at + 8 ..][0..4], @import("builtin").cpu.arch.endian()));
     try testing.expectEqual(@as(usize, 0), requestCount(d, popup.popup.?.id, 1)); // no grab
     try testing.expectEqual(Draw.not_configured, try popup.draw(@as(u32, 3), paintSolid));

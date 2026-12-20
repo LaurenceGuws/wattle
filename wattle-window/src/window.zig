@@ -198,6 +198,8 @@ fn model(comptime client: type, comptime Input: type) type {
             height: u32,
             anchor: xdg.Positioner.Anchor = .bottom,
             gravity: xdg.Positioner.Gravity = .bottom,
+            /// Signed logical offset after resolving the anchor and gravity.
+            offset: struct { x: i32 = 0, y: i32 = 0 } = .{},
             constraints: xdg.Positioner.ConstraintAdjustment = .{ .slide_x = true, .flip_y = true, .slide_y = true },
 
             fn validate(p: PopupPlacement, parent: Extent) !void {
@@ -1443,6 +1445,8 @@ fn model(comptime client: type, comptime Input: type) type {
                 try p.setAnchorRect(req, placement.x, placement.y, @intCast(placement.width), @intCast(placement.height));
                 try p.setAnchor(req, placement.anchor);
                 try p.setGravity(req, placement.gravity);
+                if (placement.offset.x != 0 or placement.offset.y != 0)
+                    try p.setOffset(req, placement.offset.x, placement.offset.y);
                 try p.setConstraintAdjustment(req, placement.constraints);
                 return p;
             }
