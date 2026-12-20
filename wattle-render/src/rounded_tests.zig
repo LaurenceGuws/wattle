@@ -175,3 +175,31 @@ test "continuous corners change corner coverage without changing straight edges"
     try std.testing.expectEqual(@as(u32, 0), rounded.coverage(continuous, 0, 0));
     try std.testing.expectEqual(rounded.coverage(continuous, 4, 4), rounded.coverage(continuous, 75, 75));
 }
+
+test "finished rounded frames contain exact premultiplied alpha without touching stride padding" {
+    const width = 77;
+    const height = 41;
+    const stride = width * 4 + 8;
+    var bytes: [stride * height]u8 = undefined;
+    const target = try render.Target.init(&bytes, .{ .width_px = width, .height_px = height, .stride_bytes = stride, .max_bytes = bytes.len });
+    const extent: render.Extent = .{ .width = width, .height = height };
+    const viewport: render.Viewport = .{ .logical = .{ .width = 51, .height = 27 }, .physical = extent.bounds() };
+    const ink: render.Rgb = .{ .red = 193, .green = 99, .blue = 233 };
+    for ([_]render.CornerStyle{ .circular, .continuous }) |style| {
+        @memset(&bytes, 0xa5);
+        try target.clear(ink);
+        try target.finishRounded(viewport, 14, style);
+        const shape: rounded.Shape = .{ .bounds = extent.bounds(), .rx = 21, .ry = 20, .inset_x = 0, .inset_y = 0, .corner_style = style };
+        for (0..height) |y| {
+            const row = bytes[y * stride ..][0..stride];
+            for (0..width) |x| {
+                const alpha = (oracle(shape, @intCast(x), @intCast(y)) * 255 + 32) / 64;
+                const red = (ink.red * alpha + 127) / 255;
+                const green = (ink.green * alpha + 127) / 255;
+                const blue = (ink.blue * alpha + 127) / 255;
+                try std.testing.expectEqual(alpha << 24 | red << 16 | green << 8 | blue, std.mem.readInt(u32, row[4 * x ..][0..4], endian));
+            }
+            for (row[width * 4 ..]) |value| try std.testing.expectEqual(@as(u8, 0xa5), value);
+        }
+    }
+}

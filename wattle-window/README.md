@@ -37,6 +37,11 @@ not a public GPU API or complete Wayland protocol implementation.
 
 ### Layer-parented popup
 
+CPU layers use XRGB by default. Set `.layer.alpha = true` to use an
+ARGB8888 buffer when the compositor advertises it. The painter must write
+native-endian premultiplied pixels before returning; surface size and
+input policy do not change.
+
 Use `Window.Surface.create` with `.layer_popup` for one non-grabbing child
 of a mapped layer on the same display. The positioner takes a rectangle in
 parent-local logical coordinates. The compositor owns final placement;

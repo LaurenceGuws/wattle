@@ -222,6 +222,8 @@ fn model(comptime client: type, comptime Input: type) type {
                 // Opposing anchors let the compositor configure this axis.
                 fill_width: bool = false,
                 fill_height: bool = false,
+                // CPU layers can submit premultiplied ARGB instead of opaque XRGB.
+                alpha: bool = false,
                 // Opt in to caller-controlled changes after configuration.
                 keyboard_mutable: bool = false,
             },
@@ -262,6 +264,7 @@ fn model(comptime client: type, comptime Input: type) type {
             outputs: [output_capacity]?Output = @splat(null),
             surfaces: [max_surfaces]?*Surface = @splat(null),
             xrgb: bool = false,
+            argb: bool = false,
             mapped_bytes: usize = 0,
             peak_mapped_bytes: usize = 0,
             input: Input = if (Input == void) {} else .{},
@@ -965,6 +968,7 @@ fn model(comptime client: type, comptime Input: type) type {
 
             fn onShm(d: *Display, _: *client.Connection, _: wl.Shm, e: wl.Shm.Event) void {
                 if (e.format.format == .xrgb8888) d.xrgb = true;
+                if (e.format.format == .argb8888) d.argb = true;
                 if (comptime Input != void) {
                     if (e.format.format == .argb8888) d.input.cursor.argb = true;
                 }
@@ -1040,7 +1044,7 @@ fn model(comptime client: type, comptime Input: type) type {
             }
         };
 
-        /// Scoped writable XRGB pixels with admitted logical and physical geometry.
+        /// Scoped writable native-endian pixels in the surface’s CPU buffer format.
         pub const Frame = struct {
             logical: Extent,
             scale: u32,
@@ -1120,7 +1124,7 @@ fn model(comptime client: type, comptime Input: type) type {
                 const layout = b.layout;
                 const req = d.conn.requests();
                 const pool = try d.shm.?.createPool(req, .{ .move = fd }, @intCast(layout.bytes));
-                b.object = try pool.createBuffer(req, 0, @intCast(layout.extent.width), @intCast(layout.extent.height), @intCast(layout.stride), .xrgb8888);
+                b.object = try pool.createBuffer(req, 0, @intCast(layout.extent.width), @intCast(layout.extent.height), @intCast(layout.stride), if (b.owner.?.cpu_alpha) .argb8888 else .xrgb8888);
                 try pool.destroy(req);
                 try d.conn.setListener(b.object.?, b, released);
             }
@@ -1154,6 +1158,7 @@ fn model(comptime client: type, comptime Input: type) type {
             xdg_surface: ?xdg.Surface = null,
             toplevel: ?xdg.Toplevel = null,
             layer: ?zwlr.LayerSurfaceV1 = null,
+            cpu_alpha: bool = false,
             layer_keyboard: bool = false,
             layer_keyboard_mutable: bool = false,
             popup: ?xdg.Popup = null,
@@ -1210,7 +1215,7 @@ fn model(comptime client: type, comptime Input: type) type {
                         try validateTitle(t.title);
                     },
                     .layer => |l| {
-                        if (d.layers == null) return error.RoleUnavailable;
+                        if (d.layers == null or (l.alpha and !d.argb)) return error.RoleUnavailable;
                         if (l.output) |target| if (d.outputIndex(target) == null) return error.InvalidOutput;
                         // v1 layer-shell does not admit on_demand keyboard mode.
                         if (@backingInt(l.keyboard) > 1 or @backingInt(l.level) > 3 or l.exclusive_zone < -1 or
@@ -1253,7 +1258,7 @@ fn model(comptime client: type, comptime Input: type) type {
                 const slot = index orelse return error.SurfaceLimit;
                 const s = try d.allocator.create(Surface);
                 errdefer d.allocator.destroy(s);
-                s.* = .{ .display = d, .index = slot, .requested = requested, .mode = mode };
+                s.* = .{ .display = d, .index = slot, .requested = requested, .mode = mode, .cpu_alpha = role == .layer and role.layer.alpha };
                 s.createWire(role) catch |err| {
                     d.conn.abandon(err);
                     return err;

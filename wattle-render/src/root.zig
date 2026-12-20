@@ -634,6 +634,24 @@ pub const Target = struct {
         self.paint(self.bounds(), color);
     }
 
+    /// After an opaque frame is finished, convert its whole target in place
+    /// to premultiplied ARGB with rounded outer corners. The caller must
+    /// publish the bytes as ARGB and repaint before using them as XRGB again.
+    pub fn finishRounded(self: Target, viewport: Viewport, radius: f64, corner_style: CornerStyle) Error!void {
+        try self.validate();
+        const extent: Extent = .{ .width = self.width_px, .height = self.height_px };
+        if (!std.meta.eql(viewport.physical, self.bounds())) return error.InvalidGeometry;
+        const geometry = try Geometry.root(extent, viewport);
+        const shape = (try geometry.roundedProjection(extent, .{
+            .x = 0,
+            .y = 0,
+            .width = @floatFromInt(viewport.logical.width),
+            .height = @floatFromInt(viewport.logical.height),
+        }, .{ .color = .{ .red = 0, .green = 0, .blue = 0 }, .radius = radius, .corner_style = corner_style })) orelse
+            return error.InvalidGeometry;
+        rounded.finishOpaque(self, shape.shape);
+    }
+
     fn paint(self: Target, rect: Rect, color: Rgb) void {
         std.debug.assert(rect.width > 0);
         std.debug.assert(rect.height > 0);

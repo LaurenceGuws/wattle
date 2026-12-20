@@ -232,3 +232,29 @@ pub fn paint(target: render.Target, p: Projection, ink: render.Rgb, opacity: u8)
         }
     }
 }
+
+/// Convert one complete XRGB frame to premultiplied ARGB. Only the
+/// narrow transition at each corner needs subpixel coverage work.
+pub fn finishOpaque(target: render.Target, shape: Shape) void {
+    const width: usize = target.width_px;
+    for (0..target.height_px) |y| {
+        const spans = rowBounds(shape, @intCast(y));
+        const row = target.pixels[y * target.stride_bytes ..][0 .. width * 4];
+        const center_start: usize = @intCast(spans.full_first);
+        const center_end: usize = @intCast(spans.full_after);
+        @memset(row[0 .. @as(usize, @intCast(spans.first)) * 4], 0);
+        @memset(row[@as(usize, @intCast(spans.after)) * 4 ..], 0);
+        const alpha_byte = if (endian == .little) 3 else 0;
+        for (center_start..center_end) |x| row[4 * x + alpha_byte] = 255;
+        for ([_][2]usize{ .{ @intCast(spans.first), center_start }, .{ center_end, @intCast(spans.after) } }) |range| {
+            for (range[0]..range[1]) |x| {
+                const count = fillCoverage(shape, @intCast(x), @intCast(y));
+                const pixel = row[4 * x ..][0..4];
+                const alpha: u8 = @intCast((255 * count + samples / 2) / samples);
+                for (pixel, 0..) |*channel, i| {
+                    channel.* = if (i == alpha_byte) alpha else @intCast((@as(u32, channel.*) * alpha + 127) / 255);
+                }
+            }
+        }
+    }
+}
