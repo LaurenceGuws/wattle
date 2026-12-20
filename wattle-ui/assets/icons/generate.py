@@ -14,7 +14,7 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parent
 SIZES = (16,18,20,23,24,25,27,28,30,32,35,36,40,48,64)
-LUCIDE = ("search","x","plus","chevron-right","chevron-up","chevron-down","ellipsis","minus","pencil","layout-grid","clipboard")
+LUCIDE = ("search","x","plus","chevron-right","chevron-up","chevron-down","ellipsis","minus","pencil","layout-grid","clipboard","bell")
 DEVICON = ("git-original","neovim-original")
 
 def digest(data):

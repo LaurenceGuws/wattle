@@ -6,7 +6,7 @@ the applicable notices with their distribution.
 
 Lucide 0.456.0, revision f93beca5957187620e30ae771d220d88501be621,
 https://github.com/lucide-icons/lucide/tree/f93beca5957187620e30ae771d220d88501be621/icons
-Eleven original SVGs, unmodified. Lucide ISC license and Feather copyright
+Twelve original SVGs, unmodified. Lucide ISC license and Feather copyright
 notice in lucide/LICENSE. Full Feather MIT notice from v4.29.2,
 revision 1b002399e8758fb2bccea4d07312dc9e0f43dcb8, retained separately
 in lucide/LICENSE-FEATHER. Raster derivatives use the original alpha
