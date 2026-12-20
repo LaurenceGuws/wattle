@@ -102,6 +102,8 @@ in place. Its viewport must cover the whole target; callers publish the
 result as ARGB and repaint before drawing on it as XRGB again. Use
 `Target.finishRoundedBorder` for an inset rim. It partitions the same
 coverage between opaque content, rim and transparency before rounding.
+`Target.finishRoundedRegion` uses the same finish for an offset viewport
+without modifying pixels outside it.
 
 The opt-in private Vulkan frame recorder exposes the same method.
 Set `Options.rounded_geometry = true` together with compositing.

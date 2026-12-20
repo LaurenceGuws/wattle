@@ -236,13 +236,15 @@ pub fn paint(target: render.Target, p: Projection, ink: render.Rgb, opacity: u8)
 /// Convert one complete XRGB frame to premultiplied ARGB. Only the
 /// narrow transition at each corner needs subpixel coverage work.
 pub fn finishOpaque(target: render.Target, shape: Shape) void {
-    const width: usize = target.width_px;
-    for (0..target.height_px) |y| {
+    const left: usize = @intCast(shape.bounds.x);
+    const right = left + shape.bounds.width;
+    const top: usize = @intCast(shape.bounds.y);
+    for (top..top + shape.bounds.height) |y| {
         const spans = rowBounds(shape, @intCast(y));
-        const row = target.pixels[y * target.stride_bytes ..][0 .. width * 4];
+        const row = target.pixels[y * target.stride_bytes ..][0 .. right * 4];
         const center_start: usize = @intCast(spans.full_first);
         const center_end: usize = @intCast(spans.full_after);
-        @memset(row[0 .. @as(usize, @intCast(spans.first)) * 4], 0);
+        @memset(row[left * 4 .. @as(usize, @intCast(spans.first)) * 4], 0);
         @memset(row[@as(usize, @intCast(spans.after)) * 4 ..], 0);
         const alpha_byte = if (endian == .little) 3 else 0;
         for (center_start..center_end) |x| row[4 * x + alpha_byte] = 255;
@@ -263,15 +265,16 @@ pub fn finishOpaque(target: render.Target, shape: Shape) void {
 /// A second alpha blend would dim the rim again at the translucent pixels.
 pub fn finishBorder(target: render.Target, shape: Shape, ink: render.Rgb) void {
     const inner = shape.inner();
-    const end: i32 = @intCast(target.width_px);
+    const end = shape.bounds.x + @as(i32, @intCast(shape.bounds.width));
+    const top: usize = @intCast(shape.bounds.y);
     const alpha_byte = if (endian == .little) 3 else 0;
     const solid = std.mem.toBytes(@as(u32, 255) << 24 | @as(u32, ink.red) << 16 | @as(u32, ink.green) << 8 | ink.blue);
-    for (0..target.height_px) |row_index| {
+    for (top..top + shape.bounds.height) |row_index| {
         const y: i32 = @intCast(row_index);
         const outer_row = rowBounds(shape, y);
         const inner_row = rowBounds(inner, y);
-        const row = target.pixels[row_index * target.stride_bytes ..][0 .. @as(usize, target.width_px) * 4];
-        var x: i32 = 0;
+        const row = target.pixels[row_index * target.stride_bytes ..][0 .. @as(usize, @intCast(end)) * 4];
+        var x = shape.bounds.x;
         while (x < end) {
             const outer = outer_row.run(x, end);
             const body = inner_row.run(x, end);

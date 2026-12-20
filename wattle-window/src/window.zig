@@ -242,6 +242,7 @@ fn model(comptime client: type, comptime Input: type) type {
             nested_popup: struct {
                 parent: *Surface,
                 placement: PopupPlacement,
+                alpha: bool = false,
             },
         };
 
@@ -1264,6 +1265,7 @@ fn model(comptime client: type, comptime Input: type) type {
                 s.* = .{ .display = d, .index = slot, .requested = requested, .mode = mode, .cpu_alpha = switch (role) {
                     .layer => |layer| layer.alpha,
                     .layer_popup => |popup| popup.alpha,
+                    .nested_popup => |popup| popup.alpha,
                     else => false,
                 } };
                 s.createWire(role) catch |err| {

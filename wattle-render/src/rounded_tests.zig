@@ -239,3 +239,38 @@ test "the finished border and alpha share the same subpixel coverage" {
         try std.testing.expectError(error.InvalidGeometry, target.finishRoundedBorder(viewport, 14, .continuous, 0, ink));
     }
 }
+
+test "rounded finish preserves pixels outside an offset physical viewport" {
+    const full: render.Extent = .{ .width = 82, .height = 54 };
+    const body: render.Extent = .{ .width = 77, .height = 46 };
+    const area: render.Rect = .{ .x = 3, .y = 5, .width = 77, .height = 46 };
+    const logical: render.Extent = .{ .width = 51, .height = 31 };
+    const stride = full.width * 4 + 12;
+    var bytes: [stride * full.height]u8 = undefined;
+    var standalone: [body.width * body.height * 4]u8 = undefined;
+    const region = try render.Target.init(&bytes, .{ .width_px = full.width, .height_px = full.height, .stride_bytes = stride, .max_bytes = bytes.len });
+    const exact = try render.Target.init(&standalone, .{ .width_px = body.width, .height_px = body.height, .stride_bytes = body.width * 4, .max_bytes = standalone.len });
+    const clear: render.Rgb = .{ .red = 165, .green = 165, .blue = 165 };
+    const ink: render.Rgb = .{ .red = 38, .green = 58, .blue = 83 };
+    for ([_]?render.Target.FrameBorder{ null, .{ .width = 1, .color = ink } }) |border| {
+        @memset(&bytes, 0xa5);
+        @memset(&standalone, 0xa5);
+        try exact.clear(clear);
+        const bounds = render.FractionalRect.fromRect(area);
+        const canvas = try render.Canvas.rootMapped(region, .{ .logical = full, .physical = full.bounds() });
+        try canvas.fillFractionalRect(bounds, clear);
+        try region.finishRoundedRegion(.{ .logical = logical, .physical = area }, 14, .continuous, border);
+        const exact_view = render.Viewport{ .logical = logical, .physical = body.bounds() };
+        if (border) |rim| try exact.finishRoundedBorder(exact_view, 14, .continuous, rim.width, rim.color) else try exact.finishRounded(exact_view, 14, .continuous);
+        for (0..full.height) |y| {
+            const row = bytes[y * stride ..][0..stride];
+            if (y < 5 or y >= 51) {
+                for (row) |b| try std.testing.expectEqual(@as(u8, 0xa5), b);
+            } else {
+                try std.testing.expectEqualSlices(u8, standalone[(y - 5) * body.width * 4 ..][0 .. body.width * 4], row[12..320]);
+                for (row[0..12]) |b| try std.testing.expectEqual(@as(u8, 0xa5), b);
+                for (row[320..]) |b| try std.testing.expectEqual(@as(u8, 0xa5), b);
+            }
+        }
+    }
+}

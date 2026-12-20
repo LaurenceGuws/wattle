@@ -638,28 +638,34 @@ pub const Target = struct {
     /// to premultiplied ARGB with rounded outer corners. The caller must
     /// publish the bytes as ARGB and repaint before using them as XRGB again.
     pub fn finishRounded(self: Target, viewport: Viewport, radius: f64, corner_style: CornerStyle) Error!void {
-        rounded.finishOpaque(self, try self.frameShape(viewport, radius, corner_style, null));
+        if (!std.meta.eql(viewport.physical, self.bounds())) return error.InvalidGeometry;
+        try self.finishRoundedRegion(viewport, radius, corner_style, null);
     }
 
     /// Finish an opaque frame with an inside border. Border, content and
     /// transparency divide the very same subpixel coverage at the edge.
     pub fn finishRoundedBorder(self: Target, viewport: Viewport, radius: f64, corner_style: CornerStyle, width: f64, color: Rgb) Error!void {
-        rounded.finishBorder(self, try self.frameShape(viewport, radius, corner_style, width), color);
+        if (!std.meta.eql(viewport.physical, self.bounds())) return error.InvalidGeometry;
+        try self.finishRoundedRegion(viewport, radius, corner_style, .{ .width = width, .color = color });
     }
 
-    fn frameShape(self: Target, viewport: Viewport, radius: f64, corner_style: CornerStyle, stroke: ?f64) Error!rounded.Shape {
+    /// Inside rim width in logical pixels and opaque encoded RGB ink.
+    pub const FrameBorder = struct { width: f64, color: Rgb };
+
+    /// Finish only the physical viewport, leaving the surrounding pixels
+    /// untouched. The caller owns existing alpha outside the viewport.
+    pub fn finishRoundedRegion(self: Target, viewport: Viewport, radius: f64, corner_style: CornerStyle, border: ?FrameBorder) Error!void {
         try self.validate();
         const extent: Extent = .{ .width = self.width_px, .height = self.height_px };
-        if (!std.meta.eql(viewport.physical, self.bounds())) return error.InvalidGeometry;
         const geometry = try Geometry.root(extent, viewport);
         const shape = (try geometry.roundedProjection(extent, .{
             .x = 0,
             .y = 0,
             .width = @floatFromInt(viewport.logical.width),
             .height = @floatFromInt(viewport.logical.height),
-        }, .{ .color = .{ .red = 0, .green = 0, .blue = 0 }, .radius = radius, .corner_style = corner_style, .stroke = stroke })) orelse
+        }, .{ .color = .{ .red = 0, .green = 0, .blue = 0 }, .radius = radius, .corner_style = corner_style, .stroke = if (border) |rim| rim.width else null })) orelse
             return error.InvalidGeometry;
-        return shape.shape;
+        if (border) |rim| rounded.finishBorder(self, shape.shape, rim.color) else rounded.finishOpaque(self, shape.shape);
     }
 
     fn paint(self: Target, rect: Rect, color: Rgb) void {
