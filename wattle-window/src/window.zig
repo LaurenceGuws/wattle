@@ -236,6 +236,7 @@ fn model(comptime client: type, comptime Input: type) type {
                 parent: *Surface,
                 placement: PopupPlacement,
                 keyboard: enum { pointer_only, parent } = .pointer_only,
+                alpha: bool = false,
             },
             /// One non-grabbing child of a mapped popup. No new keyboard lease.
             nested_popup: struct {
@@ -1226,7 +1227,7 @@ fn model(comptime client: type, comptime Input: type) type {
                             return error.InvalidLayerPolicy;
                     },
                     .layer_popup => |popup| {
-                        if (d.wm == null) return error.RoleUnavailable;
+                        if (d.wm == null or (popup.alpha and !d.argb)) return error.RoleUnavailable;
                         const parent = popup.parent;
                         for (d.surfaces) |entry| {
                             if (entry == parent) break;
@@ -1260,7 +1261,11 @@ fn model(comptime client: type, comptime Input: type) type {
                 const slot = index orelse return error.SurfaceLimit;
                 const s = try d.allocator.create(Surface);
                 errdefer d.allocator.destroy(s);
-                s.* = .{ .display = d, .index = slot, .requested = requested, .mode = mode, .cpu_alpha = role == .layer and role.layer.alpha };
+                s.* = .{ .display = d, .index = slot, .requested = requested, .mode = mode, .cpu_alpha = switch (role) {
+                    .layer => |layer| layer.alpha,
+                    .layer_popup => |popup| popup.alpha,
+                    else => false,
+                } };
                 s.createWire(role) catch |err| {
                     d.conn.abandon(err);
                     return err;
@@ -1429,6 +1434,22 @@ fn model(comptime client: type, comptime Input: type) type {
                 try role.setKeyboardInteractivity(req, if (exclusive) .exclusive else .none);
                 try s.surface.commit(req);
                 s.layer_keyboard = exclusive;
+            }
+
+            /// Limit input to an already configured content rectangle.
+            /// Surface state is applied by the next caller-owned commit.
+            pub fn setInputRect(s: *Surface, x: u32, y: u32, extent: Extent) !void {
+                const d = s.display;
+                try d.available();
+                const logical = s.logical orelse return error.NotConfigured;
+                if (s.closed or extent.width == 0 or extent.height == 0 or
+                    @as(u64, x) + extent.width > logical.width or @as(u64, y) + extent.height > logical.height)
+                    return error.InvalidExtent;
+                const req = d.conn.requests();
+                const region = try d.compositor.?.createRegion(req);
+                try region.add(req, @intCast(x), @intCast(y), @intCast(extent.width), @intCast(extent.height));
+                try s.surface.setInputRegion(req, region);
+                try region.destroy(req);
             }
 
             fn popupChild(s: *const Surface) ?*Surface {

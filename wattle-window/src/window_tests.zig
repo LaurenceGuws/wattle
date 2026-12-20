@@ -219,6 +219,9 @@ test "layer popup parents before its empty commit; acknowledges and fences the l
     try popupConfigure(&f, popup, 8, 6);
     try testing.expectEqual(Draw.not_configured, try popup.draw(@as(u32, 3), paintSolid));
     try f.topAck(popup, 3);
+    try testing.expectError(error.InvalidExtent, popup.setInputRect(0, 0, .{ .width = 8, .height = 7 }));
+    try popup.setInputRect(0, 0, .{ .width = 8, .height = 5 });
+    try testing.expectEqual(@as(usize, 1), requestCount(d, popup.surface.id, 5));
     try testing.expectEqual(Draw.presented, try popup.draw(@as(u32, 3), paintSolid));
     try f.frame(popup);
     try f.release(popup.buffers[0].object.?);
