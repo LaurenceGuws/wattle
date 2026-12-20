@@ -258,3 +258,48 @@ pub fn finishOpaque(target: render.Target, shape: Shape) void {
         }
     }
 }
+
+/// Finish XRGB in place using disjoint samples for body, border and outside.
+/// A second alpha blend would dim the rim again at the translucent pixels.
+pub fn finishBorder(target: render.Target, shape: Shape, ink: render.Rgb) void {
+    const inner = shape.inner();
+    const end: i32 = @intCast(target.width_px);
+    const alpha_byte = if (endian == .little) 3 else 0;
+    const solid = std.mem.toBytes(@as(u32, 255) << 24 | @as(u32, ink.red) << 16 | @as(u32, ink.green) << 8 | ink.blue);
+    for (0..target.height_px) |row_index| {
+        const y: i32 = @intCast(row_index);
+        const outer_row = rowBounds(shape, y);
+        const inner_row = rowBounds(inner, y);
+        const row = target.pixels[row_index * target.stride_bytes ..][0 .. @as(usize, target.width_px) * 4];
+        var x: i32 = 0;
+        while (x < end) {
+            const outer = outer_row.run(x, end);
+            const body = inner_row.run(x, end);
+            const after = @min(outer.after, body.after);
+            const first: usize = @intCast(x);
+            const len: usize = @intCast(after - x);
+            const span = row[first * 4 ..][0 .. len * 4];
+            if (outer.count == 0) {
+                @memset(span, 0);
+            } else if (body.count == samples) {
+                for (0..len) |i| span[i * 4 + alpha_byte] = 255;
+            } else if (outer.count == samples and body.count == 0) {
+                for (0..len) |i| span[i * 4 ..][0..4].* = solid;
+            } else {
+                for (0..len) |i| {
+                    const px = x + @as(i32, @intCast(i));
+                    const total = outer.count orelse fillCoverage(shape, px, y);
+                    const content = body.count orelse fillCoverage(inner.?, px, y);
+                    const border = total - content;
+                    for (span[i * 4 ..][0..4], solid, 0..) |*channel, rim, index| {
+                        channel.* = @intCast(if (index == alpha_byte)
+                            (total * 255 + samples / 2) / samples
+                        else
+                            (@as(u32, channel.*) * content + @as(u32, rim) * border + samples / 2) / samples);
+                    }
+                }
+            }
+            x = after;
+        }
+    }
+}

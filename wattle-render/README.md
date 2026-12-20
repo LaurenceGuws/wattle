@@ -99,7 +99,9 @@ window-surface guarantee is implied.
 After an opaque CPU frame finishes, `Target.finishRounded` applies the
 same corner coverage to the entire frame and writes premultiplied ARGB
 in place. Its viewport must cover the whole target; callers publish the
-result as ARGB and repaint before drawing on it as XRGB again.
+result as ARGB and repaint before drawing on it as XRGB again. Use
+`Target.finishRoundedBorder` for an inset rim. It partitions the same
+coverage between opaque content, rim and transparency before rounding.
 
 The opt-in private Vulkan frame recorder exposes the same method.
 Set `Options.rounded_geometry = true` together with compositing.

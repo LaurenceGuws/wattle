@@ -203,3 +203,39 @@ test "finished rounded frames contain exact premultiplied alpha without touching
         }
     }
 }
+
+test "the finished border and alpha share the same subpixel coverage" {
+    const body: render.Rgb = .{ .red = 21, .green = 27, .blue = 41 };
+    const ink: render.Rgb = .{ .red = 131, .green = 93, .blue = 183 };
+    for ([_]u32{ 1, 2 }) |border| {
+        const extent: render.Extent = if (border == 1) .{ .width = 54, .height = 32 } else .{ .width = 81, .height = 48 };
+        const stride = extent.width * 4 + 8;
+        var bytes: [48 * (81 * 4 + 8)]u8 = @splat(0xa5);
+        const target = try render.Target.init(&bytes, .{ .width_px = extent.width, .height_px = extent.height, .stride_bytes = stride, .max_bytes = bytes.len });
+        const viewport: render.Viewport = .{ .logical = .{ .width = 54, .height = 32 }, .physical = extent.bounds() };
+        for ([_]render.CornerStyle{ .circular, .continuous }) |style| {
+            try target.clear(body);
+            try target.finishRoundedBorder(viewport, 14, style, 1, ink);
+            const radius: u32 = if (border == 1) 14 else 21;
+            const shape: rounded.Shape = .{ .bounds = extent.bounds(), .rx = radius, .ry = radius, .inset_x = 0, .inset_y = 0, .corner_style = style };
+            var stroke = shape;
+            stroke.inset_x = border;
+            stroke.inset_y = border;
+            for (0..extent.height) |y| {
+                const row = bytes[y * stride ..][0..stride];
+                for (0..extent.width) |x| {
+                    const outer = oracle(shape, @intCast(x), @intCast(y));
+                    const rim = oracle(stroke, @intCast(x), @intCast(y));
+                    const content = outer - rim;
+                    const a = (255 * outer + 32) / 64;
+                    const r = (body.red * content + ink.red * rim + 32) / 64;
+                    const g = (body.green * content + ink.green * rim + 32) / 64;
+                    const b = (body.blue * content + ink.blue * rim + 32) / 64;
+                    try std.testing.expectEqual(a << 24 | r << 16 | g << 8 | b, std.mem.readInt(u32, row[4 * x ..][0..4], endian));
+                }
+                for (row[extent.width * 4 ..]) |value| try std.testing.expectEqual(@as(u8, 0xa5), value);
+            }
+        }
+        try std.testing.expectError(error.InvalidGeometry, target.finishRoundedBorder(viewport, 14, .continuous, 0, ink));
+    }
+}

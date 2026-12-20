@@ -638,6 +638,16 @@ pub const Target = struct {
     /// to premultiplied ARGB with rounded outer corners. The caller must
     /// publish the bytes as ARGB and repaint before using them as XRGB again.
     pub fn finishRounded(self: Target, viewport: Viewport, radius: f64, corner_style: CornerStyle) Error!void {
+        rounded.finishOpaque(self, try self.frameShape(viewport, radius, corner_style, null));
+    }
+
+    /// Finish an opaque frame with an inside border. Border, content and
+    /// transparency divide the very same subpixel coverage at the edge.
+    pub fn finishRoundedBorder(self: Target, viewport: Viewport, radius: f64, corner_style: CornerStyle, width: f64, color: Rgb) Error!void {
+        rounded.finishBorder(self, try self.frameShape(viewport, radius, corner_style, width), color);
+    }
+
+    fn frameShape(self: Target, viewport: Viewport, radius: f64, corner_style: CornerStyle, stroke: ?f64) Error!rounded.Shape {
         try self.validate();
         const extent: Extent = .{ .width = self.width_px, .height = self.height_px };
         if (!std.meta.eql(viewport.physical, self.bounds())) return error.InvalidGeometry;
@@ -647,9 +657,9 @@ pub const Target = struct {
             .y = 0,
             .width = @floatFromInt(viewport.logical.width),
             .height = @floatFromInt(viewport.logical.height),
-        }, .{ .color = .{ .red = 0, .green = 0, .blue = 0 }, .radius = radius, .corner_style = corner_style })) orelse
+        }, .{ .color = .{ .red = 0, .green = 0, .blue = 0 }, .radius = radius, .corner_style = corner_style, .stroke = stroke })) orelse
             return error.InvalidGeometry;
-        rounded.finishOpaque(self, shape.shape);
+        return shape.shape;
     }
 
     fn paint(self: Target, rect: Rect, color: Rgb) void {
