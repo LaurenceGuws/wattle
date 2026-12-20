@@ -234,8 +234,8 @@ compile error. Empty, custom subset, `icons.lucide`, `icons.devicon`, or
 `icons.all` are explicit choices. Runtime lookup distinguishes unknown
 from excluded names, and unsupported physical sizes fail explicitly.
 No global index, resolver, fallback, or per-application cache. The
-catalog includes nine controls (search, x, plus, three
-chevrons, ellipsis, minus, pencil) and original-color Git and Neovim
+catalog includes eleven controls (search, x, plus, three
+chevrons, ellipsis, minus, pencil, layout grid, clipboard) and original-color Git and Neovim
 marks. Stable enum tag spellings are the runtime names.
 
 Exact physical square sizes: 16, 18, 20, 23, 24, 25, 27, 28, 30, 32,
@@ -263,8 +263,8 @@ Offline regeneration is explicit, with the pinned tools recorded in
 `raster/manifest.json`: run `python3 assets/icons/generate.py --output
 FRESH_DIRECTORY` and compare that directory byte-for-byte with
 `assets/icons/raster/`. Ordinary builds do not invoke the rasterizer,
-Python, network, SVG parser or image decoder. All eleven icon blobs
-total 283356 raw bytes across 165 variants; actual executable exclusion
+Python, network, SVG parser or image decoder. All thirteen icon blobs
+total 316692 raw bytes across 195 variants; actual executable exclusion
 has been checked for a two-icon and empty selection. The rest of the
 distribution and ordinary UI do not acquire these assets merely by
 being built. Broader developer catalogs and general SVG are deferred.

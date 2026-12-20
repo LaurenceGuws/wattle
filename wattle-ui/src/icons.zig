@@ -16,18 +16,20 @@ pub const Name = enum {
     lucide_pencil,
     devicon_git_original,
     devicon_neovim_original,
+    lucide_layout_grid,
+    lucide_clipboard,
 
     /// The source is either tintable coverage or straight original color.
     pub fn format(self: Name) render.PixelFormat {
         return switch (self) {
             .devicon_git_original, .devicon_neovim_original => .rgba8,
-            .lucide_search, .lucide_x, .lucide_plus, .lucide_chevron_right, .lucide_chevron_up, .lucide_chevron_down, .lucide_ellipsis, .lucide_minus, .lucide_pencil => .alpha8,
+            .lucide_search, .lucide_x, .lucide_plus, .lucide_chevron_right, .lucide_chevron_up, .lucide_chevron_down, .lucide_ellipsis, .lucide_minus, .lucide_pencil, .lucide_layout_grid, .lucide_clipboard => .alpha8,
         };
     }
 };
 
-/// All nine existing Howl Lucide control icons.
-pub const lucide = [_]Name{ .lucide_search, .lucide_x, .lucide_plus, .lucide_chevron_right, .lucide_chevron_up, .lucide_chevron_down, .lucide_ellipsis, .lucide_minus, .lucide_pencil };
+/// Curated Lucide control icons.
+pub const lucide = [_]Name{ .lucide_search, .lucide_x, .lucide_plus, .lucide_chevron_right, .lucide_chevron_up, .lucide_chevron_down, .lucide_ellipsis, .lucide_minus, .lucide_pencil, .lucide_layout_grid, .lucide_clipboard };
 /// Initial original-color developer marks, not a theme resolver.
 pub const devicon = [_]Name{ .devicon_git_original, .devicon_neovim_original };
 /// Explicit complete initial selection.

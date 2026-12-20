@@ -119,11 +119,14 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     icons.addImport("wattle_render", render.module("wattle_render"));
+    b.addNamedLazyPath("wattle_lucide_license", b.path("assets/icons/lucide/LICENSE"));
+    b.addNamedLazyPath("wattle_feather_license", b.path("assets/icons/lucide/LICENSE-FEATHER"));
     for ([_][]const u8{
         "lucide_search.bin",        "lucide_x.bin",                "lucide_plus.bin",
         "lucide_chevron_right.bin", "lucide_chevron_up.bin",       "lucide_chevron_down.bin",
         "lucide_ellipsis.bin",      "lucide_minus.bin",            "lucide_pencil.bin",
-        "devicon_git_original.bin", "devicon_neovim_original.bin",
+        "devicon_git_original.bin", "devicon_neovim_original.bin", "lucide_layout_grid.bin",
+        "lucide_clipboard.bin",
     }) |name| {
         icons.addAnonymousImport(name, .{ .root_source_file = b.path(b.fmt("assets/icons/raster/{s}", .{name})) });
     }
