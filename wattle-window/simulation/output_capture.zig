@@ -60,8 +60,12 @@ pub fn main(init: std.process.Init) !void {
         deadline = (try native.wait.nowNs()) + 4 * std.time.ns_per_s;
         while (display.captureStatus() == .copying) try drive(display, deadline);
         const frame = display.capturedPixels() orelse return error.CaptureNotReady;
-        const sample_offset = (frame.extent.height / 2) * frame.stride + (frame.extent.width / 2) * 4;
-        const sample = frame.bytes[sample_offset..][0..3];
+        const packed_rgb = frame.format == .bgr888;
+        const pixel_bytes: usize = if (packed_rgb) 3 else 4;
+        const sample_offset = (frame.extent.height / 2) * frame.stride + (frame.extent.width / 2) * pixel_bytes;
+        const pixel = frame.bytes[sample_offset..][0..3];
+        const sample = if (packed_rgb) [3]u8{ pixel[2], pixel[1], pixel[0] } else pixel.*;
+
         var status: [200]u8 = undefined;
         const json = try std.fmt.bufPrint(&status, "{{\"width\":{d},\"height\":{d},\"pts\":{d},\"bgr\":[{d},{d},{d}]}}\n", .{ frame.extent.width, frame.extent.height, frame.presentation_ns, sample[0], sample[1], sample[2] });
         try out.writeStreamingAll(init.io, json);

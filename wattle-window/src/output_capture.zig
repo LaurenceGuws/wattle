@@ -39,8 +39,7 @@ pub fn Owner(comptime client: type) type {
             session: Session,
             status: Status = .constraints,
             extent: ?geometry.Extent = null,
-            xrgb: bool = false,
-            argb: bool = false,
+            format: ?wl.Shm.Format = null,
             buffer: ?Buffer = null,
             frame: ?Copy = null,
             transform: ?wl.Output.Transform = null,
@@ -106,8 +105,8 @@ pub fn Owner(comptime client: type) type {
             if (live.status != .ready) return error.CaptureNotReady;
             if (live.buffer == null) {
                 const extent = live.extent orelse return error.CaptureUnavailable;
-                const format: wl.Shm.Format = if (live.xrgb) .xrgb8888 else if (live.argb) .argb8888 else return error.CaptureFormat;
-                live.buffer = try allocate(conn, shm, try extent.layout(max_side, max_bytes), format);
+                const format = live.format orelse return error.CaptureFormat;
+                live.buffer = try allocate(conn, shm, try packedLayout(extent, max_side, max_bytes, format), format);
             }
             const buffer = live.buffer.?;
             const frame = try live.session.createFrame(conn.requests());
@@ -177,10 +176,9 @@ pub fn Owner(comptime client: type) type {
             switch (event) {
                 .buffer_size => |size| live.extent = .{ .width = size.width, .height = size.height },
                 .shm_format => |offer| {
-                    live.xrgb = live.xrgb or offer.format == .xrgb8888;
-                    live.argb = live.argb or offer.format == .argb8888;
+                    if (rank(offer.format) > rank(live.format)) live.format = offer.format;
                 },
-                .done => live.status = if (live.extent != null and (live.xrgb or live.argb)) .ready else .stopped,
+                .done => live.status = if (live.extent != null and live.format != null) .ready else .stopped,
                 .stopped => live.status = .stopped,
                 .dmabuf_device, .dmabuf_format => {},
             }
@@ -221,6 +219,31 @@ pub fn Owner(comptime client: type) type {
             return .{ .object = object, .bytes = bytes, .layout = layout, .format = format };
         }
     };
+}
+
+fn rank(format: ?wl.Shm.Format) u8 {
+    return switch (format orelse return 0) {
+        .xrgb8888 => 3,
+        .argb8888 => 2,
+        .bgr888 => 1,
+        else => 0,
+    };
+}
+
+fn packedLayout(extent: geometry.Extent, max_side: u32, max_bytes: usize, format: wl.Shm.Format) !geometry.Layout {
+    if (format != .bgr888) return extent.layout(max_side, max_bytes);
+    try extent.validate(max_side);
+    const stride = @as(u64, extent.width) * 3;
+    const bytes = std.math.mul(u64, stride, extent.height) catch return error.InvalidExtent;
+    if (bytes > std.math.maxInt(i32) or bytes > max_bytes) return error.BufferBudget;
+    return .{ .extent = extent, .stride = @intCast(stride), .bytes = @intCast(bytes) };
+}
+
+test "packed BGR888 uses three bytes per pixel and explicit format preference" {
+    const extent: geometry.Extent = .{ .width = 1280, .height = 720 };
+    try std.testing.expectEqual(@as(u32, 3840), (try packedLayout(extent, 4096, 2_764_800, .bgr888)).stride);
+    try std.testing.expectError(error.BufferBudget, packedLayout(extent, 4096, 2_764_799, .bgr888));
+    try std.testing.expect(rank(.xrgb8888) > rank(.bgr888) and rank(.bgr888) > rank(null));
 }
 
 fn unmap(bytes: []const u8) void {
