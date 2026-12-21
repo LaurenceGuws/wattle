@@ -163,6 +163,21 @@ pub fn build(b: *std.Build) void {
     addTest(b, test_step, sim_test_module);
     const sim_exe = b.addExecutable(.{ .name = b.fmt("wattle-window-sim-{s}{s}", .{ if (backends == .wattle) "native" else @tagName(backends), if (input_enabled) "" else "-cpu" }), .root_module = sim_module, .use_llvm = true, .use_lld = false });
     sim.dependOn(&b.addInstallArtifact(sim_exe, .{}).step);
+    if (backends != .libwayland) {
+        const capture_probe = b.addExecutable(.{
+            .name = "wattle-output-capture-proof",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("simulation/output_capture.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+                .imports = &.{.{ .name = "zig-cpu", .module = b.modules.get("wattle_window_cpu").? }},
+            }),
+            .use_llvm = true,
+            .use_lld = false,
+        });
+        b.step("capture-proof-build", "Build the native output capture witness").dependOn(&b.addInstallArtifact(capture_probe, .{}).step);
+    }
     const bench = b.step("bench-build", "Build opt-in matched transport benchmark binaries");
     for ([_][]const u8{ "native", "libwayland" }) |lane| {
         const selected = b.modules.get(if (std.mem.eql(u8, lane, "native")) "wattle_window_cpu" else "wattle_window_libwayland_cpu") orelse continue;
@@ -247,6 +262,9 @@ fn addBindingMaintenance(b: *std.Build, dep: *std.Build.Dependency) void {
         "staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml",
         "staging/ext-data-control/ext-data-control-v1.xml",
         "unstable/xdg-output/xdg-output-unstable-v1.xml",
+        "staging/ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1.xml",
+        "staging/ext-image-capture-source/ext-image-capture-source-v1.xml",
+        "staging/ext-image-copy-capture/ext-image-copy-capture-v1.xml",
     }, 0..) |path, index| {
         // Match the original generator's order: core, XDG, layer shell, extensions.
         if (index == 1) generate.addFileArg(b.path("protocols/wlr-layer-shell-unstable-v1.xml"));

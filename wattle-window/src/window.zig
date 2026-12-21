@@ -12,6 +12,7 @@ const zwlr = protocols.zwlr;
 const wp = protocols.wp;
 const geometry = @import("geometry.zig");
 const direct = @import("dmabuf.zig");
+const capture = @import("output_capture.zig");
 /// CPU surface model with no input owner or XKB dependency.
 pub fn Model(comptime client: type) type {
     return model(client, void);
@@ -29,6 +30,8 @@ fn model(comptime client: type, comptime Input: type) type {
     const Dma = if (has_dmabuf) direct.Model(client) else struct {
         const Role = void;
     };
+    const Capture = capture.Owner(client);
+    const has_capture = !@hasDecl(client.Connection, "WsiHandles");
     return struct {
         /// Explicit export device and import bounds, independent of Vulkan.
         pub const DmaBufConfig = direct.Config;
@@ -136,6 +139,8 @@ fn model(comptime client: type, comptime Input: type) type {
             primary_selection: bool = false,
             // Optional XDG activation protocol; no implicit requests.
             activation: bool = false,
+            // Opt in to the monitor capture managers; no capture starts here.
+            output_capture: bool = false,
             // Additional XKB layout identities and ordered mask updates.
             extended_keyboard: bool = false,
             // Explicit bounds forwarded to the owning transport.
@@ -146,7 +151,7 @@ fn model(comptime client: type, comptime Input: type) type {
             ime: if (Input == void) void else bool = if (Input == void) {} else false,
 
             fn validate(l: Limits) !void {
-                if (l.dmabuf != null and !has_dmabuf) return error.BackendUnavailable;
+                if ((l.dmabuf != null and !has_dmabuf) or (l.output_capture and !has_capture)) return error.BackendUnavailable;
                 if ((l.clipboard or l.primary_selection or l.activation or l.extended_keyboard) and Input == void) return error.BackendUnavailable;
                 if (l.surfaces == 0 or l.surfaces > max_surfaces or
                     l.buffers_per_surface == 0 or l.buffers_per_surface > max_buffers or
@@ -267,6 +272,7 @@ fn model(comptime client: type, comptime Input: type) type {
             logical_manager: ?zxdg.OutputManagerV1 = null,
             logical_manager_name: ?u32 = null,
             activation: ?*ActivationState = null,
+            capture_owner: ?*Capture = null,
             outputs: [output_capacity]?Output = @splat(null),
             surfaces: [max_surfaces]?*Surface = @splat(null),
             xrgb: bool = false,
@@ -339,6 +345,12 @@ fn model(comptime client: type, comptime Input: type) type {
             }
 
             fn start(d: *Display) !void {
+                if (d.limits.output_capture) {
+                    const owner = try d.allocator.create(Capture);
+                    owner.* = .{};
+                    d.capture_owner = owner;
+                }
+                errdefer if (d.capture_owner) |owner| d.allocator.destroy(owner);
                 if (d.limits.activation) {
                     const state = try d.allocator.create(ActivationState);
                     state.* = .{};
@@ -806,10 +818,49 @@ fn model(comptime client: type, comptime Input: type) type {
                 for (d.surfaces) |slot| if (slot != null) return error.SurfacesLive;
                 std.debug.assert(d.mapped_bytes == 0);
                 try d.owner.close();
+                if (d.capture_owner) |owner| {
+                    owner.freeLocal();
+                    d.allocator.destroy(owner);
+                }
                 if (d.activation) |state| d.allocator.destroy(state);
                 if (has_dmabuf) if (d.dma) |dma| dma.close(d.allocator);
                 if (comptime Input != void) d.input.deinit();
                 d.allocator.destroy(d);
+            }
+
+            /// Capture progress without crossing the selected output lifetime.
+            pub fn captureStatus(d: *const Display) capture.Status {
+                const owner = d.capture_owner orelse return .idle;
+                return if (owner.live) |live| live.status else .idle;
+            }
+
+            /// Begin only on a currently live output occurrence.
+            pub fn beginCapture(d: *Display, id: OutputId, paint_cursor: bool) !void {
+                try d.available();
+                if (!d.ready()) return error.NotReady;
+                const owner = d.capture_owner orelse return error.CaptureUnavailable;
+                const output = d.outputObject(id) orelse return error.InvalidOutput;
+                try owner.begin(d.conn, output, paint_cursor);
+            }
+
+            /// Request one frame. The caller decides when to ask for another.
+            pub fn requestCapture(d: *Display) !void {
+                try d.available();
+                const owner = d.capture_owner orelse return error.CaptureUnavailable;
+                try owner.request(d.conn, d.shm orelse return error.RequiredGlobals, d.limits.max_side, d.limits.max_buffer_bytes);
+            }
+
+            /// Borrow a completed copy until the next request or dispatch.
+            pub fn capturedPixels(d: *const Display) ?capture.Pixels {
+                const owner = d.capture_owner orelse return null;
+                if (d.conn.failure() != null) return null;
+                return owner.pixels();
+            }
+
+            /// End one active capture without shutting down the display.
+            pub fn endCapture(d: *Display) !void {
+                if (d.driving or d.painting) return error.Reentrant;
+                if (d.capture_owner) |owner| try owner.end(d.conn);
             }
 
             /// Snapshot each live output's current committed facts, in slot order.
@@ -875,6 +926,7 @@ fn model(comptime client: type, comptime Input: type) type {
                 if (comptime Input != void) {
                     if (try d.input.registry(c, registry, event)) return;
                 }
+                if (d.capture_owner) |owner| if (try owner.registry(c, registry, event)) return;
                 const g = switch (event) {
                     .global => |g| g,
                     .global_remove => |r| {
@@ -903,6 +955,7 @@ fn model(comptime client: type, comptime Input: type) type {
                         for (&d.outputs, 0..) |*slot, i| {
                             const out = slot.* orelse continue;
                             if (out.global != r.name) continue;
+                            if (d.capture_owner) |owner| try owner.removed(c, out.object);
                             if (out.logical_object) |logical| {
                                 try c.clearListener(logical);
                                 try logical.destroy(c.requests());

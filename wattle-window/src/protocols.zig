@@ -59,3 +59,17 @@ pub const zwp = struct {
     /// PrimarySelectionSourceV1 binding.
     pub const PrimarySelectionSourceV1 = bindings.zwp.PrimarySelectionSourceV1;
 };
+
+/// Output image capture; discovering these declarations never starts capture.
+pub const ext = struct {
+    /// Copy manager v1 and its output-cursor option.
+    pub const ImageCopyCaptureManagerV1 = bindings.ext.ImageCopyCaptureManagerV1;
+    /// Monitor source manager.
+    pub const OutputImageCaptureSourceManagerV1 = bindings.ext.OutputImageCaptureSourceManagerV1;
+    /// Exact image source.
+    pub const ImageCaptureSourceV1 = bindings.ext.ImageCaptureSourceV1;
+    /// Image copy session.
+    pub const ImageCopyCaptureSessionV1 = bindings.ext.ImageCopyCaptureSessionV1;
+    /// One in-flight copy.
+    pub const ImageCopyCaptureFrameV1 = bindings.ext.ImageCopyCaptureFrameV1;
+};

@@ -426,6 +426,15 @@ MIT-licensed package. See [LICENSE](LICENSE), [modified transport provenance](ve
 [generated protocol notices](protocols/NOTICE.txt). The pinned vendor is a
 qualified local fork, not a byte-identical upstream snapshot.
 
+### Native monitor capture
+
+Opt in with `.output_capture = true` on the native Window display. Start with
+the selected live `OutputId`, not a connector-name fallback. The caller drives
+display dispatch and requests one SHM copy at a time. A completed frame borrows
+the mapping until the next request or dispatch. Output removal or new buffer
+constraints end this fixed-size session. The caller owns consent, pacing,
+pixel conversion, and publishing. No capture runs merely by enabling discovery.
+
 ### Reading and refreshing Zig bindings
 
 [`protocols/bindings.zig`](protocols/bindings.zig) is the single checked-in

@@ -15,6 +15,9 @@
 //   linux_drm_syncobj_v1 -- protocol for providing explicit synchronization
 //   ext_data_control_v1 -- control data devices
 //   xdg_output_unstable_v1 -- Protocol to describe output regions
+//   ext_foreign_toplevel_list_v1 -- list toplevels
+//   ext_image_capture_source_v1 -- opaque image capture source objects
+//   ext_image_copy_capture_v1 -- image capturing into client buffers
 
 const protocol = @import("protocol");
 
@@ -13052,6 +13055,1099 @@ pub const ext = struct {
         /// Destroys the object.
         pub fn destroy(self: DataControlOfferV1, session: anytype) protocol.Session.RequestError!void {
             try session.requestKnown(protocol.handle(self), &@This().interface, 1, &.{});
+        }
+    };
+
+    /// list toplevels
+    ///
+    /// A toplevel is defined as a surface with a role similar to xdg_toplevel.
+    /// XWayland surfaces may be treated like toplevels in this protocol.
+    ///
+    /// After a client binds the ext_foreign_toplevel_list_v1, each mapped
+    /// toplevel window will be sent using the ext_foreign_toplevel_list_v1.toplevel
+    /// event.
+    ///
+    /// Clients which only care about the current state can perform a roundtrip after
+    /// binding this global.
+    ///
+    /// For each instance of ext_foreign_toplevel_list_v1, the compositor must
+    /// create a new ext_foreign_toplevel_handle_v1 object for each mapped toplevel.
+    ///
+    /// If a compositor implementation sends the ext_foreign_toplevel_list_v1.finished
+    /// event after the global is bound, the compositor must not send any
+    /// ext_foreign_toplevel_list_v1.toplevel events.
+    pub const ForeignToplevelListV1 = struct {
+        id: protocol.ObjectId,
+        stamp: u64,
+
+        pub const interface: protocol.Interface = .{
+            .name = "ext_foreign_toplevel_list_v1",
+            .version = 1,
+            .requests = &.{
+                .{ .name = "stop" },
+                .{ .name = "destroy", .destructor = true },
+            },
+            .events = &.{
+                .{ .name = "toplevel", .args = &.{
+                    .{ .kind = .new_id, .interface = &ext.ForeignToplevelHandleV1.interface },
+                } },
+                .{ .name = "finished" },
+            },
+        };
+
+        /// Everything the compositor can send this object.
+        pub const Event = union(enum) {
+            /// a toplevel has been created
+            ///
+            /// This event is emitted whenever a new toplevel window is created. It is
+            /// emitted for all toplevels, regardless of the app that has created them.
+            ///
+            /// All initial properties of the toplevel (identifier, title, app_id) will be sent
+            /// immediately after this event using the corresponding events for
+            /// ext_foreign_toplevel_handle_v1. The compositor will use the
+            /// ext_foreign_toplevel_handle_v1.done event to indicate when all data has
+            /// been sent.
+            toplevel: struct {
+                toplevel: ext.ForeignToplevelHandleV1,
+            },
+            /// the compositor has finished with the toplevel manager
+            ///
+            /// This event indicates that the compositor is done sending events
+            /// to this object. The client should destroy the object.
+            /// See ext_foreign_toplevel_list_v1.destroy for more information.
+            ///
+            /// The compositor must not send any more toplevel events after this event.
+            finished: struct {},
+
+            /// The typed form of an event the session has decoded for an
+            /// object of this interface.
+            pub fn decode(msg: protocol.Message) error{ InvalidOpcode, InvalidObject }!Event {
+                if (!msg.matches(&ext.ForeignToplevelListV1.interface)) return error.InvalidObject;
+                return switch (msg.opcode) {
+                    0 => .{ .toplevel = .{
+                        .toplevel = .{ .id = msg.args[0].new_id, .stamp = msg.arg_stamps[0] },
+                    } },
+                    1 => .{ .finished = .{} },
+                    else => error.InvalidOpcode,
+                };
+            }
+        };
+
+        /// stop sending events
+        ///
+        /// This request indicates that the client no longer wishes to receive
+        /// events for new toplevels.
+        ///
+        /// The Wayland protocol is asynchronous, meaning the compositor may send
+        /// further toplevel events until the stop request is processed.
+        /// The client should wait for a ext_foreign_toplevel_list_v1.finished
+        /// event before destroying this object.
+        pub fn stop(self: ForeignToplevelListV1, session: anytype) protocol.Session.RequestError!void {
+            try session.requestKnown(protocol.handle(self), &@This().interface, 0, &.{});
+        }
+
+        /// destroy the ext_foreign_toplevel_list_v1 object
+        ///
+        /// This request should be called either when the client will no longer
+        /// use the ext_foreign_toplevel_list_v1 or after the finished event
+        /// has been received to allow destruction of the object.
+        ///
+        /// If a client wishes to destroy this object it should send a
+        /// ext_foreign_toplevel_list_v1.stop request and wait for a ext_foreign_toplevel_list_v1.finished
+        /// event, then destroy the handles and then this object.
+        ///
+        /// Destroys the object.
+        pub fn destroy(self: ForeignToplevelListV1, session: anytype) protocol.Session.RequestError!void {
+            try session.requestKnown(protocol.handle(self), &@This().interface, 1, &.{});
+        }
+    };
+
+    /// a mapped toplevel
+    ///
+    /// A ext_foreign_toplevel_handle_v1 object represents a mapped toplevel
+    /// window. A single app may have multiple mapped toplevels.
+    pub const ForeignToplevelHandleV1 = struct {
+        id: protocol.ObjectId,
+        stamp: u64,
+
+        pub const interface: protocol.Interface = .{
+            .name = "ext_foreign_toplevel_handle_v1",
+            .version = 1,
+            .requests = &.{
+                .{ .name = "destroy", .destructor = true },
+            },
+            .events = &.{
+                .{ .name = "closed" },
+                .{ .name = "done" },
+                .{ .name = "title", .args = &.{
+                    .{ .kind = .string },
+                } },
+                .{ .name = "app_id", .args = &.{
+                    .{ .kind = .string },
+                } },
+                .{ .name = "identifier", .args = &.{
+                    .{ .kind = .string },
+                } },
+            },
+        };
+
+        /// Everything the compositor can send this object.
+        pub const Event = union(enum) {
+            /// the toplevel has been closed
+            ///
+            /// The server will emit no further events on the ext_foreign_toplevel_handle_v1
+            /// after this event. Any requests received aside from the destroy request must
+            /// be ignored. Upon receiving this event, the client should destroy the handle.
+            ///
+            /// Other protocols which extend the ext_foreign_toplevel_handle_v1
+            /// interface must also ignore requests other than destructors.
+            closed: struct {},
+            /// all information about the toplevel has been sent
+            ///
+            /// This event is sent after all changes in the toplevel state have
+            /// been sent.
+            ///
+            /// This allows changes to the ext_foreign_toplevel_handle_v1 properties
+            /// to be atomically applied. Other protocols which extend the
+            /// ext_foreign_toplevel_handle_v1 interface may use this event to also
+            /// atomically apply any pending state.
+            ///
+            /// This event must not be sent after the ext_foreign_toplevel_handle_v1.closed
+            /// event.
+            done: struct {},
+            /// title change
+            ///
+            /// The title of the toplevel has changed.
+            ///
+            /// The configured state must not be applied immediately. See
+            /// ext_foreign_toplevel_handle_v1.done for details.
+            title: struct {
+                title: [:0]const u8,
+            },
+            /// app_id change
+            ///
+            /// The app id of the toplevel has changed.
+            ///
+            /// The configured state must not be applied immediately. See
+            /// ext_foreign_toplevel_handle_v1.done for details.
+            app_id: struct {
+                app_id: [:0]const u8,
+            },
+            /// a stable identifier for a toplevel
+            ///
+            /// This identifier is used to check if two or more toplevel handles belong
+            /// to the same toplevel.
+            ///
+            /// The identifier is useful for command line tools or privileged clients
+            /// which may need to reference an exact toplevel across processes or
+            /// instances of the ext_foreign_toplevel_list_v1 global.
+            ///
+            /// The compositor must only send this event when the handle is created.
+            ///
+            /// The identifier must be unique per toplevel and its handles. Two different
+            /// toplevels must not have the same identifier. The identifier is only valid
+            /// as long as the toplevel is mapped. If the toplevel is unmapped the identifier
+            /// must not be reused. An identifier must not be reused by the compositor to
+            /// ensure there are no races when sharing identifiers between processes.
+            ///
+            /// An identifier is a string that contains up to 32 printable ASCII bytes.
+            /// An identifier must not be an empty string. It is recommended that a
+            /// compositor includes an opaque generation value in identifiers. How the
+            /// generation value is used when generating the identifier is implementation
+            /// dependent.
+            identifier: struct {
+                identifier: [:0]const u8,
+            },
+
+            /// The typed form of an event the session has decoded for an
+            /// object of this interface.
+            pub fn decode(msg: protocol.Message) error{ InvalidOpcode, InvalidObject }!Event {
+                if (!msg.matches(&ext.ForeignToplevelHandleV1.interface)) return error.InvalidObject;
+                return switch (msg.opcode) {
+                    0 => .{ .closed = .{} },
+                    1 => .{ .done = .{} },
+                    2 => .{ .title = .{
+                        .title = msg.args[0].string.?,
+                    } },
+                    3 => .{ .app_id = .{
+                        .app_id = msg.args[0].string.?,
+                    } },
+                    4 => .{ .identifier = .{
+                        .identifier = msg.args[0].string.?,
+                    } },
+                    else => error.InvalidOpcode,
+                };
+            }
+        };
+
+        /// destroy the ext_foreign_toplevel_handle_v1 object
+        ///
+        /// This request should be used when the client will no longer use the handle
+        /// or after the closed event has been received to allow destruction of the
+        /// object.
+        ///
+        /// When a handle is destroyed, a new handle may not be created by the server
+        /// until the toplevel is unmapped and then remapped. Destroying a toplevel handle
+        /// is not recommended unless the client is cleaning up child objects
+        /// before destroying the ext_foreign_toplevel_list_v1 object, the toplevel
+        /// was closed or the toplevel handle will not be used in the future.
+        ///
+        /// Other protocols which extend the ext_foreign_toplevel_handle_v1
+        /// interface should require destructors for extension interfaces be
+        /// called before allowing the toplevel handle to be destroyed.
+        ///
+        /// Destroys the object.
+        pub fn destroy(self: ForeignToplevelHandleV1, session: anytype) protocol.Session.RequestError!void {
+            try session.requestKnown(protocol.handle(self), &@This().interface, 0, &.{});
+        }
+    };
+
+    /// opaque image capture source object
+    ///
+    /// The image capture source object is an opaque descriptor for a capturable
+    /// resource.  This resource may be any sort of entity from which an image
+    /// may be derived.
+    ///
+    /// Note, because ext_image_capture_source_v1 objects are created from multiple
+    /// independent factory interfaces, the ext_image_capture_source_v1 interface is
+    /// frozen at version 1.
+    pub const ImageCaptureSourceV1 = struct {
+        id: protocol.ObjectId,
+        stamp: u64,
+
+        pub const interface: protocol.Interface = .{
+            .name = "ext_image_capture_source_v1",
+            .version = 1,
+            .requests = &.{
+                .{ .name = "destroy", .destructor = true },
+            },
+            .events = &.{},
+        };
+
+        /// Everything the compositor can send this object.
+        pub const Event = union(enum) {
+            /// The typed form of an event the session has decoded for an
+            /// object of this interface.
+            pub fn decode(msg: protocol.Message) error{ InvalidOpcode, InvalidObject }!Event {
+                if (!msg.matches(&ext.ImageCaptureSourceV1.interface)) return error.InvalidObject;
+                return switch (msg.opcode) {
+                    else => error.InvalidOpcode,
+                };
+            }
+        };
+
+        /// delete this object
+        ///
+        /// Destroys the image capture source. This request may be sent at any time
+        /// by the client.
+        ///
+        /// Destroys the object.
+        pub fn destroy(self: ImageCaptureSourceV1, session: anytype) protocol.Session.RequestError!void {
+            try session.requestKnown(protocol.handle(self), &@This().interface, 0, &.{});
+        }
+    };
+
+    /// image capture source manager for outputs
+    ///
+    /// A manager for creating image capture source objects for wl_output objects.
+    pub const OutputImageCaptureSourceManagerV1 = struct {
+        id: protocol.ObjectId,
+        stamp: u64,
+
+        pub const interface: protocol.Interface = .{
+            .name = "ext_output_image_capture_source_manager_v1",
+            .version = 1,
+            .requests = &.{
+                .{ .name = "create_source", .args = &.{
+                    .{ .kind = .new_id, .interface = &ext.ImageCaptureSourceV1.interface },
+                    .{ .kind = .object, .interface = &wl.Output.interface },
+                } },
+                .{ .name = "destroy", .destructor = true },
+            },
+            .events = &.{},
+        };
+
+        /// Everything the compositor can send this object.
+        pub const Event = union(enum) {
+            /// The typed form of an event the session has decoded for an
+            /// object of this interface.
+            pub fn decode(msg: protocol.Message) error{ InvalidOpcode, InvalidObject }!Event {
+                if (!msg.matches(&ext.OutputImageCaptureSourceManagerV1.interface)) return error.InvalidObject;
+                return switch (msg.opcode) {
+                    else => error.InvalidOpcode,
+                };
+            }
+        };
+
+        /// create source object for output
+        ///
+        /// Creates a source object for an output. Images captured from this source
+        /// will show the same content as the output. Some elements may be omitted,
+        /// such as cursors and overlays that have been marked as transparent to
+        /// capturing.
+        pub fn createSource(self: OutputImageCaptureSourceManagerV1, session: anytype, output: wl.Output) protocol.Session.RequestError!ext.ImageCaptureSourceV1 {
+            const source = try session.reserveChild(protocol.handle(self), &ext.ImageCaptureSourceV1.interface);
+            errdefer session.abortReservation(source);
+            try session.requestKnown(protocol.handle(self), &@This().interface, 0, &.{
+                .{ .new_id = source },
+                .{ .object = protocol.handle(output) },
+            });
+            return .{ .id = source.id, .stamp = source.stamp };
+        }
+
+        /// delete this object
+        ///
+        /// Destroys the manager. This request may be sent at any time by the client
+        /// and objects created by the manager will remain valid after its
+        /// destruction.
+        ///
+        /// Destroys the object.
+        pub fn destroy(self: OutputImageCaptureSourceManagerV1, session: anytype) protocol.Session.RequestError!void {
+            try session.requestKnown(protocol.handle(self), &@This().interface, 1, &.{});
+        }
+    };
+
+    /// image capture source manager for foreign toplevels
+    ///
+    /// A manager for creating image capture source objects for
+    /// ext_foreign_toplevel_handle_v1 objects.
+    pub const ForeignToplevelImageCaptureSourceManagerV1 = struct {
+        id: protocol.ObjectId,
+        stamp: u64,
+
+        pub const interface: protocol.Interface = .{
+            .name = "ext_foreign_toplevel_image_capture_source_manager_v1",
+            .version = 1,
+            .requests = &.{
+                .{ .name = "create_source", .args = &.{
+                    .{ .kind = .new_id, .interface = &ext.ImageCaptureSourceV1.interface },
+                    .{ .kind = .object, .interface = &ext.ForeignToplevelHandleV1.interface },
+                } },
+                .{ .name = "destroy", .destructor = true },
+            },
+            .events = &.{},
+        };
+
+        /// Everything the compositor can send this object.
+        pub const Event = union(enum) {
+            /// The typed form of an event the session has decoded for an
+            /// object of this interface.
+            pub fn decode(msg: protocol.Message) error{ InvalidOpcode, InvalidObject }!Event {
+                if (!msg.matches(&ext.ForeignToplevelImageCaptureSourceManagerV1.interface)) return error.InvalidObject;
+                return switch (msg.opcode) {
+                    else => error.InvalidOpcode,
+                };
+            }
+        };
+
+        /// create source object for foreign toplevel
+        ///
+        /// Creates a source object for a foreign toplevel handle. Images captured
+        /// from this source will show the same content as the toplevel.
+        pub fn createSource(self: ForeignToplevelImageCaptureSourceManagerV1, session: anytype, toplevel_handle: ext.ForeignToplevelHandleV1) protocol.Session.RequestError!ext.ImageCaptureSourceV1 {
+            const source = try session.reserveChild(protocol.handle(self), &ext.ImageCaptureSourceV1.interface);
+            errdefer session.abortReservation(source);
+            try session.requestKnown(protocol.handle(self), &@This().interface, 0, &.{
+                .{ .new_id = source },
+                .{ .object = protocol.handle(toplevel_handle) },
+            });
+            return .{ .id = source.id, .stamp = source.stamp };
+        }
+
+        /// delete this object
+        ///
+        /// Destroys the manager. This request may be sent at any time by the client
+        /// and objects created by the manager will remain valid after its
+        /// destruction.
+        ///
+        /// Destroys the object.
+        pub fn destroy(self: ForeignToplevelImageCaptureSourceManagerV1, session: anytype) protocol.Session.RequestError!void {
+            try session.requestKnown(protocol.handle(self), &@This().interface, 1, &.{});
+        }
+    };
+
+    /// manager to inform clients and begin capturing
+    ///
+    /// This object is a manager which offers requests to start capturing from a
+    /// source.
+    pub const ImageCopyCaptureManagerV1 = struct {
+        id: protocol.ObjectId,
+        stamp: u64,
+
+        pub const interface: protocol.Interface = .{
+            .name = "ext_image_copy_capture_manager_v1",
+            .version = 1,
+            .requests = &.{
+                .{ .name = "create_session", .args = &.{
+                    .{ .kind = .new_id, .interface = &ext.ImageCopyCaptureSessionV1.interface },
+                    .{ .kind = .object, .interface = &ext.ImageCaptureSourceV1.interface },
+                    .{ .kind = .uint },
+                } },
+                .{ .name = "create_pointer_cursor_session", .args = &.{
+                    .{ .kind = .new_id, .interface = &ext.ImageCopyCaptureCursorSessionV1.interface },
+                    .{ .kind = .object, .interface = &ext.ImageCaptureSourceV1.interface },
+                    .{ .kind = .object, .interface = &wl.Pointer.interface },
+                } },
+                .{ .name = "destroy", .destructor = true },
+            },
+            .events = &.{},
+        };
+
+        pub const Error = enum(u32) {
+            /// invalid option flag
+            invalid_option = 1,
+            _,
+        };
+
+        pub const Options = packed struct(u32) {
+            /// paint cursors onto captured frames
+            paint_cursors: bool = false,
+            _padding1: u31 = 0,
+        };
+
+        /// Everything the compositor can send this object.
+        pub const Event = union(enum) {
+            /// The typed form of an event the session has decoded for an
+            /// object of this interface.
+            pub fn decode(msg: protocol.Message) error{ InvalidOpcode, InvalidObject }!Event {
+                if (!msg.matches(&ext.ImageCopyCaptureManagerV1.interface)) return error.InvalidObject;
+                return switch (msg.opcode) {
+                    else => error.InvalidOpcode,
+                };
+            }
+        };
+
+        /// capture an image capture source
+        ///
+        /// Create a capturing session for an image capture source.
+        ///
+        /// If the paint_cursors option is set, cursors shall be composited onto
+        /// the captured frame. The cursor must not be composited onto the frame
+        /// if this flag is not set.
+        ///
+        /// If the options bitfield is invalid, the invalid_option protocol error
+        /// is sent.
+        pub fn createSession(self: ImageCopyCaptureManagerV1, session: anytype, source: ext.ImageCaptureSourceV1, options: ext.ImageCopyCaptureManagerV1.Options) protocol.Session.RequestError!ext.ImageCopyCaptureSessionV1 {
+            const session_ = try session.reserveChild(protocol.handle(self), &ext.ImageCopyCaptureSessionV1.interface);
+            errdefer session.abortReservation(session_);
+            try session.requestKnown(protocol.handle(self), &@This().interface, 0, &.{
+                .{ .new_id = session_ },
+                .{ .object = protocol.handle(source) },
+                .{ .uint = @as(u32, @bitCast(options)) },
+            });
+            return .{ .id = session_.id, .stamp = session_.stamp };
+        }
+
+        /// capture the pointer cursor of an image capture source
+        ///
+        /// Create a cursor capturing session for the pointer of an image capture
+        /// source.
+        pub fn createPointerCursorSession(self: ImageCopyCaptureManagerV1, session: anytype, source: ext.ImageCaptureSourceV1, pointer: wl.Pointer) protocol.Session.RequestError!ext.ImageCopyCaptureCursorSessionV1 {
+            const session_ = try session.reserveChild(protocol.handle(self), &ext.ImageCopyCaptureCursorSessionV1.interface);
+            errdefer session.abortReservation(session_);
+            try session.requestKnown(protocol.handle(self), &@This().interface, 1, &.{
+                .{ .new_id = session_ },
+                .{ .object = protocol.handle(source) },
+                .{ .object = protocol.handle(pointer) },
+            });
+            return .{ .id = session_.id, .stamp = session_.stamp };
+        }
+
+        /// destroy the manager
+        ///
+        /// Destroy the manager object.
+        ///
+        /// Other objects created via this interface are unaffected.
+        ///
+        /// Destroys the object.
+        pub fn destroy(self: ImageCopyCaptureManagerV1, session: anytype) protocol.Session.RequestError!void {
+            try session.requestKnown(protocol.handle(self), &@This().interface, 2, &.{});
+        }
+    };
+
+    /// image copy capture session
+    ///
+    /// This object represents an active image copy capture session.
+    ///
+    /// After a capture session is created, buffer constraint events will be
+    /// emitted from the compositor to tell the client which buffer types and
+    /// formats are supported for reading from the session. The compositor may
+    /// re-send buffer constraint events whenever they change.
+    ///
+    /// To advertise buffer constraints, the compositor must send in no
+    /// particular order: zero or more shm_format and dmabuf_format events, zero
+    /// or one dmabuf_device event, and exactly one buffer_size event. Then the
+    /// compositor must send a done event.
+    ///
+    /// When the client has received all the buffer constraints, it can create a
+    /// buffer accordingly, attach it to the capture session using the
+    /// attach_buffer request, set the buffer damage using the damage_buffer
+    /// request and then send the capture request.
+    pub const ImageCopyCaptureSessionV1 = struct {
+        id: protocol.ObjectId,
+        stamp: u64,
+
+        pub const interface: protocol.Interface = .{
+            .name = "ext_image_copy_capture_session_v1",
+            .version = 1,
+            .requests = &.{
+                .{ .name = "create_frame", .args = &.{
+                    .{ .kind = .new_id, .interface = &ext.ImageCopyCaptureFrameV1.interface },
+                } },
+                .{ .name = "destroy", .destructor = true },
+            },
+            .events = &.{
+                .{ .name = "buffer_size", .args = &.{
+                    .{ .kind = .uint },
+                    .{ .kind = .uint },
+                } },
+                .{ .name = "shm_format", .args = &.{
+                    .{ .kind = .uint },
+                } },
+                .{ .name = "dmabuf_device", .args = &.{
+                    .{ .kind = .array },
+                } },
+                .{ .name = "dmabuf_format", .args = &.{
+                    .{ .kind = .uint },
+                    .{ .kind = .array },
+                } },
+                .{ .name = "done" },
+                .{ .name = "stopped" },
+            },
+        };
+
+        pub const Error = enum(u32) {
+            /// create_frame sent before destroying previous frame
+            duplicate_frame = 1,
+            _,
+        };
+
+        /// Everything the compositor can send this object.
+        pub const Event = union(enum) {
+            /// image capture source dimensions
+            ///
+            /// Provides the dimensions of the source image in buffer pixel coordinates.
+            ///
+            /// The client must attach buffers that match this size.
+            ///
+            /// - `width`: buffer width
+            /// - `height`: buffer height
+            buffer_size: struct {
+                width: u32,
+                height: u32,
+            },
+            /// shm buffer format
+            ///
+            /// Provides the format that must be used for shared-memory buffers.
+            ///
+            /// This event may be emitted multiple times, in which case the client may
+            /// choose any given format.
+            ///
+            /// - `format`: shm format
+            shm_format: struct {
+                format: wl.Shm.Format,
+            },
+            /// dma-buf device
+            ///
+            /// This event advertises the device buffers must be allocated on for
+            /// dma-buf buffers.
+            ///
+            /// In general the device is a DRM node. The DRM node type (primary vs.
+            /// render) is unspecified. Clients must not rely on the compositor sending
+            /// a particular node type. Clients cannot check two devices for equality
+            /// by comparing the dev_t value.
+            ///
+            /// - `device`: device dev_t value
+            dmabuf_device: struct {
+                device: []const u8,
+            },
+            /// dma-buf format
+            ///
+            /// Provides the format that must be used for dma-buf buffers.
+            ///
+            /// The client may choose any of the modifiers advertised in the array of
+            /// 64-bit unsigned integers.
+            ///
+            /// This event may be emitted multiple times, in which case the client may
+            /// choose any given format.
+            ///
+            /// - `format`: drm format code
+            /// - `modifiers`: drm format modifiers
+            dmabuf_format: struct {
+                format: u32,
+                modifiers: []const u8,
+            },
+            /// all constraints have been sent
+            ///
+            /// This event is sent once when all buffer constraint events have been
+            /// sent.
+            ///
+            /// The compositor must always end a batch of buffer constraint events with
+            /// this event, regardless of whether it sends the initial constraints or
+            /// an update.
+            done: struct {},
+            /// session is no longer available
+            ///
+            /// This event indicates that the capture session has stopped and is no
+            /// longer available. This can happen in a number of cases, e.g. when the
+            /// underlying source is destroyed, if the user decides to end the image
+            /// capture, or if an unrecoverable runtime error has occurred.
+            ///
+            /// The client should destroy the session after receiving this event.
+            stopped: struct {},
+
+            /// The typed form of an event the session has decoded for an
+            /// object of this interface.
+            pub fn decode(msg: protocol.Message) error{ InvalidOpcode, InvalidObject }!Event {
+                if (!msg.matches(&ext.ImageCopyCaptureSessionV1.interface)) return error.InvalidObject;
+                return switch (msg.opcode) {
+                    0 => .{ .buffer_size = .{
+                        .width = msg.args[0].uint,
+                        .height = msg.args[1].uint,
+                    } },
+                    1 => .{ .shm_format = .{
+                        .format = @fromBackingInt(msg.args[0].uint),
+                    } },
+                    2 => .{ .dmabuf_device = .{
+                        .device = msg.args[0].array,
+                    } },
+                    3 => .{ .dmabuf_format = .{
+                        .format = msg.args[0].uint,
+                        .modifiers = msg.args[1].array,
+                    } },
+                    4 => .{ .done = .{} },
+                    5 => .{ .stopped = .{} },
+                    else => error.InvalidOpcode,
+                };
+            }
+        };
+
+        /// create a frame
+        ///
+        /// Create a capture frame for this session.
+        ///
+        /// At most one frame object can exist for a given session at any time. If
+        /// a client sends a create_frame request before a previous frame object
+        /// has been destroyed, the duplicate_frame protocol error is raised.
+        pub fn createFrame(self: ImageCopyCaptureSessionV1, session: anytype) protocol.Session.RequestError!ext.ImageCopyCaptureFrameV1 {
+            const frame = try session.reserveChild(protocol.handle(self), &ext.ImageCopyCaptureFrameV1.interface);
+            errdefer session.abortReservation(frame);
+            try session.requestKnown(protocol.handle(self), &@This().interface, 0, &.{
+                .{ .new_id = frame },
+            });
+            return .{ .id = frame.id, .stamp = frame.stamp };
+        }
+
+        /// delete this object
+        ///
+        /// Destroys the session. This request can be sent at any time by the
+        /// client.
+        ///
+        /// This request doesn't affect ext_image_copy_capture_frame_v1 objects created by
+        /// this object.
+        ///
+        /// Destroys the object.
+        pub fn destroy(self: ImageCopyCaptureSessionV1, session: anytype) protocol.Session.RequestError!void {
+            try session.requestKnown(protocol.handle(self), &@This().interface, 1, &.{});
+        }
+    };
+
+    /// image capture frame
+    ///
+    /// This object represents an image capture frame.
+    ///
+    /// The client should attach a buffer, damage the buffer, and then send a
+    /// capture request.
+    ///
+    /// If the capture is successful, the compositor must send the frame metadata
+    /// (transform, damage, presentation_time in any order) followed by the ready
+    /// event.
+    ///
+    /// If the capture fails, the compositor must send the failed event.
+    pub const ImageCopyCaptureFrameV1 = struct {
+        id: protocol.ObjectId,
+        stamp: u64,
+
+        pub const interface: protocol.Interface = .{
+            .name = "ext_image_copy_capture_frame_v1",
+            .version = 1,
+            .requests = &.{
+                .{ .name = "destroy", .destructor = true },
+                .{ .name = "attach_buffer", .args = &.{
+                    .{ .kind = .object, .interface = &wl.Buffer.interface },
+                } },
+                .{ .name = "damage_buffer", .args = &.{
+                    .{ .kind = .int },
+                    .{ .kind = .int },
+                    .{ .kind = .int },
+                    .{ .kind = .int },
+                } },
+                .{ .name = "capture" },
+            },
+            .events = &.{
+                .{ .name = "transform", .args = &.{
+                    .{ .kind = .uint },
+                } },
+                .{ .name = "damage", .args = &.{
+                    .{ .kind = .int },
+                    .{ .kind = .int },
+                    .{ .kind = .int },
+                    .{ .kind = .int },
+                } },
+                .{ .name = "presentation_time", .args = &.{
+                    .{ .kind = .uint },
+                    .{ .kind = .uint },
+                    .{ .kind = .uint },
+                } },
+                .{ .name = "ready" },
+                .{ .name = "failed", .args = &.{
+                    .{ .kind = .uint },
+                } },
+            },
+        };
+
+        pub const Error = enum(u32) {
+            /// capture sent without attach_buffer
+            no_buffer = 1,
+            /// invalid buffer damage
+            invalid_buffer_damage = 2,
+            /// capture request has been sent
+            already_captured = 3,
+            _,
+        };
+
+        pub const FailureReason = enum(u32) {
+            /// unknown runtime error
+            ///
+            /// An unspecified runtime error has occurred. The client may retry.
+            unknown = 0,
+            /// buffer constraints mismatch
+            ///
+            /// The buffer submitted by the client doesn't match the latest session
+            /// constraints. The client should re-allocate its buffers and retry.
+            buffer_constraints = 1,
+            /// session is no longer available
+            ///
+            /// The session has stopped. See ext_image_copy_capture_session_v1.stopped.
+            stopped = 2,
+            _,
+        };
+
+        /// Everything the compositor can send this object.
+        pub const Event = union(enum) {
+            /// buffer transform
+            ///
+            /// This event is sent before the ready event and holds the transform that
+            /// the compositor has applied to the buffer contents.
+            transform: struct {
+                transform: wl.Output.Transform,
+            },
+            /// buffer damaged region
+            ///
+            /// This event is sent before the ready event. It may be generated multiple
+            /// times to describe a region.
+            ///
+            /// The first captured frame in a session will always carry full damage.
+            /// Subsequent frames' damaged regions describe which parts of the buffer
+            /// have changed since the last ready event.
+            ///
+            /// These coordinates originate in the upper left corner of the buffer.
+            ///
+            /// - `x`: damage x coordinate
+            /// - `y`: damage y coordinate
+            /// - `width`: damage width
+            /// - `height`: damage height
+            damage: struct {
+                x: i32,
+                y: i32,
+                width: i32,
+                height: i32,
+            },
+            /// presentation time of the frame
+            ///
+            /// This event indicates the time at which the frame is presented to the
+            /// output in system monotonic time. This event is sent before the ready
+            /// event.
+            ///
+            /// The timestamp is expressed as tv_sec_hi, tv_sec_lo, tv_nsec triples,
+            /// each component being an unsigned 32-bit value. Whole seconds are in
+            /// tv_sec which is a 64-bit value combined from tv_sec_hi and tv_sec_lo,
+            /// and the additional fractional part in tv_nsec as nanoseconds. Hence,
+            /// for valid timestamps tv_nsec must be in [0, 999999999].
+            ///
+            /// - `tv_sec_hi`: high 32 bits of the seconds part of the timestamp
+            /// - `tv_sec_lo`: low 32 bits of the seconds part of the timestamp
+            /// - `tv_nsec`: nanoseconds part of the timestamp
+            presentation_time: struct {
+                tv_sec_hi: u32,
+                tv_sec_lo: u32,
+                tv_nsec: u32,
+            },
+            /// frame is available for reading
+            ///
+            /// Called as soon as the frame is copied, indicating it is available
+            /// for reading.
+            ///
+            /// The buffer may be re-used by the client after this event.
+            ///
+            /// After receiving this event, the client must destroy the object.
+            ready: struct {},
+            /// capture failed
+            ///
+            /// This event indicates that the attempted frame copy has failed.
+            ///
+            /// After receiving this event, the client must destroy the object.
+            failed: struct {
+                reason: ext.ImageCopyCaptureFrameV1.FailureReason,
+            },
+
+            /// The typed form of an event the session has decoded for an
+            /// object of this interface.
+            pub fn decode(msg: protocol.Message) error{ InvalidOpcode, InvalidObject }!Event {
+                if (!msg.matches(&ext.ImageCopyCaptureFrameV1.interface)) return error.InvalidObject;
+                return switch (msg.opcode) {
+                    0 => .{ .transform = .{
+                        .transform = @fromBackingInt(msg.args[0].uint),
+                    } },
+                    1 => .{ .damage = .{
+                        .x = msg.args[0].int,
+                        .y = msg.args[1].int,
+                        .width = msg.args[2].int,
+                        .height = msg.args[3].int,
+                    } },
+                    2 => .{ .presentation_time = .{
+                        .tv_sec_hi = msg.args[0].uint,
+                        .tv_sec_lo = msg.args[1].uint,
+                        .tv_nsec = msg.args[2].uint,
+                    } },
+                    3 => .{ .ready = .{} },
+                    4 => .{ .failed = .{
+                        .reason = @fromBackingInt(msg.args[0].uint),
+                    } },
+                    else => error.InvalidOpcode,
+                };
+            }
+        };
+
+        /// destroy this object
+        ///
+        /// Destroys the frame. This request can be sent at any time by the
+        /// client.
+        ///
+        /// Destroys the object.
+        pub fn destroy(self: ImageCopyCaptureFrameV1, session: anytype) protocol.Session.RequestError!void {
+            try session.requestKnown(protocol.handle(self), &@This().interface, 0, &.{});
+        }
+
+        /// attach buffer to session
+        ///
+        /// Attach a buffer to the session.
+        ///
+        /// The wl_buffer.release request is unused.
+        ///
+        /// The new buffer replaces any previously attached buffer.
+        ///
+        /// This request must not be sent after capture, or else the
+        /// already_captured protocol error is raised.
+        pub fn attachBuffer(self: ImageCopyCaptureFrameV1, session: anytype, buffer: wl.Buffer) protocol.Session.RequestError!void {
+            try session.requestKnown(protocol.handle(self), &@This().interface, 1, &.{
+                .{ .object = protocol.handle(buffer) },
+            });
+        }
+
+        /// damage buffer
+        ///
+        /// Apply damage to the buffer which is to be captured next. This request
+        /// may be sent multiple times to describe a region.
+        ///
+        /// The client indicates the accumulated damage since this wl_buffer was
+        /// last captured. During capture, the compositor will update the buffer
+        /// with at least the union of the region passed by the client and the
+        /// region advertised by ext_image_copy_capture_frame_v1.damage.
+        ///
+        /// When a wl_buffer is captured for the first time, or when the client
+        /// doesn't track damage, the client must damage the whole buffer.
+        ///
+        /// This is for optimisation purposes. The compositor may use this
+        /// information to reduce copying.
+        ///
+        /// These coordinates originate from the upper left corner of the buffer.
+        ///
+        /// If x or y are strictly negative, or if width or height are negative or
+        /// zero, the invalid_buffer_damage protocol error is raised.
+        ///
+        /// This request must not be sent after capture, or else the
+        /// already_captured protocol error is raised.
+        ///
+        /// - `x`: region x coordinate
+        /// - `y`: region y coordinate
+        /// - `width`: region width
+        /// - `height`: region height
+        pub fn damageBuffer(self: ImageCopyCaptureFrameV1, session: anytype, x: i32, y: i32, width: i32, height: i32) protocol.Session.RequestError!void {
+            try session.requestKnown(protocol.handle(self), &@This().interface, 2, &.{
+                .{ .int = x },
+                .{ .int = y },
+                .{ .int = width },
+                .{ .int = height },
+            });
+        }
+
+        /// capture a frame
+        ///
+        /// Capture a frame.
+        ///
+        /// Unless this is the first successful captured frame performed in this
+        /// session, the compositor may wait an indefinite amount of time for the
+        /// source content to change before performing the copy.
+        ///
+        /// This request may only be sent once, or else the already_captured
+        /// protocol error is raised. A buffer must be attached before this request
+        /// is sent, or else the no_buffer protocol error is raised.
+        pub fn capture(self: ImageCopyCaptureFrameV1, session: anytype) protocol.Session.RequestError!void {
+            try session.requestKnown(protocol.handle(self), &@This().interface, 3, &.{});
+        }
+    };
+
+    /// cursor capture session
+    ///
+    /// This object represents a cursor capture session. It extends the base
+    /// capture session with cursor-specific metadata.
+    pub const ImageCopyCaptureCursorSessionV1 = struct {
+        id: protocol.ObjectId,
+        stamp: u64,
+
+        pub const interface: protocol.Interface = .{
+            .name = "ext_image_copy_capture_cursor_session_v1",
+            .version = 1,
+            .requests = &.{
+                .{ .name = "destroy", .destructor = true },
+                .{ .name = "get_capture_session", .args = &.{
+                    .{ .kind = .new_id, .interface = &ext.ImageCopyCaptureSessionV1.interface },
+                } },
+            },
+            .events = &.{
+                .{ .name = "enter" },
+                .{ .name = "leave" },
+                .{ .name = "position", .args = &.{
+                    .{ .kind = .int },
+                    .{ .kind = .int },
+                } },
+                .{ .name = "hotspot", .args = &.{
+                    .{ .kind = .int },
+                    .{ .kind = .int },
+                } },
+            },
+        };
+
+        pub const Error = enum(u32) {
+            /// get_capture_session sent twice
+            duplicate_session = 1,
+            _,
+        };
+
+        /// Everything the compositor can send this object.
+        pub const Event = union(enum) {
+            /// cursor entered captured area
+            ///
+            /// Sent when a cursor enters the captured area. It shall be generated
+            /// before the "position" and "hotspot" events when and only when a cursor
+            /// enters the area.
+            ///
+            /// The cursor enters the captured area when the cursor image intersects
+            /// with the captured area. Note, this is different from e.g.
+            /// wl_pointer.enter.
+            enter: struct {},
+            /// cursor left captured area
+            ///
+            /// Sent when a cursor leaves the captured area. No "position" or "hotspot"
+            /// event is generated for the cursor until the cursor enters the captured
+            /// area again.
+            leave: struct {},
+            /// position changed
+            ///
+            /// Cursors outside the image capture source do not get captured and no
+            /// event will be generated for them.
+            ///
+            /// The given position is the position of the cursor's hotspot and it is
+            /// relative to the main buffer's top left corner in transformed buffer
+            /// pixel coordinates. The coordinates may be negative or greater than the
+            /// main buffer size.
+            ///
+            /// - `x`: position x coordinates
+            /// - `y`: position y coordinates
+            position: struct {
+                x: i32,
+                y: i32,
+            },
+            /// hotspot changed
+            ///
+            /// The hotspot describes the offset between the cursor image and the
+            /// position of the input device.
+            ///
+            /// The given coordinates are the hotspot's offset from the origin in
+            /// buffer coordinates.
+            ///
+            /// Clients should not apply the hotspot immediately: the hotspot becomes
+            /// effective when the next ext_image_copy_capture_frame_v1.ready event is received.
+            ///
+            /// Compositors may delay this event until the client captures a new frame.
+            ///
+            /// - `x`: hotspot x coordinates
+            /// - `y`: hotspot y coordinates
+            hotspot: struct {
+                x: i32,
+                y: i32,
+            },
+
+            /// The typed form of an event the session has decoded for an
+            /// object of this interface.
+            pub fn decode(msg: protocol.Message) error{ InvalidOpcode, InvalidObject }!Event {
+                if (!msg.matches(&ext.ImageCopyCaptureCursorSessionV1.interface)) return error.InvalidObject;
+                return switch (msg.opcode) {
+                    0 => .{ .enter = .{} },
+                    1 => .{ .leave = .{} },
+                    2 => .{ .position = .{
+                        .x = msg.args[0].int,
+                        .y = msg.args[1].int,
+                    } },
+                    3 => .{ .hotspot = .{
+                        .x = msg.args[0].int,
+                        .y = msg.args[1].int,
+                    } },
+                    else => error.InvalidOpcode,
+                };
+            }
+        };
+
+        /// delete this object
+        ///
+        /// Destroys the session. This request can be sent at any time by the
+        /// client.
+        ///
+        /// This request doesn't affect ext_image_copy_capture_frame_v1 objects created by
+        /// this object.
+        ///
+        /// Destroys the object.
+        pub fn destroy(self: ImageCopyCaptureCursorSessionV1, session: anytype) protocol.Session.RequestError!void {
+            try session.requestKnown(protocol.handle(self), &@This().interface, 0, &.{});
+        }
+
+        /// get image copy capturer session
+        ///
+        /// Gets the image copy capture session for this cursor session.
+        ///
+        /// The session will produce frames of the cursor image. The compositor may
+        /// pause the session when the cursor leaves the captured area.
+        ///
+        /// This request must not be sent more than once, or else the
+        /// duplicate_session protocol error is raised.
+        pub fn getCaptureSession(self: ImageCopyCaptureCursorSessionV1, session: anytype) protocol.Session.RequestError!ext.ImageCopyCaptureSessionV1 {
+            const session_ = try session.reserveChild(protocol.handle(self), &ext.ImageCopyCaptureSessionV1.interface);
+            errdefer session.abortReservation(session_);
+            try session.requestKnown(protocol.handle(self), &@This().interface, 1, &.{
+                .{ .new_id = session_ },
+            });
+            return .{ .id = session_.id, .stamp = session_.stamp };
         }
     };
 };
