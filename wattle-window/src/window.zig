@@ -237,12 +237,14 @@ fn model(comptime client: type, comptime Input: type) type {
                 keyboard_mutable: bool = false,
             },
             /// One non-grabbing child of a mapped layer on this display.
-            /// Pointer events target the child. With .parent, the mutable parent
+            /// Pointer events target the child unless passthrough is requested.
+            /// With .parent, the mutable parent
             /// may keep its own explicit keyboard lease while the child is live.
             layer_popup: struct {
                 parent: *Surface,
                 placement: PopupPlacement,
                 keyboard: enum { pointer_only, parent } = .pointer_only,
+                pointer_passthrough: bool = false,
                 alpha: bool = false,
             },
             /// One non-grabbing child of a mapped popup. No new keyboard lease.
@@ -1483,6 +1485,13 @@ fn model(comptime client: type, comptime Input: type) type {
                         try d.conn.setListener(s.popup.?, s, onPopup);
                         // A layer assigns the parent before the popup's first commit.
                         if (parent.layer) |layer| try layer.getPopup(req, s.popup.?);
+                        if (role == .layer_popup and role.layer_popup.pointer_passthrough) {
+                            // A null region restores default hit-testing. An
+                            // empty region deliberately receives no pointer input.
+                            const region = try d.compositor.?.createRegion(req);
+                            try s.surface.setInputRegion(req, region);
+                            try region.destroy(req);
+                        }
                         try p.destroy(req);
                         s.popup_parent = parent;
                         s.popup_parent_keyboard = keep_keyboard;

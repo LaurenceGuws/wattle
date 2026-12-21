@@ -248,6 +248,32 @@ test "layer popup parents before its empty commit; acknowledges and fences the l
     try testing.expectEqual(@as(usize, 0), d.mapped_bytes);
 }
 
+test "passive layer popup commits an empty input region before becoming visible" {
+    var f: TestPeer = .{};
+    try f.init(test_limits);
+    defer f.deinit();
+    try f.discoverVersion(true, 3);
+    const d = f.display;
+    const parent = try f.layer();
+    defer parent.destroy() catch |err| std.debug.panic("popup fixture retirement: {t}", .{err});
+    try f.event(parent.layer.?.id, &zwlr.LayerSurfaceV1.interface, 0, &.{ .{ .uint = 2 }, .{ .uint = 8 }, .{ .uint = 8 } });
+    try testing.expectEqual(Draw.presented, try parent.draw(@as(u32, 2), paintSolid));
+    const popup = try Surface.create(d, .{ .width = 8, .height = 6 }, .{ .layer_popup = .{
+        .parent = parent,
+        .placement = .{ .x = 2, .y = 0, .width = 4, .height = 8 },
+        .pointer_passthrough = true,
+    } });
+    defer popup.destroy() catch |err| std.debug.panic("popup fixture retirement: {t}", .{err});
+    const input = try requestOffset(d, popup.surface.id, 5);
+    try testing.expect(input < try requestOffset(d, popup.surface.id, 6));
+    const bytes = d.conn.testSession().pending().bytes;
+    const region: protocol.ObjectId = @fromBackingInt(std.mem.readInt(u32, bytes[input + 8 ..][0..4], @import("builtin").cpu.arch.endian()));
+    try testing.expect(@backingInt(region) != 0);
+    try testing.expectEqual(@as(usize, 0), requestCount(d, region, 1)); // empty, not default input
+    try testing.expect(input < try requestOffset(d, region, 0));
+    try testing.expectEqual(@as(usize, 0), requestCount(d, popup.popup.?.id, 1)); // no grab
+}
+
 test "nested popup uses its mapped XDG parent and retires child first" {
     var f: TestPeer = .{};
     var limits = test_limits;

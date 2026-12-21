@@ -449,3 +449,7 @@ editing the tree. The separate `zig build vendor-check` runs the fork’s own up
 The two binding maintenance steps use the vendored scanner, pinned Wayland
 1.26.0 and wayland-protocols 1.49, and the local layer-shell XML. Keep
 [upstream notices](protocols/NOTICE.txt) with the snapshot.
+
+A non-grabbing layer popup can opt into `pointer_passthrough`. Its initial
+commit installs an empty input region, so passive labels do not intercept taps
+or pointer motion. It does not acquire a keyboard lease.
