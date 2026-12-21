@@ -737,6 +737,34 @@ test "4K fractional layer survives an oversized integer scale on a shared displa
     try testing.expect(f.display.ready());
 }
 
+test "explicit layer viewport presents the exact 4K raster without fractional feedback" {
+    var f: TestPeer = .{};
+    var limits = test_limits;
+    limits.max_side = 8192;
+    limits.max_buffer_bytes = 40 * 1024 * 1024;
+    limits.mapped_bytes = 96 * 1024 * 1024;
+    try f.init(limits);
+    defer f.deinit();
+    try f.discover(false);
+    const exact: Extent = .{ .width = 3840, .height = 2160 };
+    const selector = try Surface.create(f.display, .{ .width = 2560, .height = 1440 }, .{ .layer = .{
+        .namespace = "exact-raster",
+        .level = .overlay,
+        .anchor = .{},
+        .exclusive_zone = -1,
+        .keyboard = .exclusive,
+        .margin = .{ 0, 0, 0, 0 },
+        .raster_extent = exact,
+    } });
+    try f.event(selector.surface.id, &wl.Surface.interface, 2, &.{.{ .int = 2 }});
+    try f.event(selector.layer.?.id, &zwlr.LayerSurfaceV1.interface, 0, &.{ .{ .uint = 1 }, .{ .uint = 2560 }, .{ .uint = 1440 } });
+    try testing.expectEqual(@as(u32, 180), selector.scale);
+    try testing.expectEqual(Draw.presented, try selector.draw(@as(u32, 1), paintSolid));
+    try testing.expectEqual(exact, selector.last_layout.?.extent);
+    try testing.expectEqual(@as(i32, 1), selector.buffer_scale);
+    try testing.expect(selector.viewport != null and selector.fractional == null);
+}
+
 test "three held fractional layer buffers retain independent shape and sibling storage" {
     var f: TestPeer = .{};
     var limits = test_limits;

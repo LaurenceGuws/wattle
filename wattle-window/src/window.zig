@@ -214,6 +214,8 @@ fn model(comptime client: type, comptime Input: type) type {
         pub const Role = union(enum) {
             toplevel: struct { title: [:0]const u8, app_id: [:0]const u8 },
             layer: struct {
+                /// Explicit CPU viewport backing, independent of compositor density hints.
+                raster_extent: ?Extent = null,
                 output: ?wl.Output = null,
                 namespace: [:0]const u8,
                 level: zwlr.LayerShellV1.Layer,
@@ -1148,6 +1150,7 @@ fn model(comptime client: type, comptime Input: type) type {
             display: *Display,
             index: usize,
             requested: Extent,
+            raster_extent: ?Extent = null,
             logical: ?Extent = null,
             pending: ?Extent = null,
             pending_state: ?ToplevelState = null,
@@ -1213,6 +1216,16 @@ fn model(comptime client: type, comptime Input: type) type {
                 // zig-audit: acknowledge discard
                 // reason: Validate the requested logical extent before allocating a surface; final physical layout is determined by configure/scale.
                 _ = try requested.layout(d.limits.max_side, d.limits.max_buffer_bytes);
+                const raster = if (role == .layer) role.layer.raster_extent else null;
+                const raster_scale: u32 = if (raster) |extent| scale: {
+                    if (d.viewporter == null) return error.RoleUnavailable;
+                    // zig-audit: acknowledge discard
+                    // reason: Refuse impossible explicit backing before creating a wire role.
+                    _ = try extent.layout(d.limits.max_side, d.limits.max_buffer_bytes);
+                    const density: u32 = @intCast((@as(u64, extent.width) * scale_unit + requested.width / 2) / requested.width);
+                    try geometry.validateScale(density);
+                    break :scale density;
+                } else scale_unit;
                 switch (role) {
                     .toplevel => |t| {
                         if (d.wm == null) return error.RoleUnavailable;
@@ -1262,7 +1275,7 @@ fn model(comptime client: type, comptime Input: type) type {
                 const slot = index orelse return error.SurfaceLimit;
                 const s = try d.allocator.create(Surface);
                 errdefer d.allocator.destroy(s);
-                s.* = .{ .display = d, .index = slot, .requested = requested, .mode = mode, .cpu_alpha = switch (role) {
+                s.* = .{ .display = d, .index = slot, .requested = requested, .raster_extent = raster, .scale = raster_scale, .mode = mode, .cpu_alpha = switch (role) {
                     .layer => |layer| layer.alpha,
                     .layer_popup => |popup| popup.alpha,
                     .nested_popup => |popup| popup.alpha,
@@ -1370,10 +1383,13 @@ fn model(comptime client: type, comptime Input: type) type {
                 const req = d.conn.requests();
                 s.surface = try d.compositor.?.createSurface(req);
                 try d.conn.setListener(s.surface, s, onSurface);
-                if (d.viewporter != null and d.fractional_manager != null) {
-                    s.viewport = try d.viewporter.?.getViewport(req, s.surface);
-                    s.fractional = try d.fractional_manager.?.getFractionalScale(req, s.surface);
-                    try d.conn.setListener(s.fractional.?, s, onFractional);
+                if (d.viewporter) |manager| {
+                    if (s.raster_extent != null or d.fractional_manager != null)
+                        s.viewport = try manager.getViewport(req, s.surface);
+                    if (s.raster_extent == null) if (d.fractional_manager) |fractional| {
+                        s.fractional = try fractional.getFractionalScale(req, s.surface);
+                        try d.conn.setListener(s.fractional.?, s, onFractional);
+                    };
                 }
                 switch (role) {
                     .toplevel => |t| {
@@ -1526,7 +1542,7 @@ fn model(comptime client: type, comptime Input: type) type {
 
             fn admit(s: *const Surface, logical: Extent, scale: u32) !Layout {
                 const l = s.display.limits;
-                const physical = try logical.pixels(scale, l.max_side);
+                const physical = s.raster_extent orelse try logical.pixels(scale, l.max_side);
                 return physical.layout(l.max_side, l.max_buffer_bytes);
             }
 
@@ -1608,7 +1624,7 @@ fn model(comptime client: type, comptime Input: type) type {
             }
 
             fn refreshScale(s: *Surface) !void {
-                if (s.closed) return;
+                if (s.closed or s.raster_extent != null) return;
                 var fallback: u32 = scale_unit;
                 for (s.display.outputs, 0..) |slot, i| {
                     if (slot) |out| if (s.entered.isSet(i)) {
