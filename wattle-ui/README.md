@@ -268,3 +268,11 @@ total 333360 raw bytes across 210 variants; actual executable exclusion
 has been checked for a two-icon and empty selection. The rest of the
 distribution and ordinary UI do not acquire these assets merely by
 being built. Broader developer catalogs and general SVG are deferred.
+
+
+## Control semantics
+
+`semantics.Control` carries a role, bounded UTF-8 name, and states chosen by
+the caller. It is not a widget, event source, accessibility bus, or action
+grant. The application supplies the name and publishes only the controls
+it is willing to expose. The initial role is a button.

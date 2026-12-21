@@ -23,6 +23,9 @@ pub const glyph_cache_capacity = @import("text.zig").glyph_cache_capacity;
 /// Maximum bytes in one text operation.
 pub const max_text_bytes = @import("text.zig").max_text_bytes;
 
+/// Accessible control names and roles, without a platform transport.
+pub const semantics = @import("semantics.zig");
+
 /// Fixed row geometry and hit testing.
 pub const RowLayout = @import("row_layout.zig").RowLayout;
 /// Stateless bounds for a visible window of rows.
@@ -35,6 +38,9 @@ pub const field_line = @import("field_line.zig");
 pub const display = @import("wattle_ui_display");
 
 test {
+    // zig-audit: acknowledge discard
+    // reason: Collect semantic name validation proofs.
+    _ = semantics;
     // zig-audit: acknowledge discard
     // reason: Collect text ownership and raster proofs.
     _ = @import("text.zig");
