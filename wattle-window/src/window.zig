@@ -1545,9 +1545,8 @@ fn model(comptime client: type, comptime Input: type) type {
                     return object.ackConfigure(c.requests(), e.configure.serial);
                 }
                 const extent = geometry.resolve(s.pending orelse .{ .width = 0, .height = 0 }, s.logical orelse s.requested);
-                // zig-audit: acknowledge discard
-                // reason: Validate configure geometry before ack; the actual buffer layout is admitted again at paint.
-                _ = try s.admit(extent, s.scale);
+                // Configure owns logical geometry; presentation admits physical storage.
+                try extent.validate(s.display.limits.max_side);
                 try object.ackConfigure(c.requests(), e.configure.serial);
                 if (s.pending_state) |state| {
                     if (@as(u4, @bitCast(s.toplevel_state)) != @as(u4, @bitCast(state))) s.dirty = true;
@@ -1590,9 +1589,8 @@ fn model(comptime client: type, comptime Input: type) type {
                     .configure => |hint| {
                         if (s.closed) return;
                         const extent = geometry.resolve(.{ .width = hint.width, .height = hint.height }, s.logical orelse s.requested);
-                        // zig-audit: acknowledge discard
-                        // reason: Validate configure geometry before ack; the actual buffer layout is admitted again at paint.
-                        _ = try s.admit(extent, s.scale);
+                        // A configure can precede the final fractional preference.
+                        try extent.validate(s.display.limits.max_side);
                         try object.ackConfigure(c.requests(), hint.serial);
                         s.publish(extent);
                     },
@@ -1619,11 +1617,8 @@ fn model(comptime client: type, comptime Input: type) type {
                 }
                 const next = s.fractional_preferred orelse s.integer_preferred orelse fallback;
                 if (next == s.scale) return;
-                if (s.logical) |extent| {
-                    // zig-audit: acknowledge discard
-                    // reason: Refuse an inadmissible new scale before publishing it; actual allocation follows later.
-                    _ = try s.admit(extent, next);
-                }
+                // Integer fallback can arrive before fractional preference. Neither
+                // event allocates storage; only a presentation attempt admits a buffer.
                 s.scale = next;
                 s.dirty = true;
             }

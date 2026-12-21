@@ -581,18 +581,18 @@ test "integer output properties commit at done; removed output and late leave pr
     try testing.expect(f.display.ready());
 }
 
-test "oversize configure refuses before ack and poisons without new mapping" {
+test "physical budget refuses drawing without poisoning an acknowledged configure" {
     var f: TestPeer = .{};
     try f.init(test_limits);
     defer f.deinit();
     try f.discover(true);
     const s = try f.top();
     try f.topConfigure(s, 128, 128);
-    try testing.expectError(error.BufferBudget, f.topAck(s, 9));
-    try testing.expectEqual(@as(usize, 0), requestCount(f.display, s.xdg_surface.?.id, 4));
+    try f.topAck(s, 9);
+    try testing.expectEqual(@as(usize, 1), requestCount(f.display, s.xdg_surface.?.id, 4));
+    try testing.expectError(error.BufferBudget, s.draw(@as(u32, 1), paintSolid));
     try testing.expectEqual(@as(usize, 0), f.display.mapped_bytes);
-    try testing.expect(!f.display.ready());
-    try testing.expectError(error.ConnectionFailed, s.draw(@as(u32, 1), paintSolid));
+    try testing.expect(f.display.ready());
 }
 
 test "partial role construction failure closes callback authority before freeing context" {
@@ -710,6 +710,31 @@ test "retiring a busy closed layer permits server delete_id without frame done" 
     try f.release(top.buffers[0].object.?);
     top.invalidate();
     try testing.expectEqual(Draw.presented, try top.draw(@as(u32, 3), paintSolid));
+}
+
+test "4K fractional layer survives an oversized integer scale on a shared display" {
+    var f: TestPeer = .{};
+    var limits = test_limits;
+    limits.max_side = 8192;
+    limits.max_buffer_bytes = 40 * 1024 * 1024;
+    limits.mapped_bytes = 96 * 1024 * 1024;
+    try f.init(limits);
+    defer f.deinit();
+    try f.discover(true);
+    const sibling = try f.layer();
+    const selector = try f.layer();
+    const role = &zwlr.LayerSurfaceV1.interface;
+    try f.event(sibling.layer.?.id, role, 0, &.{ .{ .uint = 1 }, .{ .uint = 8 }, .{ .uint = 8 } });
+    try f.event(selector.layer.?.id, role, 0, &.{ .{ .uint = 2 }, .{ .uint = 2560 }, .{ .uint = 1440 } });
+    try f.event(selector.surface.id, &wl.Surface.interface, 2, &.{.{ .int = 2 }});
+    try testing.expectError(error.BufferBudget, selector.draw(@as(u32, 1), paintSolid));
+    try testing.expectEqual(@as(usize, 0), f.display.mapped_bytes);
+    try testing.expectEqual(Draw.presented, try sibling.draw(@as(u32, 2), paintSolid));
+    try f.scale(selector, 180);
+    try testing.expectEqual(Draw.presented, try selector.draw(@as(u32, 3), paintSolid));
+    try testing.expectEqual(Extent{ .width = 3840, .height = 2160 }, selector.last_layout.?.extent);
+    try testing.expectEqual(@as(usize, 33_177_600), selector.last_layout.?.bytes);
+    try testing.expect(f.display.ready());
 }
 
 test "three held fractional layer buffers retain independent shape and sibling storage" {
