@@ -19,12 +19,15 @@ pub const Name = enum {
     lucide_layout_grid,
     lucide_clipboard,
     lucide_bell,
+    wattle_video,
+    wattle_stop,
+    wattle_hourglass,
 
     /// The source is either tintable coverage or straight original color.
     pub fn format(self: Name) render.PixelFormat {
         return switch (self) {
             .devicon_git_original, .devicon_neovim_original => .rgba8,
-            .lucide_search, .lucide_x, .lucide_plus, .lucide_chevron_right, .lucide_chevron_up, .lucide_chevron_down, .lucide_ellipsis, .lucide_minus, .lucide_pencil, .lucide_layout_grid, .lucide_clipboard, .lucide_bell => .alpha8,
+            .lucide_search, .lucide_x, .lucide_plus, .lucide_chevron_right, .lucide_chevron_up, .lucide_chevron_down, .lucide_ellipsis, .lucide_minus, .lucide_pencil, .lucide_layout_grid, .lucide_clipboard, .lucide_bell, .wattle_video, .wattle_stop, .wattle_hourglass => .alpha8,
         };
     }
 };
@@ -33,8 +36,10 @@ pub const Name = enum {
 pub const lucide = [_]Name{ .lucide_search, .lucide_x, .lucide_plus, .lucide_chevron_right, .lucide_chevron_up, .lucide_chevron_down, .lucide_ellipsis, .lucide_minus, .lucide_pencil, .lucide_layout_grid, .lucide_clipboard, .lucide_bell };
 /// Initial original-color developer marks, not a theme resolver.
 pub const devicon = [_]Name{ .devicon_git_original, .devicon_neovim_original };
-/// Explicit complete initial selection.
-pub const all = lucide ++ devicon;
+/// Original Wattle control icons.
+pub const wattle = [_]Name{ .wattle_video, .wattle_stop, .wattle_hourglass };
+/// Complete catalog selection.
+pub const all = lucide ++ devicon ++ wattle;
 
 /// Exact physical square raster sizes, including 16/18/20 logical pixels
 /// at common fractional densities. Callers choose; no implicit rescaling.

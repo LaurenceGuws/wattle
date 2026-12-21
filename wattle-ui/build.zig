@@ -126,7 +126,8 @@ pub fn build(b: *std.Build) void {
         "lucide_chevron_right.bin", "lucide_chevron_up.bin",       "lucide_chevron_down.bin",
         "lucide_ellipsis.bin",      "lucide_minus.bin",            "lucide_pencil.bin",
         "devicon_git_original.bin", "devicon_neovim_original.bin", "lucide_layout_grid.bin",
-        "lucide_clipboard.bin",     "lucide_bell.bin",
+        "lucide_clipboard.bin",     "lucide_bell.bin",             "wattle_video.bin",
+        "wattle_stop.bin",          "wattle_hourglass.bin",
     }) |name| {
         icons.addAnonymousImport(name, .{ .root_source_file = b.path(b.fmt("assets/icons/raster/{s}", .{name})) });
     }

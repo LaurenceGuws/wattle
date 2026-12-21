@@ -15,6 +15,7 @@ import subprocess
 ROOT = Path(__file__).resolve().parent
 SIZES = (16,18,20,23,24,25,27,28,30,32,35,36,40,48,64)
 LUCIDE = ("search","x","plus","chevron-right","chevron-up","chevron-down","ellipsis","minus","pencil","layout-grid","clipboard","bell")
+WATTLE = ("video","stop","hourglass")
 DEVICON = ("git-original","neovim-original")
 
 def digest(data):
@@ -30,7 +31,7 @@ def main():
     if not versions["rsvg-convert"].startswith("rsvg-convert version 2.63.4"):
         raise RuntimeError("unqualified rsvg-convert version")
     manifest={"sizes":SIZES,"tools":versions,"assets":[]}
-    for pack,names,bpp in (("lucide",LUCIDE,1),("devicon",DEVICON,4)):
+    for pack,names,bpp in (("lucide",LUCIDE,1),("devicon",DEVICON,4),("wattle",WATTLE,1)):
         for name in names:
             source=ROOT/pack/(name+".svg")
             blob=bytearray()

@@ -38,3 +38,6 @@ Zig's official logo is separately CC BY-SA 4.0
 (https://github.com/ziglang/logo); not admitted to this initial asset
 set. No other developer artwork is included. Do not assume a project
 software license grants permission for its logo.
+
+The video camera, Stop square and hourglass in `wattle/` are original
+Wattle artwork, covered by Wattle's root license.
