@@ -421,10 +421,9 @@ No physical desktop is needed for the normal source/test gates.
 
 ## Provenance
 
-MIT-licensed package. See [LICENSE](LICENSE), [modified transport provenance](vendor/zig-wayland-native/UPSTREAM.md),
-[upstream MIT license](vendor/zig-wayland-native/LICENSES/MIT.txt), and
-[generated protocol notices](protocols/NOTICE.txt). The pinned vendor is a
-qualified local fork, not a byte-identical upstream snapshot.
+MIT-licensed package. See [LICENSE](LICENSE), [shared native transport provenance](https://github.com/LaurenceGuws/zig-wayland-native/blob/980eccded7e34ac34775f135e8f456380bd30882/UPSTREAM.md),
+[upstream MIT license and retained notices](https://github.com/LaurenceGuws/zig-wayland-native/blob/980eccded7e34ac34775f135e8f456380bd30882/LICENSES/MIT.txt), and
+[generated protocol notices](protocols/NOTICE.txt). The pinned transport is the shared maintained fork, not a separate vendored copy.
 
 ### Native monitor capture
 

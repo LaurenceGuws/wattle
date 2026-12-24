@@ -1,5 +1,5 @@
 Copyright and permission notices for generated Wayland protocol bindings.
-Source inputs pinned by build.zig and vendor/zig-wayland-native/build.zig.zon.
+Source inputs pinned by build.zig and the canonical Wayland dependency in build.zig.zon.
 Update these exact notices when the corresponding protocol pin changes.
 
 Wayspot pinned XML / wlr-layer-shell-unstable-v1.xml

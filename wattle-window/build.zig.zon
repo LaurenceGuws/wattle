@@ -3,13 +3,18 @@
     .version = "0.1.0-dev",
     .fingerprint = 0x7ba05e5e53d7620,
     .minimum_zig_version = "0.17.0",
-    .dependencies = .{ .wayland = .{ .path = "vendor/zig-wayland-native" } },
+    .dependencies = .{
+        .wayland = .{
+            .url = "git+https://github.com/LaurenceGuws/zig-wayland-native.git#980eccded7e34ac34775f135e8f456380bd30882",
+            .hash = "wayland-0.2.0-cZMvVNBnBgAgjaccacuE8_Hsfz2-yJoXR1CdoyOsOLGK",
+            .lazy = true,
+        },
+    },
     .paths = .{
-        ".zig-audit.json",           ".gitignore",
-        "LICENSE",                   "README.md",
-        "build.zig",                 "build.zig.zon",
-        "src",                       "protocols",
-        "simulation",                "utils",
-        "vendor/zig-wayland-native",
+        ".zig-audit.json", ".gitignore",
+        "LICENSE",         "README.md",
+        "build.zig",       "build.zig.zon",
+        "src",             "protocols",
+        "simulation",      "utils",
     },
 }
