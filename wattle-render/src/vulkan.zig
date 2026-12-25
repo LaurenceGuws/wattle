@@ -5692,7 +5692,8 @@ test "local paired capture uses exact completed source and preserves destination
     } else return error.SkipZigTest;
     const full = [_]render.Rect{extent.bounds()};
     const damaged: render.Rect = .{ .x = 11, .y = 7, .width = 23, .height = 13 };
-    const damage = [_]render.Rect{damaged};
+    // Two disjoint nonadjacent rectangles leave a canary-filled gap.
+    const damage = [_]render.Rect{ damaged, .{ .x = 43, .y = 30, .width = 9, .height = 8 } };
     const black: render.Rgb = .{ .red = 0, .green = 0, .blue = 0 };
     const background: render.Rgb = .{ .red = 17, .green = 67, .blue = 137 };
     const screen: render.Rgb = .{ .red = 149, .green = 73, .blue = 19 };
@@ -5757,7 +5758,7 @@ test "local paired capture uses exact completed source and preserves destination
     for (0..extent.height) |y| {
         const row = padded[y * host.stride_bytes ..][0..host.stride_bytes];
         for (0..extent.width) |x| {
-            const inside = x >= 11 and x < 34 and y >= 7 and y < 20;
+            const inside = (x >= 11 and x < 34 and y >= 7 and y < 20) or (x >= 43 and x < 52 and y >= 30 and y < 38);
             const expected: []const u8 = if (inside) &.{ screen.blue, screen.green, screen.red, 255 } else &.{ 0x55, 0x55, 0x55, 0x55 };
             try std.testing.expectEqualSlices(u8, expected, row[x * 4 ..][0..4]);
         }
@@ -5902,7 +5903,7 @@ test "local paired capture uses exact completed source and preserves destination
         try reader.draw(black, &.{.{ .sample = .{ .texture = imported, .destination = .{ .physical = extent.bounds() } } }});
         try reader.readback(read_target);
         for (0..extent.height) |y| for (0..extent.width) |x| {
-            const inside = x >= 11 and x < 34 and y >= 7 and y < 20;
+            const inside = (x >= 11 and x < 34 and y >= 7 and y < 20) or (x >= 43 and x < 52 and y >= 30 and y < 38);
             const expected: []const u8 = if (!inside) &.{ background.blue, background.green, background.red, 0 } else if (index == 2) &.{ 16, 32, 64, 0 } else &.{ screen.blue, screen.green, screen.red, 0 };
             try std.testing.expectEqualSlices(u8, expected, pixels[(y * extent.width + x) * 4 ..][0..4]);
         };
@@ -5911,8 +5912,9 @@ test "local paired capture uses exact completed source and preserves destination
         if (index == 2) {
             try reader.draw(.{ .red = 255, .green = 255, .blue = 255 }, &.{.{ .sample = .{ .texture = imported, .destination = .{ .physical = extent.bounds() } } }});
             try reader.readback(read_target);
-            const offset = (7 * extent.width + 11) * 4;
-            try std.testing.expectEqualSlices(u8, &.{ 143, 159, 191, 0 }, pixels[offset..][0..4]);
+            // Independently inspect fractional alpha in both copied regions.
+            for ([_]usize{ (7 * extent.width + 11) * 4, (30 * extent.width + 43) * 4 }) |offset|
+                try std.testing.expectEqualSlices(u8, &.{ 143, 159, 191, 0 }, pixels[offset..][0..4]);
         }
         try reader.releaseImportedTexture(imported);
     }
