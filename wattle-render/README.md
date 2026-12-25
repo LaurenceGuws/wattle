@@ -273,8 +273,12 @@ payload limit, explicit minimum transfer reservation, and coordinate or
 compute work plus the selected upload reservations. Each texture owns an
 independent image; raster uses a descriptor set per texture, compute a
 shared bounded sampled-image array. The device, pipeline, sampler,
-descriptor pool and transfer buffer are shared. Actual aggregate Vulkan
-allocations are bounded separately from logical retained pixel bytes.
+descriptor pool and transfer buffer are shared. The transfer allocation prefers
+a host-visible, host-coherent, host-cached memory type admitted by the actual
+buffer requirements, with the existing coherent host-visible fallback when
+no cached type is eligible. Uploads and readback retain the same synchronization
+and allocation budget. Actual aggregate Vulkan allocations are bounded
+separately from logical retained pixel bytes.
 By default each texture has dedicated device memory. An explicit
 `texture_pool_bytes` instead reserves one fixed device-local arena against
 the aggregate budget, even before it is allocated. The first successfully

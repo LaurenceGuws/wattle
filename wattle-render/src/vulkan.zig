@@ -1531,6 +1531,19 @@ const Transfer = struct {
     buffer: vk.VkBuffer = null,
     memory: vk.VkDeviceMemory = null,
     bytes: u64 = 0,
+    memory_type_index: u32 = 0,
+
+    // The shared coherent transfer is both CPU-written and CPU-read. Prefer
+    // an eligible cached host mapping so readback does not crawl through
+    // uncached/write-combined memory. Never relax host coherence or the
+    // exact buffer requirements, and retain the original valid fallback.
+    fn selectType(device: *const Device, allowed: u32) Error!u32 {
+        const coherent: vk.VkMemoryPropertyFlags = vk.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        return device.memoryType(allowed, coherent | vk.VK_MEMORY_PROPERTY_HOST_CACHED_BIT) catch |err| switch (err) {
+            error.MemoryTypeUnavailable => device.memoryType(allowed, coherent),
+            else => err,
+        };
+    }
 
     fn requiredCapacity(options: Options, extent: render.Extent, pixel_bytes: usize) usize {
         const mapping_bytes = @as(usize, options.mapping_coordinates) * 4;
@@ -1557,6 +1570,7 @@ const Transfer = struct {
         vk.vkGetBufferMemoryRequirements(device.logical, self.buffer, &requirements);
         if (requirements.size > budget) return error.MemoryBudget;
         self.bytes = requirements.size;
+        self.memory_type_index = try selectType(device, requirements.memoryTypeBits);
         const dedicated: vk.VkMemoryDedicatedAllocateInfo = .{
             .sType = vk.VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
             .buffer = self.buffer,
@@ -1567,7 +1581,7 @@ const Transfer = struct {
             // reason: Vulkan consumes the exact typed dedicated-allocation chain.
             .pNext = @ptrCast(&dedicated),
             .allocationSize = requirements.size,
-            .memoryTypeIndex = try device.memoryType(requirements.memoryTypeBits, vk.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT),
+            .memoryTypeIndex = self.memory_type_index,
         };
         var memory: vk.VkDeviceMemory = null;
         try checked(vk.vkAllocateMemory(device.logical, &allocation, null, &memory));
@@ -4958,6 +4972,27 @@ test "arena memory type is constrained by actual image requirements" {
     try std.testing.expectError(error.MemoryTypeUnavailable, TextureMemory.selectType(&device, 0));
 }
 
+test "shared transfer prefers eligible coherent cached host mappings with coherent fallback" {
+    var device: Device = .{};
+    device.memory = std.mem.zeroes(vk.VkPhysicalDeviceMemoryProperties);
+    device.memory.memoryTypeCount = 6;
+    const coherent: vk.VkMemoryPropertyFlags = vk.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    const cached = vk.VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    device.memory.memoryTypes[0].propertyFlags = coherent;
+    device.memory.memoryTypes[1].propertyFlags = vk.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | cached;
+    device.memory.memoryTypes[2].propertyFlags = vk.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | cached;
+    device.memory.memoryTypes[3].propertyFlags = coherent | cached;
+    device.memory.memoryTypes[4].propertyFlags = vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    device.memory.memoryTypes[5].propertyFlags = coherent | cached | vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    try std.testing.expectEqual(@as(u32, 3), try Transfer.selectType(&device, 0b111111));
+    try std.testing.expectEqual(@as(u32, 5), try Transfer.selectType(&device, 0b110111));
+    try std.testing.expectEqual(@as(u32, 0), try Transfer.selectType(&device, 0b010111));
+    try std.testing.expectError(error.MemoryTypeUnavailable, Transfer.selectType(&device, 0b010110));
+    try std.testing.expectError(error.MemoryTypeUnavailable, Transfer.selectType(&device, 0));
+    // General device-local/host selection remains unchanged.
+    try std.testing.expectEqual(@as(u32, 0), try device.memoryType(0b111111, coherent));
+}
+
 test "WSI present results preserve exact enqueue obligations" {
     const cases = [_]struct { result: vk.VkResult, expected: Wsi.Enqueue }{
         .{ .result = vk.VK_SUCCESS, .expected = .accepted },
@@ -5618,6 +5653,18 @@ test "local paired capture uses exact completed source and preserves destination
     };
     const capture = try Offscreen.init(std.testing.allocator, options);
     defer capture.deinit() catch |err| std.debug.panic("capture owner retirement: {t}", .{err});
+    const transfer = &capture.state().transfer;
+    const device = &capture.state().device;
+    var transfer_requirements: vk.VkMemoryRequirements = undefined;
+    vk.vkGetBufferMemoryRequirements(device.logical, transfer.buffer, &transfer_requirements);
+    const transfer_flags = device.memory.memoryTypes[transfer.memory_type_index].propertyFlags;
+    const coherent: vk.VkMemoryPropertyFlags = vk.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    try std.testing.expectEqual(coherent, transfer_flags & coherent);
+    try std.testing.expectEqual(try Transfer.selectType(device, transfer_requirements.memoryTypeBits), transfer.memory_type_index);
+    try std.testing.expect(transfer_requirements.memoryTypeBits & (@as(u32, 1) << @as(u5, @intCast(transfer.memory_type_index))) != 0);
+    std.debug.print("capture transfer memory_type={d} flags=0x{x} allowed=0x{x} prior_type={d} bytes={d}\n", .{
+        transfer.memory_type_index, transfer_flags, transfer_requirements.memoryTypeBits, try device.memoryType(transfer_requirements.memoryTypeBits, coherent), transfer.bytes,
+    });
     const client = try Offscreen.init(std.testing.allocator, options);
     defer client.deinit() catch |err| std.debug.panic("client owner retirement: {t}", .{err});
     const reader = try Offscreen.init(std.testing.allocator, options);
