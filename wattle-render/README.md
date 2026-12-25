@@ -718,6 +718,13 @@ execution does not branch on the destination format. No separate export
 owner, copy or consumer-side alpha repair is required. Copy exports and imported writable
 destinations remain XRGB; ABGR output is not admitted.
 
+`renderExportModifiers(format, extent, destination)` enumerates the same actual
+single-plane exportable raster attachment capabilities as
+`supportsRenderExportFormat`, without requiring sampling import capability or
+allocating storage. The caller supplies bounded modifier storage; insufficient
+capacity refuses without modifying it. Consumer-specific modifier intersection
+remains the caller's decision. Unsupported output formats return an empty list.
+
 A caller that owns fresh, uninitialized packed XRGB8888 DMA-BUF
 storage may instead use `supportsRenderImport` and
 `importRenderExport(DmaBufDestination)`. The caller attests the exact

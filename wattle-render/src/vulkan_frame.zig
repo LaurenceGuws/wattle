@@ -402,6 +402,12 @@ pub const Renderer = opaque {
         return self.state().gpu.supportsRenderExportFormat(size, modifier, format);
     }
 
+    /// Enumerate exact exportable raster modifiers without a sampling-import intersection.
+    /// Insufficient caller storage refuses rather than returning a truncated result.
+    pub fn renderExportModifiers(self: *Renderer, format: DmaBufFormat, extent_: render.Extent, destination: []u64) vulkan.Error![]const u64 {
+        return self.state().gpu.renderExportModifiers(format, extent_, destination);
+    }
+
     /// Admit a typed direct export under the same shared budget.
     pub fn createRenderExportFormat(self: *Renderer, size: render.Extent, modifier: u64, format: DmaBufFormat) vulkan.Error!ExportId {
         const impl = self.state();

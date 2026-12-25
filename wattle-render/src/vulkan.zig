@@ -4040,15 +4040,29 @@ pub const Offscreen = opaque {
         return self.supportsRenderExportFormat(size, modifier, .xrgb8888);
     }
 
-    /// ARGB export is admitted only by the source-over raster executor.
-    pub fn supportsRenderExportFormat(self: *Offscreen, size: render.Extent, modifier: u64, pixel_format: DmaBufFormat) Error!bool {
+    fn admitsRenderExportFormat(self: *Offscreen, pixel_format: DmaBufFormat, size: render.Extent) Error!bool {
         if (comptime !dmabuf_enabled) return error.PresentationUnavailable;
         const impl = self.state();
         if (impl.device.export_device == null or impl.options.compute_tiles) return false;
         if (pixel_format == .abgr8888_premultiplied or (pixel_format == .argb8888_premultiplied and !impl.options.composite)) return false;
         try size.validate();
         if (size.width > max_sample_side or size.height > max_sample_side) return error.InvalidExtent;
+        return true;
+    }
+
+    /// ARGB export is admitted only by the source-over raster executor.
+    pub fn supportsRenderExportFormat(self: *Offscreen, size: render.Extent, modifier: u64, pixel_format: DmaBufFormat) Error!bool {
+        if (!try self.admitsRenderExportFormat(pixel_format, size)) return false;
+        const impl = self.state();
         return export_image.supportsRender(impl.device.physical, size, modifier, impl.options.composite);
+    }
+
+    /// Report exact exportable raster modifiers into caller storage, without
+    /// requiring sampling import capability or allocating an image.
+    pub fn renderExportModifiers(self: *Offscreen, pixel_format: DmaBufFormat, size: render.Extent, destination: []u64) Error![]const u64 {
+        if (!try self.admitsRenderExportFormat(pixel_format, size)) return destination[0..0];
+        const impl = self.state();
+        return export_image.renderExportModifiers(impl.device.physical, size, impl.options.composite, destination);
     }
 
     /// Query exact writable external-image attachment import capability.
@@ -5670,10 +5684,10 @@ test "local paired capture uses exact completed source and preserves destination
     const reader = try Offscreen.init(std.testing.allocator, options);
     defer reader.deinit() catch |err| std.debug.panic("capture reader retirement: {t}", .{err});
     var modifiers: [256]u64 = undefined;
-    const supported = try capture.importModifiers(.argb8888_premultiplied, extent, &modifiers);
+    const supported = try capture.renderExportModifiers(.argb8888_premultiplied, extent, &modifiers);
     const modifier = for (supported) |candidate| {
-        if (try capture.supportsRenderExportFormat(extent, candidate, .argb8888_premultiplied) and
-            try capture.supportsCaptureDestination(.argb8888_premultiplied, extent, candidate) and
+        if (try capture.supportsCaptureDestination(.argb8888_premultiplied, extent, candidate) and
+            try capture.supportsImport(.argb8888_premultiplied, extent, candidate) and
             try capture.supportsImport(.xrgb8888, extent, candidate)) break candidate;
     } else return error.SkipZigTest;
     const full = [_]render.Rect{extent.bounds()};
@@ -5951,6 +5965,50 @@ test "typed ARGB export preserves premultiplication across actual external reads
     const consumer = try Offscreen.init(std.testing.allocator, options);
     defer consumer.deinit() catch |err| std.debug.panic("alpha reader retirement: {t}", .{err});
     const format_: DmaBufFormat = .argb8888_premultiplied;
+    // Compare the complete actual driver table against exact typed admission.
+    // Neither inventory is constrained to the sampling-import inventory.
+    const physical = producer.state().device.physical;
+    var properties: vk.VkDrmFormatModifierPropertiesListEXT = .{ .sType = vk.VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT };
+    // zig-audit: acknowledge ptr_cast
+    // reason: The hardware witness independently queries the complete raw driver modifier table.
+    var query: vk.VkFormatProperties2 = .{ .sType = vk.VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, .pNext = @ptrCast(&properties) };
+    vk.vkGetPhysicalDeviceFormatProperties2(physical, format, &query);
+    var available: [256]vk.VkDrmFormatModifierPropertiesEXT = undefined;
+    try std.testing.expect(properties.drmFormatModifierCount <= available.len);
+    properties.pDrmFormatModifierProperties = &available;
+    vk.vkGetPhysicalDeviceFormatProperties2(physical, format, &query);
+    try std.testing.expect(properties.drmFormatModifierCount <= available.len);
+    const sentinel: u64 = 0x123456789abcdef;
+    for ([_]DmaBufFormat{ .xrgb8888, .argb8888_premultiplied }) |pixel_format| {
+        var inventory: [256]u64 = @splat(sentinel);
+        const modifiers = try producer.renderExportModifiers(pixel_format, extent, &inventory);
+        try std.testing.expect(std.mem.indexOfScalar(u64, modifiers, admission.modifier) != null);
+        for (available[0..properties.drmFormatModifierCount]) |entry| {
+            const offered = std.mem.indexOfScalar(u64, modifiers, entry.drmFormatModifier) != null;
+            try std.testing.expectEqual(try producer.supportsRenderExportFormat(extent, entry.drmFormatModifier, pixel_format), offered);
+        }
+        var insufficient: [256]u64 = @splat(sentinel);
+        try std.testing.expectError(error.ModifierCapacity, producer.renderExportModifiers(pixel_format, extent, insufficient[0 .. modifiers.len - 1]));
+        for (insufficient) |untouched| try std.testing.expectEqual(sentinel, untouched);
+        for (inventory[modifiers.len..]) |untouched| try std.testing.expectEqual(sentinel, untouched);
+        const before = producer.info().export_bytes;
+        for (modifiers, 0..) |modifier, index| {
+            try std.testing.expect(std.mem.indexOfScalar(u64, modifiers[0..index], modifier) == null);
+            try std.testing.expect(try producer.supportsRenderExportFormat(extent, modifier, pixel_format));
+            const target = try producer.createRenderExportFormat(extent, modifier, pixel_format);
+            const info = try producer.exportInfo(target);
+            try std.testing.expectEqual(pixel_format, info.format);
+            try std.testing.expectEqual(modifier, info.modifier);
+            try std.testing.expectEqualDeep(extent, info.extent);
+            try producer.destroyExport(target, null);
+        }
+        try std.testing.expectEqual(before, producer.info().export_bytes);
+        std.debug.print("render export inventory format={t} raw={d} admitted={d} modifiers={any} exact_allocations={d}\n", .{ pixel_format, properties.drmFormatModifierCount, modifiers.len, modifiers, modifiers.len });
+    }
+    var refused: [2]u64 = @splat(sentinel);
+    try std.testing.expectEqual(@as(usize, 0), (try producer.renderExportModifiers(.abgr8888_premultiplied, extent, &refused)).len);
+    try std.testing.expectError(error.InvalidExtent, producer.renderExportModifiers(.xrgb8888, .{ .width = 0, .height = 48 }, &refused));
+    try std.testing.expectEqual([2]u64{ sentinel, sentinel }, refused);
     try std.testing.expect(try producer.supportsRenderExportFormat(extent, admission.modifier, format_));
     try std.testing.expect(!try producer.supportsRenderExportFormat(extent, admission.modifier, .abgr8888_premultiplied));
     try std.testing.expectError(error.FormatUnavailable, producer.createRenderExportFormat(extent, admission.modifier, .abgr8888_premultiplied));

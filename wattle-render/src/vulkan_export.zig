@@ -64,17 +64,26 @@ pub fn supports(physical: vk.VkPhysicalDevice, size: render.Extent, modifier: u6
 }
 
 const render_usage: vk.VkImageUsageFlags = vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+const render_features: vk.VkFormatFeatureFlags = vk.VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | vk.VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
+
+fn renderUsage(composite: bool) vk.VkImageUsageFlags {
+    return render_usage | (if (composite) @as(vk.VkImageUsageFlags, vk.VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) else 0);
+}
 
 /// Admit the exact direct raster attachment usage and explicit modifier.
 pub fn supportsRender(physical: vk.VkPhysicalDevice, size: render.Extent, modifier: u64, composite: bool) Error!bool {
-    const usage = render_usage | (if (composite) @as(vk.VkImageUsageFlags, vk.VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) else 0);
-    return supportsUsage(physical, format, size, modifier, usage, vk.VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | vk.VK_FORMAT_FEATURE_TRANSFER_SRC_BIT, false);
+    return supportsUsage(physical, format, size, modifier, renderUsage(composite), render_features, false);
+}
+
+/// Enumerate the same exportable raster attachments as supportsRender.
+/// No sampling/import requirement is implied for a local producer.
+pub fn renderExportModifiers(physical: vk.VkPhysicalDevice, size: render.Extent, composite: bool, destination: []u64) Error![]const u64 {
+    return enumerateUsage(physical, format, size, renderUsage(composite), render_features, false, destination);
 }
 
 /// Admit the exact direct raster attachment usage for imported memory.
 pub fn supportsRenderImport(physical: vk.VkPhysicalDevice, size: render.Extent, modifier: u64, composite: bool) Error!bool {
-    const usage = render_usage | (if (composite) @as(vk.VkImageUsageFlags, vk.VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) else 0);
-    return supportsUsage(physical, format, size, modifier, usage, vk.VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | vk.VK_FORMAT_FEATURE_TRANSFER_SRC_BIT, true);
+    return supportsUsage(physical, format, size, modifier, renderUsage(composite), render_features, true);
 }
 
 /// Admit a writable imported packed image for a transfer, without
@@ -92,11 +101,15 @@ pub fn supportsImport(physical: vk.VkPhysicalDevice, image_format: vk.VkFormat, 
 /// Enumerate packed import capability using the same external image query
 /// as exact admission. Capacity failure leaves caller storage unchanged.
 pub fn importModifiers(physical: vk.VkPhysicalDevice, image_format: vk.VkFormat, size: render.Extent, destination: []u64) Error![]const u64 {
+    return enumerateUsage(physical, image_format, size, vk.VK_IMAGE_USAGE_SAMPLED_BIT, vk.VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT, true, destination);
+}
+
+fn enumerateUsage(physical: vk.VkPhysicalDevice, image_format: vk.VkFormat, size: render.Extent, usage: vk.VkImageUsageFlags, features: vk.VkFormatFeatureFlags, importing: bool, destination: []u64) Error![]const u64 {
     var available: [256]vk.VkDrmFormatModifierPropertiesEXT = undefined;
     var admitted: [256]u64 = undefined;
     var count: usize = 0;
     for (try modifierProperties(physical, image_format, &available)) |entry| {
-        if (!try supportsExternalUsage(physical, image_format, size, entry, vk.VK_IMAGE_USAGE_SAMPLED_BIT, vk.VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT, true)) continue;
+        if (!try supportsExternalUsage(physical, image_format, size, entry, usage, features, importing)) continue;
         if (std.mem.indexOfScalar(u64, admitted[0..count], entry.drmFormatModifier) != null) continue;
         admitted[count] = entry.drmFormatModifier;
         count += 1;
@@ -201,7 +214,7 @@ pub const Image = struct {
         const plane: vk.VkSubresourceLayout = if (imported) |source| .{ .offset = source.offset, .rowPitch = source.stride } else .{};
         const explicit: vk.VkImageDrmFormatModifierExplicitCreateInfoEXT = .{ .sType = vk.VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT, .drmFormatModifier = modifier, .drmFormatModifierPlaneCount = 1, .pPlaneLayouts = &plane };
         const ei: vk.VkExternalMemoryImageCreateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, .pNext = if (imported != null) &explicit else &mi, .handleTypes = external };
-        const ci: vk.VkImageCreateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &ei, .imageType = vk.VK_IMAGE_TYPE_2D, .format = format, .extent = .{ .width = size.width, .height = size.height, .depth = 1 }, .mipLevels = 1, .arrayLayers = 1, .samples = vk.VK_SAMPLE_COUNT_1_BIT, .tiling = vk.VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT, .usage = if (pass != null) render_usage | (if (composite) @as(vk.VkImageUsageFlags, vk.VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) else 0) else vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT, .sharingMode = vk.VK_SHARING_MODE_EXCLUSIVE, .initialLayout = vk.VK_IMAGE_LAYOUT_UNDEFINED };
+        const ci: vk.VkImageCreateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &ei, .imageType = vk.VK_IMAGE_TYPE_2D, .format = format, .extent = .{ .width = size.width, .height = size.height, .depth = 1 }, .mipLevels = 1, .arrayLayers = 1, .samples = vk.VK_SAMPLE_COUNT_1_BIT, .tiling = vk.VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT, .usage = if (pass != null) renderUsage(composite) else vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT, .sharingMode = vk.VK_SHARING_MODE_EXCLUSIVE, .initialLayout = vk.VK_IMAGE_LAYOUT_UNDEFINED };
         var image: vk.VkImage = null;
         try checked(vk.vkCreateImage(device, &ci, null, &image));
         self.image = image;
