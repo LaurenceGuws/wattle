@@ -25,6 +25,7 @@ pub const Error = render.Error || std.mem.Allocator.Error || error{
     DeviceUnavailable,
     QueueUnavailable,
     FormatUnavailable,
+    ModifierCapacity,
     MemoryTypeUnavailable,
     DedicatedAllocationRequired,
     MemoryBudget,
@@ -152,6 +153,18 @@ pub const DmaBufFormat = enum {
     }
 };
 
+/// Borrowed layout for one explicit packed DMA-BUF allocation. This
+/// carries no acquire fence, sampling authority or immutable grant.
+pub const DmaBufLayout = struct {
+    format: DmaBufFormat,
+    render_device: u64,
+    extent: render.Extent,
+    modifier: u64,
+    stride: u32,
+    offset: u32,
+    memory_fd: i32,
+};
+
 /// One explicit single-plane DMA-BUF source occurrence.
 /// Both descriptors are borrowed. The caller grants an immutable image
 /// in FOREIGN/GENERAL ownership until explicit source retirement.
@@ -166,6 +179,19 @@ pub const DmaBufSource = struct {
     acquire_fd: i32,
     /// Optional stable storage for this allocation across independent grants.
     binding: ?*DmaBufBinding = null,
+
+    /// The same borrowed allocation without its acquire or binding.
+    pub fn layout(self: DmaBufSource) DmaBufLayout {
+        return .{
+            .format = self.format,
+            .render_device = self.render_device,
+            .extent = self.extent,
+            .modifier = self.modifier,
+            .stride = self.stride,
+            .offset = self.offset,
+            .memory_fd = self.memory_fd,
+        };
+    }
 };
 
 /// Client allocation lifetime, independent of the right to sample it.
@@ -1324,7 +1350,7 @@ const Image = struct {
         return self;
     }
 
-    fn importDmaBuf(device: *const Device, source: DmaBufSource, bytes: u64) Error!Image {
+    fn importDmaBuf(device: *const Device, source: DmaBufLayout, bytes: u64) Error!Image {
         const linux = std.os.linux;
         const external = vk.VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
         const plane: vk.VkSubresourceLayout = .{ .offset = source.offset, .rowPitch = source.stride };
@@ -3562,6 +3588,59 @@ pub const Offscreen = opaque {
         return export_image.supportsImport(impl.device.physical, pixel_format.imageFormat(), extent, modifier);
     }
 
+    /// Report exact one-plane external sampling modifiers into caller
+    /// storage. No retention or admission of a particular allocation.
+    pub fn importModifiers(self: *Offscreen, pixel_format: DmaBufFormat, extent: render.Extent, destination: []u64) Error![]const u64 {
+        if (comptime !dmabuf_enabled) return error.PresentationUnavailable;
+        const impl = self.state();
+        const config = impl.options.dmabuf orelse return destination[0..0];
+        if (config.max_imports == 0 or (pixel_format != .xrgb8888 and !impl.options.composite)) return destination[0..0];
+        try extent.validate();
+        return export_image.importModifiers(impl.device.physical, pixel_format.imageFormat(), extent, destination);
+    }
+
+    fn checkImportLayout(self: *Offscreen, layout: DmaBufLayout) Error!u64 {
+        const impl = self.state();
+        if (layout.format != .xrgb8888 and !impl.options.composite) return error.CompositeUnavailable;
+        if (layout.render_device != (try self.dmabufDevice()).render) return error.WrongOwner;
+        try layout.extent.validate();
+        if (layout.extent.width > max_sample_side or layout.extent.height > max_sample_side) return error.InvalidExtent;
+        const payload = @as(usize, layout.extent.width) * layout.extent.height * 4;
+        if (payload > impl.options.max_texture_bytes) return error.TextureBudget;
+        if (layout.stride < @as(u64, layout.extent.width) * 4) return error.InvalidStride;
+        const linux = std.os.linux;
+        const bytes = linux.lseek(layout.memory_fd, 0, linux.SEEK.END);
+        if (linux.errno(bytes) != .SUCCESS or bytes == 0) return error.DescriptorFailure;
+        if (layout.offset >= bytes or @as(u64, layout.stride) * layout.extent.height > bytes - layout.offset) return error.InvalidStorage;
+        return bytes;
+    }
+
+    /// Validate the real driver image, allocation/bind and sample view.
+    /// This borrows a descriptor and creates only a transient duplicate
+    /// binding to existing storage: no GPU commands, fences, descriptor
+    /// sets, slot eviction or sampling authority. It may run during independent
+    /// submitted work. The caller still needs an acquire for every grant.
+    pub fn validateImport(self: *Offscreen, layout: DmaBufLayout) Error!void {
+        if (comptime !dmabuf_enabled) return error.PresentationUnavailable;
+        const impl = self.state();
+        if (impl.failed) return error.BackendFailed;
+        const bytes = try self.checkImportLayout(layout);
+        // zig-audit: acknowledge discard
+        // reason: Verify the borrowed descriptor has a kernel backing identity.
+        _ = try export_image.storageIdentity(layout.memory_fd);
+        if (!try self.supportsImport(layout.format, layout.extent, layout.modifier)) return error.FormatUnavailable;
+        // Charge the temporary memory object against the same actual
+        // aggregate budget, including idle bindings and the transfer
+        // allocation. No slot limit, eviction, wait or grant is involved.
+        const allocations = impl.textureAllocationCount() + impl.idle_import_count + impl.target_count + impl.export_count + 2;
+        if (bytes > impl.targetBudget() or allocations > impl.device.properties.limits.maxMemoryAllocationCount) return error.MemoryBudget;
+        var image = Image.importDmaBuf(&impl.device, layout, bytes) catch |err| {
+            if (err == error.DeviceLost) impl.failed = true;
+            return err;
+        };
+        image.deinit(impl.device.logical);
+    }
+
     /// Borrow one committed packed image without uploading its pixels.
     /// The caller retains the exclusive immutable grant until
     /// releaseImportedTexture succeeds. An unready acquire never queues.
@@ -3572,15 +3651,10 @@ pub const Offscreen = opaque {
         if (impl.list != null) return error.FrameActive;
         const config = impl.options.dmabuf orelse return error.PresentationUnavailable;
         if (config.max_imports == 0 or impl.import_count == config.max_imports) return error.ImportLimit;
-        if (source.format != .xrgb8888 and !impl.options.composite) return error.CompositeUnavailable;
-        if (source.render_device != (try self.dmabufDevice()).render) return error.WrongOwner;
-        try source.extent.validate();
-        if (source.extent.width > max_sample_side or source.extent.height > max_sample_side) return error.InvalidExtent;
+        const bytes = try self.checkImportLayout(source.layout());
         const payload = @as(usize, source.extent.width) * source.extent.height * 4;
-        if (payload > impl.options.max_texture_bytes or payload > std.math.maxInt(usize) - impl.usage.texture_bytes) return error.TextureBudget;
-        if (source.stride < @as(u64, source.extent.width) * 4) return error.InvalidStride;
+        if (payload > std.math.maxInt(usize) - impl.usage.texture_bytes) return error.TextureBudget;
         if (!try export_image.syncFileReady(source.acquire_fd)) return error.SourceNotReady;
-        const linux = std.os.linux;
         const storage = try export_image.storageIdentity(source.memory_fd);
         for (impl.resources.slots) |slot| {
             if (slot) |resource| if (resource.foreign) |foreign| {
@@ -3590,9 +3664,6 @@ pub const Offscreen = opaque {
         for (impl.exports) |slot| {
             if (slot) |entry| if (std.meta.eql(entry.storage, storage)) return error.AliasedStorage;
         }
-        const bytes = linux.lseek(source.memory_fd, 0, linux.SEEK.END);
-        if (linux.errno(bytes) != .SUCCESS or bytes == 0) return error.DescriptorFailure;
-        if (source.offset >= bytes or @as(u64, source.stride) * source.extent.height > bytes - source.offset) return error.InvalidStorage;
         const layout: DmaBufBinding.Layout = .{
             .storage = storage,
             .extent = source.extent,
@@ -3625,7 +3696,7 @@ pub const Offscreen = opaque {
                     try prior.deinit();
             }
             if (bytes > impl.targetBudget()) return error.MemoryBudget;
-            break :acquire Image.importDmaBuf(&impl.device, source, bytes) catch |err| {
+            break :acquire Image.importDmaBuf(&impl.device, source.layout(), bytes) catch |err| {
                 if (err == error.DeviceLost) impl.failed = true;
                 return err;
             };
@@ -4988,6 +5059,17 @@ test "fresh writable external destination retains one backing and exact release 
     try std.testing.expectEqual(memory.info.offset, duplicate.info.offset);
     const reader = try Offscreen.init(std.testing.allocator, options);
     defer reader.deinit() catch |err| std.debug.panic("reader proof retirement: {t}", .{err});
+    // One byte less than the exact transient allocation budget must
+    // refuse before touching the backing or any retained resource.
+    var tight_options = options;
+    const initial = reader.info();
+    tight_options.max_allocation_bytes = initial.image_bytes + initial.transfer_bytes + memory.info.fd_bytes - 1;
+    const tight = try Offscreen.init(std.testing.allocator, tight_options);
+    defer tight.deinit() catch |err| std.debug.panic("tight proof retirement: {t}", .{err});
+    const tight_before = tight.info();
+    const layout: DmaBufLayout = .{ .format = .xrgb8888, .render_device = destination.render_device, .extent = size, .modifier = destination.modifier, .stride = destination.stride, .offset = destination.offset, .memory_fd = duplicate.fd };
+    try std.testing.expectError(error.MemoryBudget, tight.validateImport(layout));
+    try std.testing.expectEqualDeep(tight_before, tight.info());
     var previous: ?ExportRelease = null;
     var pixels: [64 * 48 * 4]u8 = undefined;
     const target = try render.Target.init(&pixels, .{ .width_px = size.width, .height_px = size.height, .stride_bytes = size.width * 4, .max_bytes = pixels.len });
@@ -5008,6 +5090,10 @@ test "fresh writable external destination retains one backing and exact release 
         const source: DmaBufSource = .{ .format = .xrgb8888, .render_device = destination.render_device, .extent = size, .modifier = destination.modifier, .stride = destination.stride, .offset = destination.offset, .memory_fd = duplicate.fd, .acquire_fd = acquire };
         try std.testing.expectError(error.AliasedStorage, owner.importDmaBuf(source));
         const texture = try reader.importDmaBuf(source);
+        // max_imports is exactly one, now fully committed. Allocation
+        // validation only needs real transient memory, not a second grant.
+        try reader.validateImport(source.layout());
+        try std.testing.expectEqual(@as(u32, 1), reader.info().import_count);
         try reader.submitDraw(color, &.{.{ .sample = .{ .texture = texture, .destination = .{ .physical = .{ .x = 0, .y = 0, .width = size.width, .height = size.height } } } }});
         try reader.wait();
         try reader.readback(target);
@@ -5061,6 +5147,50 @@ test "foreign raster grant retains original backing until exact read retirement"
     // reason: Close consumes the owned descriptor even on error.
     defer _ = linux.close(duplicate.fd);
     try std.testing.expectEqualDeep(try export_image.storageIdentity(memory.fd), try export_image.storageIdentity(duplicate.fd));
+    // Enumeration is a capability, not a claim that every backing
+    // is valid. It shares exact capability queries and cannot truncate
+    // silently when the caller's bounded storage is too small.
+    var modifiers: [256]u64 = undefined;
+    const supported = try consumer.importModifiers(.xrgb8888, extent, &modifiers);
+    try std.testing.expect(std.mem.indexOfScalar(u64, supported, admission.modifier) != null);
+    for (supported, 0..) |modifier, i| {
+        try std.testing.expect(try consumer.supportsImport(.xrgb8888, extent, modifier));
+        try std.testing.expect(std.mem.indexOfScalar(u64, supported[0..i], modifier) == null);
+    }
+    var insufficient: [256]u64 = @splat(0x123456789abcdef);
+    try std.testing.expectError(error.ModifierCapacity, consumer.importModifiers(.xrgb8888, extent, insufficient[0 .. supported.len - 1]));
+    for (insufficient) |untouched| try std.testing.expectEqual(@as(u64, 0x123456789abcdef), untouched);
+    const layout: DmaBufLayout = .{
+        .format = .xrgb8888,
+        .render_device = (try producer.dmabufDevice()).render,
+        .extent = extent,
+        .modifier = admission.modifier,
+        .stride = memory.info.stride,
+        .offset = memory.info.offset,
+        .memory_fd = duplicate.fd,
+    };
+    // A fresh, never submitted allocation carries no producer fence.
+    // Validating it cannot invent an immutable texture occurrence.
+    try consumer.validateImport(layout);
+    try std.testing.expectEqual(@as(u32, 0), consumer.info().texture_count);
+    try std.testing.expectEqual(@as(u32, 0), consumer.info().import_count);
+    try std.testing.expectEqual(@as(u64, 0), consumer.info().import_bytes);
+    var invalid_layout = layout;
+    invalid_layout.render_device ^= 1;
+    try std.testing.expectError(error.WrongOwner, consumer.validateImport(invalid_layout));
+    invalid_layout = layout;
+    invalid_layout.stride = 1;
+    try std.testing.expectError(error.InvalidStride, consumer.validateImport(invalid_layout));
+    invalid_layout = layout;
+    invalid_layout.offset = @intCast(memory.info.fd_bytes);
+    try std.testing.expectError(error.InvalidStorage, consumer.validateImport(invalid_layout));
+    invalid_layout = layout;
+    invalid_layout.memory_fd = -1;
+    try std.testing.expectError(error.DescriptorFailure, consumer.validateImport(invalid_layout));
+    invalid_layout = layout;
+    invalid_layout.modifier = 0x00ff_ffff_ffff_ffff;
+    try std.testing.expectError(error.FormatUnavailable, consumer.validateImport(invalid_layout));
+    try std.testing.expectEqualDeep(try export_image.storageIdentity(memory.fd), try export_image.storageIdentity(duplicate.fd));
     const list = try producer.beginExportList(id);
     const red: render.Rgb = .{ .red = 231, .green = 17, .blue = 5 };
     try list.clear(red);
@@ -5105,6 +5235,11 @@ test "foreign raster grant retains original backing until exact read retirement"
     const abandoned = try consumer.beginList();
     try abandoned.clear(red);
     try abandoned.drawPhysical(sample);
+    // A layout probe neither consumes recorded draws nor steals a
+    // grant. This is also an exact alias of the existing imported image.
+    try consumer.validateImport(layout);
+    try std.testing.expectEqual(original, (try consumer.state().resources.lookup(texture)).image.handle);
+    try std.testing.expectEqual(@as(u32, 1), consumer.info().import_count);
     try std.testing.expectError(error.FrameActive, consumer.releaseImportedTexture(texture));
     try abandoned.abort();
     const black: render.Rgb = .{ .red = 0, .green = 0, .blue = 0 };
@@ -5119,6 +5254,9 @@ test "foreign raster grant retains original backing until exact read retirement"
     // consumption of its binary acquire semaphore.
     for (0..2) |_| {
         try consumer.submitDraw(black, &.{ sample, sample });
+        try consumer.validateImport(layout);
+        try std.testing.expectEqual(@as(u32, 1), consumer.info().import_count);
+        try std.testing.expectEqual(memory.info.fd_bytes, consumer.info().import_bytes);
         try std.testing.expectError(error.GpuBusy, consumer.releaseImportedTexture(texture));
         try consumer.wait();
         try consumer.readback(target);
@@ -5130,6 +5268,7 @@ test "foreign raster grant retains original backing until exact read retirement"
             try std.testing.expectEqualSlices(u8, expected, pixels[i * 4 ..][0..4]);
         }
     }
+    try std.testing.expectEqualDeep(try export_image.storageIdentity(memory.fd), try export_image.storageIdentity(duplicate.fd));
     try consumer.releaseImportedTexture(texture);
     try std.testing.expectError(error.StaleTexture, consumer.textureInfo(texture));
     try std.testing.expectEqual(@as(u32, 0), consumer.info().texture_count);

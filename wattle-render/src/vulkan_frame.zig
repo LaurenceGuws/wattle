@@ -12,6 +12,8 @@ pub const DmaBufOptions = vulkan.DmaBufOptions;
 pub const DmaBufFormat = vulkan.DmaBufFormat;
 /// Orthogonal orientation of a raw texture crop.
 pub const SourceTransform = vulkan.SourceTransform;
+/// Allocation-only packed DMA-BUF layout; no read grant.
+pub const DmaBufLayout = vulkan.DmaBufLayout;
 /// Exact committed external source grant.
 pub const DmaBufSource = vulkan.DmaBufSource;
 /// Optional caller-stable binding across separate read grants.
@@ -222,6 +224,17 @@ pub const Renderer = opaque {
     /// Query exact explicit-modifier foreign source sampling capability.
     pub fn supportsImport(self: *Renderer, pixel_format: DmaBufFormat, extent_: render.Extent, modifier: u64) vulkan.Error!bool {
         return self.state().gpu.supportsImport(pixel_format, extent_, modifier);
+    }
+
+    /// Enumerate packed external sampling modifiers into caller storage.
+    pub fn importModifiers(self: *Renderer, pixel_format: DmaBufFormat, extent_: render.Extent, destination: []u64) vulkan.Error![]const u64 {
+        return self.state().gpu.importModifiers(pixel_format, extent_, destination);
+    }
+
+    /// Validate allocation binding without borrowing a read grant or
+    /// changing a current frame/submission.
+    pub fn validateImport(self: *Renderer, layout: DmaBufLayout) vulkan.Error!void {
+        return self.state().gpu.validateImport(layout);
     }
 
     /// Import an immutable external source into the existing texture owner.

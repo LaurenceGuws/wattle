@@ -183,6 +183,24 @@ not yet part of the public Renderer contract.
 
 ## Vulkan qualification
 
+Packed DMA-BUF admission separates allocation compatibility from the
+right to access its contents. The private frame renderer's
+`importModifiers` enumerates one-plane modifiers for the exact format and
+extent into bounded caller storage, including actual Vulkan external
+sampling compatibility; insufficient capacity is an explicit refusal.
+`validateImport(DmaBufLayout)` borrows the memory descriptor and validates
+the actual driver image, external-memory allocation/bind and sample view.
+The transient duplicate binding is charged against the remaining
+authored aggregate memory budget and the device allocation-count limit,
+then destroyed before return. Temporary pressure is a resource refusal,
+not a malformed-layout verdict; no texture, acquire semaphore or storage
+alias is retained and no other allocation is evicted. It submits no work and can run independently
+of an active frame or pending submission. Neither operation grants
+permission to sample the allocation. Use the existing immutable
+`importDmaBuf` grant only with an exact signaled acquisition and retire
+each read before releasing its backing.
+
+
 The child build option `-Dbackends=cpu|vulkan_raster|all` selects
 CPU only (default), CPU plus the private Vulkan raster module, or CPU
 plus both private Vulkan executors. The distribution root spells it
