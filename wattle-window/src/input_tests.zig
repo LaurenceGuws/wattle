@@ -1016,3 +1016,158 @@ test "click sequences follow real reception time motion modifiers and pointer oc
     try Sequence.send(&f, other, .{ .time = 640, .press = true, .count = 1 });
     try Sequence.send(&f, other, .{ .time = 650, .press = false, .count = 0 });
 }
+
+test "pointer capture keeps exact signed metadata and ready AR24 image epochs" {
+    const ext = protocols.ext;
+    const Cursor = ext.ImageCopyCaptureCursorSessionV1;
+    const Session = ext.ImageCopyCaptureSessionV1;
+    const Copy = ext.ImageCopyCaptureFrameV1;
+    const baseline = try proof.fdCount();
+    {
+        var f: TestPeer = .{};
+        var limits = test_limits;
+        limits.output_capture = true;
+        try f.init(limits);
+        defer f.deinit();
+        try f.discover(false);
+        const d = f.display;
+        try f.global(18, "ext_output_image_capture_source_manager_v1", 1);
+        try f.global(19, "ext_image_copy_capture_manager_v1", 1);
+        const out = d.outputs[0].?.object;
+        const id: window.OutputId = @fromBackingInt(out.stamp);
+        try testing.expect(!d.cursorCaptureAvailable());
+        try testing.expectError(error.CaptureUnavailable, d.beginCaptureWithCursor(id));
+        const seat = try addSeat(&f, 20, "seat0");
+        // zig-audit: acknowledge discard
+        // reason: The unselected seat is deliberately not a cursor authority.
+        _ = try addSeat(&f, 21, "other");
+        try testing.expect(d.cursorCaptureAvailable());
+        try d.beginCaptureWithCursor(id);
+        const owner = d.capture_owner.?;
+        const metadata = owner.cursor.?.metadata;
+        const session = owner.cursor.?.session;
+        const main = owner.live.?.session;
+        const source = owner.live.?.source;
+        const manager = owner.copies.?.object;
+        try testing.expectEqual(@as(usize, 1), try cursorRequest(d, manager.id, 0, &.{ @backingInt(main.id), @backingInt(source.id), 0 }));
+        try testing.expectEqual(@as(usize, 1), try cursorRequest(d, manager.id, 1, &.{ @backingInt(metadata.id), @backingInt(source.id), @backingInt(d.input.pointer.?.id) }));
+        try testing.expectEqual(@as(usize, 1), try cursorRequest(d, metadata.id, 1, &.{@backingInt(session.id)}));
+        try f.event(main.id, &Session.interface, 0, &.{ .{ .uint = 8 }, .{ .uint = 8 } });
+        try f.event(main.id, &Session.interface, 1, &.{.{ .uint = 1 }});
+        try f.event(main.id, &Session.interface, 4, &.{});
+        try testing.expectEqual(.ready, d.captureStatus());
+
+        // Initial empty cursor constraints while outside the captured output.
+        try f.event(session.id, &Session.interface, 0, &.{ .{ .uint = 0 }, .{ .uint = 0 } });
+        try f.event(session.id, &Session.interface, 4, &.{});
+        try testing.expectEqual(.constraints, d.cursorCaptureStatus());
+        try testing.expect(!d.capturedCursor().?.visible);
+        try d.requestCursorCapture();
+        try testing.expect(owner.cursor.?.frame == null);
+
+        try f.event(metadata.id, &Cursor.interface, 0, &.{});
+        try f.event(metadata.id, &Cursor.interface, 2, &.{ .{ .int = -2 }, .{ .int = 13 } });
+        try f.event(metadata.id, &Cursor.interface, 3, &.{ .{ .int = 1 }, .{ .int = 2 } });
+        try f.event(session.id, &Session.interface, 0, &.{ .{ .uint = 2 }, .{ .uint = 2 } });
+        try f.event(session.id, &Session.interface, 1, &.{.{ .uint = 1 }}); // XRGB is not a cursor image.
+        try f.event(session.id, &Session.interface, 1, &.{.{ .uint = 0 }});
+        try f.event(session.id, &Session.interface, 4, &.{});
+        try testing.expectEqual(.ready, d.cursorCaptureStatus());
+        try testing.expect(!d.capturedCursor().?.visible);
+        try d.requestCursorCapture();
+        var frame = owner.cursor.?.frame.?;
+        try testing.expectEqual(.copying, d.cursorCaptureStatus());
+        try testing.expectError(error.CaptureNotReady, d.requestCursorCapture());
+        // Actual server-side SHM descriptor received on the peer socket.
+        try testing.expect((try d.flushSome()) == .transferred);
+        var request_bytes: [8192]u8 = undefined;
+        var received: [4]wire.Fd = undefined;
+        var used: usize = 0;
+        try testing.expect((try proof.receiveFragment(f.fd, &request_bytes, &received, &used)) > 0);
+        try testing.expectEqual(@as(usize, 1), used);
+        const old_fd = received[0];
+        defer proof.close(old_fd);
+        const first: [16]u8 = .{ 1, 2, 3, 64, 4, 8, 12, 128, 16, 32, 48, 192, 20, 40, 60, 255 };
+        try testing.expectEqual(first.len, linux.pwrite(old_fd, &first, first.len, 0));
+        try f.event(frame.id, &Copy.interface, 0, &.{.{ .uint = 0 }});
+        try f.event(frame.id, &Copy.interface, 2, &.{ .{ .uint = 0 }, .{ .uint = 1 }, .{ .uint = 12 } });
+        try testing.expect(!d.capturedCursor().?.visible);
+        try f.event(frame.id, &Copy.interface, 3, &.{});
+        const published = d.capturedCursor().?;
+        try testing.expect(published.visible);
+        try testing.expectEqual([2]i32{ -2, 13 }, published.position);
+        try testing.expectEqual([2]i32{ 1, 2 }, published.hotspot);
+        try testing.expectEqual(wl.Shm.Format.argb8888, published.pixels.?.format);
+        try testing.expectEqualSlices(u8, &first, published.pixels.?.bytes);
+
+        try d.requestCursorCapture();
+        frame = owner.cursor.?.frame.?;
+        const second: [16]u8 = @splat(27);
+        try testing.expectEqual(second.len, linux.pwrite(old_fd, &second, second.len, 0));
+        try f.event(metadata.id, &Cursor.interface, 2, &.{ .{ .int = 4 }, .{ .int = -3 } });
+        try f.event(metadata.id, &Cursor.interface, 3, &.{ .{ .int = 0 }, .{ .int = 1 } });
+        const moved = d.capturedCursor().?;
+        try testing.expect(moved.sequence > published.sequence);
+        try testing.expectEqual([2]i32{ 4, -3 }, moved.position);
+        try testing.expectEqual([2]i32{ 1, 2 }, moved.hotspot);
+        try testing.expectEqualSlices(u8, &first, moved.pixels.?.bytes);
+        try f.event(frame.id, &Copy.interface, 0, &.{.{ .uint = 0 }});
+        try f.event(frame.id, &Copy.interface, 2, &.{ .{ .uint = 0 }, .{ .uint = 2 }, .{ .uint = 12 } });
+        try f.event(frame.id, &Copy.interface, 3, &.{});
+        try testing.expectEqual([2]i32{ 0, 1 }, d.capturedCursor().?.hotspot);
+        try testing.expectEqualSlices(u8, &second, d.capturedCursor().?.pixels.?.bytes);
+
+        // Resize invalidates old pixels and cancels the exact pending backing.
+        try d.requestCursorCapture();
+        const stale = owner.cursor.?.frame.?;
+        try f.event(session.id, &Session.interface, 0, &.{ .{ .uint = 3 }, .{ .uint = 1 } });
+        try testing.expect(!d.capturedCursor().?.visible);
+        try f.event(session.id, &Session.interface, 1, &.{.{ .uint = 0 }});
+        try f.event(session.id, &Session.interface, 4, &.{});
+        try testing.expectEqual(.ready, d.cursorCaptureStatus());
+        try testing.expect(owner.cursor.?.frame == null);
+        try f.event(stale.id, &Copy.interface, 3, &.{});
+        try testing.expect(!d.capturedCursor().?.visible);
+        try d.requestCursorCapture();
+        frame = owner.cursor.?.frame.?;
+        try testing.expect(!std.meta.eql(stale, frame));
+        try f.event(frame.id, &Copy.interface, 4, &.{.{ .uint = 1 }}); // buffer_constraints
+        try testing.expectEqual(.ready, d.cursorCaptureStatus());
+        try testing.expect(!d.capturedCursor().?.visible);
+        try d.requestCursorCapture();
+        frame = owner.cursor.?.frame.?;
+        try testing.expect((try d.flushSome()) == .transferred);
+        used = 0;
+        try testing.expect((try proof.receiveFragment(f.fd, &request_bytes, &received, &used)) > 0);
+        try testing.expectEqual(@as(usize, 2), used);
+        defer for (received[0..used]) |fd| proof.close(fd);
+        const latest_fd = received[1];
+        const third: [12]u8 = @splat(37);
+        try testing.expectEqual(third.len, linux.pwrite(latest_fd, &third, third.len, 0));
+        try testing.expectEqual(second.len, linux.pwrite(old_fd, &second, second.len, 0));
+        try f.event(frame.id, &Copy.interface, 0, &.{.{ .uint = 0 }});
+        try f.event(frame.id, &Copy.interface, 2, &.{ .{ .uint = 0 }, .{ .uint = 3 }, .{ .uint = 12 } });
+        try f.event(frame.id, &Copy.interface, 3, &.{});
+        try testing.expectEqualSlices(u8, &third, d.capturedCursor().?.pixels.?.bytes);
+        try testing.expectEqual(@as(u32, 3), d.capturedCursor().?.pixels.?.extent.width);
+
+        try d.requestCursorCapture();
+        const canceled = owner.cursor.?.frame.?;
+        try f.event(metadata.id, &Cursor.interface, 1, &.{});
+        try testing.expect(!d.capturedCursor().?.visible);
+        try testing.expect(d.capturedCursor().?.pixels == null);
+        try f.event(canceled.id, &Copy.interface, 3, &.{});
+        try d.requestCursorCapture();
+        try testing.expect(owner.cursor.?.frame == null);
+        try f.event(metadata.id, &Cursor.interface, 0, &.{});
+        try f.event(metadata.id, &Cursor.interface, 2, &.{ .{ .int = 1 }, .{ .int = 1 } });
+        try f.event(metadata.id, &Cursor.interface, 3, &.{ .{ .int = 2 }, .{ .int = 0 } });
+        try testing.expect(!d.capturedCursor().?.visible);
+        try d.requestCursorCapture();
+        try f.event(seat.id, &wl.Seat.interface, 0, &.{.{ .uint = 2 }}); // removes exact pointer
+        try testing.expectEqual(.idle, d.cursorCaptureStatus());
+        try testing.expectEqual(.idle, d.captureStatus());
+        try testing.expect(d.capturedCursor() == null);
+    }
+    try testing.expectEqual(baseline, try proof.fdCount());
+}

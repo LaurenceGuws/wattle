@@ -434,6 +434,19 @@ the mapping until the next request or dispatch. Output removal or new buffer
 constraints end this fixed-size session. The caller owns consent, pacing,
 pixel conversion, and publishing. No capture runs merely by enabling discovery.
 
+The input-enabled native display also offers beginCaptureWithCursor(id):
+one clean output capture and a separate cursor-image session for its exact
+selected pointer. The caller requests cursor frames independently and reads
+capturedCursor() after dispatch. Observations retain at most one AR24
+bitmap (up to 1024×1024) separately from the writable capture mapping.
+Signed hotspot position is in transformed output pixels; the bitmap hotspot
+latches only at image-ready. Position can change while a new image is pending.
+A leave, new constraints, or canceled image withdraws old pixels; the cursor
+may remain hidden until a valid image is available. Pointer/manager/output
+retirement ends the exact capture. No pointer or image is invented and no
+second display is opened. The caller still owns consent and transport.
+
+
 ### Reading and refreshing Zig bindings
 
 [`protocols/bindings.zig`](protocols/bindings.zig) is the single checked-in

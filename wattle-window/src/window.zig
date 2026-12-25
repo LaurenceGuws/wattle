@@ -776,6 +776,7 @@ fn model(comptime client: type, comptime Input: type) type {
                 // zig-audit: acknowledge discard
                 // reason: Transport progress is accounted by the owner; the display consumes delivered state, not its backend-specific count.
                 _ = try d.owner.advance(ready_);
+                if (comptime Input != void) if (d.capture_owner) |owner| try owner.checkPointer(d.conn, d.input.pointer);
             }
 
             /// Retire an unused readiness interest, including C prepared reads.
@@ -843,6 +844,45 @@ fn model(comptime client: type, comptime Input: type) type {
                 const owner = d.capture_owner orelse return error.CaptureUnavailable;
                 const output = d.outputObject(id) orelse return error.InvalidOutput;
                 try owner.begin(d.conn, output, paint_cursor);
+            }
+
+            /// Metadata capture requires the exact selected seat's current
+            /// pointer and both output-capture managers on this connection.
+            pub fn cursorCaptureAvailable(d: *const Display) bool {
+                if (comptime Input == void) return false;
+                const owner = d.capture_owner orelse return false;
+                return d.ready() and d.input.pointer != null and owner.cursorAvailable();
+            }
+
+            /// Capture the clean output plus the real independent cursor.
+            pub fn beginCaptureWithCursor(d: *Display, id: OutputId) !void {
+                if (comptime Input == void) return error.CaptureUnavailable;
+                try d.available();
+                if (!d.cursorCaptureAvailable()) return error.CaptureUnavailable;
+                const output = d.outputObject(id) orelse return error.InvalidOutput;
+                try d.capture_owner.?.beginWithCursor(d.conn, output, d.input.pointer.?, d.allocator);
+            }
+
+            /// Progress of the independent cursor image session, not the output copy.
+            pub fn cursorCaptureStatus(d: *const Display) capture.Status {
+                const owner = d.capture_owner orelse return .idle;
+                return owner.cursorStatus();
+            }
+
+            /// Request independent cursor pixels; outside the captured area
+            /// this is a no-op. One outstanding request is permitted.
+            pub fn requestCursorCapture(d: *Display) !void {
+                try d.available();
+                const owner = d.capture_owner orelse return error.CaptureUnavailable;
+                try owner.requestCursor(d.conn, d.shm orelse return error.RequiredGlobals, d.limits.max_side, d.limits.max_buffer_bytes);
+            }
+
+            /// Borrow the exact cursor observation until dispatch/retirement.
+            /// Its bitmap remains stable during a subsequent pending copy.
+            pub fn capturedCursor(d: *const Display) ?capture.CursorSnapshot {
+                if (d.conn.failure() != null) return null;
+                const owner = d.capture_owner orelse return null;
+                return owner.cursorSnapshot();
             }
 
             /// Request one frame. The caller decides when to ask for another.

@@ -10,6 +10,7 @@ const geometry = @import("geometry.zig");
 const resources = @import("resources");
 const Source = ext.ImageCaptureSourceV1;
 const Session = ext.ImageCopyCaptureSessionV1;
+const CursorSession = ext.ImageCopyCaptureCursorSessionV1;
 const Copy = ext.ImageCopyCaptureFrameV1;
 const CopyManager = ext.ImageCopyCaptureManagerV1;
 const SourceManager = ext.OutputImageCaptureSourceManagerV1;
@@ -27,7 +28,22 @@ pub const Pixels = struct {
     bytes: []const u8,
 };
 
-/// One checked, exact SHM session on the caller's Window connection.
+/// A cursor observation is independent of the ordinary output image. Position is
+/// the signed hotspot position in transformed output pixels. Bitmap hotspot and
+/// pixels belong to the same completed cursor frame. Hidden observations carry
+/// no bitmap; a visible observation borrows a separately retained AR24 bitmap.
+pub const CursorSnapshot = struct {
+    sequence: u64,
+    visible: bool,
+    position: [2]i32,
+    hotspot: [2]i32,
+    pixels: ?Pixels,
+};
+
+const cursor_max_side: u32 = 1024;
+const cursor_max_bytes: usize = cursor_max_side * cursor_max_side * 4;
+
+/// One checked, exact SHM output session on the caller's Window connection.
 pub fn Owner(comptime client: type) type {
     return struct {
         const Self = @This();
@@ -46,9 +62,70 @@ pub fn Owner(comptime client: type) type {
             time: ?u64 = null,
         };
 
+        const Cursor = struct {
+            pointer: wl.Pointer,
+            metadata: CursorSession,
+            session: Session,
+            allocator: std.mem.Allocator,
+            status: Status = .constraints,
+            extent: ?geometry.Extent = null,
+            argb: bool = false,
+            collecting: bool = false,
+            buffer: ?Buffer = null,
+            frame: ?Copy = null,
+            transform: ?wl.Output.Transform = null,
+            time: ?u64 = null,
+            entered: bool = false,
+            position: ?[2]i32 = null,
+            pending_hotspot: ?[2]i32 = null,
+            hotspot: ?[2]i32 = null,
+            image: ?struct {
+                bytes: []u8,
+                layout: geometry.Layout,
+                transform: wl.Output.Transform,
+                time: u64,
+            } = null,
+            sequence: u64 = 0,
+
+            fn changed(cursor: *Cursor) void {
+                if (cursor.sequence == std.math.maxInt(u64)) {
+                    cursor.status = .stopped;
+                    return;
+                }
+                cursor.sequence += 1;
+            }
+
+            fn forgetImage(cursor: *Cursor) void {
+                if (cursor.image) |image| cursor.allocator.free(image.bytes);
+                cursor.image = null;
+            }
+
+            fn snapshot(cursor: *const Cursor) CursorSnapshot {
+                const visible = cursor.status != .stopped and cursor.entered and cursor.position != null and cursor.hotspot != null and cursor.image != null;
+                return .{
+                    .sequence = cursor.sequence,
+                    .visible = visible,
+                    .position = cursor.position orelse .{ 0, 0 },
+                    .hotspot = cursor.hotspot orelse .{ 0, 0 },
+                    .pixels = if (visible) blk: {
+                        const image = cursor.image.?;
+                        break :blk .{
+                            .extent = image.layout.extent,
+                            .stride = image.layout.stride,
+                            .format = .argb8888,
+                            .transform = image.transform,
+                            .presentation_ns = image.time,
+                            .bytes = image.bytes,
+                        };
+                    } else null,
+                };
+            }
+        };
+
         copies: ?struct { global: u32, object: CopyManager } = null,
         sources: ?struct { global: u32, object: SourceManager } = null,
         live: ?State = null,
+        cursor: ?Cursor = null,
 
         /// Recognize only the output and copy managers on opted-in displays.
         pub fn registry(self: *Self, conn: *Connection, reg: wl.Registry, event: wl.Registry.Event) !bool {
@@ -91,6 +168,64 @@ pub fn Owner(comptime client: type) type {
             const session = try copies.object.createSession(conn.requests(), source, .{ .paint_cursors = paint_cursor });
             try conn.setListener(session, self, onSession);
             self.live = .{ .output = output, .session = session, .source = source };
+        }
+
+        /// A metadata session borrows this exact already-owned pointer. No
+        /// second seat, pointer, display or socket reader is created.
+        pub fn beginWithCursor(self: *Self, conn: *Connection, output: wl.Output, pointer: wl.Pointer, allocator: std.mem.Allocator) !void {
+            try self.begin(conn, output, false);
+            errdefer conn.abandon(error.CaptureInterrupted);
+            const metadata = try self.copies.?.object.createPointerCursorSession(conn.requests(), self.live.?.source, pointer);
+            const session = try metadata.getCaptureSession(conn.requests());
+            self.cursor = .{ .pointer = pointer, .metadata = metadata, .session = session, .allocator = allocator };
+            try conn.setListener(metadata, self, onCursor);
+            try conn.setListener(session, self, onCursorSession);
+        }
+
+        /// Both managers are present; actual cursor-source admission is asynchronous.
+        pub fn cursorAvailable(self: *const Self) bool {
+            return self.copies != null and self.sources != null;
+        }
+
+        /// Seat capability/global retirement invalidates the entire exact
+        /// metadata capture, rather than silently switching pointer or policy.
+        pub fn checkPointer(self: *Self, conn: *Connection, pointer: ?wl.Pointer) !void {
+            const cursor = self.cursor orelse return;
+            if (pointer == null or !std.meta.eql(cursor.pointer, pointer.?)) try self.end(conn);
+        }
+
+        /// Progress of the independent cursor image session.
+        pub fn cursorStatus(self: *const Self) Status {
+            return if (self.cursor) |cursor| cursor.status else .idle;
+        }
+
+        /// Borrow the latest exact cursor observation until the next dispatch.
+        pub fn cursorSnapshot(self: *const Self) ?CursorSnapshot {
+            return if (self.cursor) |*cursor| cursor.snapshot() else null;
+        }
+
+        /// At most one copy is outstanding. Outside the captured area the
+        /// source may pause indefinitely, so never require an image there.
+        pub fn requestCursor(self: *Self, conn: *Connection, shm: wl.Shm, max_side: u32, max_bytes: usize) !void {
+            const cursor = if (self.cursor) |*cursor| cursor else return error.CaptureInactive;
+            if (!cursor.entered) return;
+            if (cursor.status != .ready) return error.CaptureNotReady;
+            if (cursor.buffer == null) {
+                const extent = cursor.extent orelse return error.CaptureUnavailable;
+                const layout = try packedLayout(extent, @min(max_side, cursor_max_side), @min(max_bytes, cursor_max_bytes), .argb8888);
+                cursor.buffer = try allocate(conn, shm, layout, .argb8888);
+            }
+            const buffer = cursor.buffer.?;
+            const frame = try cursor.session.createFrame(conn.requests());
+            errdefer conn.abandon(error.CaptureInterrupted);
+            cursor.frame = frame;
+            cursor.time = null;
+            cursor.transform = null;
+            try conn.setListener(frame, self, onCursorFrame);
+            try frame.attachBuffer(conn.requests(), buffer.object);
+            try frame.damageBuffer(conn.requests(), 0, 0, @intCast(buffer.layout.extent.width), @intCast(buffer.layout.extent.height));
+            try frame.capture(conn.requests());
+            cursor.status = .copying;
         }
 
         /// Retire immediately when the selected output occurrence disappears.
@@ -140,7 +275,7 @@ pub fn Owner(comptime client: type) type {
         /// Stop the active copy and release all locally retained bytes.
         pub fn end(self: *Self, conn: *Connection) !void {
             const live = self.live orelse return;
-            if (conn.failure() == null) retireWire(conn, live) catch |err| {
+            if (conn.failure() == null) self.retireAll(conn, live) catch |err| {
                 conn.abandon(err);
                 self.freeLocal();
                 return err;
@@ -151,7 +286,180 @@ pub fn Owner(comptime client: type) type {
         /// A closed display has retired all wire resources.
         pub fn freeLocal(self: *Self) void {
             if (self.live) |live| if (live.buffer) |buffer| unmap(buffer.bytes);
+            if (self.cursor) |*cursor| {
+                if (cursor.buffer) |buffer| unmap(buffer.bytes);
+                cursor.forgetImage();
+            }
+            self.cursor = null;
             self.live = null;
+        }
+
+        fn retireAll(self: *Self, conn: *Connection, live: State) !void {
+            if (self.cursor) |*cursor| {
+                try discardCursorBuffer(conn, cursor);
+                try conn.clearListener(cursor.session);
+                try cursor.session.destroy(conn.requests());
+                try conn.clearListener(cursor.metadata);
+                try cursor.metadata.destroy(conn.requests());
+            }
+            try retireWire(conn, live);
+        }
+
+        /// Canceled cursor copies may still hold server storage. Drop the
+        /// buffer object and local map; never reuse that backing in a new copy.
+        fn discardCursorBuffer(conn: *Connection, cursor: *Cursor) !void {
+            if (cursor.frame) |frame| {
+                try conn.clearListener(frame);
+                try frame.destroy(conn.requests());
+                cursor.frame = null;
+            }
+            if (cursor.buffer) |buffer| {
+                try buffer.object.destroy(conn.requests());
+                unmap(buffer.bytes);
+                cursor.buffer = null;
+            }
+        }
+
+        fn onCursor(self: *Self, conn: *Connection, _: CursorSession, event: CursorSession.Event) !void {
+            const cursor = &self.cursor.?;
+            if (cursor.status == .stopped) return;
+            switch (event) {
+                .enter => {
+                    cursor.entered = true;
+                    cursor.position = null;
+                    cursor.changed();
+                },
+                .leave => {
+                    cursor.entered = false;
+                    cursor.position = null;
+                    cursor.pending_hotspot = null;
+                    cursor.hotspot = null;
+                    cursor.forgetImage();
+                    if (cursor.frame != null) {
+                        try discardCursorBuffer(conn, cursor);
+                        cursor.status = .ready;
+                    }
+                    cursor.changed();
+                },
+                .position => |position| {
+                    const next = [2]i32{ position.x, position.y };
+                    if (cursor.entered and (cursor.position == null or !std.meta.eql(cursor.position.?, next))) {
+                        cursor.position = next;
+                        cursor.changed();
+                    }
+                },
+                .hotspot => |hotspot| cursor.pending_hotspot = .{ hotspot.x, hotspot.y },
+            }
+        }
+
+        fn beginCursorConstraints(conn: *Connection, cursor: *Cursor) !void {
+            if (cursor.collecting) return;
+            // All offers belong to one batch, irrespective of event ordering.
+            // The previous map and pending frame cannot cross this epoch.
+            try discardCursorBuffer(conn, cursor);
+            cursor.forgetImage();
+            cursor.extent = null;
+            cursor.argb = false;
+            cursor.collecting = true;
+            cursor.status = .constraints;
+            cursor.changed();
+        }
+
+        fn onCursorSession(self: *Self, conn: *Connection, _: Session, event: Session.Event) !void {
+            const cursor = &self.cursor.?;
+            if (cursor.status == .stopped) return;
+            switch (event) {
+                .buffer_size => |size| {
+                    try beginCursorConstraints(conn, cursor);
+                    cursor.extent = .{ .width = size.width, .height = size.height };
+                },
+                .shm_format => |offer| {
+                    try beginCursorConstraints(conn, cursor);
+                    if (offer.format == .argb8888) cursor.argb = true;
+                },
+                .done => {
+                    if (!cursor.collecting or cursor.extent == null) {
+                        cursor.status = .stopped;
+                        cursor.changed();
+                        return;
+                    }
+                    cursor.collecting = false;
+                    const extent = cursor.extent.?;
+                    // Snowman has no bitmap constraints until the cursor is
+                    // first visible on this output. Keep the metadata alive.
+                    if (extent.width == 0 and extent.height == 0 and !cursor.argb) return;
+                    // zig-audit: acknowledge discard
+                    // reason: Validate constraint bounds now; the actual allocation applies caller limits too.
+                    _ = extent.layout(cursor_max_side, cursor_max_bytes) catch {
+                        cursor.status = .stopped;
+                        cursor.changed();
+                        return;
+                    };
+                    cursor.status = if (cursor.argb) .ready else .stopped;
+                    cursor.changed();
+                },
+                .stopped => {
+                    try discardCursorBuffer(conn, cursor);
+                    cursor.forgetImage();
+                    cursor.status = .stopped;
+                    cursor.changed();
+                },
+                .dmabuf_device, .dmabuf_format => try beginCursorConstraints(conn, cursor),
+            }
+        }
+
+        fn onCursorFrame(self: *Self, conn: *Connection, frame: Copy, event: Copy.Event) !void {
+            const cursor = &self.cursor.?;
+            if (cursor.frame == null or !std.meta.eql(cursor.frame.?, frame)) return error.CaptureInterrupted;
+            switch (event) {
+                .transform => |value| cursor.transform = value.transform,
+                .presentation_time => |value| cursor.time = timestamp(value.tv_sec_hi, value.tv_sec_lo, value.tv_nsec),
+                .damage => {},
+                .failed => |failure| {
+                    try frame.destroy(conn.requests());
+                    cursor.frame = null;
+                    try discardCursorBuffer(conn, cursor);
+                    cursor.forgetImage();
+                    cursor.status = switch (failure.reason) {
+                        .buffer_constraints, .unknown => .ready,
+                        else => .stopped,
+                    };
+                    cursor.changed();
+                },
+                .ready => {
+                    try frame.destroy(conn.requests());
+                    cursor.frame = null;
+                    const buffer = cursor.buffer.?;
+                    if (!cursor.entered or cursor.status != .copying or cursor.time == null or cursor.transform == null or (cursor.pending_hotspot == null and cursor.hotspot == null)) {
+                        cursor.forgetImage();
+                        cursor.status = .stopped;
+                        cursor.changed();
+                        return;
+                    }
+                    // The completed SHM frame may be overwritten by the next
+                    // request. Own one separate bounded copy for asynchronous
+                    // movement and shape updates, not a second capture socket.
+                    const bytes = if (cursor.image) |image| image.bytes else cursor.allocator.alloc(u8, buffer.bytes.len) catch {
+                        // A failed metadata allocation must not take the shared
+                        // shell display down with this optional capture lane.
+                        try discardCursorBuffer(conn, cursor);
+                        cursor.status = .stopped;
+                        cursor.changed();
+                        return;
+                    };
+                    @memcpy(bytes, buffer.bytes);
+                    if (cursor.pending_hotspot) |hotspot| cursor.hotspot = hotspot;
+                    cursor.pending_hotspot = null;
+                    cursor.image = .{
+                        .layout = buffer.layout,
+                        .transform = cursor.transform.?,
+                        .time = cursor.time.?,
+                        .bytes = bytes,
+                    };
+                    cursor.status = .ready;
+                    cursor.changed();
+                },
+            }
         }
 
         fn retireWire(conn: *Connection, live: State) !void {
