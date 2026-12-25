@@ -77,6 +77,12 @@ pub fn supportsRenderImport(physical: vk.VkPhysicalDevice, size: render.Extent, 
     return supportsUsage(physical, format, size, modifier, usage, vk.VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | vk.VK_FORMAT_FEATURE_TRANSFER_SRC_BIT, true);
 }
 
+/// Admit a writable imported packed image for a transfer, without
+/// requiring a render attachment or sampling capability.
+pub fn supportsCaptureDestination(physical: vk.VkPhysicalDevice, size: render.Extent, modifier: u64) Error!bool {
+    return supportsUsage(physical, format, size, modifier, vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT, vk.VK_FORMAT_FEATURE_TRANSFER_DST_BIT, true);
+}
+
 /// Admit the actual external image format, modifier and sampling usage.
 /// Export remains the independent opaque BGRA allocation contract.
 pub fn supportsImport(physical: vk.VkPhysicalDevice, image_format: vk.VkFormat, size: render.Extent, modifier: u64) Error!bool {
@@ -157,7 +163,12 @@ pub fn storageIdentity(fd: i32) Error!StorageIdentity {
 
 /// Each export image carries its own completion and temporary-import semaphore.
 pub const Image = struct {
+    /// Fixed allocation authority; local captures never enter FOREIGN,
+    /// and a one-shot imported destination never becomes a render target.
+    pub const Role = enum { external, local_capture_source, capture_destination };
+
     generation: u64,
+    role: Role = .external,
     info: owner.ExportInfo,
     storage: StorageIdentity = undefined,
     // Export once. Some drivers mint distinct DMA-BUF objects on repeated
@@ -183,8 +194,8 @@ pub const Image = struct {
 
     /// Allocate one exportable image for the explicit copy or raster role.
     /// A raster attachment uses the existing compatible render pass.
-    pub fn init(device: vk.VkDevice, pool: vk.VkCommandPool, properties: vk.VkPhysicalDeviceMemoryProperties, size: render.Extent, modifier: u64, budget: u64, generation: u64, pass: vk.VkRenderPass, composite: bool, imported: ?owner.DmaBufDestination) Error!Image {
-        var self: Image = .{ .generation = generation, .info = .{ .extent = size, .modifier = modifier, .stride = 0, .offset = 0, .allocation_bytes = 0, .fd_bytes = 0 } };
+    pub fn init(device: vk.VkDevice, pool: vk.VkCommandPool, properties: vk.VkPhysicalDeviceMemoryProperties, size: render.Extent, modifier: u64, budget: u64, generation: u64, pass: vk.VkRenderPass, composite: bool, imported: ?owner.DmaBufDestination, role: Role) Error!Image {
+        var self: Image = .{ .generation = generation, .role = role, .info = .{ .extent = size, .modifier = modifier, .stride = 0, .offset = 0, .allocation_bytes = 0, .fd_bytes = 0 } };
         errdefer self.deinit(device, pool);
         const mi: vk.VkImageDrmFormatModifierListCreateInfoEXT = .{ .sType = vk.VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT, .drmFormatModifierCount = 1, .pDrmFormatModifiers = &modifier };
         const plane: vk.VkSubresourceLayout = if (imported) |source| .{ .offset = source.offset, .rowPitch = source.stride } else .{};
@@ -200,7 +211,7 @@ pub const Image = struct {
         var memory_bits = req.memoryTypeBits;
         var bytes = req.size;
         if (imported) |source| {
-            std.debug.assert(pass != null);
+            std.debug.assert(pass != null or role == .capture_destination);
             self.storage = try storageIdentity(source.memory_fd);
             const end = linux.lseek(source.memory_fd, 0, linux.SEEK.END);
             if (linux.errno(end) != .SUCCESS or end == 0) return error.DescriptorFailure;
@@ -263,7 +274,7 @@ pub const Image = struct {
         if (imported) |source| {
             if (source.offset != self.info.offset or source.stride != self.info.stride) return error.InvalidStorage;
         }
-        try self.ensureSemaphores(device, true);
+        try self.ensureSemaphores(device, role != .local_capture_source);
         if (pass != null) {
             const view_info: vk.VkImageViewCreateInfo = .{
                 .sType = vk.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
@@ -466,11 +477,51 @@ pub const Image = struct {
         vk.vkCmdPipelineBarrier(command, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, null, 0, null, 1, &barrier);
     }
 
+    /// Record one exact borrowed destination write. Its imported backing
+    /// already belongs to FOREIGN, even on the first local occurrence.
+    /// Preserve the caller's pixels outside the admitted damage rectangles.
+    pub fn prepareCaptureCopy(self: *Image, family: u32, source: vk.VkImage, regions: []const render.Rect) Error!void {
+        std.debug.assert(self.role == .capture_destination and self.serial == null and self.copy_command != null);
+        try checked(vk.vkResetCommandBuffer(self.copy_command, 0));
+        const info: vk.VkCommandBufferBeginInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+        try checked(vk.vkBeginCommandBuffer(self.copy_command, &info));
+        var barrier: vk.VkImageMemoryBarrier = .{
+            .sType = vk.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .dstAccessMask = vk.VK_ACCESS_TRANSFER_WRITE_BIT,
+            .oldLayout = vk.VK_IMAGE_LAYOUT_GENERAL,
+            .newLayout = vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .srcQueueFamilyIndex = vk.VK_QUEUE_FAMILY_FOREIGN_EXT,
+            .dstQueueFamilyIndex = family,
+            .image = self.image,
+            .subresourceRange = .{ .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1 },
+        };
+        vk.vkCmdPipelineBarrier(self.copy_command, vk.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, null, 0, null, 1, &barrier);
+        for (regions) |rect| {
+            const offset: vk.VkOffset3D = .{ .x = rect.x, .y = rect.y, .z = 0 };
+            const copy: vk.VkImageCopy = .{
+                .srcSubresource = .{ .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1 },
+                .srcOffset = offset,
+                .dstSubresource = .{ .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1 },
+                .dstOffset = offset,
+                .extent = .{ .width = rect.width, .height = rect.height, .depth = 1 },
+            };
+            vk.vkCmdCopyImage(self.copy_command, source, vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, self.image, vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        }
+        barrier.srcAccessMask = vk.VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = 0;
+        barrier.oldLayout = vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        barrier.newLayout = vk.VK_IMAGE_LAYOUT_GENERAL;
+        barrier.srcQueueFamilyIndex = family;
+        barrier.dstQueueFamilyIndex = vk.VK_QUEUE_FAMILY_FOREIGN_EXT;
+        vk.vkCmdPipelineBarrier(self.copy_command, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, null, 0, null, 1, &barrier);
+        try checked(vk.vkEndCommandBuffer(self.copy_command));
+    }
+
     /// Direct raster first-use/FOREIGN reacquisition. The clear pass
     /// discards previous pixels; no preserve or external image read.
     pub fn acquireRender(self: *const Image, command: vk.VkCommandBuffer, family: u32) void {
         std.debug.assert(self.framebuffer != null);
-        if (self.serial == null) return;
+        if (self.role == .local_capture_source or self.serial == null) return;
         const barrier: vk.VkImageMemoryBarrier = .{
             .sType = vk.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
             .dstAccessMask = vk.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | vk.VK_ACCESS_INPUT_ATTACHMENT_READ_BIT,
@@ -486,6 +537,7 @@ pub const Image = struct {
 
     /// Release the directly rendered attachment to the foreign reader.
     pub fn releaseRender(self: *const Image, command: vk.VkCommandBuffer, family: u32) void {
+        if (self.role == .local_capture_source) return;
         const barrier: vk.VkImageMemoryBarrier = .{
             .sType = vk.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
             .srcAccessMask = vk.VK_ACCESS_MEMORY_WRITE_BIT,

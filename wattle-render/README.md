@@ -181,6 +181,48 @@ Shared-edge coverage and alpha-aware filtering intentionally differ from
 legacy SDL behavior. GPU textures, general rendering and presentation are
 not yet part of the public Renderer contract.
 
+## Local paired capture and external transfer
+
+A paired capture uses the existing direct raster allocation owner,
+not an import of its own exported storage. `createLocalCaptureSource`
+admits a fixed local-only role; `Frame.submitLocalExport` returns the
+exact produced `ExportWrite`. Producer completion can be exported
+for the reservations of sampled inputs, but the local source does not
+transfer ownership to FOREIGN, and its memory export and publication
+are refused. It stays in transfer-source layout after actual fence
+retirement. The caller holds this exact occurrence across presentation
+association and capture; retire it with `cancelExport` only after every
+capture completes. A superseded write cannot name new pixels. Visible
+published scanout remains a separate foreign occurrence and is never
+implicitly reacquired for a capture.
+
+The one-shot imported `importCaptureDestination` admits existing
+writable packed XR24 or premultiplied AR24 bytes through actual
+TRANSFER_DST external capability, allocation and binding. It is not
+fresh uninitialized storage. `queueCaptureCopy` requires a real,
+signaled borrowed sync-file from the exact destination's read/write
+reservation and the caller's exclusive write admission. A pending
+or invalid reservation refuses without an enqueue; the renderer does
+not block on other consumers. The actual queue transitions FOREIGN to
+writable transfer and back to FOREIGN. Only admitted nonoverlapping
+damage rectangles (up to 256, equal source/destination extent) are
+copied. After the real completion is observed, consume the producer
+completion for the caller's destination reservation and retire the
+unpublished one-shot imported binding with `cancelExport` and
+`destroyExport` before telling the external client it may read or
+reuse its allocation. The client owns its original storage.
+Unknown enqueue and timeout do not grant a release.
+
+`captureExport` reads a completed local capture to caller-owned typed
+packed rows, writes only admitted regions and preserves padding, and
+changes no caller bytes until the transfer fence and map succeed.
+Same-format XR24 or AR24 copies preserve pixel bytes; an AR24 source
+may drop alpha into XR24 (the X byte is ignored). XR24 to AR24 is
+refused rather than inventing opaque alpha from ignored bits.
+For opaque screen or clean capture, use AR24 with an opaque background;
+cursor AR24 retains its actual premultiplied fractional alpha. No
+additional sampling pass, implicit conversion or scanout borrow.
+
 ## Vulkan qualification
 
 Packed DMA-BUF admission separates allocation compatibility from the

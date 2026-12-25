@@ -410,6 +410,27 @@ pub const Renderer = opaque {
         return impl.gpu.createRenderExportFormat(size, modifier, format);
     }
 
+    /// Allocate a local-only pair using the existing raster export owner.
+    pub fn createLocalCaptureSource(self: *Renderer, size: render.Extent, modifier: u64, format: DmaBufFormat) vulkan.Error!ExportId {
+        const impl = self.state();
+        if (impl.active != null) return error.FrameActive;
+        try impl.requireIdle();
+        return impl.gpu.createLocalCaptureSource(size, modifier, format);
+    }
+
+    /// Check exact packed writable capture-destination transfer capability.
+    pub fn supportsCaptureDestination(self: *Renderer, format: DmaBufFormat, size: render.Extent, modifier: u64) vulkan.Error!bool {
+        return self.state().gpu.supportsCaptureDestination(format, size, modifier);
+    }
+
+    /// Admit one existing exclusively writable external client allocation.
+    pub fn importCaptureDestination(self: *Renderer, destination: DmaBufDestination) vulkan.Error!ExportId {
+        const impl = self.state();
+        if (impl.active != null) return error.FrameActive;
+        try impl.requireIdle();
+        return impl.gpu.importCaptureDestination(destination);
+    }
+
     /// Check exact imported raster-attachment capability.
     pub fn supportsRenderImport(self: *Renderer, size: render.Extent, modifier: u64) vulkan.Error!bool {
         return self.state().gpu.supportsRenderImport(size, modifier);
@@ -439,6 +460,23 @@ pub const Renderer = opaque {
         if (impl.active != null) return error.FrameActive;
         try impl.requireIdle();
         return impl.gpu.queueExport(id, release);
+    }
+
+    /// Copy an exact completed local source through the actual borrowed
+    /// destination reservation fence, preserving undamaged pixels.
+    pub fn queueCaptureCopy(self: *Renderer, source: ExportWrite, destination: ExportId, acquire_fd: i32, regions: []const render.Rect) vulkan.Error!ExportWrite {
+        const impl = self.state();
+        if (impl.active != null) return error.FrameActive;
+        try impl.requireIdle();
+        return impl.gpu.queueCaptureCopy(source, destination, acquire_fd, regions);
+    }
+
+    /// Read exact local source pixels into the typed caller-owned rows.
+    pub fn captureExport(self: *Renderer, source: ExportWrite, target: render.Target, format: DmaBufFormat, regions: []const render.Rect) vulkan.Error!void {
+        const impl = self.state();
+        if (impl.active != null) return error.FrameActive;
+        try impl.requireIdle();
+        return impl.gpu.captureExport(source, target, format, regions);
     }
 
     /// Export one exact completion sync-file.
@@ -681,6 +719,16 @@ pub const Frame = struct {
         const impl = try self.recording();
         if (impl.pending_serial != null) return error.GpuBusy;
         const write = try impl.active.?.list.?.submitExport(id, release);
+        impl.active = null;
+        return write;
+    }
+
+    /// Submit the paired local raster occurrence, with no storage
+    /// publication. The producer completion remains separately observable.
+    pub fn submitLocalExport(self: Frame, id: ExportId) vulkan.Error!ExportWrite {
+        const impl = try self.recording();
+        if (impl.pending_serial != null) return error.GpuBusy;
+        const write = try impl.active.?.list.?.submitLocalExport(id);
         impl.active = null;
         return write;
     }

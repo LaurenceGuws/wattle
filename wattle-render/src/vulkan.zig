@@ -236,12 +236,16 @@ pub const DmaBufBinding = struct {
     }
 };
 
-/// Fresh, uninitialized packed XRGB8888 allocation supplied by the
-/// external owner. No prior GPU or foreign access may be in flight.
-/// Caller lends exclusive writable ownership until destroyExport returns;
-/// after each publication the exact ordinary external release is required.
-/// The memory descriptor is borrowed; Vulkan consumes only a duplicate.
+/// A packed writable external allocation supplied by its owner.
+/// importRenderExport requires fresh uninitialized XR24 storage; a
+/// one-shot importCaptureDestination retains existing XR24/AR24 pixels.
+/// For capture, exclusive writable admission and the exact implicit
+/// reservation are independent of allocation import. The memory
+/// descriptor is borrowed; Vulkan consumes only a duplicate.
 pub const DmaBufDestination = struct {
+    /// Direct raster imports retain the default opaque XR24 contract;
+    /// capture destinations explicitly name XR24 or premultiplied AR24.
+    format: DmaBufFormat = .xrgb8888,
     render_device: u64,
     extent: render.Extent,
     modifier: u64,
@@ -4050,19 +4054,12 @@ pub const Offscreen = opaque {
         try self.requireIdle();
         const impl = self.state();
         if (impl.list != null) return error.FrameActive;
+        if (destination.format != .xrgb8888) return error.FormatUnavailable;
         if (destination.render_device != (try self.dmabufDevice()).render) return error.WrongOwner;
         if (!try self.supportsRenderImport(destination.extent, destination.modifier)) return error.FormatUnavailable;
         if (destination.stride < @as(u64, destination.extent.width) * 4) return error.InvalidStride;
-        const storage = try export_image.storageIdentity(destination.memory_fd);
-        for (impl.resources.slots) |slot| {
-            if (slot) |resource| if (resource.foreign) |foreign| {
-                if (std.meta.eql(foreign.storage, storage)) return error.AliasedStorage;
-            };
-        }
-        for (impl.exports) |slot| {
-            if (slot) |entry| if (std.meta.eql(entry.storage, storage)) return error.AliasedStorage;
-        }
-        return self.createExportImage(destination.extent, destination.modifier, impl.pass, destination, .xrgb8888);
+        try self.checkDestinationStorage(destination.memory_fd);
+        return self.createExportImage(destination.extent, destination.modifier, impl.pass, destination, .xrgb8888, .external);
     }
 
     /// Allocate an independently sized exportable raster attachment
@@ -4076,15 +4073,62 @@ pub const Offscreen = opaque {
         try self.requireIdle();
         if (self.state().list != null) return error.FrameActive;
         if (!try self.supportsRenderExportFormat(size, modifier, pixel_format)) return error.FormatUnavailable;
-        return self.createExportImage(size, modifier, self.state().pass, null, pixel_format);
+        return self.createExportImage(size, modifier, self.state().pass, null, pixel_format, .external);
     }
 
     /// Allocate a separate copy destination inside the existing allocation budget.
     pub fn createExport(self: *Offscreen, size: render.Extent, modifier: u64) Error!ExportId {
-        return self.createExportImage(size, modifier, null, null, .xrgb8888);
+        return self.createExportImage(size, modifier, null, null, .xrgb8888, .external);
     }
 
-    fn createExportImage(self: *Offscreen, size: render.Extent, modifier: u64, pass: vk.VkRenderPass, imported: ?DmaBufDestination, pixel_format: DmaBufFormat) Error!ExportId {
+    /// Allocate an explicitly local paired capture source in the same
+    /// direct raster slot owner. Its storage is never published externally.
+    pub fn createLocalCaptureSource(self: *Offscreen, size: render.Extent, modifier: u64, pixel_format: DmaBufFormat) Error!ExportId {
+        if (!try self.supportsRenderExportFormat(size, modifier, pixel_format)) return error.FormatUnavailable;
+        return self.createExportImage(size, modifier, self.state().pass, null, pixel_format, .local_capture_source);
+    }
+
+    /// Admit the exact transfer-destination modifier for an existing
+    /// caller-owned packed DMA-BUF. No rendering capability is required.
+    pub fn supportsCaptureDestination(self: *Offscreen, pixel_format: DmaBufFormat, size: render.Extent, modifier: u64) Error!bool {
+        if (comptime !dmabuf_enabled) return error.PresentationUnavailable;
+        const impl = self.state();
+        if (impl.device.export_device == null or impl.options.compute_tiles or pixel_format == .abgr8888_premultiplied) return false;
+        try size.validate();
+        if (size.width > max_sample_side or size.height > max_sample_side) return error.InvalidExtent;
+        return export_image.supportsCaptureDestination(impl.device.physical, size, modifier);
+    }
+
+    /// Import a one-shot writable capture destination. Unlike fresh raster
+    /// imports, this backing already belongs to FOREIGN and retains pixels.
+    /// Caller holds exclusive write admission; queueCaptureCopy requires
+    /// the actual borrowed destination reservation sync-file.
+    pub fn importCaptureDestination(self: *Offscreen, destination: DmaBufDestination) Error!ExportId {
+        if (comptime !dmabuf_enabled) return error.PresentationUnavailable;
+        const impl = self.state();
+        try self.requireIdle();
+        if (impl.list != null) return error.FrameActive;
+        if (destination.render_device != (try self.dmabufDevice()).render) return error.WrongOwner;
+        if (!try self.supportsCaptureDestination(destination.format, destination.extent, destination.modifier)) return error.FormatUnavailable;
+        if (destination.stride < @as(u64, destination.extent.width) * 4) return error.InvalidStride;
+        try self.checkDestinationStorage(destination.memory_fd);
+        return self.createExportImage(destination.extent, destination.modifier, null, destination, destination.format, .capture_destination);
+    }
+
+    fn checkDestinationStorage(self: *Offscreen, memory_fd: i32) Error!void {
+        const impl = self.state();
+        const storage = try export_image.storageIdentity(memory_fd);
+        for (impl.resources.slots) |slot| {
+            if (slot) |resource| if (resource.foreign) |foreign| {
+                if (std.meta.eql(foreign.storage, storage)) return error.AliasedStorage;
+            };
+        }
+        for (impl.exports) |slot| {
+            if (slot) |entry| if (std.meta.eql(entry.storage, storage)) return error.AliasedStorage;
+        }
+    }
+
+    fn createExportImage(self: *Offscreen, size: render.Extent, modifier: u64, pass: vk.VkRenderPass, imported: ?DmaBufDestination, pixel_format: DmaBufFormat, role: export_image.Image.Role) Error!ExportId {
         if (comptime !dmabuf_enabled) return error.PresentationUnavailable;
         const impl = self.state();
         try self.requireIdle();
@@ -4092,19 +4136,19 @@ pub const Offscreen = opaque {
         if (impl.device.export_device == null) return error.PresentationUnavailable;
         if (impl.export_count == impl.exports.len) return error.ExportLimit;
         if (impl.next_export_generation == std.math.maxInt(u64)) return error.IdentityExhausted;
-        if (pass == null and !try self.supportsExport(size, modifier)) return error.FormatUnavailable;
+        if (pass == null and imported == null and !try self.supportsExport(size, modifier)) return error.FormatUnavailable;
         if (impl.textureAllocationCount() + impl.target_count + impl.export_count + 2 > impl.device.properties.limits.maxMemoryAllocationCount) return error.MemoryBudget;
         const slot: u32 = for (impl.exports, 0..) |entry, i| {
             if (entry == null) break @intCast(i);
         } else return error.ExportLimit;
         const generation = impl.next_export_generation;
         impl.discardIdleImports();
-        var entry = export_image.Image.init(impl.device.logical, impl.pool, impl.device.memory, size, modifier, impl.targetBudget(), generation, pass, impl.options.composite, imported) catch |err| {
+        var entry = export_image.Image.init(impl.device.logical, impl.pool, impl.device.memory, size, modifier, impl.targetBudget(), generation, pass, impl.options.composite, imported, role) catch |err| {
             if (err == error.DeviceLost) impl.failed = true;
             return err;
         };
         errdefer entry.deinit(impl.device.logical, impl.pool);
-        if (pixel_format == .argb8888_premultiplied) {
+        if (pass != null and pixel_format == .argb8888_premultiplied) {
             impl.sampling.admitAlpha(impl.device.logical, impl.pass, impl.options.mapping_coordinates != 0) catch |err| {
                 if (err == error.DeviceLost) impl.failed = true;
                 return err;
@@ -4127,6 +4171,7 @@ pub const Offscreen = opaque {
     pub fn exportMemory(self: *Offscreen, id: ExportId) Error!ExportMemory {
         const impl = self.state();
         const entry = try impl.lookupExport(id);
+        if (entry.role != .external) return error.PresentationUnavailable;
         return .{ .info = entry.info, .fd = try entry.memoryFd() };
     }
 
@@ -4139,7 +4184,7 @@ pub const Offscreen = opaque {
         try self.requireIdle();
         if (impl.list != null) return error.FrameActive;
         const entry = try impl.lookupExport(id);
-        if (entry.framebuffer != null) return error.PresentationUnavailable;
+        if (entry.role != .external or entry.framebuffer != null) return error.PresentationUnavailable;
         if (!impl.target().ready) return error.ImageUnavailable;
         if (!std.meta.eql(entry.info.extent, impl.target().extent)) return error.InvalidExtent;
         try entry.checkRelease(id, release);
@@ -4160,18 +4205,75 @@ pub const Offscreen = opaque {
             if (err == error.DeviceLost) impl.failed = true;
             return err;
         };
-        return self.queueExportWrite(id, entry, release, entry.copy_command, serial);
+        return self.queueExportWrite(id, entry, if (release) |receipt| receipt.fd else null, entry.copy_command, serial);
     }
 
-    fn queueExportWrite(self: *Offscreen, id: ExportId, entry: *export_image.Image, release: ?ExportRelease, command: vk.VkCommandBuffer, serial: u64) Error!ExportWrite {
+    fn captureFormat(source: DmaBufFormat, destination: DmaBufFormat) Error!void {
+        if (source == .abgr8888_premultiplied or destination == .abgr8888_premultiplied or
+            (source == .xrgb8888 and destination == .argb8888_premultiplied)) return error.FormatMismatch;
+    }
+
+    fn captureRegions(extent: render.Extent, regions: []const render.Rect) Error!void {
+        if (regions.len == 0) return error.InvalidSourceRegion;
+        if (regions.len > 256) return error.CommandBudget;
+        for (regions, 0..) |region, i| {
+            // zig-audit: acknowledge discard
+            // reason: Validate the exact nonempty crop; no clipping is implied.
+            _ = try extent.crop(region);
+            for (regions[0..i]) |prior| if (region.intersect(prior) != null) return error.InvalidSourceRegion;
+        }
+    }
+
+    fn captureSource(self: *Offscreen, write: ExportWrite) Error!*export_image.Image {
+        const impl = self.state();
+        try self.requireIdle();
+        if (impl.list != null) return error.FrameActive;
+        const entry = try impl.lookupExport(write.image);
+        try entry.checkWrite(write);
+        if (entry.role != .local_capture_source) return error.PresentationUnavailable;
+        // requireIdle proves the exact producer fence already retired;
+        // the local-only image remains in TRANSFER_SRC_OPTIMAL.
+        return entry;
+    }
+
+    /// Copy an exact completed local capture occurrence into an existing
+    /// client allocation. A real signaled implicit-reservation sync-file
+    /// is required. No queue wait on an unresolved producer/consumer.
+    /// Both source and destination stay owned until the exact write retires.
+    pub fn queueCaptureCopy(self: *Offscreen, source: ExportWrite, destination: ExportId, acquire_fd: i32, regions: []const render.Rect) Error!ExportWrite {
+        if (comptime !dmabuf_enabled) return error.PresentationUnavailable;
+        const impl = self.state();
+        const input = try self.captureSource(source);
+        const entry = try impl.lookupExport(destination);
+        if (std.meta.eql(input.storage, entry.storage)) return error.AliasedStorage;
+        if (entry.role != .capture_destination or entry.serial != null or entry.phase != .idle) return error.PresentationUnavailable;
+        if (!std.meta.eql(input.info.extent, entry.info.extent)) return error.InvalidExtent;
+        try captureFormat(input.info.format, entry.info.format);
+        try captureRegions(input.info.extent, regions);
+        if (acquire_fd < 0) return error.DescriptorFailure;
+        try export_image.requireSignaled(acquire_fd);
+        if (impl.next_export_serial == std.math.maxInt(u64)) return error.IdentityExhausted;
+        const serial = impl.next_export_serial;
+        entry.ensureSemaphores(impl.device.logical, true) catch |err| {
+            if (err == error.DeviceLost) impl.failed = true;
+            return err;
+        };
+        entry.prepareCaptureCopy(impl.device.family, input.image, regions) catch |err| {
+            if (err == error.DeviceLost) impl.failed = true;
+            return err;
+        };
+        return self.queueExportWrite(destination, entry, acquire_fd, entry.copy_command, serial);
+    }
+
+    fn queueExportWrite(self: *Offscreen, id: ExportId, entry: *export_image.Image, acquire_fd: ?i32, command: vk.VkCommandBuffer, serial: u64) Error!ExportWrite {
         const impl = self.state();
         try impl.checkExportResult(vk.vkResetFences(impl.device.logical, 1, &impl.fence));
-        if (release) |receipt| entry.importRelease(impl.device.logical, receipt.fd) catch |err| {
+        if (acquire_fd) |fd| entry.importRelease(impl.device.logical, fd) catch |err| {
             entry.discardReuse(impl.device.logical);
             if (err == error.DeviceLost) impl.failed = true;
             return err;
         };
-        const waits = impl.readWaits(if (release != null) entry.reuse else null, impl.list != null);
+        const waits = impl.readWaits(if (acquire_fd != null) entry.reuse else null, impl.list != null);
         const submission: vk.VkSubmitInfo = .{
             .sType = vk.VK_STRUCTURE_TYPE_SUBMIT_INFO,
             .waitSemaphoreCount = waits.count,
@@ -4187,7 +4289,7 @@ pub const Offscreen = opaque {
                 // vkQueueSubmit guarantees no queued use and unchanged
                 // resources on allocation refusal. Retire only the
                 // unused temporary semaphore payload, not the image.
-                error.HostMemoryExhausted, error.DeviceMemoryExhausted => if (release != null) entry.discardReuse(impl.device.logical),
+                error.HostMemoryExhausted, error.DeviceMemoryExhausted => if (acquire_fd != null) entry.discardReuse(impl.device.logical),
                 // Unknown enqueue: preserve the objects and refuse
                 // future execution. No blind destruction.
                 else => impl.failed = true,
@@ -4244,6 +4346,7 @@ pub const Offscreen = opaque {
         const impl = self.state();
         const entry = try impl.lookupExport(write.image);
         try entry.checkWrite(write);
+        if (entry.role != .external) return error.PresentationUnavailable;
         if (entry.phase != .ready) return error.ExportCompletionRequired;
         entry.phase = .published;
     }
@@ -4361,12 +4464,32 @@ pub const Offscreen = opaque {
         if (impl.failed) return error.BackendFailed;
         if (impl.pending != .none or impl.wsiBusy()) return error.GpuBusy;
         if (!impl.target().ready) return error.ImageUnavailable;
+        return self.readCaptureImage(impl.target().image.handle, extent, target, &.{extent.bounds()});
+    }
+
+    /// Read the exact completed local capture occurrence into caller-owned
+    /// packed XR24 or AR24 rows. Only the admitted damage and no padding is
+    /// written. AR24 to XR24 ignores X; XR24 to AR24 is not a conversion.
+    pub fn captureExport(self: *Offscreen, source: ExportWrite, target: render.Target, pixel_format: DmaBufFormat, regions: []const render.Rect) Error!void {
+        if (comptime !dmabuf_enabled) return error.PresentationUnavailable;
+        const entry = try self.captureSource(source);
+        try captureFormat(entry.info.format, pixel_format);
+        try captureRegions(entry.info.extent, regions);
+        try target.validate();
+        if (target.width_px != entry.info.extent.width or target.height_px != entry.info.extent.height) return error.InvalidExtent;
+        return self.readCaptureImage(entry.image, entry.info.extent, target, regions);
+    }
+
+    fn readCaptureImage(self: *Offscreen, image: vk.VkImage, extent: render.Extent, target: render.Target, regions: []const render.Rect) Error!void {
+        const impl = self.state();
+        const bytes = @as(u64, extent.width) * extent.height * 4;
+        if (bytes > impl.transfer.capacity) return error.MemoryBudget;
         try impl.begin();
         const copy: vk.VkBufferImageCopy = .{
             .imageSubresource = .{ .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1 },
             .imageExtent = .{ .width = extent.width, .height = extent.height, .depth = 1 },
         };
-        vk.vkCmdCopyImageToBuffer(impl.command, impl.target().image.handle, vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, impl.transfer.buffer, 1, &copy);
+        vk.vkCmdCopyImageToBuffer(impl.command, image, vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, impl.transfer.buffer, 1, &copy);
         const barrier: vk.VkBufferMemoryBarrier = .{
             .sType = vk.VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
             .srcAccessMask = vk.VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -4374,24 +4497,29 @@ pub const Offscreen = opaque {
             .srcQueueFamilyIndex = vk.VK_QUEUE_FAMILY_IGNORED,
             .dstQueueFamilyIndex = vk.VK_QUEUE_FAMILY_IGNORED,
             .buffer = impl.transfer.buffer,
-            .size = impl.target().payload_bytes,
+            .size = bytes,
         };
         vk.vkCmdPipelineBarrier(impl.command, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_PIPELINE_STAGE_HOST_BIT, 0, 0, null, 1, &barrier, 0, null);
         try impl.submit(.readback);
         // zig-audit: acknowledge anyopaque
         // reason: Vulkan returns the host-visible allocation through its void** ABI.
         var mapped: ?*anyopaque = null;
-        checked(vk.vkMapMemory(impl.device.logical, impl.transfer.memory, 0, impl.target().payload_bytes, 0, &mapped)) catch |err| {
+        checked(vk.vkMapMemory(impl.device.logical, impl.transfer.memory, 0, bytes, 0, &mapped)) catch |err| {
             if (err == error.DeviceLost) impl.failed = true;
             return err;
         };
         defer vk.vkUnmapMemory(impl.device.logical, impl.transfer.memory);
         // zig-audit: acknowledge ptr_cast
-        // reason: The mapped coherent range is exactly payload_bytes readable bytes.
+        // reason: The mapped coherent range is exactly bytes readable bytes.
         const source: [*]const u8 = @ptrCast(mapped orelse return error.VulkanFailure);
         const row_bytes = @as(usize, extent.width) * 4;
-        for (0..extent.height) |row| {
-            @memcpy(target.pixels[row * target.stride_bytes ..][0..row_bytes], source[row * row_bytes ..][0..row_bytes]);
+        for (regions) |region| {
+            const x = @as(usize, @intCast(region.x)) * 4;
+            const y: usize = @intCast(region.y);
+            const count = @as(usize, region.width) * 4;
+            for (y..y + region.height) |row| {
+                @memcpy(target.pixels[row * target.stride_bytes + x ..][0..count], source[row * row_bytes + x ..][0..count]);
+            }
         }
     }
 };
@@ -4647,6 +4775,17 @@ pub const Recording = struct {
     /// storage. No intermediate image, copy command or readback. A
     /// pending consumer release refuses instead of blocking our queue.
     pub fn submitExport(self: Recording, id: ExportId, release: ?ExportRelease) Error!ExportWrite {
+        return self.submitRasterExport(id, release, .external);
+    }
+
+    /// Submit a paired local capture occurrence without external storage
+    /// publication or ownership transfer. Completion may still be exported
+    /// to the implicit reservations of the sampled inputs.
+    pub fn submitLocalExport(self: Recording, id: ExportId) Error!ExportWrite {
+        return self.submitRasterExport(id, null, .local_capture_source);
+    }
+
+    fn submitRasterExport(self: Recording, id: ExportId, release: ?ExportRelease, role: export_image.Image.Role) Error!ExportWrite {
         const impl = try self.live();
         try self.owner.requireIdle();
         if (comptime !dmabuf_enabled) return error.PresentationUnavailable;
@@ -4655,7 +4794,7 @@ pub const Recording = struct {
         if (active.load == null or active.load.? != .clear or impl.cold.used != 0 or active.upload != null) return error.ImageUnavailable;
         if (active.coordinates > impl.options.mapping_coordinates) return error.MappingBudget;
         const entry = try impl.lookupExport(id);
-        if (entry.framebuffer == null) return error.PresentationUnavailable;
+        if (entry.framebuffer == null or entry.role != role) return error.PresentationUnavailable;
         const selected = active.export_id orelse return error.PresentationUnavailable;
         if (!std.meta.eql(selected, id)) return error.StaleExport;
         if (!std.meta.eql(entry.info.extent, active.extent)) return error.InvalidExtent;
@@ -4673,7 +4812,7 @@ pub const Recording = struct {
         errdefer if (!impl.failed and impl.options.composite) impl.bindTarget(impl.target().image.view, impl.transfer, false);
         try recordRaster(impl, entry);
         try impl.checkExportResult(vk.vkEndCommandBuffer(impl.command));
-        const write = try self.owner.queueExportWrite(id, entry, release, impl.command, serial);
+        const write = try self.owner.queueExportWrite(id, entry, if (release) |receipt| receipt.fd else null, impl.command, serial);
         impl.list = null;
         return write;
     }
@@ -5346,6 +5485,400 @@ test "foreign raster grant retains original backing until exact read retirement"
     try producer.cancelExport(cancelled);
     try producer.destroyExport(id, null);
     try std.testing.expectEqualDeep(internal_extent, producer.targetExtent());
+}
+
+// Independent test-only real producer: a bounded transfer command
+// executes on the selected device and exports its actual pending fence.
+// Do not use host VkEvents (not valid to signal after queue submission)
+// or a deferred timeline submit (RADV may wait for signal before export).
+const CaptureFenceWork = struct {
+    const buffer_bytes = 32 * 1024 * 1024;
+    const fills = 256;
+    device: vk.VkDevice = null,
+    queue: vk.VkQueue = null,
+    buffer: vk.VkBuffer = null,
+    memory: vk.VkDeviceMemory = null,
+    pool: vk.VkCommandPool = null,
+    command: vk.VkCommandBuffer = null,
+    fence: vk.VkFence = null,
+    fd: i32 = -1,
+    submitted: bool = false,
+
+    fn open(self: *CaptureFenceWork, device: *const Device) !void {
+        errdefer self.deinit();
+        const fence_query: vk.VkPhysicalDeviceExternalFenceInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_FENCE_INFO, .handleType = vk.VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT };
+        var fence_properties: vk.VkExternalFenceProperties = .{ .sType = vk.VK_STRUCTURE_TYPE_EXTERNAL_FENCE_PROPERTIES };
+        vk.vkGetPhysicalDeviceExternalFenceProperties(device.physical, &fence_query, &fence_properties);
+        if (fence_properties.externalFenceFeatures & vk.VK_EXTERNAL_FENCE_FEATURE_EXPORTABLE_BIT == 0) return error.PresentationUnavailable;
+        const priority: f32 = 0;
+        const queue_info: vk.VkDeviceQueueCreateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = device.family, .queueCount = 1, .pQueuePriorities = &priority };
+        const extensions = [_][*c]const u8{vk.VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME};
+        const device_info: vk.VkDeviceCreateInfo = .{
+            .sType = vk.VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            .queueCreateInfoCount = 1,
+            .pQueueCreateInfos = &queue_info,
+            .enabledExtensionCount = extensions.len,
+            .ppEnabledExtensionNames = &extensions,
+        };
+        try checked(vk.vkCreateDevice(device.physical, &device_info, null, &self.device));
+        vk.vkGetDeviceQueue(self.device, device.family, 0, &self.queue);
+        const buffer_info: vk.VkBufferCreateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = buffer_bytes, .usage = vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT, .sharingMode = vk.VK_SHARING_MODE_EXCLUSIVE };
+        try checked(vk.vkCreateBuffer(self.device, &buffer_info, null, &self.buffer));
+        var requirements: vk.VkMemoryRequirements = undefined;
+        vk.vkGetBufferMemoryRequirements(self.device, self.buffer, &requirements);
+        if (requirements.size > buffer_bytes * 2) return error.MemoryBudget;
+        const allocation: vk.VkMemoryAllocateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = requirements.size, .memoryTypeIndex = try device.memoryType(requirements.memoryTypeBits, vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) };
+        try checked(vk.vkAllocateMemory(self.device, &allocation, null, &self.memory));
+        try checked(vk.vkBindBufferMemory(self.device, self.buffer, self.memory, 0));
+        const pool_info: vk.VkCommandPoolCreateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = device.family };
+        try checked(vk.vkCreateCommandPool(self.device, &pool_info, null, &self.pool));
+        const command_info: vk.VkCommandBufferAllocateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = self.pool, .level = vk.VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
+        try checked(vk.vkAllocateCommandBuffers(self.device, &command_info, &self.command));
+        const begin: vk.VkCommandBufferBeginInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+        try checked(vk.vkBeginCommandBuffer(self.command, &begin));
+        const barrier: vk.VkMemoryBarrier = .{ .sType = vk.VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = vk.VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = vk.VK_ACCESS_TRANSFER_WRITE_BIT };
+        for (0..fills) |i| {
+            if (i != 0) vk.vkCmdPipelineBarrier(self.command, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier, 0, null, 0, null);
+            vk.vkCmdFillBuffer(self.command, self.buffer, 0, buffer_bytes, @intCast(i));
+        }
+        try checked(vk.vkEndCommandBuffer(self.command));
+        const export_info: vk.VkExportFenceCreateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO, .handleTypes = vk.VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT };
+        const fence_info: vk.VkFenceCreateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .pNext = &export_info };
+        try checked(vk.vkCreateFence(self.device, &fence_info, null, &self.fence));
+        // zig-audit: acknowledge ptr_cast
+        // reason: Resolve only this independent device's actual fence export.
+        const export_fd: vk.PFN_vkGetFenceFdKHR = @ptrCast(vk.vkGetDeviceProcAddr(self.device, "vkGetFenceFdKHR"));
+        const export_call = export_fd orelse return error.PresentationUnavailable;
+        const submission: vk.VkSubmitInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &self.command };
+        try checked(vk.vkQueueSubmit(self.queue, 1, &submission, self.fence));
+        self.submitted = true;
+        const get: vk.VkFenceGetFdInfoKHR = .{ .sType = vk.VK_STRUCTURE_TYPE_FENCE_GET_FD_INFO_KHR, .fence = self.fence, .handleType = vk.VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT };
+        try checked(export_call(self.device, &get, &self.fd));
+        if (self.fd < 0 or try export_image.syncFileReady(self.fd)) return error.SourceNotReady;
+    }
+
+    fn wait(self: *CaptureFenceWork) Error!void {
+        const linux = std.os.linux;
+        var polls = [_]linux.pollfd{.{ .fd = self.fd, .events = linux.POLL.IN, .revents = 0 }};
+        const rc = linux.poll(&polls, polls.len, 5000);
+        if (linux.errno(rc) != .SUCCESS or rc == 0 or !try export_image.syncFileReady(self.fd)) return error.GpuTimeout;
+        try checked(vk.vkQueueWaitIdle(self.queue));
+        self.submitted = false;
+    }
+
+    fn deinit(self: *CaptureFenceWork) void {
+        const linux = std.os.linux;
+        if (self.submitted) checked(vk.vkQueueWaitIdle(self.queue)) catch |err| std.debug.panic("capture fence work retirement: {t}", .{err});
+        if (self.fd >= 0) {
+            // zig-audit: acknowledge discard
+            // reason: Close the test's actual producer sync-file descriptor.
+            _ = linux.close(self.fd);
+        }
+        if (self.fence != null) vk.vkDestroyFence(self.device, self.fence, null);
+        if (self.pool != null) vk.vkDestroyCommandPool(self.device, self.pool, null);
+        if (self.buffer != null) vk.vkDestroyBuffer(self.device, self.buffer, null);
+        if (self.memory != null) vk.vkFreeMemory(self.device, self.memory, null);
+        if (self.device != null) vk.vkDestroyDevice(self.device, null);
+        self.* = .{};
+    }
+};
+
+fn captureReservationForTest(memory_fd: i32, completion: i32) !i32 {
+    const linux = std.os.linux;
+    const Sync = extern struct { flags: u32, fd: i32 };
+    // Attach the actual producer write fence, when it was an owned FD.
+    // A Vulkan -1 completion is the driver's already-signaled result.
+    if (completion >= 0) {
+        var imported: Sync = .{ .flags = 2, .fd = completion };
+        const rc = linux.ioctl(memory_fd, linux.IOCTL.IOW('b', 3, Sync), @intFromPtr(&imported));
+        if (linux.errno(rc) != .SUCCESS) return error.DescriptorFailure;
+    }
+    var exported: Sync = .{ .flags = 3, .fd = -1 };
+    const rc = linux.ioctl(memory_fd, linux.IOCTL.IOWR('b', 2, Sync), @intFromPtr(&exported));
+    if (linux.errno(rc) != .SUCCESS or exported.fd < 0) return error.DescriptorFailure;
+    return exported.fd;
+}
+
+test "local paired capture uses exact completed source and preserves destination damage and alpha" {
+    if (comptime !dmabuf_enabled or !@import("executor_selection").hardware_tests) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const extent: render.Extent = .{ .width = 64, .height = 48 };
+    var admission = try directExportProofAdmission(extent, true);
+    admission.config.max_images = 4;
+    admission.config.max_imports = 1;
+    const options: Options = .{
+        .extent = extent,
+        .max_allocation_bytes = 32 * 1024 * 1024,
+        .max_commands = 8,
+        .max_textures = 2,
+        .max_texture_bytes = 64 * 48 * 4,
+        .composite = true,
+        .mapping_coordinates = 128,
+        .dmabuf = admission.config,
+    };
+    const capture = try Offscreen.init(std.testing.allocator, options);
+    defer capture.deinit() catch |err| std.debug.panic("capture owner retirement: {t}", .{err});
+    const client = try Offscreen.init(std.testing.allocator, options);
+    defer client.deinit() catch |err| std.debug.panic("client owner retirement: {t}", .{err});
+    const reader = try Offscreen.init(std.testing.allocator, options);
+    defer reader.deinit() catch |err| std.debug.panic("capture reader retirement: {t}", .{err});
+    var modifiers: [256]u64 = undefined;
+    const supported = try capture.importModifiers(.argb8888_premultiplied, extent, &modifiers);
+    const modifier = for (supported) |candidate| {
+        if (try capture.supportsRenderExportFormat(extent, candidate, .argb8888_premultiplied) and
+            try capture.supportsCaptureDestination(.argb8888_premultiplied, extent, candidate) and
+            try capture.supportsImport(.xrgb8888, extent, candidate)) break candidate;
+    } else return error.SkipZigTest;
+    const full = [_]render.Rect{extent.bounds()};
+    const damaged: render.Rect = .{ .x = 11, .y = 7, .width = 23, .height = 13 };
+    const damage = [_]render.Rect{damaged};
+    const black: render.Rgb = .{ .red = 0, .green = 0, .blue = 0 };
+    const background: render.Rgb = .{ .red = 17, .green = 67, .blue = 137 };
+    const screen: render.Rgb = .{ .red = 149, .green = 73, .blue = 19 };
+    const visible = try capture.createRenderExport(extent, modifier);
+    const visible_list = try capture.beginExportList(visible);
+    try visible_list.clear(black);
+    const visible_write = try visible_list.submitExport(visible, null);
+    const visible_completion = try capture.exportCompletion(visible_write);
+    defer if (visible_completion >= 0) {
+        // zig-audit: acknowledge discard
+        // reason: Close retires this owned producer completion.
+        _ = linux.close(visible_completion);
+    };
+    try capture.finishExport(visible_write);
+    try capture.publishExport(visible_write);
+    // The fixture keeps this published occurrence held throughout all
+    // captures, like a scanout slot. It never actually gives a foreign
+    // reader the backing, so the final explicit release is locally known.
+    defer capture.destroyExport(visible, .{ .write = visible_write, .fd = -1 }) catch |err| std.debug.panic("visible retirement: {t}", .{err});
+
+    const local = try capture.createLocalCaptureSource(extent, modifier, .argb8888_premultiplied);
+    defer capture.destroyExport(local, null) catch |err| std.debug.panic("local slot retirement: {t}", .{err});
+    try std.testing.expectError(error.PresentationUnavailable, capture.exportMemory(local));
+    // Private fixture access to the owner's exact duplicate demonstrates
+    // refusal by DMA-BUF storage identity rather than merely ExportId.
+    const local_info = try capture.exportInfo(local);
+    const alias_fd = try (try capture.state().lookupExport(local)).memoryFd();
+    defer {
+        // zig-audit: acknowledge discard
+        // reason: The fixture-owned alias is never passed to a foreign reader.
+        _ = linux.close(alias_fd);
+    }
+    try std.testing.expectError(error.AliasedStorage, capture.importCaptureDestination(.{
+        .format = .argb8888_premultiplied,
+        .render_device = (try capture.dmabufDevice()).render,
+        .extent = extent,
+        .modifier = modifier,
+        .stride = local_info.stride,
+        .offset = local_info.offset,
+        .memory_fd = alias_fd,
+    }));
+    var local_list = try capture.beginExportList(local);
+    try local_list.clear(screen);
+    try std.testing.expectError(error.PresentationUnavailable, local_list.submitExport(local, null));
+    const local_write = try local_list.submitLocalExport(local);
+    var current: ?ExportWrite = local_write;
+    defer if (current) |write| capture.cancelExport(write) catch |err| std.debug.panic("local occurrence retirement: {t}", .{err});
+
+    var padded: [64 * 48 * 4 + 48 * 4]u8 = @splat(0x55);
+    const host = try render.Target.init(&padded, .{ .width_px = extent.width, .height_px = extent.height, .stride_bytes = extent.width * 4 + 4, .max_bytes = padded.len });
+    try std.testing.expectError(error.GpuBusy, capture.captureExport(local_write, host, .argb8888_premultiplied, &full));
+    const local_completion = try capture.exportCompletion(local_write);
+    defer if (local_completion >= 0) {
+        // zig-audit: acknowledge discard
+        // reason: This real producer fence is independent of storage publication.
+        _ = linux.close(local_completion);
+    };
+    try capture.finishExport(local_write);
+    try std.testing.expect(try export_image.syncFileReady(local_completion));
+    try std.testing.expectError(error.PresentationUnavailable, capture.publishExport(local_write));
+    try capture.captureExport(local_write, host, .argb8888_premultiplied, &damage);
+    for (0..extent.height) |y| {
+        const row = padded[y * host.stride_bytes ..][0..host.stride_bytes];
+        for (0..extent.width) |x| {
+            const inside = x >= 11 and x < 34 and y >= 7 and y < 20;
+            const expected: []const u8 = if (inside) &.{ screen.blue, screen.green, screen.red, 255 } else &.{ 0x55, 0x55, 0x55, 0x55 };
+            try std.testing.expectEqualSlices(u8, expected, row[x * 4 ..][0..4]);
+        }
+        try std.testing.expectEqualSlices(u8, &.{ 0x55, 0x55, 0x55, 0x55 }, row[extent.width * 4 ..]);
+    }
+
+    // A second local writer uses true premultiplied alpha. Its source
+    // is separately retained; neither the opaque pair nor visible
+    // published image changes identity.
+    const cursor = try capture.createLocalCaptureSource(extent, modifier, .argb8888_premultiplied);
+    defer capture.destroyExport(cursor, null) catch |err| std.debug.panic("cursor slot retirement: {t}", .{err});
+    const cursor_word: [1]u32 = .{0x80402010};
+    const texture = try capture.allocateTexture(.{ .width = 1, .height = 1 }, .argb8888_premultiplied);
+    defer capture.destroyTexture(texture) catch |err| std.debug.panic("cursor texture retirement: {t}", .{err});
+    try capture.updateTexture(texture, .{ .x = 0, .y = 0 }, try render.PixelView.init(std.mem.sliceAsBytes(&cursor_word), .{
+        .extent = .{ .width = 1, .height = 1 },
+        .stride_bytes = 4,
+        .max_bytes = 4,
+        .format = .argb8888_premultiplied,
+    }));
+    const cursor_list = try capture.beginExportList(cursor);
+    try cursor_list.clearTransparent();
+    try cursor_list.drawPhysical(.{ .sample = .{ .texture = texture, .destination = .{ .physical = extent.bounds() } } });
+    const cursor_write = try cursor_list.submitLocalExport(cursor);
+    defer capture.cancelExport(cursor_write) catch |err| std.debug.panic("cursor occurrence retirement: {t}", .{err});
+    try capture.finishExport(cursor_write);
+    try capture.captureExport(cursor_write, host, .argb8888_premultiplied, &full);
+    for (0..extent.height) |y| for (0..extent.width) |x| {
+        try std.testing.expectEqualSlices(u8, &.{ 16, 32, 64, 128 }, padded[y * host.stride_bytes + x * 4 ..][0..4]);
+    };
+
+    // The same external allocation starts with known pixels and an
+    // actual kernel reservation. Test opaque AR24/XR24 and cursor AR24,
+    // including exact unchanged pixels outside damage.
+    var pixels: [64 * 48 * 4]u8 = undefined;
+    const read_target = try render.Target.init(&pixels, .{ .width_px = extent.width, .height_px = extent.height, .stride_bytes = extent.width * 4, .max_bytes = pixels.len });
+    for ([_]DmaBufFormat{ .argb8888_premultiplied, .xrgb8888, .argb8888_premultiplied }, 0..) |destination_format, index| {
+        const original = try client.createRenderExportFormat(extent, modifier, destination_format);
+        const memory = try client.exportMemory(original);
+        defer {
+            // zig-audit: acknowledge discard
+            // reason: Close the exact caller-owned destination descriptor.
+            _ = linux.close(memory.fd);
+        }
+        const producer = try client.beginExportList(original);
+        try producer.clear(background);
+        const previous = try producer.submitExport(original, null);
+        const produced = try client.exportCompletion(previous);
+        defer if (produced >= 0) {
+            // zig-audit: acknowledge discard
+            // reason: Close the client's real producer fence.
+            _ = linux.close(produced);
+        };
+        try client.finishExport(previous);
+        try client.publishExport(previous);
+        defer client.destroyExport(original, .{ .write = previous, .fd = -1 }) catch |err| std.debug.panic("client backing retirement: {t}", .{err});
+        // Second destination uses its actual reservation without adding
+        // a user fence (the client producer is already synchronously retired).
+        const acquire = try captureReservationForTest(memory.fd, if (index == 1) -1 else produced);
+        defer {
+            // zig-audit: acknowledge discard
+            // reason: The capture queues only a duplicate of this real reservation.
+            _ = linux.close(acquire);
+        }
+        const destination = try capture.importCaptureDestination(.{
+            .format = destination_format,
+            .render_device = (try capture.dmabufDevice()).render,
+            .extent = extent,
+            .modifier = modifier,
+            .stride = memory.info.stride,
+            .offset = memory.info.offset,
+            .memory_fd = memory.fd,
+        });
+        var destination_live = true;
+        defer if (destination_live) capture.destroyExport(destination, null) catch |err| std.debug.panic("capture destination retirement: {t}", .{err});
+        const admitted = capture.info();
+        try std.testing.expectError(error.ExportLimit, capture.createLocalCaptureSource(extent, modifier, .argb8888_premultiplied));
+        try std.testing.expectEqualDeep(admitted, capture.info());
+        const source = if (index == 2) cursor_write else local_write;
+        try std.testing.expectError(error.PresentationUnavailable, capture.queueCaptureCopy(visible_write, destination, acquire, &damage));
+        try std.testing.expectError(error.AliasedStorage, capture.queueCaptureCopy(source, source.image, acquire, &damage));
+        try std.testing.expectError(error.DescriptorFailure, capture.queueCaptureCopy(source, destination, -1, &damage));
+        try std.testing.expectError(error.DescriptorFailure, capture.queueCaptureCopy(source, destination, memory.fd, &damage));
+        try std.testing.expectError(error.InvalidSourceRegion, capture.queueCaptureCopy(source, destination, acquire, &.{ damaged, damaged }));
+        try std.testing.expectError(error.InvalidSourceRegion, capture.queueCaptureCopy(source, destination, acquire, &.{}));
+        try std.testing.expectError(error.InvalidSourceRegion, capture.queueCaptureCopy(source, destination, acquire, &.{.{ .x = 63, .y = 0, .width = 2, .height = 1 }}));
+        const invalid_write: ExportWrite = .{ .image = source.image, .serial = source.serial + 1000 };
+        try std.testing.expectError(error.StaleExport, capture.queueCaptureCopy(invalid_write, destination, acquire, &damage));
+        const write = if (index == 0) retry: {
+            // Attach a real pending GPU fence only after destination
+            // admission, so no allocation delay can disguise a race.
+            var producer_work: CaptureFenceWork = .{};
+            defer producer_work.deinit();
+            try producer_work.open(&capture.state().device);
+            const pending = try captureReservationForTest(memory.fd, producer_work.fd);
+            defer {
+                // zig-audit: acknowledge discard
+                // reason: The exact reservation is borrowed for refusal and retry.
+                _ = linux.close(pending);
+            }
+            try std.testing.expect(!try export_image.syncFileReady(pending));
+            const before = capture.info();
+            try std.testing.expectError(error.ExportBusy, capture.queueCaptureCopy(source, destination, pending, &damage));
+            try std.testing.expectEqualDeep(before, capture.info());
+            try producer_work.wait();
+            try std.testing.expect(try export_image.syncFileReady(pending));
+            break :retry try capture.queueCaptureCopy(source, destination, pending, &damage);
+        } else try capture.queueCaptureCopy(source, destination, acquire, &damage);
+        try std.testing.expectError(error.GpuBusy, capture.cancelExport(source));
+        try std.testing.expectError(error.GpuBusy, capture.destroyExport(destination, null));
+        try std.testing.expectError(error.GpuBusy, capture.captureExport(source, host, .argb8888_premultiplied, &full));
+        const completion = try capture.exportCompletion(write);
+        defer if (completion >= 0) {
+            // zig-audit: acknowledge discard
+            // reason: Close the capture's exact exported completion.
+            _ = linux.close(completion);
+        };
+        try capture.finishExport(write);
+        try std.testing.expectError(error.PresentationUnavailable, capture.publishExport(write));
+        const ready = try captureReservationForTest(memory.fd, completion);
+        defer {
+            // zig-audit: acknowledge discard
+            // reason: Close the new actual reservation fence after the reader retires.
+            _ = linux.close(ready);
+        }
+        // The one-shot binding is retired before the independent
+        // client observes readiness and samples its original allocation.
+        try capture.cancelExport(write);
+        try capture.destroyExport(destination, null);
+        destination_live = false;
+        try std.testing.expectError(error.StaleExport, capture.exportInfo(destination));
+        const imported = try reader.importDmaBuf(.{
+            .format = destination_format,
+            .render_device = (try reader.dmabufDevice()).render,
+            .extent = extent,
+            .modifier = modifier,
+            .stride = memory.info.stride,
+            .offset = memory.info.offset,
+            .memory_fd = memory.fd,
+            .acquire_fd = ready,
+        });
+        try reader.draw(black, &.{.{ .sample = .{ .texture = imported, .destination = .{ .physical = extent.bounds() } } }});
+        try reader.readback(read_target);
+        for (0..extent.height) |y| for (0..extent.width) |x| {
+            const inside = x >= 11 and x < 34 and y >= 7 and y < 20;
+            const expected: []const u8 = if (!inside) &.{ background.blue, background.green, background.red, 0 } else if (index == 2) &.{ 16, 32, 64, 0 } else &.{ screen.blue, screen.green, screen.red, 0 };
+            try std.testing.expectEqualSlices(u8, expected, pixels[(y * extent.width + x) * 4 ..][0..4]);
+        };
+        // Composite the cursor over an opaque contrasting color to show
+        // its fractional alpha survived the actual imported destination.
+        if (index == 2) {
+            try reader.draw(.{ .red = 255, .green = 255, .blue = 255 }, &.{.{ .sample = .{ .texture = imported, .destination = .{ .physical = extent.bounds() } } }});
+            try reader.readback(read_target);
+            const offset = (7 * extent.width + 11) * 4;
+            try std.testing.expectEqualSlices(u8, &.{ 143, 159, 191, 0 }, pixels[offset..][0..4]);
+        }
+        try reader.releaseImportedTexture(imported);
+    }
+
+    // Source occurrence retirement/reuse never grants access to a
+    // previous write. XR24 storage cannot prove opaque AR24 alpha.
+    try capture.cancelExport(local_write);
+    current = null;
+    local_list = try capture.beginExportList(local);
+    try local_list.clear(background);
+    const reused_local = try local_list.submitLocalExport(local);
+    current = reused_local;
+    try capture.finishExport(reused_local);
+    try std.testing.expectError(error.StaleExport, capture.captureExport(local_write, host, .argb8888_premultiplied, &full));
+    try capture.captureExport(reused_local, host, .argb8888_premultiplied, &full);
+    try std.testing.expectEqualSlices(u8, &.{ background.blue, background.green, background.red, 255 }, padded[0..4]);
+    const xrgb = try capture.createLocalCaptureSource(extent, modifier, .xrgb8888);
+    defer capture.destroyExport(xrgb, null) catch |err| std.debug.panic("XR24 slot retirement: {t}", .{err});
+    const xrgb_list = try capture.beginExportList(xrgb);
+    try xrgb_list.clear(screen);
+    const xrgb_write = try xrgb_list.submitLocalExport(xrgb);
+    defer capture.cancelExport(xrgb_write) catch |err| std.debug.panic("XR24 write retirement: {t}", .{err});
+    try capture.finishExport(xrgb_write);
+    try std.testing.expectError(error.StaleExport, capture.captureExport(local_write, host, .argb8888_premultiplied, &full));
+    try std.testing.expectError(error.FormatMismatch, capture.captureExport(xrgb_write, host, .argb8888_premultiplied, &full));
+    try capture.captureExport(xrgb_write, host, .xrgb8888, &full);
+    try std.testing.expectEqualSlices(u8, &.{ screen.blue, screen.green, screen.red, 0 }, padded[0..4]);
 }
 
 test "typed ARGB export preserves premultiplication across actual external reads" {
