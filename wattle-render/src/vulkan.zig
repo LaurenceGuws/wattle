@@ -487,6 +487,7 @@ pub const Info = struct {
     name: [vk.VK_MAX_PHYSICAL_DEVICE_NAME_SIZE]u8,
     vendor_id: u32,
     device_id: u32,
+    driver_version: u32,
     api_version: u32,
     queue_family: u32,
     /// Aggregate actual allocation size of all independently owned targets.
@@ -3379,6 +3380,7 @@ pub const Offscreen = opaque {
             .name = impl.device.properties.deviceName,
             .vendor_id = impl.device.properties.vendorID,
             .device_id = impl.device.properties.deviceID,
+            .driver_version = impl.device.properties.driverVersion,
             .api_version = impl.device.properties.apiVersion,
             .queue_family = impl.device.family,
             .image_bytes = impl.target_bytes,
