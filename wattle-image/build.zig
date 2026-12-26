@@ -15,19 +15,21 @@ pub fn build(b: *std.Build) void {
         .flags = &.{ "-std=c11", "-DNDEBUG", "-ffunction-sections", "-fdata-sections" },
     });
     module.addIncludePath(b.path("vendor/stb"));
-    module.addAnonymousImport("valid.bin", .{ .root_source_file = b.path("tests/valid.bin") });
-    module.addAnonymousImport("invalid.bin", .{ .root_source_file = b.path("tests/invalid.bin") });
-    module.addAnonymousImport("jpeg-valid.bin", .{ .root_source_file = b.path("tests/jpeg-valid.bin") });
-    module.addAnonymousImport("jpeg-invalid.bin", .{ .root_source_file = b.path("tests/jpeg-invalid.bin") });
-    module.addAnonymousImport("bmp-valid.bin", .{ .root_source_file = b.path("tests/bmp-valid.bin") });
-    module.addAnonymousImport("bmp-invalid.bin", .{ .root_source_file = b.path("tests/bmp-invalid.bin") });
-    module.addAnonymousImport("tga-valid.bin", .{ .root_source_file = b.path("tests/tga-valid.bin") });
-    module.addAnonymousImport("tga-invalid.bin", .{ .root_source_file = b.path("tests/tga-invalid.bin") });
-    module.addAnonymousImport("pnm-valid.bin", .{ .root_source_file = b.path("tests/pnm-valid.bin") });
-    module.addAnonymousImport("pnm-invalid.bin", .{ .root_source_file = b.path("tests/pnm-invalid.bin") });
-    module.addAnonymousImport("gif-valid.bin", .{ .root_source_file = b.path("tests/gif-valid.bin") });
-    module.addAnonymousImport("gif-invalid.bin", .{ .root_source_file = b.path("tests/gif-invalid.bin") });
-    const tests = b.addTest(.{ .root_module = module, .use_llvm = true, .use_lld = false });
+    const proof = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    // Test root borrows the decoder's immutable C source and include recipe.
+    proof.link_objects = module.link_objects;
+    proof.include_dirs = module.include_dirs;
+    for ([_][]const u8{
+        "valid.bin",     "invalid.bin",     "jpeg-valid.bin", "jpeg-invalid.bin",
+        "bmp-valid.bin", "bmp-invalid.bin", "tga-valid.bin",  "tga-invalid.bin",
+        "pnm-valid.bin", "pnm-invalid.bin", "gif-valid.bin",  "gif-invalid.bin",
+    }) |fixture| proof.addAnonymousImport(fixture, .{ .root_source_file = b.path(b.fmt("tests/{s}", .{fixture})) });
+    const tests = b.addTest(.{ .root_module = proof, .use_llvm = true, .use_lld = false });
     const test_step = b.step("test", "Run bounded raster decoding proofs");
     test_step.dependOn(&b.addRunArtifact(tests).step);
     const audit_command = b.addSystemCommand(&.{ "zig-audit", "check" });
