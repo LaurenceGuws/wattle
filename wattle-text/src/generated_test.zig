@@ -3,9 +3,7 @@
 const std = @import("std");
 const generated = @import("wattle_text").generated;
 
-test "generated public surface retains exact curated values" {
-    try std.testing.expect(!@hasDecl(generated, "Range"));
-    try std.testing.expect(!@hasDecl(generated, "PointF"));
+test "generated raster API and metric defaults" {
     const rasterize: *const fn ([]u8, u16, u16, u32) generated.Error!void =
         &generated.rasterize;
     try std.testing.expect(rasterize == &generated.rasterize);

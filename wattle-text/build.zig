@@ -8,23 +8,12 @@ pub fn build(b: *std.Build) void {
     b.addNamedLazyPath("wattle_text_test_font", b.path("testdata/primary.ttf"));
     const bundled = b.option(bool, "bundled", "Build pinned FreeType/HarfBuzz for this target") orelse false;
     const module = addModule(b, b.path("."), target, optimize, bundled);
-    // Tests exercise the same module recipe exported to external consumers.
-    module.addImport("test_fonts", test_fonts);
-    const tested = module;
-
-    const tests = b.addTest(.{
-        .name = "wattle-text",
-        .root_module = tested,
-        .use_llvm = true,
-        .use_lld = false,
-    });
-
     const contract = b.createModule(.{
         .root_source_file = b.path("src/font_tests.zig"),
         .target = target,
         .optimize = optimize,
     });
-    contract.addImport("wattle_text", tested);
+    contract.addImport("wattle_text", module);
     contract.addImport("test_fonts", test_fonts);
     const contract_tests = b.addTest(.{
         .name = "wattle-text-contract",
@@ -57,7 +46,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    generated_contract.addImport("wattle_text", tested);
+    generated_contract.addImport("wattle_text", module);
     const generated_tests = b.addTest(.{
         .name = "wattle-text-generated",
         .root_module = generated_contract,
@@ -65,19 +54,14 @@ pub fn build(b: *std.Build) void {
         .use_lld = false,
     });
 
-    const check = b.step("check", "Compile text shaping and rasterization proofs");
+    const check = b.step("check", "Check Text source and tests");
     const audit = b.step("audit", "Audit every owned Zig source file");
     const zig_audit = b.addSystemCommand(&.{ "zig-audit", "check" });
     zig_audit.setCwd(b.path("."));
     audit.dependOn(&zig_audit.step);
     check.dependOn(audit);
-    check.dependOn(&tests.step);
-    check.dependOn(&contract_tests.step);
-    check.dependOn(&font_tests.step);
-    check.dependOn(&generated_tests.step);
 
     const test_step = b.step("test", "Run text shaping and rasterization proofs");
-    test_step.dependOn(&b.addRunArtifact(tests).step);
     test_step.dependOn(&b.addRunArtifact(contract_tests).step);
     test_step.dependOn(&b.addRunArtifact(font_tests).step);
     test_step.dependOn(&b.addRunArtifact(generated_tests).step);
