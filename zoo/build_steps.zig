@@ -18,7 +18,7 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
         (b.modules.get("wattle_window") != null or b.modules.get("wattle_window_libwayland") != null))
     {
         for ([_][]const u8{ "native", "libwayland" }) |lane| {
-            const selected_window = b.modules.get(b.fmt("wattle_window_{s}", .{lane})) orelse continue;
+            const selected_window = b.modules.get(if (std.mem.eql(u8, lane, "native")) "wattle_window" else "wattle_window_libwayland") orelse continue;
             for ([_]bool{ false, true }) |primary| {
                 const lab = b.createModule(.{ .root_source_file = b.path("zoo/clipboard_lab.zig"), .target = target, .optimize = optimize });
                 lab.addImport("wattle_render", render.?);

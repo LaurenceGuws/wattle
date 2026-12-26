@@ -118,7 +118,7 @@ pub fn build(b: *std.Build) void {
     if (b.modules.get("wattle_platform")) |platform| {
         const socket_proof = b.createModule(.{ .root_source_file = b.path("wattle-window/src/socket_test_support.zig"), .target = target, .optimize = optimize });
         for ([_][]const u8{ "native", "libwayland" }) |lane| {
-            const window = b.modules.get(b.fmt("wattle_window_{s}", .{lane})) orelse continue;
+            const window = b.modules.get(if (std.mem.eql(u8, lane, "native")) "wattle_window" else "wattle_window_libwayland") orelse continue;
             for ([_]bool{ false, true }) |primary| {
                 const clipboard_test = b.createModule(.{ .root_source_file = b.path("zoo/clipboard_tests.zig"), .target = target, .optimize = optimize });
                 clipboard_test.addImport("wattle_platform", platform);
