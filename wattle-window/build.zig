@@ -139,7 +139,7 @@ pub fn build(b: *std.Build) void {
         else => std.debug.panic("utility source admission: {t}", .{err}),
     };
     const harness = b.createModule(.{ .root_source_file = utils_dir.path(b, "harness.zig"), .target = target, .optimize = optimize, .link_libc = true });
-    const sim = b.step("sim-build", "Build the opt-in private simulated caller");
+    const sim = b.step("sim", "Build the private Window simulator");
     const sim_module = b.createModule(.{ .root_source_file = b.path("simulation/main.zig"), .target = target, .optimize = optimize, .link_libc = true });
     const sim_options = b.addOptions();
     sim_options.addOption(bool, "zig", backends != .libwayland);
@@ -161,7 +161,12 @@ pub fn build(b: *std.Build) void {
     if (backends != .libwayland) sim_test_module.addImport("zig-cpu", b.modules.get("wattle_window_cpu").?);
     if (backends != .wattle) sim_test_module.addImport("lib-cpu", b.modules.get("wattle_window_libwayland_cpu").?);
     addTest(b, test_step, sim_test_module);
-    const sim_exe = b.addExecutable(.{ .name = b.fmt("wattle-window-sim-{s}{s}", .{ if (backends == .wattle) "native" else @tagName(backends), if (input_enabled) "" else "-cpu" }), .root_module = sim_module, .use_llvm = true, .use_lld = false });
+    const sim_name = switch (backends) {
+        .all => "wattle-sim",
+        .wattle => "wattle-sim-native",
+        .libwayland => "wattle-sim-libwayland",
+    };
+    const sim_exe = b.addExecutable(.{ .name = if (input_enabled) sim_name else b.fmt("{s}-cpu", .{sim_name}), .root_module = sim_module, .use_llvm = true, .use_lld = false });
     sim.dependOn(&b.addInstallArtifact(sim_exe, .{}).step);
     if (backends != .libwayland) {
         const capture_probe = b.addExecutable(.{

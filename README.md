@@ -50,11 +50,18 @@ Each package owns its build requirements and complete `test`, `audit`, and
 all and runs `check` in ReleaseSafe. Tests do not require a running compositor.
 
 ```sh
-zig build check
+zig build
+zig build test
+zig build sim
 zig build check -Doptimize=ReleaseFast
 zig build check -Dpackages=render
 zig build test -Dpackages=window -Dwindow-backends=wattle -Dwindow-input=false
 ```
+
+`zig build sim` builds the private Window simulator (`zig-out/bin/wattle-sim`);
+it does not start a compositor or use the desktop. See the
+[simulation contract](wattle-window/simulation/README.md) for the explicit
+private fixture and transport matrix.
 
 Repeat `-Dpackages=NAME` for multiple selections. UI includes its exact
 Text and renderer unless explicitly selected with `-Dui-editor-only=true`. That

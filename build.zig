@@ -97,11 +97,14 @@ pub fn build(b: *std.Build) void {
         const image = b.dependency("wattle_image", .{ .target = target, .optimize = optimize });
         compose(b, image, test_step, audit, check, false);
     }
+    const sim_step = b.step("sim", "Build the private Window simulator");
     if (selected.contains(.window)) {
         const window = b.dependency("wattle_window", .{ .target = target, .optimize = optimize, .backends = window_backends, .input = window_input, .dmabuf = window_dmabuf });
         compose(b, window, test_step, audit, check, false);
-        b.step("window-sim-build", "Build selected window simulator").dependOn(&window.builder.top_level_steps.get("sim-build").?.step);
+        sim_step.dependOn(&window.builder.top_level_steps.get("sim").?.step);
         b.step("window-bench-build", "Build selected window benchmark").dependOn(&window.builder.top_level_steps.get("bench-build").?.step);
+    } else {
+        sim_step.dependOn(&b.addFail("Simulation requires the Window package").step);
     }
     if (selected.contains(.platform)) {
         const platform = b.dependency("wattle_platform", .{ .target = target, .optimize = optimize });

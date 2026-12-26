@@ -44,7 +44,7 @@ def main():
 
     def run(rep, selection, lane, name, script, options):
         suffix = "-cpu" if a.profile in ("cpu", "immutable") else ""
-        binary = binary_dir / ("wattle-window-sim-" + ("all" if selection == "combined" else lane) + suffix)
+        binary = binary_dir / ("wattle-sim" + ("" if selection == "combined" else "-" + lane) + suffix)
         label = f"{rep}-{selection}-{lane}-{name}"
         cmd = [sys.executable, str(controller / (script + ".py")), "--binary", str(binary), "--out", str(out / label)]
         if selection == "combined" and lane != "mixed":

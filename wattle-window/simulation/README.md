@@ -9,17 +9,18 @@ From `wattle-window/`, select `wattle`, `libwayland` and `all` in separate
 builds for the complete matrix:
 
 ```sh
-zig build sim-build -Dbackends=all -Doptimize=ReleaseFast
-zig build sim-build -Dbackends=all -Dinput=false -Doptimize=ReleaseFast
+zig build sim -Dbackends=all -Doptimize=ReleaseFast
+zig build sim -Dbackends=all -Dinput=false -Doptimize=ReleaseFast
 zig build bench-build -Dbackends=all -Dinput=false -Doptimize=ReleaseFast
 ```
 
 From the distribution root the equivalent opt-in steps are
-`window-sim-build` and `window-bench-build`, with `-Dpackages=window`,
+`sim` and `window-bench-build`, with `-Dpackages=window`,
 `-Dwindow-backends` and `-Dwindow-input`. The ordinary `test` graph already
 includes socket caller tests, not the live simulator or benchmark.
 
-Binaries: `zig-out/bin/wattle-window-sim-{native,libwayland,all}`
+Binaries: `zig-out/bin/wattle-sim` (combined), `wattle-sim-native`,
+`wattle-sim-libwayland`
 (with `-cpu` for input-disabled builds), and
 `wattle-window-bench-{native,libwayland}`. Dedicated simulators take a
 scenario; the combined simulator first selects a transport, or `mixed`
