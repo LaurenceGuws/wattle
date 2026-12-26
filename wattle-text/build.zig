@@ -33,21 +33,21 @@ pub fn build(b: *std.Build) void {
         .use_lld = false,
     });
 
-    const engine_contract = b.createModule(.{
-        .root_source_file = b.path("src/engine.zig"),
+    const font_contract = b.createModule(.{
+        .root_source_file = b.path("src/font.zig"),
         .target = target,
         .optimize = optimize,
     });
     // Both test roots borrow the same immutable font library link recipe. All build
     // allocations live in the Build arena; neither root mutates this list.
-    engine_contract.link_objects = module.link_objects;
-    engine_contract.link_libc = module.link_libc;
-    engine_contract.link_libcpp = module.link_libcpp;
-    engine_contract.addImport("font_abi", module.import_table.get("font_abi").?);
-    engine_contract.addImport("test_fonts", test_fonts);
-    const engine_tests = b.addTest(.{
-        .name = "wattle-text-engine",
-        .root_module = engine_contract,
+    font_contract.link_objects = module.link_objects;
+    font_contract.link_libc = module.link_libc;
+    font_contract.link_libcpp = module.link_libcpp;
+    font_contract.addImport("font_abi", module.import_table.get("font_abi").?);
+    font_contract.addImport("test_fonts", test_fonts);
+    const font_tests = b.addTest(.{
+        .name = "wattle-text-font",
+        .root_module = font_contract,
         .use_llvm = true,
         .use_lld = false,
     });
@@ -73,13 +73,13 @@ pub fn build(b: *std.Build) void {
     check.dependOn(audit);
     check.dependOn(&tests.step);
     check.dependOn(&contract_tests.step);
-    check.dependOn(&engine_tests.step);
+    check.dependOn(&font_tests.step);
     check.dependOn(&generated_tests.step);
 
     const test_step = b.step("test", "Run text shaping and rasterization proofs");
     test_step.dependOn(&b.addRunArtifact(tests).step);
     test_step.dependOn(&b.addRunArtifact(contract_tests).step);
-    test_step.dependOn(&b.addRunArtifact(engine_tests).step);
+    test_step.dependOn(&b.addRunArtifact(font_tests).step);
     test_step.dependOn(&b.addRunArtifact(generated_tests).step);
     // Independent Text release uses the exact standalone Unicode release.
     // Distribution and advanced consumers can supply their already-owned

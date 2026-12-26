@@ -112,7 +112,7 @@ pub const Context = struct {
 };
 
 /// One text-input object, bounded pending batch and published queue.
-pub fn Owner(comptime client: type) type {
+pub fn TextInputSession(comptime client: type) type {
     return struct {
         const Self = @This();
         object: ?TextInput = null,

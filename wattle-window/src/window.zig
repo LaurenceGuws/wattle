@@ -20,7 +20,7 @@ pub fn Model(comptime client: type) type {
 
 /// CPU surface model with a selected-seat input owner.
 pub fn InputModel(comptime client: type, comptime xkb: type) type {
-    return model(client, @import("input.zig").Owner(client, xkb));
+    return model(client, @import("input.zig").SeatInput(client, xkb));
 }
 
 fn model(comptime client: type, comptime Input: type) type {
@@ -30,7 +30,7 @@ fn model(comptime client: type, comptime Input: type) type {
     const Dma = if (has_dmabuf) direct.Model(client) else struct {
         const Role = void;
     };
-    const Capture = capture.Owner(client);
+    const Capture = capture.OutputCapture(client);
     const has_capture = !@hasDecl(client.Connection, "WsiHandles");
     return struct {
         /// Explicit export device and import bounds, independent of Vulkan.

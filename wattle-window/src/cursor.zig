@@ -47,7 +47,7 @@ pub const pixels = blk: {
 };
 
 /// One cursor owner per display, specialized for its transport.
-pub fn Owner(comptime client: type) type {
+pub fn Cursor(comptime client: type) type {
     return struct {
         const Self = @This();
         mode: Mode = .disabled,

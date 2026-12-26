@@ -252,7 +252,7 @@ fn same(a: wl.Surface, b: wl.Surface) bool {
 }
 
 /// Selected-seat input owner, specialized for transport and XKB ABI.
-pub fn Owner(comptime client: type, comptime xkb: type) type {
+pub fn SeatInput(comptime client: type, comptime xkb: type) type {
     return struct {
         const Self = @This();
         allocator: std.mem.Allocator = undefined,
@@ -282,11 +282,11 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
         // An untracked button makes the first-press guarantee uncertain
         // until a fresh pointer-focus occurrence.
         grab_blocked: bool = false,
-        cursor: cursor.Owner(client) = .{},
+        cursor: cursor.Cursor(client) = .{},
         ime_requested: bool = false,
         ime_global: ?u32 = null,
         ime_manager: ?zwp.TextInputManagerV3 = null,
-        text_input: ?*ime.Owner(client) = null,
+        text_input: ?*ime.TextInputSession(client) = null,
         point: Point = .{ .x = .fromInt(0), .y = .fromInt(0) },
         keys: std.StaticBitSet(max_keys) = .empty,
         emitted: std.StaticBitSet(max_keys) = .empty,
@@ -621,7 +621,7 @@ pub fn Owner(comptime client: type, comptime xkb: type) type {
             const manager = p.ime_manager orelse return;
             const seat = p.selected orelse return;
             if (p.text_input == null) {
-                const owner = try p.allocator.create(ime.Owner(client));
+                const owner = try p.allocator.create(ime.TextInputSession(client));
                 owner.* = .{};
                 p.text_input = owner;
             }

@@ -37,7 +37,7 @@ const Peer = struct {
     seat_id: wire.ObjectId = .null,
     keyboard_id: wire.ObjectId = .null,
     conn: *client.Connection = undefined,
-    ime_owner: ime.Owner(client) = .{},
+    ime_owner: ime.TextInputSession(client) = .{},
     fd: wire.Fd = -1,
     surface: wl.Surface = undefined,
     surface_id: wire.ObjectId = .null,
@@ -992,7 +992,7 @@ test "integrated ordinary and IME capacity refusals do not orphan either queue" 
         }
         try testing.expect(d.input.popDeliveryFor(s.surface.surface) == null and d.input.text_input.?.count == 0);
     }
-    std.debug.print("bounded input owner {d} bytes, input event {d}, optional IME owner {d}, delivery {d}\n", .{ @sizeOf(window.InputOwner), @sizeOf(input.Event), @sizeOf(ime.Owner(client)), @sizeOf(input.Delivery) });
+    std.debug.print("bounded input owner {d} bytes, input event {d}, optional IME owner {d}, delivery {d}\n", .{ @sizeOf(window.InputOwner), @sizeOf(input.Event), @sizeOf(ime.TextInputSession(client)), @sizeOf(input.Delivery) });
 }
 
 test "integrated display constructor allocation refusals retire exact socket and domain" {

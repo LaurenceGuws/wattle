@@ -76,7 +76,7 @@ Text may be selected independently with
 `-Dpackages=text`, with `-Dtext-bundled=true` to build its pinned
 dependencies. Text includes the optional bounded segment layout and
 its exact Unicode module; use `-Dtext-line-layout=false` for only the
-low-level font engine. Select full visual-line layout with
+low-level font shaping and rasterization. Select full visual-line layout with
 `-Dtext-visual-layout=true`; this also selects bidi and script properties.
 The default full distribution qualifies visual layout. Neither Text nor plain Render depends on UI or Window. Use `zig build --help` for current options.
 

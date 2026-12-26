@@ -1,8 +1,8 @@
 //! Pinned FreeType/HarfBuzz builds for host and memory-only Wasm consumers.
 const std = @import("std");
 
-/// Adds the real text engine with target-built C/C++ dependencies. No source
-/// lookup, browser API, renderer policy, or font data belongs in this build.
+/// Adds font shaping and rasterization with target-built C/C++ dependencies.
+/// No source lookup, browser API, renderer policy, or font data belongs in this build.
 pub fn addModule(
     b: *std.Build,
     package_root: std.Build.LazyPath,

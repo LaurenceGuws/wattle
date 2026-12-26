@@ -44,7 +44,7 @@ const cursor_max_side: u32 = 1024;
 const cursor_max_bytes: usize = cursor_max_side * cursor_max_side * 4;
 
 /// One checked, exact SHM output session on the caller's Window connection.
-pub fn Owner(comptime client: type) type {
+pub fn OutputCapture(comptime client: type) type {
     return struct {
         const Self = @This();
         const Connection = client.Connection;

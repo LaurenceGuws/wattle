@@ -4,86 +4,86 @@
 //! share one owner; presentation, layout, clipping, caches, and backend resources do not.
 
 const std = @import("std");
-const engine = @import("engine.zig");
+const font = @import("font.zig");
 
 /// Owns caller-sized generated glyph classification and alpha rasterization.
 pub const generated = @import("generated.zig");
 
 /// Bounds fallback sources supplied by one construction config.
-pub const max_fallbacks = engine.max_fallbacks;
+pub const max_fallbacks = font.max_fallbacks;
 /// Bounds each copied font path before external library access.
-pub const max_font_path_bytes = engine.max_font_path_bytes;
+pub const max_font_path_bytes = font.max_font_path_bytes;
 /// Bounds each owned in-memory font before any copy or library access.
-pub const max_font_bytes = engine.max_font_bytes;
+pub const max_font_bytes = font.max_font_bytes;
 /// Bounds aggregate copied font data in one in-memory font set.
-pub const max_font_set_bytes = engine.max_font_set_bytes;
+pub const max_font_set_bytes = font.max_font_set_bytes;
 /// Bounds one shaping call before external library ingestion.
-pub const max_codepoints = engine.max_codepoints;
+pub const max_codepoints = font.max_codepoints;
 /// Bounds one HarfBuzz result before allocation.
-pub const max_glyphs = engine.max_glyphs;
+pub const max_glyphs = font.max_glyphs;
 /// Bounds one owned glyph alpha mask.
-pub const max_raster_bytes = engine.max_raster_bytes;
+pub const max_raster_bytes = font.max_raster_bytes;
 
 /// Names construction failures before a complete font set exists.
-pub const InitError = engine.InitError;
+pub const InitError = font.InitError;
 /// Names failures while shaping one borrowed Unicode sequence.
-pub const ShapeError = engine.ShapeError;
+pub const ShapeError = font.ShapeError;
 /// Names caller-buffer initialization failures, including allocation failure.
-pub const ShapeBufferInitError = engine.ShapeBufferInitError || error{OutOfMemory};
+pub const ShapeBufferInitError = font.ShapeBufferInitError || error{OutOfMemory};
 /// Names failures while producing one owned glyph alpha mask.
-pub const RasterError = engine.RasterError;
+pub const RasterError = font.RasterError;
 /// Names failures while resolving one Unicode scalar to one configured face.
-pub const GlyphLookupError = engine.GlyphLookupError;
+pub const GlyphLookupError = font.GlyphLookupError;
 
 /// Preserves one canonical point-size and DPI construction identity.
-pub const PointSize = engine.PointSize;
+pub const PointSize = font.PointSize;
 /// Selects exact pixel sizing or point sizing at an integer DPI.
-pub const Size = engine.Size;
+pub const Size = font.Size;
 /// Borrows bounded font paths and one exact FreeType size during construction.
-pub const Config = engine.Config;
+pub const Config = font.Config;
 /// One borrowed on-demand font file and collection face index.
-pub const FallbackFile = engine.FallbackFile;
+pub const FallbackFile = font.FallbackFile;
 /// Names optional FreeType face admission failures.
-pub const AppendError = engine.AppendError;
+pub const AppendError = font.AppendError;
 /// Borrows font bytes only during construction; successful owners retain independent copies.
-pub const MemoryConfig = engine.MemoryConfig;
+pub const MemoryConfig = font.MemoryConfig;
 /// Describes validated nonzero font-derived text geometry.
-pub const Metrics = engine.Metrics;
+pub const Metrics = font.Metrics;
 /// Borrows a bounded Unicode scalar sequence and its source-cluster identities.
-pub const Text = engine.Text;
+pub const Text = font.Text;
 /// Records one exact HarfBuzz glyph, source cluster, and 26.6 position.
-pub const Glyph = engine.Glyph;
+pub const Glyph = font.Glyph;
 /// Borrows caller storage containing one complete bounded shaping result.
-pub const Run = engine.Run;
+pub const Run = font.Run;
 /// Horizontal segment direction.
-pub const Direction = engine.Direction;
+pub const Direction = font.Direction;
 /// Explicit contextual shaping item over caller scalar indices.
-pub const Item = engine.Item;
+pub const Item = font.Item;
 /// Coverage quality of one selected face.
-pub const FaceCoverage = engine.FaceCoverage;
+pub const FaceCoverage = font.FaceCoverage;
 /// Explicit item shaping failures.
-pub const ItemShapeError = engine.ItemShapeError;
+pub const ItemShapeError = font.ItemShapeError;
 
 /// Monotone cluster interval over logical scalars and output glyphs.
-pub const ClusterSpan = engine.ClusterSpan;
+pub const ClusterSpan = font.ClusterSpan;
 /// Complete borrowed single-segment detailed shaping result.
-pub const DetailedRun = engine.DetailedRun;
+pub const DetailedRun = font.DetailedRun;
 /// Atomic detailed-shaping refusal reasons.
-pub const DetailedShapeError = engine.DetailedShapeError;
+pub const DetailedShapeError = font.DetailedShapeError;
 /// Font ligature-caret query refusal reasons.
-pub const CaretError = engine.CaretError;
+pub const CaretError = font.CaretError;
 /// Maximum admitted caret list per glyph.
-pub const max_ligature_carets = engine.max_ligature_carets;
+pub const max_ligature_carets = font.max_ligature_carets;
 
 /// Owns one bounded tightly packed glyph alpha mask and validated baseline placement.
-pub const Raster = engine.Raster;
+pub const Raster = font.Raster;
 /// Names tightly packed glyph pixel formats.
-pub const RasterFormat = engine.RasterFormat;
+pub const RasterFormat = font.RasterFormat;
 /// Owns either an alpha mask or straight RGBA intrinsic-colour glyph.
-pub const GlyphRaster = engine.GlyphRaster;
+pub const GlyphRaster = font.GlyphRaster;
 
 const FontOwner = struct {
-    value: engine.FontSet,
+    value: font.FontSet,
 };
 
 /// Opaque owner of one ordered font/fallback set.
@@ -92,10 +92,10 @@ const FontOwner = struct {
 pub const FontSet = opaque {
     /// Copies the config and transactionally opens all font state.
     pub fn init(allocator: std.mem.Allocator, config: Config) InitError!*FontSet {
-        try engine.validateConfig(config);
+        try font.validateConfig(config);
         const owner = allocator.create(FontOwner) catch return error.OutOfMemory;
         errdefer allocator.destroy(owner);
-        owner.* = .{ .value = try engine.FontSet.init(allocator, config) };
+        owner.* = .{ .value = try font.FontSet.init(allocator, config) };
         // zig-audit: acknowledge ptr_cast
         // reason: This boundary owns or proves the concrete pointee layout; the cast only adapts it to the C/opaque ABI without changing address or lifetime.
         return @ptrCast(owner);
@@ -104,10 +104,10 @@ pub const FontSet = opaque {
     /// Copies bounded font bytes into this owner. Caller buffers may be
     /// released or overwritten as soon as construction returns.
     pub fn initMemory(allocator: std.mem.Allocator, config: MemoryConfig) InitError!*FontSet {
-        try engine.validateMemoryConfig(config);
+        try font.validateMemoryConfig(config);
         const owner = allocator.create(FontOwner) catch return error.OutOfMemory;
         errdefer allocator.destroy(owner);
-        owner.* = .{ .value = try engine.FontSet.initMemory(allocator, config) };
+        owner.* = .{ .value = try font.FontSet.initMemory(allocator, config) };
         // zig-audit: acknowledge ptr_cast
         // reason: This boundary owns or proves the concrete pointee layout; the cast only adapts it to the C/opaque ABI without changing address or lifetime.
         return @ptrCast(owner);
@@ -240,7 +240,7 @@ pub const FontSet = opaque {
 
 const ShapeOwner = struct {
     allocator: std.mem.Allocator,
-    value: engine.ShapeBuffer,
+    value: font.ShapeBuffer,
 };
 
 /// Opaque owner of one bounded reusable shaping buffer.
@@ -257,7 +257,7 @@ pub const ShapeBuffer = opaque {
         errdefer allocator.destroy(owner);
         owner.* = .{
             .allocator = allocator,
-            .value = try engine.ShapeBuffer.init(capacity),
+            .value = try font.ShapeBuffer.init(capacity),
         };
         // zig-audit: acknowledge ptr_cast
         // reason: This boundary owns or proves the concrete pointee layout; the cast only adapts it to the C/opaque ABI without changing address or lifetime.

@@ -333,8 +333,8 @@ on both successful teardown and partial-construction failure.
 Memory input is bounded before any allocation or library access: one required
 nonempty primary, at most 24 fallbacks, at most 32 MiB per font and 64 MiB total
 copied font data. Those limits do not include the separate external library
-allocations. Sizing, metrics, fallback selection, shaping and natural rasterization
-share the same engine as path loading. This is not a second browser text engine.
+allocations. Both loading paths use the same sizing, metrics, fallback selection,
+shaping and natural rasterization implementation.
 
 Font proofs compare path/memory metrics, source clusters, glyphs, variation
 fallback and alpha masks after destroying the caller's input. They exercise
