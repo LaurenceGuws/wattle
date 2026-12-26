@@ -17,6 +17,7 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
         b.modules.get("wattle_platform") != null and
         (b.modules.get("wattle_window") != null or b.modules.get("wattle_window_libwayland") != null))
     {
+        var lab_proof: ?*std.Build.Module = null;
         for ([_][]const u8{ "native", "libwayland" }) |lane| {
             const selected_window = b.modules.get(if (std.mem.eql(u8, lane, "native")) "wattle_window" else "wattle_window_libwayland") orelse continue;
             for ([_]bool{ false, true }) |primary| {
@@ -34,9 +35,11 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
                 const name = b.fmt("wattle-{s}-lab{s}", .{ if (primary) "primary" else "clipboard", if (std.mem.eql(u8, lane, "native")) "" else "-libwayland" });
                 const executable = b.addExecutable(.{ .name = name, .root_module = lab, .use_llvm = true, .use_lld = false });
                 lab_build.dependOn(&b.addInstallArtifact(executable, .{}).step);
-                test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = lab, .use_llvm = true, .use_lld = false })).step);
+                if (lab_proof == null) lab_proof = lab;
             }
         }
+        // Lab geometry and fixture admission are independent of selection and transport.
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "clipboard-lab-tests", .root_module = lab_proof.?, .use_llvm = true, .use_lld = false })).step);
     } else {
         lab_build.dependOn(&b.addFail("Clipboard Lab requires Linux, Platform, input-enabled Window, Render, UI and Image").step);
     }
