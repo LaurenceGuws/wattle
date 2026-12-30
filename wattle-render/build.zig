@@ -67,7 +67,8 @@ pub fn build(b: *std.Build) void {
         error.FileNotFound => b.path("../utils"),
         else => std.debug.panic("utility source admission: {t}", .{err}),
     };
-    benchmark.addSteps(b, target, optimize, b.path("bench"), utils_dir, null, benchmark.Options.read(b));
+    const measurement = benchmark.Options.read(b);
+    benchmark.addSteps(b, target, optimize, b.path("bench"), utils_dir, null, measurement);
     const tests = b.addTest(.{ .root_module = module, .use_llvm = false, .use_lld = false });
     const test_step = b.step("test", "Execute physical-pixel proofs");
     test_step.dependOn(&b.addRunArtifact(tests).step);
@@ -160,9 +161,14 @@ pub fn build(b: *std.Build) void {
         const run_bench = b.step("vulkan-bench", "Measure matched opaque and alpha-aware sampling and uploads");
         const runner = benchmark.measurementCommand(b, target, optimize, b.path("bench"));
         runner.addArgs(&.{ "--workloads", "sampled", "--repeats", "3", "--require-reference-match" });
+        if (measurement.out) |out| runner.addArgs(&.{ "--out", out });
+        if (measurement.cpu) |cpu| runner.addArgs(&.{ "--cpu", b.fmt("{d}", .{cpu}) });
+        if (measurement.controller_cpu) |cpu| runner.addArgs(&.{ "--controller-cpu", b.fmt("{d}", .{cpu}) });
         run_bench.dependOn(bench);
         run_bench.dependOn(&runner.step);
-        for ([_]bool{ false, true }) |use_gpu| {
+        for ([_]enum { cpu, raster, compute }{ .cpu, .raster, .compute }) |backend| {
+            if (backend == .compute and !selection.compute()) continue;
+            const use_gpu = backend != .cpu;
             const root = b.createModule(.{
                 .root_source_file = b.path("bench/sampled.zig"),
                 .target = target,
@@ -170,18 +176,27 @@ pub fn build(b: *std.Build) void {
             });
             const bench_selection = b.addOptions();
             bench_selection.addOption(bool, "gpu", use_gpu);
+            bench_selection.addOption(bool, "compute", backend == .compute);
             root.addOptions("selection", bench_selection);
             root.addImport("wattle_render", module);
             root.addImport("harness", b.createModule(.{ .root_source_file = utils_dir.path(b, "harness.zig"), .target = target, .optimize = optimize }));
             if (use_gpu) root.addImport("vulkan", gpu);
             const executable = b.addExecutable(.{
-                .name = if (use_gpu) "wattle-sampled-vulkan" else "wattle-sampled-cpu",
+                .name = switch (backend) {
+                    .cpu => "wattle-sampled-cpu",
+                    .raster => "wattle-sampled-vulkan",
+                    .compute => "wattle-sampled-vulkan-compute",
+                },
                 .root_module = root,
                 .use_llvm = optimize != .debug,
                 .use_lld = false,
             });
             bench.dependOn(&b.addInstallArtifact(executable, .{}).step);
-            if (use_gpu) runner.addArg("--reference");
+            switch (backend) {
+                .cpu => {},
+                .raster => runner.addArg(if (selection.compute()) "--baseline-native" else "--reference"),
+                .compute => runner.addArg("--reference"),
+            }
             runner.addArtifactArg2(executable, .{});
         }
         // Independent hardware suites have distinct process lifetimes.

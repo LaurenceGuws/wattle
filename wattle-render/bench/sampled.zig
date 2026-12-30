@@ -4,6 +4,7 @@ const std = @import("std");
 const render = @import("wattle_render");
 const harness = @import("harness");
 const use_gpu = @import("selection").gpu;
+const compute = @import("selection").compute;
 const vulkan = if (use_gpu) @import("vulkan") else struct {};
 const texture_extent: render.Extent = .{ .width = 320, .height = 180 };
 const Owner = if (use_gpu) *vulkan.Offscreen else *render.Renderer;
@@ -235,6 +236,7 @@ pub fn main() !void {
                 .max_textures = resource_count,
                 .max_texture_bytes = texture_extent.width * texture_extent.height * format.bytesPerPixel(),
                 .composite = format != .xrgb8888,
+                .compute_tiles = compute,
                 .max_allocation_bytes = 128 * 1024 * 1024,
                 .max_commands = command_count,
                 .mapping_coordinates = if (mapped) 128 * 1024 else 0,

@@ -55,12 +55,16 @@ From the distribution root:
     zig build vulkan-bench -Drenderer-backends=vulkan_raster -Dpackages=render -Doptimize=ReleaseFast
 
 The child owns this step; use `-Dbackends=vulkan_raster` and omit the package selector there.
-The built executables are wattle-sampled-cpu and wattle-sampled-vulkan.
+With `-Drenderer-backends=all`, the same step compares CPU, raster and
+compute. The built executables are wattle-sampled-cpu, wattle-sampled-vulkan
+and (when selected) wattle-sampled-vulkan-compute. The three-lane run
+requires both Vulkan captures to match CPU exactly.
 The measurement controller accepts --workloads opaque, linear, rgba, mask,
 mixed, mapped, ordered or composite for focused runs.
-`vulkan-bench-build` builds the two matched executables without measuring.
+`vulkan-bench-build` builds the selected executables without measuring.
+The Vulkan step also accepts the drawing benchmark output and CPU affinity options.
 The same 320x180 XRGB texture is scaled to 720x520 and 3840x2160, either
-retained or fully updated every frame. Both lanes use identical input
+retained or fully updated every frame. All selected lanes use identical input
 generation, clears and nearest/bilinear sampling. RGBA cases exercise
 alpha-aware bilinear with opacity 211. Alpha8 cases draw 64 or 1024
 tinted masks respectively, including overlapping writes. Mixed workloads
@@ -69,10 +73,11 @@ textures, updating the stream and drawing 64 or 1024 additional samples
 per frame. Mapped workloads use the same resource population and draw
 dose through a near-1.25x viewport with nonintegral destinations and
 letterbox offsets. Ordered workloads insert 8 or 128 solid fills into
-the mapped list, overlapping preceding and following samples. Both lanes
+the mapped list, overlapping preceding and following samples. All selected lanes
 reserve their command storage at setup. Command generation and coordinate
-table preparation are inside timed work. Three alternating timing pairs and
-separate memory trials require byte-identical final captures. Vulkan times
+table preparation are inside timed work. Three timing repetitions with
+rotating lane order and separate memory trials require byte-identical
+final captures. Vulkan times
 include its exact fence waits and, in the update workload, a separate upload
 submission. Readback is outside timed work. No display or GPU-timestamp claim.
 
