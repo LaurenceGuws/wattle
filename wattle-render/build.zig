@@ -72,6 +72,14 @@ pub fn build(b: *std.Build) void {
     const tests = b.addTest(.{ .root_module = module, .use_llvm = false, .use_lld = false });
     const test_step = b.step("test", "Execute physical-pixel proofs");
     test_step.dependOn(&b.addRunArtifact(tests).step);
+    if (b.graph.host.result.os.tag == .linux and target.result.os.tag == .linux) {
+        if (benchmark.measurementModule(b, b.path("bench"), utils_dir)) |runner_module| {
+            const executable = b.addExecutable(.{ .name = "wattle-measure", .root_module = runner_module, .use_llvm = false, .use_lld = false });
+            test_step.dependOn(&executable.step);
+            const runner_tests = b.addTest(.{ .root_module = runner_module, .use_llvm = false, .use_lld = false });
+            test_step.dependOn(&b.addRunArtifact(runner_tests).step);
+        }
+    }
 
     if (selection.gpu()) {
         const headers = b.dependency("vulkan_headers", .{});
@@ -159,7 +167,9 @@ pub fn build(b: *std.Build) void {
             test_step.dependOn(&frame_run.step);
         }
         const run_bench = b.step("vulkan-bench", "Measure matched opaque and alpha-aware sampling and uploads");
-        const runner = benchmark.measurementCommand(b, target, optimize, b.path("bench"));
+        const runner = benchmark.measurementCommand(b, target, optimize, b.path("bench"), utils_dir) orelse return;
+        bench.dependOn(&runner.producer.?.step);
+        runner.setCwd(measurement.cwd);
         runner.addArgs(&.{ "--workloads", "sampled", "--repeats", "3", "--require-reference-match" });
         if (measurement.out) |out| runner.addArgs(&.{ "--out", out });
         if (measurement.cpu) |cpu| runner.addArgs(&.{ "--cpu", b.fmt("{d}", .{cpu}) });

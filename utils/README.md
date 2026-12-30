@@ -28,9 +28,12 @@ inform the following rules:
 `harness.zig` supplies explicit caller-selected allocator tracking,
 monotonic/process CPU clocks and bounded-work receipt I/O. Its counters
 track requested Zig allocations, not driver heaps or mapped storage.
-`controller.py` owns executable snapshots, child protocol deadlines and
-Linux /proc sampling. `summarize.py` owns run statistics and pixel comparison.
-Controllers may add domain-specific checkers but not another sampler.
+The Zig renderer controller uses `child_receipts.zig` for deadline-bounded
+process-mod child streams, `proc_sample.zig` for Linux /proc observations
+and `measurement.zig` for the workload lifecycle, typed evidence and pixel
+comparison. The remaining Python Window and Zoo callers use `controller.py`
+and `summarize.py` until their native lifecycle migration. Controllers may
+add domain-specific checkers.
 
 The drawing lifecycle is cold, ready, warm, measured work, post, released.
 It separates timing repetitions from active-memory and idle samples.

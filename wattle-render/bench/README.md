@@ -37,9 +37,10 @@ UI scene see Zoo in the full distribution.
   pixel equality required. `-Ddrawing-bench-reference=PATH`: independent
   reference, pixel differences reported. Both may be supplied together.
 
-Use the shared qualification utilities in the distribution or bundled
-`utils/` directory in a standalone renderer archive. Ordinary builds do
-not execute measurements. Timing alone is not an acceptance threshold.
+The native Zig controller uses the shared qualification utilities in the
+distribution or bundled `utils/` directory in a standalone renderer archive.
+Its process-mod and cli-mod identities are pinned build-only inputs. Ordinary
+builds do not execute measurements. Timing alone is not an acceptance threshold.
 
 Historical isolated SDL comparisons use the frozen executable or source
 commit `066be72db300a734c5b0a9a45d787634b81f9143`. The actual

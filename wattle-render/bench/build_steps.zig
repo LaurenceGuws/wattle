@@ -50,7 +50,8 @@ pub fn addSteps(
         b.step("drawing-bench", "Measure Wattle CPU, full RAM accounting and pixels").dependOn(compile);
         return;
     }
-    const runner = measurementCommand(b, target, optimize, bench_dir);
+    const runner = measurementCommand(b, target, optimize, bench_dir, utils_dir) orelse return;
+    compile.dependOn(&runner.producer.?.step);
     runner.setCwd(options.cwd);
     const root = b.createModule(.{
         .root_source_file = if (workloads == .ui) ui_source.? else bench_dir.path(b, "main.zig"),
@@ -82,9 +83,27 @@ pub fn addSteps(
 
 /// Use the same measurement runner and exact compiler/target metadata for
 /// each renderer workload family.
-pub fn measurementCommand(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, bench_dir: std.Build.LazyPath) *std.Build.Step.Run {
-    const runner = b.addSystemCommand(&.{ "python3", "-B" });
-    runner.addFileArg(bench_dir.path(b, "measure.py"));
+pub fn measurementModule(b: *std.Build, bench_dir: std.Build.LazyPath, utils_dir: std.Build.LazyPath) ?*std.Build.Module {
+    const process = b.lazyDependency("process_mod", .{ .target = b.graph.host, .optimize = .debug });
+    const cli = b.lazyDependency("cli_mod", .{ .target = b.graph.host, .optimize = .debug });
+    const process_module = (process orelse return null).module("process");
+    const cli_module = (cli orelse return null).module("cli");
+    const shared = b.createModule(.{ .root_source_file = utils_dir.path(b, "measurement.zig"), .target = b.graph.host, .optimize = .debug });
+    shared.addImport("process", process_module);
+    const root = b.createModule(.{ .root_source_file = bench_dir.path(b, "measure.zig"), .target = b.graph.host, .optimize = .debug });
+    root.addImport("measurement", shared);
+    root.addImport("process", process_module);
+    root.addImport("cli", cli_module);
+    return root;
+}
+
+/// Create the native controller invocation and forward exact workload compiler metadata.
+pub fn measurementCommand(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, bench_dir: std.Build.LazyPath, utils_dir: std.Build.LazyPath) ?*std.Build.Step.Run {
+    const root = measurementModule(b, bench_dir, utils_dir) orelse return null;
+    const exe = b.addExecutable(.{ .name = "wattle-measure", .root_module = root, .use_llvm = false, .use_lld = false });
+    const runner = b.addRunArtifact(exe);
+    runner.addArg("--fixture-dir");
+    runner.addDirectoryArg(bench_dir.path(b, "fixtures"));
     runner.setCwd(b.path("."));
     runner.has_side_effects = true;
     runner.addArgs(&.{ "--zig", b.graph.zig_exe, "--optimize", @tagName(optimize) });
