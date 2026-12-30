@@ -2105,7 +2105,6 @@ const Tiles = struct {
         var self: Tiles = .{};
         errdefer self.deinit(allocator, logical);
         self.work = try allocator.alloc(u32, words);
-        self.centres = try allocator.alloc(f64, 2 * 4096);
         if (upload_bytes != 0) self.upload = try allocator.alloc(u8, upload_bytes);
         const sampler_info: vk.VkSamplerCreateInfo = .{
             .sType = vk.VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
@@ -3313,6 +3312,7 @@ pub const Offscreen = opaque {
         impl.transfer = try Transfer.init(&impl.device, transfer_bytes, initial_budget - impl.target().image.bytes, mapping_bytes != 0 or options.compute_tiles);
         if (compute_enabled and options.compute_tiles) {
             impl.tiles = try Tiles.init(allocator, &impl.device, impl.target().image.view, impl.transfer, tile_bytes / 4, options.overlap_upload_bytes, options.rounded_geometry);
+            if (axis_capacity != 0) impl.tiles.centres = try allocator.alloc(f64, 2 * 4096);
         } else if (options.max_textures != 0 or options.rounded_geometry) {
             impl.sampling = try Sampling.init(impl.device.logical, impl.pass, options.max_textures, options.composite, mapping_bytes != 0, options.rounded_geometry, if (options.dmabuf) |config| config.max_imports != 0 else false);
             impl.bindTarget(impl.target().image.view, impl.transfer, true);

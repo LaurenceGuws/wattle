@@ -4,6 +4,19 @@ const vulkan = @import("vulkan");
 const support = @import("vulkan_test_support.zig");
 const retire = support.retire;
 
+test "fill-only compute needs no viewport centre cache" {
+    var host = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const owner = try vulkan.Offscreen.init(host.allocator(), .{
+        .extent = .{ .width = 1, .height = 1 },
+        .max_commands = 1,
+        .max_allocation_bytes = 4 * 1024 * 1024,
+        .compute_tiles = true,
+    });
+    defer retire(owner);
+    try std.testing.expect(host.allocated_bytes < 64 * 1024);
+    try owner.draw(.{ .red = 1, .green = 2, .blue = 3 }, &.{});
+}
+
 test "compute tile link overflow refuses before changing the previous capture" {
     const allocator = std.testing.allocator;
     const extent: render.Extent = .{ .width = 1024, .height = 1024 };

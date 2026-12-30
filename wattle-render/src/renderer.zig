@@ -42,14 +42,13 @@ const Resource = struct {
     extent: render.Extent,
     format: render.PixelFormat,
     bytes: []u8,
-    stride_bytes: usize,
 
     fn view(self: Resource) render.PixelView {
         return .{
             .pixels = self.bytes,
             .extent = self.extent,
             .format = self.format,
-            .stride_bytes = self.stride_bytes,
+            .stride_bytes = @as(usize, self.extent.width) * self.format.bytesPerPixel(),
             .max_bytes = self.bytes.len,
         };
     }
@@ -144,7 +143,6 @@ pub const Renderer = opaque {
             .extent = source.extent,
             .format = source.format,
             .bytes = bytes,
-            .stride_bytes = stride_bytes,
         });
         impl.usage.textures += 1;
         impl.usage.texture_bytes += size_bytes;
@@ -164,8 +162,9 @@ pub const Renderer = opaque {
         const bytes_per_pixel = resource.format.bytesPerPixel();
         const row_bytes = @as(usize, source.extent.width) * bytes_per_pixel;
         const left = @as(usize, origin.x) * bytes_per_pixel;
+        const stride = @as(usize, resource.extent.width) * bytes_per_pixel;
         for (0..source.extent.height) |row| {
-            const offset = (@as(usize, origin.y) + row) * resource.stride_bytes + left;
+            const offset = (@as(usize, origin.y) + row) * stride + left;
             @memcpy(resource.bytes[offset..][0..row_bytes], source.pixels[row * source.stride_bytes ..][0..row_bytes]);
         }
     }

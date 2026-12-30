@@ -74,7 +74,8 @@ pub fn build(b: *std.Build) void {
 
     if (selection.gpu()) {
         const headers = b.dependency("vulkan_headers", .{});
-        const abi = b.addTranslateC(.{ .root_source_file = headers.path("include/vulkan/vulkan.h"), .target = target, .optimize = optimize });
+        // Keep libc startup for the tested Linux Vulkan loader and driver.
+        const abi = b.addTranslateC(.{ .root_source_file = headers.path("include/vulkan/vulkan.h"), .target = target, .optimize = optimize, .link_libc = true });
         abi.addSystemIncludePath(headers.path("include"));
         if (selection.wsi) abi.defineCMacro("VK_USE_PLATFORM_WAYLAND_KHR", "1");
         const gpu = b.createModule(.{

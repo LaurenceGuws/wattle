@@ -257,7 +257,9 @@ When it is false no Wattle Vulkan hardware renderer tests execute. Raster requir
 compute requires Vulkan 1.2, a graphics/compute queue, shaderInt64,
 nonuniform sampled-image indexing, partially bound descriptors and the
 admitted descriptor, dispatch, image and buffer limits. Both require the
-Vulkan loader, glslangValidator and spirv-val. Pinned headers and validated
+Vulkan loader, glslangValidator and spirv-val. Linux Vulkan builds link
+libc for driver startup. Compute uses Vulkan SPIR-V without a CUDA toolkit.
+Wattle host storage uses the caller's allocator. Pinned headers and validated
 SPIR-V are acquired only for this opt-in graph. No implicit executor fallback.
 
 The private offscreen owner supports opaque physical fills and bounded

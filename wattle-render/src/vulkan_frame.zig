@@ -63,7 +63,9 @@ const Active = struct {
 const State = struct {
     allocator: std.mem.Allocator,
     gpu: *vulkan.Offscreen,
-    retired: []?render.Texture,
+    // The renderer owns one registry. Index supplies the slot and zero
+    // is never a live generation, including after slot reuse.
+    retired: []u64,
     retirement_count: usize = 0,
     active: ?Active = null,
     pending_serial: ?u64 = null,
@@ -80,28 +82,28 @@ const State = struct {
     fn metadata(self: *State, texture: render.Texture) render.Error!vulkan.Offscreen.TextureInfo {
         const info = try self.gpu.textureInfo(texture);
         std.debug.assert(texture.slot < self.retired.len);
-        if (self.retired[texture.slot] != null) return error.StaleTexture;
+        if (self.retired[texture.slot] != 0) return error.StaleTexture;
         return info;
     }
 
     // Check logical revocation before the recording validates identity and storage.
     fn checkRevocation(self: *State, texture: render.Texture) render.Error!void {
         if (texture.owner_identity == self.gpu.identity() and texture.slot < self.retired.len and
-            self.retired[texture.slot] != null) return error.StaleTexture;
+            self.retired[texture.slot] != 0) return error.StaleTexture;
     }
 
     fn revoke(self: *State, texture: render.Texture) void {
-        std.debug.assert(self.retired[texture.slot] == null);
-        self.retired[texture.slot] = texture;
+        std.debug.assert(self.retired[texture.slot] == 0 and texture.generation != 0);
+        self.retired[texture.slot] = texture.generation;
         self.retirement_count += 1;
     }
 
     fn drain(self: *State) vulkan.Error!void {
         if (self.retirement_count == 0) return;
-        for (self.retired) |*slot| {
-            const texture = slot.* orelse continue;
-            try self.gpu.destroyTexture(texture);
-            slot.* = null;
+        for (self.retired, 0..) |*generation, slot| {
+            if (generation.* == 0) continue;
+            try self.gpu.destroyTexture(.{ .owner_identity = self.gpu.identity(), .slot = @intCast(slot), .generation = generation.* });
+            generation.* = 0;
             self.retirement_count -= 1;
         }
         std.debug.assert(self.retirement_count == 0);
@@ -128,8 +130,8 @@ pub const Renderer = opaque {
         errdefer gpu.deinit() catch |err| std.debug.panic("constructor retirement: {t}", .{err});
         const impl = try allocator.create(State);
         errdefer allocator.destroy(impl);
-        const retired = try allocator.alloc(?render.Texture, options.max_textures);
-        @memset(retired, null);
+        const retired = try allocator.alloc(u64, options.max_textures);
+        @memset(retired, 0);
         impl.* = .{ .allocator = allocator, .gpu = gpu, .retired = retired, .batch_uploads = options.cold_upload_bytes != 0 };
         // zig-audit: acknowledge ptr_cast
         // reason: Hide the uniquely owned State.
@@ -948,6 +950,7 @@ test "recorded texture revocation protects earlier draws and rejects new use" {
     const c = try owner.createTexture(red);
     try std.testing.expectEqual(a.slot, c.slot);
     try std.testing.expect(a.generation != c.generation);
+    try std.testing.expectError(error.StaleTexture, owner.destroyTexture(a));
     const second = try owner.begin(null);
     try second.clear(black);
     try (try second.canvas()).drawTexture(c, left);
@@ -960,6 +963,9 @@ test "recorded texture revocation protects earlier draws and rejects new use" {
     try third.clear(black);
     try third.end();
     try owner.destroyTexture(b);
+    const last = try owner.begin(null);
+    try std.testing.expectEqual(@as(u32, 0), owner.usage().textures);
+    try last.abort();
 }
 
 test "recorded command refusal and exact owner validation" {

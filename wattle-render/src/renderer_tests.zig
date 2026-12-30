@@ -35,6 +35,11 @@ fn target(bytes: []u8, width: u32, height: u32, stride: usize) !render.Target {
     });
 }
 
+test "standalone Linux CPU renderer needs no libc" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .linux) try testing.expect(!builtin.link_libc);
+}
+
 test "only CPU is available and explicit unsupported backend is rejected before allocation" {
     try testing.expectEqualSlices(render.Backend, &.{.cpu}, render.availableBackends());
     var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
