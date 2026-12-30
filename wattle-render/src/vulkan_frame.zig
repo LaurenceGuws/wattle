@@ -326,43 +326,42 @@ pub const Renderer = opaque {
     /// Admit a frame lease on the owner's current GPU extent.
     /// No host pixel target or implicit readback is required.
     pub fn begin(self: *Renderer, viewport: ?render.Viewport) vulkan.Error!Frame {
-        const impl = self.state();
-        if (impl.active != null) return error.FrameActive;
-        const geometry = try render.Geometry.root(impl.gpu.targetExtent(), viewport);
-        try impl.requireIdle();
-        try impl.drain();
-        const list = try impl.gpu.beginList();
-        impl.active = .{ .serial = list.serial, .extent = impl.gpu.targetExtent(), .viewport = geometry.viewport, .list = list };
-        return .{ .owner = self, .owner_identity = list.owner_identity, .serial = list.serial };
+        return self.beginFrame(.target, viewport);
     }
 
     /// Admit an exact direct-export lease, independent of the selected
     /// internal target. All canvas and physical geometry uses its extent.
     pub fn beginExport(self: *Renderer, id: ExportId, viewport: ?render.Viewport) vulkan.Error!Frame {
-        const impl = self.state();
-        if (impl.active != null) return error.FrameActive;
-        const size = (try impl.gpu.exportInfo(id)).extent;
-        const geometry = try render.Geometry.root(size, viewport);
-        try impl.requireIdle();
-        try impl.drain();
-        const list = try impl.gpu.beginExportList(id);
-        impl.active = .{ .serial = list.serial, .extent = size, .viewport = geometry.viewport, .list = list };
-        return .{ .owner = self, .owner_identity = list.owner_identity, .serial = list.serial };
+        return self.beginFrame(.{ .attachment = id }, viewport);
     }
 
     /// Admit the next host-only compute frame while the previous
     /// submission remains owned. Cold glyph creation can wait for its
     /// fence, but only the prior token may consume logical completion.
     pub fn beginOverlap(self: *Renderer, viewport: ?render.Viewport) vulkan.Error!Frame {
+        return self.beginFrame(.overlap, viewport);
+    }
+
+    const RecordingMode = union(enum) { target, attachment: ExportId, overlap };
+
+    fn beginFrame(self: *Renderer, mode: RecordingMode, viewport: ?render.Viewport) vulkan.Error!Frame {
         const impl = self.state();
         if (impl.active != null) return error.FrameActive;
-        const geometry = try render.Geometry.root(impl.gpu.targetExtent(), viewport);
-        if (impl.pending_serial == null) {
+        const size = switch (mode) {
+            .attachment => |id| (try impl.gpu.exportInfo(id)).extent,
+            .target, .overlap => impl.gpu.targetExtent(),
+        };
+        const geometry = try render.Geometry.root(size, viewport);
+        if (mode != .overlap or impl.pending_serial == null) {
             try impl.requireIdle();
             try impl.drain();
         }
-        const list = try impl.gpu.beginOverlapList();
-        impl.active = .{ .serial = list.serial, .extent = impl.gpu.targetExtent(), .viewport = geometry.viewport, .list = list, .overlap = true };
+        const list = switch (mode) {
+            .target => try impl.gpu.beginList(),
+            .attachment => |id| try impl.gpu.beginExportList(id),
+            .overlap => try impl.gpu.beginOverlapList(),
+        };
+        impl.active = .{ .serial = list.serial, .extent = size, .viewport = geometry.viewport, .list = list, .overlap = mode == .overlap };
         return .{ .owner = self, .owner_identity = list.owner_identity, .serial = list.serial };
     }
 
