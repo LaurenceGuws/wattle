@@ -67,7 +67,7 @@ pub fn build(b: *std.Build) void {
         }
         const window_test = testModule(b, "src/window_tests.zig", target, optimize, zig_client, wire, protocols, false, resources);
         window_test.addImport("socket-proof", socket_proof);
-        const window_run = b.addRunArtifact(b.addTest(.{ .root_module = window_test, .use_llvm = true, .use_lld = false }));
+        const window_run = b.addRunArtifact(b.addTest(.{ .root_module = window_test, .use_llvm = false, .use_lld = false }));
         // DMA-BUF socket tests can explicitly admit an external DRM node.
         // Re-run rather than treating an earlier environment-based skip
         // as qualification of a later selected hardware invocation.
@@ -172,7 +172,7 @@ pub fn build(b: *std.Build) void {
         .wattle => "wattle-sim-native",
         .libwayland => "wattle-sim-libwayland",
     };
-    const sim_exe = b.addExecutable(.{ .name = if (input_enabled) sim_name else b.fmt("{s}-cpu", .{sim_name}), .root_module = sim_module, .use_llvm = true, .use_lld = false });
+    const sim_exe = b.addExecutable(.{ .name = if (input_enabled) sim_name else b.fmt("{s}-cpu", .{sim_name}), .root_module = sim_module, .use_llvm = optimize != .debug, .use_lld = false });
     sim.dependOn(&b.addInstallArtifact(sim_exe, .{}).step);
     if (backends != .libwayland) {
         const capture_probe = b.addExecutable(.{
@@ -184,7 +184,7 @@ pub fn build(b: *std.Build) void {
                 .link_libc = true,
                 .imports = &.{.{ .name = "zig-cpu", .module = b.modules.get("wattle_window_cpu").? }},
             }),
-            .use_llvm = true,
+            .use_llvm = optimize != .debug,
             .use_lld = false,
         });
         b.step("capture-proof-build", "Build the native output capture witness").dependOn(&b.addInstallArtifact(capture_probe, .{}).step);
@@ -196,7 +196,7 @@ pub fn build(b: *std.Build) void {
         bench_module.addImport("bench-api", selected);
         bench_module.addImport("harness", harness);
         bench_module.addImport("resources", resources);
-        const exe = b.addExecutable(.{ .name = b.fmt("wattle-window-bench-{s}", .{lane}), .root_module = bench_module, .use_llvm = true, .use_lld = false });
+        const exe = b.addExecutable(.{ .name = b.fmt("wattle-window-bench-{s}", .{lane}), .root_module = bench_module, .use_llvm = optimize != .debug, .use_lld = false });
         bench.dependOn(&b.addInstallArtifact(exe, .{}).step);
     }
     const format = b.addFmt(.{ .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("src"), b.path("simulation") }, .check = true });
@@ -223,7 +223,7 @@ fn testModule(b: *std.Build, file: []const u8, target: std.Build.ResolvedTarget,
 }
 
 fn addTest(b: *std.Build, step: *std.Build.Step, module: *std.Build.Module) void {
-    step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module, .use_llvm = true, .use_lld = false })).step);
+    step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module, .use_llvm = false, .use_lld = false })).step);
 }
 
 fn addImeTest(b: *std.Build, step: *std.Build.Step, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, client: *std.Build.Module, wire: *std.Build.Module, protocols: *std.Build.Module, socket_proof: *std.Build.Module, input_abi: *std.Build.Module, lib: bool, resources: *std.Build.Module) void {

@@ -64,7 +64,7 @@ pub fn addSteps(
     const exe = b.addExecutable(.{
         .name = "native-bench",
         .root_module = root,
-        .use_llvm = true,
+        .use_llvm = optimize != .debug,
         .use_lld = false,
     });
     compile.dependOn(&exe.step);

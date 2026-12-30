@@ -127,7 +127,7 @@ pub fn build(b: *std.Build) void {
                 const options = b.addOptions();
                 options.addOption(bool, "primary", primary);
                 clipboard_test.addOptions("selection-options", options);
-                const run = b.addRunArtifact(b.addTest(.{ .name = b.fmt("{s}-{s}-tests", .{ if (primary) "primary" else "clipboard", lane }), .root_module = clipboard_test, .use_llvm = true, .use_lld = false }));
+                const run = b.addRunArtifact(b.addTest(.{ .name = b.fmt("{s}-{s}-tests", .{ if (primary) "primary" else "clipboard", lane }), .root_module = clipboard_test, .use_llvm = false, .use_lld = false }));
                 run.has_side_effects = true;
                 test_step.dependOn(&run.step);
                 clipboard_step.dependOn(&run.step);
@@ -141,7 +141,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("utils/harness.zig"),
             .target = target,
             .optimize = optimize,
-        }), .use_llvm = true, .use_lld = false });
+        }), .use_llvm = false, .use_lld = false });
         test_step.dependOn(&b.addRunArtifact(utility_tests).step);
     }
 }

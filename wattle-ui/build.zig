@@ -16,7 +16,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    const editor_tests = b.addTest(.{ .name = "wattle-ui-editor", .root_module = editor, .use_llvm = true, .use_lld = false });
+    const editor_tests = b.addTest(.{ .name = "wattle-ui-editor", .root_module = editor, .use_llvm = false, .use_lld = false });
     const test_step = b.step("test", "Run selected UI proofs");
     test_step.dependOn(&b.addRunArtifact(editor_tests).step);
     const audit = b.step("audit", "Audit owned UI source");
@@ -105,7 +105,7 @@ pub fn build(b: *std.Build) void {
         field_proof.addImport("test_fonts", text.module("wattle_text_test_fonts"));
         field_proof.addAnonymousImport("caret.ttf", .{ .root_source_file = text.path("testdata/carets.ttf") });
         field_proof.addAnonymousImport("colour.ttf", .{ .root_source_file = text.path("testdata/colour.ttf") });
-        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "wattle-ui-visual-field", .root_module = field_proof, .use_llvm = true, .use_lld = false })).step);
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "wattle-ui-visual-field", .root_module = field_proof, .use_llvm = false, .use_lld = false })).step);
     }
     forward(b, "wattle_text", text.module("wattle_text"));
     forward(b, "wattle_text_test_fonts", text.module("wattle_text_test_fonts"));
@@ -131,8 +131,8 @@ pub fn build(b: *std.Build) void {
     }) |name| {
         icons.addAnonymousImport(name, .{ .root_source_file = b.path(b.fmt("assets/icons/raster/{s}", .{name})) });
     }
-    const icon_tests = b.addTest(.{ .root_module = icons, .use_llvm = true, .use_lld = false });
-    const tests = b.addTest(.{ .root_module = module, .use_llvm = true, .use_lld = false });
+    const icon_tests = b.addTest(.{ .root_module = icons, .use_llvm = false, .use_lld = false });
+    const tests = b.addTest(.{ .root_module = module, .use_llvm = false, .use_lld = false });
     test_step.dependOn(&b.addRunArtifact(tests).step);
     test_step.dependOn(&b.addRunArtifact(icon_tests).step);
     test_step.dependOn(&render.builder.top_level_steps.get("test").?.step);
@@ -161,7 +161,7 @@ pub fn addGraphemeEditing(b: *std.Build, package_root: std.Build.LazyPath, targe
     composition.addImport("wattle_ui_editor", editor);
     composition.addImport("wattle_unicode", unicode);
     for ([_]*std.Build.Module{ grapheme, composition }) |module|
-        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module, .use_llvm = true, .use_lld = false })).step);
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module, .use_llvm = false, .use_lld = false })).step);
     return .{ .grapheme = grapheme, .composition = composition };
 }
 

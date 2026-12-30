@@ -29,7 +29,7 @@ pub fn build(b: *std.Build) void {
         "bmp-valid.bin", "bmp-invalid.bin", "tga-valid.bin",  "tga-invalid.bin",
         "pnm-valid.bin", "pnm-invalid.bin", "gif-valid.bin",  "gif-invalid.bin",
     }) |fixture| proof.addAnonymousImport(fixture, .{ .root_source_file = b.path(b.fmt("tests/{s}", .{fixture})) });
-    const tests = b.addTest(.{ .root_module = proof, .use_llvm = true, .use_lld = false });
+    const tests = b.addTest(.{ .root_module = proof, .use_llvm = false, .use_lld = false });
     const test_step = b.step("test", "Run bounded raster decoding proofs");
     test_step.dependOn(&b.addRunArtifact(tests).step);
     const audit_command = b.addSystemCommand(&.{ "zig-audit", "check" });

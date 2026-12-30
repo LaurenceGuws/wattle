@@ -38,7 +38,7 @@ Append dated operator words to decisionlog.md without rewriting earlier entries.
 
 ## Delivery
 
-Use `.zigversion`, LLVM codegen and Zig linker for qualified artifacts.
+Use `.zigversion` and the Zig linker. Use Zig codegen for tests and Debug executables, LLVM for optimized executables.
 Run affected checks and the full root Safe/Fast gates; audit all owned source.
 For runtime changes qualify actual consumers, negative space, and matched
 CPU/memory/idle/pixel evidence where applicable. Keep real desktop and other

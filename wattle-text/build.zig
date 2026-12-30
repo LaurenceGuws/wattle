@@ -18,7 +18,7 @@ pub fn build(b: *std.Build) void {
     const contract_tests = b.addTest(.{
         .name = "wattle-text-contract",
         .root_module = contract,
-        .use_llvm = true,
+        .use_llvm = false,
         .use_lld = false,
     });
 
@@ -37,7 +37,7 @@ pub fn build(b: *std.Build) void {
     const font_tests = b.addTest(.{
         .name = "wattle-text-font",
         .root_module = font_contract,
-        .use_llvm = true,
+        .use_llvm = false,
         .use_lld = false,
     });
 
@@ -50,7 +50,7 @@ pub fn build(b: *std.Build) void {
     const generated_tests = b.addTest(.{
         .name = "wattle-text-generated",
         .root_module = generated_contract,
-        .use_llvm = true,
+        .use_llvm = false,
         .use_lld = false,
     });
 
@@ -123,7 +123,7 @@ pub fn addLineProof(b: *std.Build, package_root: std.Build.LazyPath, target: std
     proof.addImport("wattle_text_line", line);
     proof.addImport("wattle_text", text);
     proof.addImport("test_fonts", fonts);
-    const tests = b.addTest(.{ .name = "wattle-text-line", .root_module = proof, .use_llvm = true, .use_lld = false });
+    const tests = b.addTest(.{ .name = "wattle-text-line", .root_module = proof, .use_llvm = false, .use_lld = false });
     return &b.addRunArtifact(tests).step;
 }
 
@@ -145,7 +145,7 @@ pub fn addVisualProof(b: *std.Build, package_root: std.Build.LazyPath, target: s
     proof.addImport("wattle_text_visual", visual);
     proof.addImport("wattle_text", visual.import_table.get("wattle_text").?);
     proof.addImport("test_fonts", fonts);
-    const tests = b.addTest(.{ .name = "wattle-text-visual", .root_module = proof, .use_llvm = true, .use_lld = false });
+    const tests = b.addTest(.{ .name = "wattle-text-visual", .root_module = proof, .use_llvm = false, .use_lld = false });
     return &b.addRunArtifact(tests).step;
 }
 

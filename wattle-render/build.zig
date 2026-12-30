@@ -68,7 +68,7 @@ pub fn build(b: *std.Build) void {
         else => std.debug.panic("utility source admission: {t}", .{err}),
     };
     benchmark.addSteps(b, target, optimize, b.path("bench"), utils_dir, null, benchmark.Options.read(b));
-    const tests = b.addTest(.{ .root_module = module, .use_llvm = true, .use_lld = false });
+    const tests = b.addTest(.{ .root_module = module, .use_llvm = false, .use_lld = false });
     const test_step = b.step("test", "Execute physical-pixel proofs");
     test_step.dependOn(&b.addRunArtifact(tests).step);
 
@@ -134,7 +134,7 @@ pub fn build(b: *std.Build) void {
                 gpu.addAnonymousImport(b.fmt("{s}.spv", .{name}), .{ .root_source_file = admitted.addCopyFile(spv, b.fmt("{s}.spv", .{name})) });
             }
         }
-        const span_tests = b.addTest(.{ .name = "vulkan-texture-span-tests", .root_module = gpu, .use_llvm = true, .use_lld = false });
+        const span_tests = b.addTest(.{ .name = "vulkan-texture-span-tests", .root_module = gpu, .use_llvm = false, .use_lld = false });
         const span_run = b.addRunArtifact(span_tests);
         span_run.has_side_effects = selection.vulkan_tests and selection.dmabuf;
         test_step.dependOn(&span_run.step);
@@ -147,7 +147,7 @@ pub fn build(b: *std.Build) void {
         frame.addImport("wattle_render", module);
         frame.addImport("vulkan", gpu);
         if (selection.vulkan_tests) {
-            const frame_tests = b.addTest(.{ .name = "vulkan-frame-tests", .root_module = frame, .use_llvm = true, .use_lld = false });
+            const frame_tests = b.addTest(.{ .name = "vulkan-frame-tests", .root_module = frame, .use_llvm = false, .use_lld = false });
             const frame_run = b.addRunArtifact(frame_tests);
             frame_run.has_side_effects = true;
             test_step.dependOn(&frame_run.step);
@@ -172,7 +172,7 @@ pub fn build(b: *std.Build) void {
             const executable = b.addExecutable(.{
                 .name = if (use_gpu) "wattle-sampled-vulkan" else "wattle-sampled-cpu",
                 .root_module = root,
-                .use_llvm = true,
+                .use_llvm = optimize != .debug,
                 .use_lld = false,
             });
             bench.dependOn(&b.addInstallArtifact(executable, .{}).step);
@@ -203,7 +203,7 @@ pub fn build(b: *std.Build) void {
                 const gpu_tests = b.addTest(.{
                     .name = b.fmt("{s}-{s}", .{ name, if (compute) "compute" else "raster" }),
                     .root_module = proof,
-                    .use_llvm = true,
+                    .use_llvm = false,
                     .use_lld = false,
                 });
                 const gpu_run = b.addRunArtifact(gpu_tests);

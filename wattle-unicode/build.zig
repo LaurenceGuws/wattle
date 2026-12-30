@@ -19,7 +19,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
         }),
-        .use_llvm = true,
+        .use_llvm = false,
         .use_lld = false,
     });
     const tests = b.step("test", "Run selected Unicode 17 conformance proofs");
@@ -42,7 +42,7 @@ pub fn build(b: *std.Build) void {
         const script_proof = b.addTest(.{
             .name = "wattle-unicode-script",
             .root_module = module,
-            .use_llvm = true,
+            .use_llvm = false,
             .use_lld = false,
         });
         tests.dependOn(&b.addRunArtifact(script_proof).step);
@@ -76,6 +76,6 @@ pub fn addBidiModule(b: *std.Build, package_root: std.Build.LazyPath, target: st
 
 /// Run the complete owned conformance suite on the selected capacity.
 pub fn addBidiProof(b: *std.Build, module: *std.Build.Module) *std.Build.Step {
-    const proof = b.addTest(.{ .name = "wattle-unicode-bidi", .root_module = module, .use_llvm = true, .use_lld = false });
+    const proof = b.addTest(.{ .name = "wattle-unicode-bidi", .root_module = module, .use_llvm = false, .use_lld = false });
     return &b.addRunArtifact(proof).step;
 }

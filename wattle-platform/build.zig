@@ -13,7 +13,7 @@ pub fn build(b: *std.Build) void {
         std.process.exit(1);
     }
     const module = b.addModule("wattle_platform", .{ .root_source_file = b.path("src/root.zig"), .target = target, .optimize = optimize });
-    const tests = b.addTest(.{ .root_module = module, .use_llvm = true, .use_lld = false });
+    const tests = b.addTest(.{ .root_module = module, .use_llvm = false, .use_lld = false });
     const test_step = b.step("test", "Run bounded transfer ownership and real pipe proofs");
     const run = b.addRunArtifact(tests);
     run.has_side_effects = true;

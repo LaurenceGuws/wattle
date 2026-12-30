@@ -33,13 +33,13 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
                 options.addOption(bool, "primary", primary);
                 lab.addOptions("selection-options", options);
                 const name = b.fmt("wattle-{s}-lab{s}", .{ if (primary) "primary" else "clipboard", if (std.mem.eql(u8, lane, "native")) "" else "-libwayland" });
-                const executable = b.addExecutable(.{ .name = name, .root_module = lab, .use_llvm = true, .use_lld = false });
+                const executable = b.addExecutable(.{ .name = name, .root_module = lab, .use_llvm = optimize != .debug, .use_lld = false });
                 lab_build.dependOn(&b.addInstallArtifact(executable, .{}).step);
                 if (lab_proof == null) lab_proof = lab;
             }
         }
         // Lab geometry and fixture admission are independent of selection and transport.
-        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "clipboard-lab-tests", .root_module = lab_proof.?, .use_llvm = true, .use_lld = false })).step);
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "clipboard-lab-tests", .root_module = lab_proof.?, .use_llvm = false, .use_lld = false })).step);
     } else {
         lab_build.dependOn(&b.addFail("Clipboard Lab requires Linux, Platform, input-enabled Window, Render, UI and Image").step);
     }
@@ -77,7 +77,7 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     selection.addOption(bool, "compute", false);
     selection.addOption(Sdl, "sdl", .none);
     root.addOptions("selection", selection);
-    const exe = b.addExecutable(.{ .name = "wattle-zoo", .root_module = root, .use_llvm = true, .use_lld = false });
+    const exe = b.addExecutable(.{ .name = "wattle-zoo", .root_module = root, .use_llvm = optimize != .debug, .use_lld = false });
     build_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
     const runner = b.addSystemCommand(&.{ "python3", "-B" });
     runner.addFileArg(b.path("zoo/benchmark.py"));
@@ -110,7 +110,7 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
         live_selection.addOption(bool, "compute", false);
         live_selection.addOption(Sdl, "sdl", .none);
         cpu_live.addOptions("selection", live_selection);
-        const cpu_live_exe = b.addExecutable(.{ .name = "wattle-zoo-live-libwayland", .root_module = cpu_live, .use_llvm = true, .use_lld = false });
+        const cpu_live_exe = b.addExecutable(.{ .name = "wattle-zoo-live-libwayland", .root_module = cpu_live, .use_llvm = optimize != .debug, .use_lld = false });
         const install = b.addInstallArtifact(cpu_live_exe, .{});
         build_step.dependOn(&install.step);
         if (wsi_enabled) wsi_build.dependOn(&install.step);
@@ -135,7 +135,7 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
             gpu_selection.addOption(Sdl, "sdl", .none);
             gpu_root.addOptions("selection", gpu_selection);
             gpu_root.addImport("wattle_render_vulkan_frame", gpu);
-            const gpu_exe = b.addExecutable(.{ .name = if (compute) "wattle-zoo-vulkan-compute" else "wattle-zoo-vulkan", .root_module = gpu_root, .use_llvm = true, .use_lld = false });
+            const gpu_exe = b.addExecutable(.{ .name = if (compute) "wattle-zoo-vulkan-compute" else "wattle-zoo-vulkan", .root_module = gpu_root, .use_llvm = optimize != .debug, .use_lld = false });
             build_step.dependOn(&b.addInstallArtifact(gpu_exe, .{}).step);
             if (wsi_enabled) if (b.modules.get("wattle_window_libwayland_cpu")) |lib_window| {
                 const wsi_root = b.createModule(.{ .root_source_file = b.path("zoo/wsi.zig"), .target = target, .optimize = optimize });
@@ -144,12 +144,12 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
                 wsi_root.addImport("window", lib_window);
                 wsi_root.addImport("reactor", reactor);
                 wsi_root.addImport("private_fixture", fixture);
-                const wsi_exe = b.addExecutable(.{ .name = if (compute) "wattle-zoo-wsi-compute" else "wattle-zoo-wsi-raster", .root_module = wsi_root, .use_llvm = true, .use_lld = false });
+                const wsi_exe = b.addExecutable(.{ .name = if (compute) "wattle-zoo-wsi-compute" else "wattle-zoo-wsi-raster", .root_module = wsi_root, .use_llvm = optimize != .debug, .use_lld = false });
                 wsi_build.dependOn(&b.addInstallArtifact(wsi_exe, .{}).step);
                 const multi_root = b.createModule(.{ .root_source_file = b.path("zoo/wsi_multi.zig"), .target = target, .optimize = optimize });
                 var multi_imports = wsi_root.import_table.iterator();
                 while (multi_imports.next()) |entry| multi_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
-                const multi_exe = b.addExecutable(.{ .name = if (compute) "wattle-zoo-wsi-multi-compute" else "wattle-zoo-wsi-multi-raster", .root_module = multi_root, .use_llvm = true, .use_lld = false });
+                const multi_exe = b.addExecutable(.{ .name = if (compute) "wattle-zoo-wsi-multi-compute" else "wattle-zoo-wsi-multi-raster", .root_module = multi_root, .use_llvm = optimize != .debug, .use_lld = false });
                 wsi_build.dependOn(&b.addInstallArtifact(multi_exe, .{}).step);
             };
             if (dmabuf_enabled and window != null) {
@@ -159,12 +159,12 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
                 direct.addImport("window", window.?);
                 direct.addImport("reactor", reactor);
                 direct.addImport("private_fixture", fixture);
-                const direct_exe = b.addExecutable(.{ .name = if (compute) "wattle-zoo-dmabuf-compute" else "wattle-zoo-dmabuf-raster", .root_module = direct, .use_llvm = true, .use_lld = false });
+                const direct_exe = b.addExecutable(.{ .name = if (compute) "wattle-zoo-dmabuf-compute" else "wattle-zoo-dmabuf-raster", .root_module = direct, .use_llvm = optimize != .debug, .use_lld = false });
                 dmabuf_build.dependOn(&b.addInstallArtifact(direct_exe, .{}).step);
                 const multi = b.createModule(.{ .root_source_file = b.path("zoo/dmabuf_multi.zig"), .target = target, .optimize = optimize });
                 var multi_imports = direct.import_table.iterator();
                 while (multi_imports.next()) |entry| multi.addImport(entry.key_ptr.*, entry.value_ptr.*);
-                const multi_exe = b.addExecutable(.{ .name = if (compute) "wattle-zoo-dmabuf-multi-compute" else "wattle-zoo-dmabuf-multi-raster", .root_module = multi, .use_llvm = true, .use_lld = false });
+                const multi_exe = b.addExecutable(.{ .name = if (compute) "wattle-zoo-dmabuf-multi-compute" else "wattle-zoo-dmabuf-multi-raster", .root_module = multi, .use_llvm = optimize != .debug, .use_lld = false });
                 dmabuf_build.dependOn(&b.addInstallArtifact(multi_exe, .{}).step);
             }
             if (!compute) vulkan_exe = gpu_exe;
@@ -183,7 +183,7 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
             if (repeats) |count| gpu_runner.addArgs(&.{ "--repeats", b.fmt("{d}", .{count}) });
             gpu_bench.dependOn(&gpu_runner.step);
             if (vulkan_tests) {
-                const gpu_tests = b.addTest(.{ .name = if (compute) "zoo-vulkan-compute-tests" else "zoo-vulkan-tests", .root_module = gpu_root, .use_llvm = true, .use_lld = false });
+                const gpu_tests = b.addTest(.{ .name = if (compute) "zoo-vulkan-compute-tests" else "zoo-vulkan-tests", .root_module = gpu_root, .use_llvm = false, .use_lld = false });
                 const gpu_run = b.addRunArtifact(gpu_tests);
                 gpu_run.has_side_effects = true;
                 test_step.dependOn(&gpu_run.step);
@@ -236,16 +236,16 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
             sdl_root.addOptions("selection", sdl_selection);
             sdl_root.addImport("sdl_reference", reference);
             const name = b.fmt("wattle-zoo-sdl-{s}", .{@tagName(backend)});
-            const sdl_exe = b.addExecutable(.{ .name = name, .root_module = sdl_root, .use_llvm = true, .use_lld = false });
+            const sdl_exe = b.addExecutable(.{ .name = name, .root_module = sdl_root, .use_llvm = optimize != .debug, .use_lld = false });
             sdl_build.dependOn(&b.addInstallArtifact(sdl_exe, .{}).step);
             competition_runner.addArg(if (backend == .vulkan) "--sdl-vulkan" else "--sdl-software");
             competition_runner.addArtifactArg2(sdl_exe, .{});
-            const sdl_tests = b.addTest(.{ .name = b.fmt("{s}-tests", .{name}), .root_module = sdl_root, .use_llvm = true, .use_lld = false });
+            const sdl_tests = b.addTest(.{ .name = b.fmt("{s}-tests", .{name}), .root_module = sdl_root, .use_llvm = false, .use_lld = false });
             const sdl_run = b.addRunArtifact(sdl_tests);
             sdl_run.has_side_effects = true;
             test_step.dependOn(&sdl_run.step);
         }
     }
-    const tests = b.addTest(.{ .root_module = root, .use_llvm = true, .use_lld = false });
+    const tests = b.addTest(.{ .root_module = root, .use_llvm = false, .use_lld = false });
     test_step.dependOn(&b.addRunArtifact(tests).step);
 }
