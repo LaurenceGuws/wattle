@@ -28,7 +28,14 @@ for two independent connections in one domain. Scenarios: `topology`,
 `immutable`, `input` (optional `compose`), `cursor` (`prefer_shape` or
 `shm`), `ime`, `activation`, and opt-in `popup`.
 
-## Private live fixture
+## Frozen simulator fixture
+
+The live simulator scenarios retain the exact historical fixture below.
+Their actual virtual input, output-replug and decision receipts require
+that compositor contract. The current foreground native Snowman session
+qualifies the independent transport benchmark and does not admit those
+retired private capability flags. Preserve the historical proofs until
+the current compositor has equivalent qualified capabilities.
 
 Use only an explicit frozen Snowman fixture (compositor, CLI, actor,
 wlroots library, exact manifest). The controller owns isolated environment

@@ -423,8 +423,10 @@ or a bounded deadline expires. It is not an interactive application mode.
 
     python -B zoo/proof.py --binary zig-out/bin/wattle-zoo --out /path/to/fresh/evidence
 
-Use the fixture environment described in
-[Window qualification](../wattle-window/simulation/README.md).
+Use the frozen fixture environment described in
+[Window qualification](../wattle-window/simulation/README.md#frozen-simulator-fixture).
+The current native session requires a qualified private output-placement
+contract before this mixed-density witness can use that launcher.
 The proof compares final headless pixels with the live buffer receipt
 and an independent compositor capture, then verifies idle and role
 retirement. The controller is not part of the executable.
