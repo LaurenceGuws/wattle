@@ -11,14 +11,14 @@
     "bidi-class-tests.bin.gz": {
       "raw_bytes": 6794845,
       "raw_sha256": "77fea02d51affd2cc69c3c37f67e8e8b395f8ab5feff563ac8d27c34a1cc584f",
-      "compressed_bytes": 1179014,
-      "compressed_sha256": "a5753b9891c19cc6fccdaa4553612a8789bb41447e1f16a0b522eac026ba3726"
+      "compressed_bytes": 1215631,
+      "compressed_sha256": "d222eca4f6fd86d524db324be7d123127ca653fca708d8667a4f8aae1bb98390"
     },
     "bidi-character-tests.bin.gz": {
       "raw_bytes": 4579915,
       "raw_sha256": "22d98bf4c7e990b05fffc2217af4bed4c3f1b619604515595ce494e6299e9d69",
-      "compressed_bytes": 361751,
-      "compressed_sha256": "96ae0b017c2dade9c416dee2d3a2366d4b55064bb8b38ffe65beaec22ce64002"
+      "compressed_bytes": 358734,
+      "compressed_sha256": "4cb9c0e23ed114b5226a416ce8e316b0bc96b8527e9e610372b98f91c739a0dc"
     }
   },
   "class_cases": 490846,
@@ -29,8 +29,8 @@
   "property_inventory_sha256": "72c738a20a2601e8cb1c5979d3d1535e440bc4c4a4f56e83c17eaee85c5d1607",
   "output_sha256": {
     "bidi-brackets.bin": "f2c212920d20b6bf315b36ee5b296feca8cdecfb72249977497a8c41b85050a0",
-    "bidi-character-tests.bin.gz": "96ae0b017c2dade9c416dee2d3a2366d4b55064bb8b38ffe65beaec22ce64002",
-    "bidi-class-tests.bin.gz": "a5753b9891c19cc6fccdaa4553612a8789bb41447e1f16a0b522eac026ba3726",
+    "bidi-character-tests.bin.gz": "4cb9c0e23ed114b5226a416ce8e316b0bc96b8527e9e610372b98f91c739a0dc",
+    "bidi-class-tests.bin.gz": "d222eca4f6fd86d524db324be7d123127ca653fca708d8667a4f8aae1bb98390",
     "bidi-properties.bin": "b5bf310c423d1ed2ca2e64eb5803a1f19e955fb8b1491cd5866027d4518c580e",
     "bidi_tables.zig": "689ecb3d4d05e699c7c700859ca98575529cf5d188f8ea130eb3ad847f7ed71e"
   }

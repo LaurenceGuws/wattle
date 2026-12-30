@@ -96,7 +96,10 @@ pub fn build(b: *std.Build) void {
         b.dependency("wattle_unicode", .{ .target = target, .optimize = optimize, .bidi = unicode_bidi, .scripts = unicode_scripts })
     else
         null;
-    if (unicode) |child| compose(b, child, test_step, audit, check, false);
+    if (unicode) |child| {
+        compose(b, child, test_step, audit, check, false);
+        if (child.builder.top_level_steps.get("generate-build")) |step| b.step("unicode-generate-build", step.description).dependOn(&step.step);
+    }
     if (selected.contains(.text) and !full_ui) {
         const text = b.dependency("wattle_text", .{ .target = target, .optimize = optimize, .bundled = text_bundled, .@"line-layout" = false });
         compose(b, text, test_step, audit, check, false);

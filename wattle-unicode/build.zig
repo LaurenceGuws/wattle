@@ -24,6 +24,13 @@ pub fn build(b: *std.Build) void {
     });
     const tests = b.step("test", "Run selected Unicode 17 conformance proofs");
     tests.dependOn(&b.addRunArtifact(proof).step);
+    if (b.graph.host.result.os.tag == .linux) {
+        const generator = b.addExecutable(.{ .name = "wattle-unicode-generate", .root_module = b.createModule(.{ .root_source_file = b.path("tools/generate.zig"), .target = b.graph.host, .optimize = .debug }), .use_llvm = false, .use_lld = false });
+        b.step("generate-build", "Build the pinned UCD table generator").dependOn(&b.addInstallArtifact(generator, .{}).step);
+        tests.dependOn(&generator.step);
+        const generator_tests = b.addTest(.{ .root_module = generator.root_module, .use_llvm = false, .use_lld = false });
+        tests.dependOn(&b.addRunArtifact(generator_tests).step);
+    }
     const bidi = b.option(bool, "bidi", "Include one-paragraph bidirectional ordering") orelse true;
     if (bidi) {
         const module = addBidiModule(b, b.path("."), target, optimize, 512);
@@ -51,7 +58,7 @@ pub fn build(b: *std.Build) void {
     const command = b.addSystemCommand(&.{ "zig-audit", "check" });
     command.setCwd(b.path("."));
     audit.dependOn(&command.step);
-    const format = b.addFmt(.{ .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("src") }, .check = true });
+    const format = b.addFmt(.{ .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("src"), b.path("tools") }, .check = true });
     const check = b.step("check", "Check independent Unicode mechanism");
     check.dependOn(&format.step);
     check.dependOn(audit);

@@ -1,4 +1,4 @@
-//! Generated from pinned Unicode 17.0.0 UCD by tools/generate.py.
+//! Generated from pinned Unicode 17.0.0 UCD by tools/grapheme_data.zig.
 /// Shift of the two-level property lookup.
 pub const page_shift = 7;
 /// Number of property-page indices.

@@ -47,12 +47,13 @@ src/data/manifest.json. Acquire the named files from
 https://www.unicode.org/Public/17.0.0/ucd/ (auxiliary/ for
 GraphemeBreakProperty.txt and GraphemeBreakTest.txt; emoji/ for
 emoji-data.txt) and the pinned Unicode License V3. The generator
-refuses input drift before interpreting data. It requires only Python's
-standard library. Generate into an empty separate directory, then
-compare the outputs before replacing owned data:
+refuses input drift before interpreting data. Build the native generator
+and generate into a fresh separate directory, then compare the outputs
+before replacing owned data:
 
 ```sh
-python tools/generate.py /path/to/pinned-ucd /path/to/new-output
+zig build generate-build
+zig-out/bin/wattle-unicode-generate grapheme /path/to/pinned-ucd /path/to/new-output
 zig build check
 ```
 
@@ -116,7 +117,9 @@ hostile sequences, inverse mapping and admission failures are also
 qualified. The generator pins official inputs:
 `extracted/DerivedBidiClass.txt`, `BidiBrackets.txt`, `BidiTest.txt`
 and `BidiCharacterTest.txt` from the Unicode 17 UCD directory above.
-See `src/data/bidi-manifest.json` and `tools/generate-bidi.py`.
+See `src/data/bidi-manifest.json` and `tools/bidi_data.zig`. Generate with
+`wattle-unicode-generate bidi PINNED_UCD FRESH_OUTPUT`; the Zig standard
+library writes deterministic gzip proof fixtures.
 The same Unicode License V3 applies.
 
 Standalone Unicode includes all three proof graphs by default. Use
@@ -155,7 +158,7 @@ digest from the generator. Source files and SHA-256 pins are
 recorded in `src/data/script-manifest.json`:
 `Scripts.txt`, `ScriptExtensions.txt`, `PropertyValueAliases.txt`
 from the Unicode 17 UCD directory. Generate with
-`tools/generate-scripts.py`. The same Unicode License V3 applies.
+`wattle-unicode-generate scripts PINNED_UCD FRESH_OUTPUT`. The same Unicode License V3 applies.
 
 Standalone `-Dscripts=false` and distribution
 `-Dunicode-scripts=false` omit this module and its proof graph.

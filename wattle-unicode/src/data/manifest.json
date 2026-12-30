@@ -64,7 +64,7 @@
   },
   "output_sha256": {
     "properties.bin": "e3ce9f91595e33569f4e2e9d8849bc61be7bfef153f4955ab8a8e5ff5c9bcfed",
-    "tables.zig": "f253bb7d780f117d3f8d0db2bcf3314814ff11ac4c8614732b91bc8b2c19e183",
+    "tables.zig": "c304d3bb818af8d98746e65c693764e5ee54d0bd88985364473b8fab25408c51",
     "tests.bin": "be96ea3816846cbb2858b64eac639d9e3448904f8ac8a139868042771bf30b8d",
     "transitions.bin": "33495914fe16c80c5c5c32236d1503c35eccd9a66b567ff8180fff64104af7bf"
   }
