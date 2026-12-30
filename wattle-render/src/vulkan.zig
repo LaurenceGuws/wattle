@@ -5725,34 +5725,36 @@ fn proveForeignGrant(compute: bool) !void {
     try std.testing.expectEqualDeep(internal_extent, producer.targetExtent());
 }
 
-// Independent test-only real producer: a bounded transfer command
-// executes on the selected device and exports its actual pending fence.
-// Do not use host VkEvents (not valid to signal after queue submission)
-// or a deferred timeline submit (RADV may wait for signal before export).
-const CaptureFenceWork = struct {
-    const buffer_bytes = 32 * 1024 * 1024;
-    const fills = 256;
+// An independent device waits on a host-signalled timeline point. Some
+// drivers defer sync-file export until that point becomes available; the
+// worker lets the test release the gate and explicitly skip that witness.
+// No GPU work or host scheduling interval can accidentally signal the gate.
+const GatedCaptureFence = struct {
     device: vk.VkDevice = null,
     queue: vk.VkQueue = null,
-    buffer: vk.VkBuffer = null,
-    memory: vk.VkDeviceMemory = null,
-    pool: vk.VkCommandPool = null,
-    command: vk.VkCommandBuffer = null,
+    gate: vk.VkSemaphore = null,
     fence: vk.VkFence = null,
     fd: i32 = -1,
+    result: vk.VkResult = vk.VK_SUCCESS,
+    exported: std.atomic.Value(bool) = .init(false),
     submitted: bool = false,
+    released: bool = false,
 
-    fn open(self: *CaptureFenceWork, device: *const Device) !void {
-        errdefer self.deinit();
+    fn open(self: *GatedCaptureFence, device: *const Device) !void {
         const fence_query: vk.VkPhysicalDeviceExternalFenceInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_FENCE_INFO, .handleType = vk.VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT };
         var fence_properties: vk.VkExternalFenceProperties = .{ .sType = vk.VK_STRUCTURE_TYPE_EXTERNAL_FENCE_PROPERTIES };
         vk.vkGetPhysicalDeviceExternalFenceProperties(device.physical, &fence_query, &fence_properties);
-        if (fence_properties.externalFenceFeatures & vk.VK_EXTERNAL_FENCE_FEATURE_EXPORTABLE_BIT == 0) return error.PresentationUnavailable;
+        if (fence_properties.externalFenceFeatures & vk.VK_EXTERNAL_FENCE_FEATURE_EXPORTABLE_BIT == 0) return error.SkipZigTest;
+        var timeline: vk.VkPhysicalDeviceTimelineSemaphoreFeatures = .{ .sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES };
+        var features: vk.VkPhysicalDeviceFeatures2 = .{ .sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &timeline };
+        vk.vkGetPhysicalDeviceFeatures2(device.physical, &features);
+        if (timeline.timelineSemaphore != vk.VK_TRUE) return error.SkipZigTest;
         const priority: f32 = 0;
         const queue_info: vk.VkDeviceQueueCreateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = device.family, .queueCount = 1, .pQueuePriorities = &priority };
         const extensions = [_][*c]const u8{vk.VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME};
         const device_info: vk.VkDeviceCreateInfo = .{
             .sType = vk.VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            .pNext = &timeline,
             .queueCreateInfoCount = 1,
             .pQueueCreateInfos = &queue_info,
             .enabledExtensionCount = extensions.len,
@@ -5760,62 +5762,84 @@ const CaptureFenceWork = struct {
         };
         try checked(vk.vkCreateDevice(device.physical, &device_info, null, &self.device));
         vk.vkGetDeviceQueue(self.device, device.family, 0, &self.queue);
-        const buffer_info: vk.VkBufferCreateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = buffer_bytes, .usage = vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT, .sharingMode = vk.VK_SHARING_MODE_EXCLUSIVE };
-        try checked(vk.vkCreateBuffer(self.device, &buffer_info, null, &self.buffer));
-        var requirements: vk.VkMemoryRequirements = undefined;
-        vk.vkGetBufferMemoryRequirements(self.device, self.buffer, &requirements);
-        if (requirements.size > buffer_bytes * 2) return error.MemoryBudget;
-        const allocation: vk.VkMemoryAllocateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = requirements.size, .memoryTypeIndex = try device.memoryType(requirements.memoryTypeBits, vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) };
-        try checked(vk.vkAllocateMemory(self.device, &allocation, null, &self.memory));
-        try checked(vk.vkBindBufferMemory(self.device, self.buffer, self.memory, 0));
-        const pool_info: vk.VkCommandPoolCreateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = device.family };
-        try checked(vk.vkCreateCommandPool(self.device, &pool_info, null, &self.pool));
-        const command_info: vk.VkCommandBufferAllocateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = self.pool, .level = vk.VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
-        try checked(vk.vkAllocateCommandBuffers(self.device, &command_info, &self.command));
-        const begin: vk.VkCommandBufferBeginInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
-        try checked(vk.vkBeginCommandBuffer(self.command, &begin));
-        const barrier: vk.VkMemoryBarrier = .{ .sType = vk.VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = vk.VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = vk.VK_ACCESS_TRANSFER_WRITE_BIT };
-        for (0..fills) |i| {
-            if (i != 0) vk.vkCmdPipelineBarrier(self.command, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier, 0, null, 0, null);
-            vk.vkCmdFillBuffer(self.command, self.buffer, 0, buffer_bytes, @intCast(i));
-        }
-        try checked(vk.vkEndCommandBuffer(self.command));
+        const gate_type: vk.VkSemaphoreTypeCreateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, .semaphoreType = vk.VK_SEMAPHORE_TYPE_TIMELINE, .initialValue = 0 };
+        const gate_info: vk.VkSemaphoreCreateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &gate_type };
+        try checked(vk.vkCreateSemaphore(self.device, &gate_info, null, &self.gate));
         const export_info: vk.VkExportFenceCreateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO, .handleTypes = vk.VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT };
         const fence_info: vk.VkFenceCreateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .pNext = &export_info };
         try checked(vk.vkCreateFence(self.device, &fence_info, null, &self.fence));
         // zig-audit: acknowledge ptr_cast
         // reason: Resolve only this independent device's actual fence export.
         const export_fd: vk.PFN_vkGetFenceFdKHR = @ptrCast(vk.vkGetDeviceProcAddr(self.device, "vkGetFenceFdKHR"));
-        const export_call = export_fd orelse return error.PresentationUnavailable;
-        const submission: vk.VkSubmitInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &self.command };
-        try checked(vk.vkQueueSubmit(self.queue, 1, &submission, self.fence));
-        self.submitted = true;
-        const get: vk.VkFenceGetFdInfoKHR = .{ .sType = vk.VK_STRUCTURE_TYPE_FENCE_GET_FD_INFO_KHR, .fence = self.fence, .handleType = vk.VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT };
-        try checked(export_call(self.device, &get, &self.fd));
+        if (export_fd == null) return error.SkipZigTest;
+        const worker = try std.Thread.spawn(.{}, submitAndExport, .{ self, export_fd });
+        var joined = false;
+        defer if (!joined) {
+            self.release() catch |err| std.debug.panic("capture gate release: {t}", .{err});
+            worker.join();
+        };
+        for (0..100) |_| {
+            if (self.exported.load(.acquire)) break;
+            try std.testing.io.sleep(.fromMilliseconds(10), .awake);
+        }
+        const pending_available = self.exported.load(.acquire);
+        if (!pending_available) try self.release();
+        worker.join();
+        joined = true;
+        try checked(self.result);
+        if (!pending_available) {
+            std.debug.print("pending capture witness unavailable: export did not return before gate release\n", .{});
+            return error.SkipZigTest;
+        }
         if (self.fd < 0 or try export_image.syncFileReady(self.fd)) return error.SourceNotReady;
     }
 
-    fn wait(self: *CaptureFenceWork) Error!void {
+    fn submitAndExport(self: *GatedCaptureFence, export_fd: vk.PFN_vkGetFenceFdKHR) void {
+        defer self.exported.store(true, .release);
+        const point: u64 = 1;
+        const stage: vk.VkPipelineStageFlags = vk.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        const timeline: vk.VkTimelineSemaphoreSubmitInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, .waitSemaphoreValueCount = 1, .pWaitSemaphoreValues = &point };
+        const submission: vk.VkSubmitInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &timeline, .waitSemaphoreCount = 1, .pWaitSemaphores = &self.gate, .pWaitDstStageMask = &stage };
+        self.result = vk.vkQueueSubmit(self.queue, 1, &submission, self.fence);
+        if (self.result != vk.VK_SUCCESS) return;
+        self.submitted = true;
+        const get: vk.VkFenceGetFdInfoKHR = .{ .sType = vk.VK_STRUCTURE_TYPE_FENCE_GET_FD_INFO_KHR, .fence = self.fence, .handleType = vk.VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT };
+        self.result = export_fd.?(self.device, &get, &self.fd);
+    }
+
+    fn release(self: *GatedCaptureFence) Error!void {
+        if (self.released) return;
+        const signal: vk.VkSemaphoreSignalInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, .semaphore = self.gate, .value = 1 };
+        try checked(vk.vkSignalSemaphore(self.device, &signal));
+        self.released = true;
+    }
+
+    fn wait(self: *GatedCaptureFence) Error!void {
         const linux = std.os.linux;
-        var polls = [_]linux.pollfd{.{ .fd = self.fd, .events = linux.POLL.IN, .revents = 0 }};
-        const rc = linux.poll(&polls, polls.len, 5000);
-        if (linux.errno(rc) != .SUCCESS or rc == 0 or !try export_image.syncFileReady(self.fd)) return error.GpuTimeout;
+        try self.release();
+        if (self.fd >= 0) {
+            var polls = [_]linux.pollfd{.{ .fd = self.fd, .events = linux.POLL.IN, .revents = 0 }};
+            const rc = linux.poll(&polls, polls.len, 5000);
+            if (linux.errno(rc) != .SUCCESS or rc == 0 or !try export_image.syncFileReady(self.fd)) return error.GpuTimeout;
+        } else if (self.result != vk.VK_SUCCESS) {
+            const rc = vk.vkWaitForFences(self.device, 1, &self.fence, vk.VK_TRUE, timeout_ns);
+            if (rc == vk.VK_TIMEOUT) return error.GpuTimeout;
+            try checked(rc);
+        }
         try checked(vk.vkQueueWaitIdle(self.queue));
         self.submitted = false;
     }
 
-    fn deinit(self: *CaptureFenceWork) void {
+    fn deinit(self: *GatedCaptureFence) void {
         const linux = std.os.linux;
-        if (self.submitted) checked(vk.vkQueueWaitIdle(self.queue)) catch |err| std.debug.panic("capture fence work retirement: {t}", .{err});
+        if (self.submitted) self.wait() catch |err| std.debug.panic("gated capture fence retirement: {t}", .{err});
         if (self.fd >= 0) {
             // zig-audit: acknowledge discard
             // reason: Close the test's actual producer sync-file descriptor.
             _ = linux.close(self.fd);
         }
         if (self.fence != null) vk.vkDestroyFence(self.device, self.fence, null);
-        if (self.pool != null) vk.vkDestroyCommandPool(self.device, self.pool, null);
-        if (self.buffer != null) vk.vkDestroyBuffer(self.device, self.buffer, null);
-        if (self.memory != null) vk.vkFreeMemory(self.device, self.memory, null);
+        if (self.gate != null) vk.vkDestroySemaphore(self.device, self.gate, null);
         if (self.device != null) vk.vkDestroyDevice(self.device, null);
         self.* = .{};
     }
@@ -5835,6 +5859,91 @@ fn captureReservationForTest(memory_fd: i32, completion: i32) !i32 {
     const rc = linux.ioctl(memory_fd, linux.IOCTL.IOWR('b', 2, Sync), @intFromPtr(&exported));
     if (linux.errno(rc) != .SUCCESS or exported.fd < 0) return error.DescriptorFailure;
     return exported.fd;
+}
+
+test "paired capture refuses a pending reservation and retries after its producer completes" {
+    if (comptime !dmabuf_enabled or !@import("executor_selection").hardware_tests) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const extent: render.Extent = .{ .width = 64, .height = 48 };
+    var admission = try directExportProofAdmission(extent, false);
+    admission.config.max_images = 2;
+    admission.config.max_imports = 1;
+    const options: Options = .{
+        .extent = extent,
+        .max_allocation_bytes = 16 * 1024 * 1024,
+        .max_commands = 4,
+        .max_textures = 1,
+        .max_texture_bytes = 4,
+        .composite = true,
+        .mapping_coordinates = 128,
+        .dmabuf = admission.config,
+    };
+    const capture = try Offscreen.init(std.testing.allocator, options);
+    defer capture.deinit() catch |err| std.debug.panic("capture owner retirement: {t}", .{err});
+    const client = try Offscreen.init(std.testing.allocator, options);
+    defer client.deinit() catch |err| std.debug.panic("client owner retirement: {t}", .{err});
+    const modifier = admission.modifier;
+    if (!try capture.supportsCaptureDestination(.xrgb8888, extent, modifier)) return error.SkipZigTest;
+    const local = try capture.createLocalCaptureSource(extent, modifier, .xrgb8888);
+    defer capture.destroyExport(local, null) catch |err| std.debug.panic("local capture retirement: {t}", .{err});
+    const list = try capture.beginExportList(local);
+    try list.clear(.{ .red = 149, .green = 73, .blue = 19 });
+    const source = try list.submitLocalExport(local);
+    defer capture.cancelExport(source) catch |err| std.debug.panic("local occurrence retirement: {t}", .{err});
+    try capture.finishExport(source);
+
+    const original = try client.createRenderExport(extent, modifier);
+    var release: ?ExportRelease = null;
+    defer client.destroyExport(original, release) catch |err| std.debug.panic("client export retirement: {t}", .{err});
+    const producer = try client.beginExportList(original);
+    try producer.clear(.{ .red = 17, .green = 67, .blue = 137 });
+    const previous = try producer.submitExport(original, null);
+    defer if (release == null) client.cancelExport(previous) catch |err| std.debug.panic("client write retirement: {t}", .{err});
+    const completion = try client.exportCompletion(previous);
+    defer if (completion >= 0) {
+        // zig-audit: acknowledge discard
+        // reason: Retire the client's owned producer completion descriptor.
+        _ = linux.close(completion);
+    };
+    try client.finishExport(previous);
+    try client.publishExport(previous);
+    release = .{ .write = previous, .fd = -1 };
+    const memory = try client.exportMemory(original);
+    defer {
+        // zig-audit: acknowledge discard
+        // reason: Retire the exact caller-owned destination descriptor.
+        _ = linux.close(memory.fd);
+    }
+    const destination = try capture.importCaptureDestination(.{
+        .format = .xrgb8888,
+        .render_device = (try capture.dmabufDevice()).render,
+        .extent = extent,
+        .modifier = modifier,
+        .stride = memory.info.stride,
+        .offset = memory.info.offset,
+        .memory_fd = memory.fd,
+    });
+    defer capture.destroyExport(destination, null) catch |err| std.debug.panic("capture destination retirement: {t}", .{err});
+
+    var work: GatedCaptureFence = .{};
+    defer work.deinit();
+    try work.open(&capture.state().device);
+    const pending = try captureReservationForTest(memory.fd, work.fd);
+    defer {
+        // zig-audit: acknowledge discard
+        // reason: Retire the borrowed reservation after rejection and retry.
+        _ = linux.close(pending);
+    }
+    try std.testing.expect(!try export_image.syncFileReady(pending));
+    const before = capture.info();
+    const regions = [_]render.Rect{.{ .x = 11, .y = 7, .width = 23, .height = 13 }};
+    try std.testing.expectError(error.ExportBusy, capture.queueCaptureCopy(source, destination, pending, &regions));
+    try std.testing.expectEqualDeep(before, capture.info());
+    try work.wait();
+    try std.testing.expect(try export_image.syncFileReady(pending));
+    const write = try capture.queueCaptureCopy(source, destination, pending, &regions);
+    defer capture.cancelExport(write) catch |err| std.debug.panic("capture write retirement: {t}", .{err});
+    try capture.finishExport(write);
 }
 
 test "local paired capture uses exact completed source and preserves destination damage and alpha" {
@@ -5865,9 +5974,6 @@ test "local paired capture uses exact completed source and preserves destination
     try std.testing.expectEqual(coherent, transfer_flags & coherent);
     try std.testing.expectEqual(try Transfer.selectType(device, transfer_requirements.memoryTypeBits), transfer.memory_type_index);
     try std.testing.expect(transfer_requirements.memoryTypeBits & (@as(u32, 1) << @as(u5, @intCast(transfer.memory_type_index))) != 0);
-    std.debug.print("capture transfer memory_type={d} flags=0x{x} allowed=0x{x} prior_type={d} bytes={d}\n", .{
-        transfer.memory_type_index, transfer_flags, transfer_requirements.memoryTypeBits, try device.memoryType(transfer_requirements.memoryTypeBits, coherent), transfer.bytes,
-    });
     const client = try Offscreen.init(std.testing.allocator, options);
     defer client.deinit() catch |err| std.debug.panic("client owner retirement: {t}", .{err});
     const reader = try Offscreen.init(std.testing.allocator, options);
@@ -6036,26 +6142,7 @@ test "local paired capture uses exact completed source and preserves destination
         try std.testing.expectError(error.InvalidSourceRegion, capture.queueCaptureCopy(source, destination, acquire, &.{.{ .x = 63, .y = 0, .width = 2, .height = 1 }}));
         const invalid_write: ExportWrite = .{ .image = source.image, .serial = source.serial + 1000 };
         try std.testing.expectError(error.StaleExport, capture.queueCaptureCopy(invalid_write, destination, acquire, &damage));
-        const write = if (index == 0) retry: {
-            // Attach a real pending GPU fence only after destination
-            // admission, so no allocation delay can disguise a race.
-            var producer_work: CaptureFenceWork = .{};
-            defer producer_work.deinit();
-            try producer_work.open(&capture.state().device);
-            const pending = try captureReservationForTest(memory.fd, producer_work.fd);
-            defer {
-                // zig-audit: acknowledge discard
-                // reason: The exact reservation is borrowed for refusal and retry.
-                _ = linux.close(pending);
-            }
-            try std.testing.expect(!try export_image.syncFileReady(pending));
-            const before = capture.info();
-            try std.testing.expectError(error.ExportBusy, capture.queueCaptureCopy(source, destination, pending, &damage));
-            try std.testing.expectEqualDeep(before, capture.info());
-            try producer_work.wait();
-            try std.testing.expect(try export_image.syncFileReady(pending));
-            break :retry try capture.queueCaptureCopy(source, destination, pending, &damage);
-        } else try capture.queueCaptureCopy(source, destination, acquire, &damage);
+        const write = try capture.queueCaptureCopy(source, destination, acquire, &damage);
         try std.testing.expectError(error.GpuBusy, capture.cancelExport(source));
         try std.testing.expectError(error.GpuBusy, capture.destroyExport(destination, null));
         try std.testing.expectError(error.GpuBusy, capture.captureExport(source, host, .argb8888_premultiplied, &full));

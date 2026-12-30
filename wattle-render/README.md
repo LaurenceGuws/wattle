@@ -171,15 +171,15 @@ headless synchronous drawing. Managed and raw canvases share one pixel
 implementation. Retained texture drawing requires a live managed frame.
 Do not bypass an active frame's exclusive target borrow with a raw canvas.
 
-The build option backends=all (default) includes all qualified backends;
-backends=cpu selects only CPU. These are currently the same graph.
-Runtime .auto and .cpu select CPU, .vulkan returns BackendUnavailable, and
-availableBackends reports only CPU. Unsupported build choices are rejected.
-No pretend Vulkan implementation or dynamic dispatch is introduced.
+The child build defaults to `backends=cpu`. `backends=vulkan_raster`
+includes the private Vulkan raster module, and `backends=all` includes
+both private Vulkan executors. Hardware proofs are selected separately.
+The public `Renderer` runtime selects CPU for `.auto` and `.cpu`;
+`.vulkan` returns `BackendUnavailable`, and `availableBackends` reports CPU.
+The Vulkan modules own their explicit GPU execution and presentation APIs.
 
 Shared-edge coverage and alpha-aware filtering intentionally differ from
-legacy SDL behavior. GPU textures, general rendering and presentation are
-not yet part of the public Renderer contract.
+legacy SDL behavior.
 
 ## Local paired capture and external transfer
 
