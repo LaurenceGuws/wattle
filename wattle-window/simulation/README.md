@@ -86,17 +86,24 @@ policy; it is not silently added to the older suite's 29-run profile.
 
 ## Transport benchmark
 
-Use the same fixture arguments with the matched CPU binaries:
+Build the matched CPU binaries and native controller with `bench-build`.
+The controller launches the supplied Snowman executable through its current
+foreground `session run` command, verifies the private attachment through
+`--session`, and retires the private session before completing the receipt.
+It records the exact compositor executable, configuration and workload hashes.
 
 ```sh
-python simulation/controller/bench.py \
+zig-out/bin/wattle-window-measure \
   --binary-dir zig-out/bin \
-  --fixture-root /path/to/frozen-fixtures \
-  --fixture-manifest /path/to/fixture-hashes.sha256 \
-  --scratch /path/to/short-owned-scratch \
+  --snowman /absolute/path/to/snowman \
+  --render-node /dev/dri/renderD128 \
   --out /path/to/new-evidence \
   --repeats 7
 ```
+
+Repeat `--scenario NAME` to select a subset of the five workloads. The default
+logical CPU assignment is controller 4, compositor 3 and client 5; override
+with `--controller-cpu`, `--compositor-cpu` and `--cpu` as needed.
 
 Five workloads: 2000 single syncs; 400 batches of 64 syncs; 400 batches
 of 64 region lifetimes; 300 batches of 24 SHM pool/buffer lifetimes with

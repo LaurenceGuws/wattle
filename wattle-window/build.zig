@@ -189,7 +189,27 @@ pub fn build(b: *std.Build) void {
         });
         b.step("capture-proof-build", "Build the native output capture witness").dependOn(&b.addInstallArtifact(capture_probe, .{}).step);
     }
-    const bench = b.step("bench-build", "Build opt-in matched transport benchmark binaries");
+    const bench = b.step("bench-build", "Build opt-in matched transport benchmark binaries and controller");
+    if (b.graph.host.result.os.tag == .linux and target.result.os.tag == .linux) {
+        const process = b.lazyDependency("process_mod", .{ .target = b.graph.host, .optimize = .debug });
+        const cli = b.lazyDependency("cli_mod", .{ .target = b.graph.host, .optimize = .debug });
+        if (process != null and cli != null) {
+            const process_module = process.?.module("process");
+            const measure = b.createModule(.{ .root_source_file = utils_dir.path(b, "measurement.zig"), .target = b.graph.host, .optimize = .debug });
+            measure.addImport("process", process_module);
+            const session = b.createModule(.{ .root_source_file = utils_dir.path(b, "snowman_session.zig"), .target = b.graph.host, .optimize = .debug });
+            session.addImport("process", process_module);
+            session.addImport("measurement", measure);
+            const controller = b.createModule(.{ .root_source_file = b.path("simulation/measure.zig"), .target = b.graph.host, .optimize = .debug });
+            controller.addImport("cli", cli.?.module("cli"));
+            controller.addImport("measurement", measure);
+            controller.addImport("snowman_session", session);
+            const executable = b.addExecutable(.{ .name = "wattle-window-measure", .root_module = controller, .use_llvm = false, .use_lld = false });
+            test_step.dependOn(&executable.step);
+            addTest(b, test_step, controller);
+            bench.dependOn(&b.addInstallArtifact(executable, .{}).step);
+        }
+    }
     for ([_][]const u8{ "native", "libwayland" }) |lane| {
         const selected = b.modules.get(if (std.mem.eql(u8, lane, "native")) "wattle_window_cpu" else "wattle_window_libwayland_cpu") orelse continue;
         const bench_module = b.createModule(.{ .root_source_file = b.path("simulation/benchmark.zig"), .target = target, .optimize = optimize, .link_libc = true });

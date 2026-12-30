@@ -72,7 +72,7 @@ const grammar: G.Command = .{
 };
 
 const Binary = struct { name: []const u8, path: []const u8 };
-const BinaryIdentity = struct { sha256: measure.Hash, bytes: u64, source: []const u8 };
+const BinaryIdentity = measure.BinaryIdentity;
 const CpuTopology = [2][]const u8;
 const Wallpaper = struct { fixture: []const u8, sha256: []const u8, source_extent: measure.Extent, target_extent: measure.Extent, crop: [4]u32 };
 const wallpapers = [_]Wallpaper{
@@ -169,48 +169,6 @@ fn sameTopology(first: ?CpuTopology, second: ?CpuTopology) bool {
     return std.mem.eql(u8, first.?[0], second.?[0]) and std.mem.eql(u8, first.?[1], second.?[1]);
 }
 
-fn freshDirectory(init: std.process.Init, requested: ?[]const u8) ![]const u8 {
-    const a = init.arena.allocator();
-    const cwd = Io.Dir.cwd();
-    if (requested) |path| {
-        if (std.fs.path.dirname(path)) |parent| try cwd.createDirPath(init.io, parent);
-        try cwd.createDir(init.io, path, .fromMode(0o700));
-        return cwd.realPathFileAlloc(init.io, path, a);
-    }
-    try cwd.createDirPath(init.io, "zig-out/bench/render");
-    var random: [12]u8 = undefined;
-    init.io.random(&random);
-    const name = try std.fmt.allocPrint(a, "zig-out/bench/render/run-{s}", .{std.fmt.bytesToHex(random, .lower)});
-    try cwd.createDir(init.io, name, .fromMode(0o700));
-    return cwd.realPathFileAlloc(init.io, name, a);
-}
-
-fn freeze(init: std.process.Init, output: Io.Dir, identity: *Identity, binary: *Binary, output_path: []const u8) !void {
-    const a = init.arena.allocator();
-    const cwd = Io.Dir.cwd();
-    const source = try cwd.realPathFileAlloc(init.io, binary.path, a);
-    try cwd.access(init.io, source, .{ .execute = true });
-    const meta = try cwd.statFile(init.io, source, .{});
-    if (meta.kind != .file) return error.InvalidExecutable;
-    const expected = try measure.digest(init.io, cwd, source);
-    const dest = try std.fmt.allocPrint(a, "bin/{s}-bench", .{binary.name});
-    const in = try cwd.openFile(init.io, source, .{});
-    defer in.close(init.io);
-    const out = try output.createFile(init.io, dest, .{ .exclusive = true, .permissions = .fromMode(0o700) });
-    defer out.close(init.io);
-    var buffer: [65536]u8 = undefined;
-    var copied: u64 = 0;
-    while (copied < meta.size) {
-        const count = try in.readStreaming(init.io, &.{buffer[0..@min(buffer.len, meta.size - copied)]});
-        if (count == 0) return error.ExecutableChanged;
-        try out.writeStreamingAll(init.io, buffer[0..count]);
-        copied += count;
-    }
-    if (!std.mem.eql(u8, &expected, &(try measure.digest(init.io, output, dest)))) return error.ExecutableChanged;
-    try identity.binaries.map.put(a, binary.name, .{ .sha256 = expected, .bytes = copied, .source = source });
-    binary.path = try std.fs.path.join(a, &.{ output_path, dest });
-}
-
 fn prepareWallpapers(init: std.process.Init, output: Io.Dir, stderr: Io.File, fixture_dir: []const u8, identity: *Identity) !void {
     const a = init.arena.allocator();
     const version = try command(init, &.{ "magick", "-version" });
@@ -241,9 +199,9 @@ fn prepareWallpapers(init: std.process.Init, output: Io.Dir, stderr: Io.File, fi
 fn run(init: std.process.Init, call: G.Invocation) !void {
     const a = init.arena.allocator();
     const io = init.io;
-    const repeats = call.option("repeats").?.unsigned;
+    const repeats = call.effectiveOption("repeats").?.unsigned;
     if (repeats == 0 or repeats > measure.max_repeats) return error.RepeatLimit;
-    const selection = call.option("workloads").?.asEnum(Selection).?;
+    const selection = call.effectiveOption("workloads").?.asEnum(Selection).?;
     if (call.option("require-reference-match") != null and call.option("reference") == null) return error.ReferenceRequired;
     const allowed = try measure.sampling.allowedCpus();
     const cpus = allowed.slice();
@@ -261,7 +219,7 @@ fn run(init: std.process.Init, call: G.Invocation) !void {
     }
     if (call.option("controller-cpu")) |value| controller = std.math.cast(u32, value.unsigned) orelse return error.InvalidCpu;
     if (std.mem.indexOfScalar(u32, cpus, controller) == null) return error.InvalidCpu;
-    const output_path = try freshDirectory(init, if (call.option("out")) |value| value.text else null);
+    const output_path = try measure.freshDirectory(init, "zig-out/bench/render", if (call.option("out")) |value| value.text else null);
     std.debug.print("Evidence: {s}\n", .{output_path});
     var output = try Io.Dir.openDirAbsolute(io, output_path, .{});
     defer output.close(io);
@@ -299,7 +257,11 @@ fn run(init: std.process.Init, call: G.Invocation) !void {
             count += 1;
         }
     }
-    for (binaries[0..count]) |*binary| try freeze(init, output, &identity, binary, output_path);
+    for (binaries[0..count]) |*binary| {
+        const frozen = try measure.freezeBinary(init, output, output_path, binary.path, binary.name);
+        try identity.binaries.map.put(a, binary.name, frozen.identity);
+        binary.path = frozen.path;
+    }
     var workloads: [scenarios.len]measure.Workload = undefined;
     var workload_count: usize = 0;
     for (scenarios) |scenario| {
@@ -376,4 +338,15 @@ pub fn main(init: std.process.Init) !void {
 test {
     std.testing.refAllDecls(measure);
     std.testing.refAllDecls(measure.sampling);
+}
+
+test "direct runner admits omitted timing options" {
+    var bindings: [(cli.Limits{}).tokens]cli.Binding = undefined;
+    const result = G.parse(&grammar, &.{ "fixture", "--zig", "zig", "--optimize", "fast", "--target", "native", "--cpu-query", "native", "--cpu-model", "native", "--fixture-dir", "fixtures" }, &bindings, .{});
+    const call = switch (result) {
+        .invoke => |invocation| invocation,
+        else => return error.InvalidArguments,
+    };
+    try std.testing.expectEqual(@as(u64, 5), call.effectiveOption("repeats").?.unsigned);
+    try std.testing.expectEqual(Selection.synthetic, call.effectiveOption("workloads").?.asEnum(Selection).?);
 }

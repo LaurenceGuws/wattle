@@ -10,31 +10,7 @@ const h = @import("harness");
 const resources = @import("resources");
 const wait = api.wait;
 
-const Work = enum {
-    single,
-    batch,
-    region,
-    fd_duplicate,
-    fd_move,
-
-    fn rounds(w: Work) usize {
-        return switch (w) {
-            .single => 2000,
-            .batch, .region => 400,
-            .fd_duplicate, .fd_move => 300,
-        };
-    }
-    fn units(w: Work) usize {
-        return switch (w) {
-            .single => 1,
-            .batch, .region => 64,
-            .fd_duplicate, .fd_move => 24,
-        };
-    }
-    fn fdWork(w: Work) bool {
-        return w == .fd_duplicate or w == .fd_move;
-    }
-};
+const Work = @import("benchmark_work.zig").Work;
 
 const Caller = struct {
     domain: api.Domain = api.Domain.init(1),

@@ -31,9 +31,11 @@ track requested Zig allocations, not driver heaps or mapped storage.
 The Zig renderer controller uses `child_receipts.zig` for deadline-bounded
 process-mod child streams, `proc_sample.zig` for Linux /proc observations
 and `measurement.zig` for the workload lifecycle, typed evidence and pixel
-comparison. The remaining Python Window and Zoo callers use `controller.py`
-and `summarize.py` until their native lifecycle migration. Controllers may
-add domain-specific checkers.
+comparison. The native Window transport benchmark also uses the shared process and
+evidence helpers and `snowman_session.zig`, which owns the foreground private
+session and verified attachment. The remaining Python Window simulation and
+Zoo callers use `controller.py` and `summarize.py` until their native lifecycle
+migration. Controllers may add domain-specific checkers.
 
 The drawing lifecycle is cold, ready, warm, measured work, post, released.
 It separates timing repetitions from active-memory and idle samples.

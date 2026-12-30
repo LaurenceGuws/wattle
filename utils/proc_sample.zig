@@ -188,3 +188,32 @@ test "stat names may contain closing parentheses" {
     try std.testing.expectEqual(@as(u64, 23), counts.cpu_ticks);
     try std.testing.expectEqual(@as(u64, 21), counts.rss_pages);
 }
+
+/// Exact descriptor-number to kernel target mapping for a live direct child.
+pub const Descriptors = std.json.ArrayHashMap([]const u8);
+
+/// Snapshot borrowed kernel descriptor links into the caller's evidence arena.
+pub fn descriptorLinks(io: Io, a: Allocator, pid: i32) !Descriptors {
+    var path: [96]u8 = undefined;
+    var directory = try Io.Dir.cwd().openDir(io, try std.fmt.bufPrint(&path, "/proc/{d}/fd", .{pid}), .{ .iterate = true });
+    defer directory.close(io);
+    var iterator = directory.iterate();
+    var result: Descriptors = .{};
+    while (try iterator.next(io)) |entry| {
+        if (result.map.count() >= 4096) return error.DescriptorLimit;
+        var target: [4096]u8 = undefined;
+        const len = try directory.readLink(io, entry.name, &target);
+        if (len == target.len) return error.DescriptorTargetLimit;
+        try result.map.put(a, try a.dupe(u8, entry.name), try a.dupe(u8, target[0..len]));
+    }
+    return result;
+}
+
+/// Check a complete descriptor census for equality, independent of directory order.
+pub fn sameDescriptors(first: Descriptors, second: Descriptors) bool {
+    if (first.map.count() != second.map.count()) return false;
+    for (first.map.keys(), first.map.values()) |key, value| {
+        if (!std.mem.eql(u8, value, second.map.get(key) orelse return false)) return false;
+    }
+    return true;
+}

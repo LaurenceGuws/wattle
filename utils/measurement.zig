@@ -62,6 +62,54 @@ pub fn dump(io: Io, dir: Io.Dir, path: []const u8, value: anytype) !void {
     try dir.rename(temporary, dir, path, io);
 }
 
+/// Exact copied executable identity for comparison with the caller's source.
+pub const BinaryIdentity = struct { sha256: Hash, bytes: u64, source: []const u8 };
+/// Frozen executable path and immutable measured identity.
+pub const FrozenBinary = struct { path: []const u8, identity: BinaryIdentity };
+
+/// Create and resolve a new evidence directory owned by this invocation.
+pub fn freshDirectory(init: std.process.Init, parent: []const u8, requested: ?[]const u8) ![]const u8 {
+    const a = init.arena.allocator();
+    const cwd = Io.Dir.cwd();
+    if (requested) |path| {
+        if (std.fs.path.dirname(path)) |directory| try cwd.createDirPath(init.io, directory);
+        try cwd.createDir(init.io, path, .fromMode(0o700));
+        return cwd.realPathFileAlloc(init.io, path, a);
+    }
+    try cwd.createDirPath(init.io, parent);
+    var random: [12]u8 = undefined;
+    init.io.random(&random);
+    const name = try std.fmt.allocPrint(a, "{s}/run-{s}", .{ parent, std.fmt.bytesToHex(random, .lower) });
+    try cwd.createDir(init.io, name, .fromMode(0o700));
+    return cwd.realPathFileAlloc(init.io, name, a);
+}
+
+/// Freeze one executable by content and retain the exact source identity.
+pub fn freezeBinary(init: std.process.Init, output: Io.Dir, output_path: []const u8, original: []const u8, name: []const u8) !FrozenBinary {
+    const a = init.arena.allocator();
+    const cwd = Io.Dir.cwd();
+    const source = try cwd.realPathFileAlloc(init.io, original, a);
+    try cwd.access(init.io, source, .{ .execute = true });
+    const meta = try cwd.statFile(init.io, source, .{});
+    if (meta.kind != .file) return error.InvalidExecutable;
+    const expected = try digest(init.io, cwd, source);
+    const dest = try std.fmt.allocPrint(a, "bin/{s}-bench", .{name});
+    const in = try cwd.openFile(init.io, source, .{});
+    defer in.close(init.io);
+    const out = try output.createFile(init.io, dest, .{ .exclusive = true, .permissions = .fromMode(0o700) });
+    defer out.close(init.io);
+    var buffer: [65536]u8 = undefined;
+    var copied: u64 = 0;
+    while (copied < meta.size) {
+        const count = try in.readStreaming(init.io, &.{buffer[0..@min(buffer.len, meta.size - copied)]});
+        if (count == 0) return error.ExecutableChanged;
+        try out.writeStreamingAll(init.io, buffer[0..count]);
+        copied += count;
+    }
+    if (!std.mem.eql(u8, &expected, &(try digest(init.io, output, dest)))) return error.ExecutableChanged;
+    return .{ .identity = .{ .sha256 = expected, .bytes = copied, .source = source }, .path = try std.fs.path.join(a, &.{ output_path, dest }) };
+}
+
 /// Requested allocation counters emitted by the workload.
 pub const Allocation = struct {
     live_bytes: i64,
@@ -101,7 +149,8 @@ pub const Workload = struct {
     source: ?[]const u8 = null,
 };
 
-fn stage(io: Io, a: Allocator, pipe: *receipts.Pipe, name: []const u8) !Stage {
+/// Read and validate one allocation checkpoint without sampling the process.
+pub fn readAllocation(io: Io, pipe: *receipts.Pipe, name: []const u8) !Allocation {
     var buffer: [512]u8 = undefined;
     var fields = std.mem.tokenizeScalar(u8, try pipe.line(io, &buffer), ' ');
     if (!std.mem.eql(u8, fields.next() orelse return error.MissingStage, name)) return error.WrongStage;
@@ -110,7 +159,11 @@ fn stage(io: Io, a: Allocator, pipe: *receipts.Pipe, name: []const u8) !Stage {
         @field(allocation, field) = try std.fmt.parseInt(i64, fields.next() orelse return error.InvalidStage, 10);
     }
     if (fields.next() != null or allocation.live_bytes < 0 or allocation.peak_bytes < allocation.live_bytes or allocation.allocations < 0 or allocation.frees < 0) return error.InvalidStage;
-    return .{ .allocator = allocation, .memory = try proc.sample(io, a, pipe.child.pid) };
+    return allocation;
+}
+
+fn stage(io: Io, a: Allocator, pipe: *receipts.Pipe, name: []const u8) !Stage {
+    return .{ .allocator = try readAllocation(io, pipe, name), .memory = try proc.sample(io, a, pipe.child.pid) };
 }
 
 /// Drive one workload through every protocol checkpoint.
@@ -245,8 +298,10 @@ pub fn pixelDifference(io: Io, output: Io.Dir, workload: Workload, first: []cons
     return compare(left, right);
 }
 
-const Distribution = struct { median: f64, min: f64, max: f64 };
-fn distribution(values: []f64) Distribution {
+/// Min, median and max of observed finite samples.
+pub const Distribution = struct { median: f64, min: f64, max: f64 };
+/// Sort and summarize a nonempty caller-owned measurement slice.
+pub fn distribution(values: []f64) Distribution {
     std.mem.sort(f64, values, {}, std.sort.asc(f64));
     const middle = values.len / 2;
     return .{ .median = if (values.len % 2 == 0) (values[middle - 1] + values[middle]) / 2 else values[middle], .min = values[0], .max = values[values.len - 1] };
