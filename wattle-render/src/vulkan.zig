@@ -5257,6 +5257,79 @@ test "direct raster export retains exact image and fence ownership" {
     try std.testing.expectEqualDeep(extent, owner.targetExtent());
 }
 
+test "raster export pressure preserves sibling writes and returns released capacity" {
+    if (comptime !dmabuf_enabled or !@import("executor_selection").hardware_tests) return error.SkipZigTest;
+    try proveExportPressure(false);
+}
+
+test "compute export pressure preserves sibling writes and returns released capacity" {
+    if (comptime !compute_enabled or !dmabuf_enabled or !@import("executor_selection").hardware_tests) return error.SkipZigTest;
+    try proveExportPressure(true);
+}
+
+fn proveExportPressure(compute: bool) !void {
+    const size: render.Extent = .{ .width = 64, .height = 48 };
+    var admission = try directExportProofAdmission(size, false);
+    admission.config.max_images = 3;
+    var options: Options = .{
+        .extent = size,
+        .compute_tiles = compute,
+        .composite = true,
+        .max_commands = 4,
+        .max_textures = 1,
+        .max_texture_bytes = 4,
+        .mapping_coordinates = 128,
+        .max_allocation_bytes = 16 * 1024 * 1024,
+        .dmabuf = admission.config,
+    };
+    // Measure device alignment and modifier costs. Leave one free slot
+    // so the third allocation must hit the byte limit, not ExportLimit.
+    const modifier = measured: {
+        const probe = try Offscreen.init(std.testing.allocator, options);
+        defer probe.deinit() catch |err| std.debug.panic("pressure probe retirement: {t}", .{err});
+        var choices: [256]u64 = undefined;
+        const supported = try probe.renderExportModifiers(.xrgb8888, size, &choices);
+        if (supported.len == 0) return error.SkipZigTest;
+        const image = try probe.createRenderExport(size, supported[0]);
+        const usage = probe.info();
+        options.max_allocation_bytes = usage.image_bytes + usage.transfer_bytes + 2 * usage.export_bytes;
+        try probe.destroyExport(image, null);
+        break :measured supported[0];
+    };
+    const owner = try Offscreen.init(std.testing.allocator, options);
+    defer owner.deinit() catch |err| std.debug.panic("pressure proof retirement: {t}", .{err});
+    const initial = owner.info();
+    const first = try owner.createRenderExport(size, modifier);
+    const sibling = try owner.createRenderExport(size, modifier);
+    const frame = try owner.beginExportList(first);
+    try frame.clear(.{ .red = 0, .green = 0, .blue = 255 });
+    const write = try frame.submitExport(first, null);
+    const fd = try owner.exportCompletion(write);
+    defer if (fd >= 0) {
+        // zig-audit: acknowledge discard
+        // reason: The fixture owns the completion descriptor.
+        _ = std.os.linux.close(fd);
+    };
+    try owner.publishExport(write);
+    try owner.finishExport(write);
+    const full = owner.info();
+    try std.testing.expectError(error.MemoryBudget, owner.createRenderExport(size, modifier));
+    try std.testing.expectEqual(full, owner.info());
+    try std.testing.expectError(error.ExportReleaseRequired, owner.destroyExport(first, null));
+
+    const next = try owner.beginExportList(sibling);
+    try next.clear(.{ .red = 255, .green = 0, .blue = 0 });
+    try owner.cancelExport(try next.submitExport(sibling, null));
+    // No external reader was given the first image.
+    try owner.destroyExport(first, .{ .write = write, .fd = -1 });
+    const replacement = try owner.createRenderExport(size, modifier);
+    try std.testing.expectError(error.StaleExport, owner.destroyExport(first, null));
+    try std.testing.expectEqual(full, owner.info());
+    try owner.destroyExport(sibling, null);
+    try owner.destroyExport(replacement, null);
+    try std.testing.expectEqual(initial, owner.info());
+}
+
 test "fresh writable external destination retains one backing and exact release authority" {
     if (comptime !dmabuf_enabled or !@import("executor_selection").hardware_tests) return error.SkipZigTest;
     const linux = std.os.linux;
