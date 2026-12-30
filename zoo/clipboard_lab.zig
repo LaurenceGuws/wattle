@@ -43,6 +43,17 @@ fn previewKind(mime: []const u8) Preview {
     if (std.mem.startsWith(u8, mime, "text/") or std.mem.eql(u8, mime, "UTF8_STRING")) return .text;
     return .uninterpreted;
 }
+fn decodePreview(allocator: std.mem.Allocator, format: image.Format, encoded: []const u8) image.Error!image.Image {
+    return image.decode(allocator, format, encoded, .{
+        .max_encoded_bytes = max_preview,
+        .max_side = 2048,
+        .max_pixels = 4 * 1024 * 1024,
+        .max_output_bytes = 16 * 1024 * 1024,
+        .max_allocated_bytes = 32 * 1024 * 1024,
+        .max_chunks = 32768,
+    });
+}
+
 const buttons = [_]Button{
     .{ .rect = .{ .x = 24, .y = 126, .width = 264, .height = 42 }, .action = .publish, .title = "Publish all 11 formats" },
     .{ .rect = .{ .x = 24, .y = 178, .width = 264, .height = 42 }, .action = .large, .title = "Publish 16 MiB bundle" },
@@ -548,14 +559,7 @@ const Lab = struct {
                 s.message("Transfer complete: EOF; SHA-256 calculated");
                 const format: ?image.Format = if (std.mem.eql(u8, mime, "image/png")) .png else if (std.mem.eql(u8, mime, "image/jpeg")) .jpeg else null;
                 if (!s.preview_overflow) if (format) |f| {
-                    s.decoded = image.decode(s.allocator, f, s.preview.items, .{
-                        .max_encoded_bytes = max_preview,
-                        .max_side = 2048,
-                        .max_pixels = 4 * 1024 * 1024,
-                        .max_output_bytes = 16 * 1024 * 1024,
-                        .max_allocated_bytes = 32 * 1024 * 1024,
-                        .max_chunks = 32768,
-                    }) catch |err| blk: {
+                    s.decoded = decodePreview(s.allocator, f, s.preview.items) catch |err| blk: {
                         s.message(@errorName(err));
                         break :blk null;
                     };
@@ -761,4 +765,18 @@ test "named private clipboard fixture admission" {
     try env.put("WAYLAND_SOCKET", "0");
     try std.testing.expectError(error.InheritedSocketRefused, fixture.requireNamed(&env, "wayland-seat"));
     try std.testing.expectError(error.InheritedSocketRefused, fixture.requirePrivate(&env));
+}
+
+test "raster previews decode the lab's published images within the same bounds" {
+    const t = std.testing;
+    const blobs = payloads.bundle("", "");
+    for ([_]image.Format{ .png, .jpeg }, [_]usize{ 3, 4 }) |format, index| {
+        var decoded = try decodePreview(t.allocator, format, blobs[index]);
+        defer decoded.deinit();
+        try t.expectEqual(@as(u32, 3), decoded.width);
+        try t.expectEqual(@as(u32, 2), decoded.height);
+        try t.expectEqual(@as(usize, 24), decoded.pixels.len);
+        for (0..6) |pixel| try t.expectEqual(@as(u8, 255), decoded.pixels[pixel * 4 + 3]);
+        try t.expectError(error.InvalidImage, decodePreview(t.allocator, format, blobs[index][0..4]));
+    }
 }
