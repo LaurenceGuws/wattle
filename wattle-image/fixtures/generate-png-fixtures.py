@@ -156,8 +156,8 @@ def main():
     for label,encoded in invalid:
         name=label.encode()
         out+=struct.pack("<II",len(name),len(encoded))+name+encoded
-    (ROOT/"valid.bin").write_bytes(valid)
-    (ROOT/"invalid.bin").write_bytes(out)
+    (ROOT/"png-valid.bin").write_bytes(valid)
+    (ROOT/"png-invalid.bin").write_bytes(out)
     print(count,"valid fixtures,",len(invalid),"invalid fixtures")
 
 

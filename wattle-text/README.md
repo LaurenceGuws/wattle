@@ -305,6 +305,9 @@ zig build test
 Deterministic redistributed font assets and proof fixtures are documented in
 `LICENSES/test-fonts.txt`. `primary.ttf` and `symbols.ttf` are also canonical shared
 assets consumed by maintained hosts; downstream product copies must remain byte-identical.
+The `testdata/generate-*-font-fixtures.py` files are offline FontTools authoring
+tools for the original geometric caret, colour and Arabic shaping test fonts.
+Zig proofs use the checked-in font bytes directly.
 Generated-glyph provenance is documented in `LICENSES/generated-glyphs.txt`.
 
 ## Intrinsic colour glyphs

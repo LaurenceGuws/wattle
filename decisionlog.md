@@ -193,3 +193,5 @@ calculation in UI; callers own painting, input, selection and actions.
 
 - 2026-12-30 Captain: “ok we need it prestine comrade, do we keep the flag or not?” Keep one transfer capacity policy, with the caller's requested initial capacity expressing its allocation latency requirement.
 - 2026-12-30 Captain requested “we need to get wattle's naming under control so we can make zig-audit's --name flag default”. He clarified “no need to rewrite external protocols, those cna get acks”. Use precise local names and acknowledge exact external format or protocol terminology at its declaration.
+
+- 2026-12-31 Captain: “we must just tidy up fixtures so I dont keep questioning them make the naming explict”. Keep offline fixture authoring and foreign reference provenance explicit at the owning package.

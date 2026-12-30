@@ -1,7 +1,7 @@
 const std = @import("std");
 const image = @import("root.zig");
-const valid = @embedFile("valid.bin");
-const invalid = @embedFile("invalid.bin");
+const png_valid = @embedFile("png-valid.bin");
+const png_invalid = @embedFile("png-invalid.bin");
 
 const limits: image.Limits = .{
     .max_encoded_bytes = 64 * 1024 * 1024,
@@ -32,7 +32,7 @@ const Case = struct {
 };
 
 test "PNG legal depth/color combinations all filters Adam7 split and empty IDAT exact pixels" {
-    var remaining: []const u8 = valid;
+    var remaining: []const u8 = png_valid;
     var count: usize = 0;
     while (Case.next(&remaining)) |entry| {
         var result = image.decode(std.testing.allocator, .png, entry.encoded, limits) catch |err| {
@@ -49,7 +49,7 @@ test "PNG legal depth/color combinations all filters Adam7 split and empty IDAT 
 }
 
 test "PNG malformed container envelope and pixels never transfer ownership" {
-    var remaining: []const u8 = invalid;
+    var remaining: []const u8 = png_invalid;
     var count: usize = 0;
     while (remaining.len != 0) {
         const name_len = std.mem.readInt(u32, remaining[0..4], .little);
@@ -78,14 +78,14 @@ fn allocationProof(allocator: std.mem.Allocator, entry: Case) !void {
 }
 
 test "all Zig allocation failure positions unwind the complete PNG corpus" {
-    var remaining: []const u8 = valid;
+    var remaining: []const u8 = png_valid;
     while (Case.next(&remaining)) |entry| {
         try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationProof, .{entry});
     }
 }
 
 test "limits fail explicitly and truncated input is rejected before allocation" {
-    var remaining: []const u8 = valid;
+    var remaining: []const u8 = png_valid;
     const entry = Case.next(&remaining).?;
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     for (0..entry.encoded.len) |length| {
@@ -124,7 +124,7 @@ test "PNG decoder allocation owner is independent across concurrent calls" {
             result.* = true;
         }
     };
-    var remaining: []const u8 = valid;
+    var remaining: []const u8 = png_valid;
     const a = Case.next(&remaining).?;
     var b = a;
     while (Case.next(&remaining)) |entry| b = entry;
@@ -138,7 +138,7 @@ test "PNG decoder allocation owner is independent across concurrent calls" {
 }
 
 test "every admitted allocation budget boundary either refuses or returns exact pixels" {
-    var remaining: []const u8 = valid;
+    var remaining: []const u8 = png_valid;
     const entry = Case.next(&remaining).?;
     var budget = limits;
     var succeeded = false;
@@ -210,7 +210,7 @@ test "JPEG allocation failure positions unwind across corpus" {
 }
 
 test "in-place opaque conversion retains original image allocation and exact RGB matte" {
-    var remaining: []const u8 = valid;
+    var remaining: []const u8 = png_valid;
     while (Case.next(&remaining)) |entry| {
         var decoded = try image.decode(std.testing.allocator, .png, entry.encoded, limits);
         defer decoded.deinit();
@@ -275,7 +275,7 @@ test "JPEG strict framing and caller limits reject before codec allocations" {
     small.max_chunks = 1;
     try std.testing.expectError(error.LimitExceeded, image.decode(failing.allocator(), .jpeg, entry.encoded, small));
     try std.testing.expectError(error.InvalidImage, image.decode(failing.allocator(), .png, entry.encoded, limits));
-    var png_bytes: []const u8 = valid;
+    var png_bytes: []const u8 = png_valid;
     try std.testing.expectError(error.InvalidImage, image.decode(failing.allocator(), .jpeg, Case.next(&png_bytes).?.encoded, limits));
     try std.testing.expectEqual(@as(usize, 0), failing.alloc_index);
     try std.testing.expectError(error.OutOfMemory, image.decode(failing.allocator(), .jpeg, entry.encoded, limits));

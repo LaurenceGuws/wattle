@@ -1,5 +1,5 @@
 """Generate structural negative JPEG corpus from the explicit fixture scratch.
-Usage: python generate-jpeg-negative.py SCRATCH
+Usage: python generate-jpeg-negative-fixtures.py SCRATCH
 """
 from pathlib import Path
 import struct,sys
@@ -73,5 +73,5 @@ cases.append(("out-of-range dequantized coefficient",large_quant))
 out=bytearray()
 for label,encoded in cases:
  name=label.encode();out+=struct.pack('<II',len(name),len(encoded))+name+encoded
-(r/'invalid.bin').write_bytes(out)
+(r/'jpeg-invalid.bin').write_bytes(out)
 print(len(cases),'negative cases')

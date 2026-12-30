@@ -25,10 +25,10 @@ pub fn build(b: *std.Build) void {
     proof.link_objects = module.link_objects;
     proof.include_dirs = module.include_dirs;
     for ([_][]const u8{
-        "valid.bin",     "invalid.bin",     "jpeg-valid.bin", "jpeg-invalid.bin",
+        "png-valid.bin", "png-invalid.bin", "jpeg-valid.bin", "jpeg-invalid.bin",
         "bmp-valid.bin", "bmp-invalid.bin", "tga-valid.bin",  "tga-invalid.bin",
         "pnm-valid.bin", "pnm-invalid.bin", "gif-valid.bin",  "gif-invalid.bin",
-    }) |fixture| proof.addAnonymousImport(fixture, .{ .root_source_file = b.path(b.fmt("tests/{s}", .{fixture})) });
+    }) |fixture| proof.addAnonymousImport(fixture, .{ .root_source_file = b.path(b.fmt("fixtures/{s}", .{fixture})) });
     const tests = b.addTest(.{ .root_module = proof, .use_llvm = false, .use_lld = false });
     const test_step = b.step("test", "Run bounded raster decoding proofs");
     test_step.dependOn(&b.addRunArtifact(tests).step);

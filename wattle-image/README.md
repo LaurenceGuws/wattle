@@ -186,10 +186,16 @@ The static PNG contract includes all 15 legal color-type/bit-depth pairs,
 all five filters, transparency, Adam7 and consecutive split/empty IDAT.
 The child check covers all six format corpora, exact pixels, malformed
 framing, allocation failure/limits, concurrency and in-place matte conversion.
-Frozen positive/negative fixtures and their explicit generators live in
-[`tests/`](tests/). JPEG generation uses cjpeg, ImageMagick and the original
-pinned STB oracle; the remaining generators use original samples and explicit
-format encodings. None are ordinary build dependencies. The vendor is C;
+[`fixtures/`](fixtures/) holds the frozen format-specific positive and negative
+corpora consumed by the Zig tests in `src/tests.zig`. The accompanying
+`generate-*-fixtures.py` files are offline fixture authoring tools. PNG, BMP,
+GIF, PNM and TGA generation uses original samples and explicit format encodings.
+JPEG generation uses cjpeg, ImageMagick and `stb-jpeg-fixture-reference.c`
+compiled against the original pinned STB snapshot. Run
+`generate-jpeg-positive-fixtures.py` with a fresh scratch directory and original STB
+directory, then `generate-jpeg-negative-fixtures.py` with that scratch directory.
+The resulting `jpeg-valid.bin` and `jpeg-invalid.bin` are the reviewed corpora.
+Ordinary package checks consume the committed bytes. The vendor is C;
 finite tests are not a blanket memory-safety claim.
 
 Build with `zig build check` or import `wattle_image` from the distribution.

@@ -1,7 +1,7 @@
 """Explicit offline fixture generator. Requires cjpeg, ImageMagick, C compiler
 and the exact unmodified STB snapshot. Use a fresh scratch directory, not the
 source tree. Normal package checks consume only the committed corpora.
-Usage: python generate-jpeg.py SCRATCH ORIGINAL_STB_DIRECTORY
+Usage: python generate-jpeg-positive-fixtures.py SCRATCH ORIGINAL_STB_DIRECTORY
 """
 from pathlib import Path
 import subprocess,struct,hashlib,sys
@@ -9,8 +9,8 @@ r=Path(sys.argv[1]).resolve()
 r.mkdir(parents=True,exist_ok=False)
 original=Path(sys.argv[2]).resolve()
 assert hashlib.sha256((original/"stb_image.h").read_bytes()).hexdigest()=="594c2fe35d49488b4382dbfaec8f98366defca819d916ac95becf3e75f4200b3"
-reference=r/"reference"
-subprocess.run(["cc","-O3","-DNDEBUG","-I",str(original),str(Path(__file__).resolve().parent/"jpeg-reference.c"),"-lm","-o",str(reference)],check=True)
+reference=r/"stb-jpeg-fixture-reference"
+subprocess.run(["cc","-O3","-DNDEBUG","-I",str(original),str(Path(__file__).resolve().parent/"stb-jpeg-fixture-reference.c"),"-lm","-o",str(reference)],check=True)
 w,h=37,29
 rgb=bytes(c for y in range(h) for x in range(w) for c in ((x*17+y*31)%256,(x*7+y*47)%256,(x*53+y*13)%256))
 (r/'source.ppm').write_bytes(f'P6\n{w} {h}\n255\n'.encode()+rgb)
@@ -45,5 +45,5 @@ for name in cases:
  assert len(rgba)==width*height*4 and rgba[3::4]==b'\xff'*(width*height)
  label=name.encode()
  data+=struct.pack('<IIIII',width,height,len(encoded),len(rgba),len(label))+label+encoded+rgba
-(r/'valid.bin').write_bytes(data)
+(r/'jpeg-valid.bin').write_bytes(data)
 print(len(cases),'cases',len(data),'bytes',hashlib.sha256(data).hexdigest())
