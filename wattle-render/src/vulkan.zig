@@ -3917,7 +3917,7 @@ pub const Offscreen = opaque {
         if (resource.staged) impl.cold.cancel(texture.slot);
         impl.usage.textures -= 1;
         impl.usage.texture_bytes -= resource.payload();
-        defer impl.resources.slots[texture.slot] = null;
+        defer impl.resources.remove(texture);
         if (dmabuf_enabled and imported) {
             const foreign = resource.foreign.?;
             vk.vkDestroySemaphore(impl.device.logical, foreign.acquire, null);
@@ -5420,6 +5420,7 @@ test "fresh writable external destination retains one backing and exact release 
         };
         try owner.finishExport(write);
         try owner.publishExport(write);
+        try waitSyncFileForTest(acquire);
         try std.testing.expectError(error.ExportReleaseRequired, owner.destroyExport(id, null));
         const source: DmaBufSource = .{ .format = .xrgb8888, .render_device = destination.render_device, .extent = size, .modifier = destination.modifier, .stride = destination.stride, .offset = destination.offset, .memory_fd = duplicate.fd, .acquire_fd = acquire };
         try std.testing.expectError(error.AliasedStorage, owner.importDmaBuf(source));
@@ -5581,6 +5582,7 @@ fn proveForeignGrant(compute: bool) !void {
     };
     try producer.publishExport(write);
     try producer.finishExport(write);
+    try waitSyncFileForTest(acquire);
     var binding: DmaBufBinding = .{};
     const source: DmaBufSource = .{
         .binding = &binding,
@@ -5672,6 +5674,7 @@ fn proveForeignGrant(compute: bool) !void {
     };
     try producer.publishExport(reused);
     try producer.finishExport(reused);
+    try waitSyncFileForTest(second);
     alias.acquire_fd = second;
     const fresh = try consumer.importDmaBuf(alias);
     try std.testing.expectEqual(original, (try consumer.state().resources.lookup(fresh)).image.handle);
@@ -5723,6 +5726,17 @@ fn proveForeignGrant(compute: bool) !void {
     try producer.cancelExport(cancelled);
     try producer.destroyExport(id, null);
     try std.testing.expectEqualDeep(internal_extent, producer.targetExtent());
+}
+
+// Test consumers must observe the actual external receipt, independently
+// of the producer's local Vulkan fence.
+fn waitSyncFileForTest(fd: i32) Error!void {
+    if (try export_image.syncFileReady(fd)) return;
+    const linux = std.os.linux;
+    var polls = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
+    const rc = linux.poll(&polls, polls.len, 5000);
+    if (linux.errno(rc) != .SUCCESS) return error.DescriptorFailure;
+    if (rc == 0 or !try export_image.syncFileReady(fd)) return error.GpuTimeout;
 }
 
 // An independent device waits on a host-signalled timeline point. Some
@@ -5815,12 +5829,9 @@ const GatedCaptureFence = struct {
     }
 
     fn wait(self: *GatedCaptureFence) Error!void {
-        const linux = std.os.linux;
         try self.release();
         if (self.fd >= 0) {
-            var polls = [_]linux.pollfd{.{ .fd = self.fd, .events = linux.POLL.IN, .revents = 0 }};
-            const rc = linux.poll(&polls, polls.len, 5000);
-            if (linux.errno(rc) != .SUCCESS or rc == 0 or !try export_image.syncFileReady(self.fd)) return error.GpuTimeout;
+            try waitSyncFileForTest(self.fd);
         } else if (self.result != vk.VK_SUCCESS) {
             const rc = vk.vkWaitForFences(self.device, 1, &self.fence, vk.VK_TRUE, timeout_ns);
             if (rc == vk.VK_TIMEOUT) return error.GpuTimeout;
@@ -5940,7 +5951,7 @@ test "paired capture refuses a pending reservation and retries after its produce
     try std.testing.expectError(error.ExportBusy, capture.queueCaptureCopy(source, destination, pending, &regions));
     try std.testing.expectEqualDeep(before, capture.info());
     try work.wait();
-    try std.testing.expect(try export_image.syncFileReady(pending));
+    try waitSyncFileForTest(pending);
     const write = try capture.queueCaptureCopy(source, destination, pending, &regions);
     defer capture.cancelExport(write) catch |err| std.debug.panic("capture write retirement: {t}", .{err});
     try capture.finishExport(write);
@@ -6047,7 +6058,7 @@ test "local paired capture uses exact completed source and preserves destination
         _ = linux.close(local_completion);
     };
     try capture.finishExport(local_write);
-    try std.testing.expect(try export_image.syncFileReady(local_completion));
+    try waitSyncFileForTest(local_completion);
     try std.testing.expectError(error.PresentationUnavailable, capture.publishExport(local_write));
     try capture.captureExport(local_write, host, .argb8888_premultiplied, &damage);
     for (0..extent.height) |y| {
@@ -6118,6 +6129,7 @@ test "local paired capture uses exact completed source and preserves destination
             // reason: The capture queues only a duplicate of this real reservation.
             _ = linux.close(acquire);
         }
+        try waitSyncFileForTest(acquire);
         const destination = try capture.importCaptureDestination(.{
             .format = destination_format,
             .render_device = (try capture.dmabufDevice()).render,
@@ -6166,6 +6178,7 @@ test "local paired capture uses exact completed source and preserves destination
         try capture.destroyExport(destination, null);
         destination_live = false;
         try std.testing.expectError(error.StaleExport, capture.exportInfo(destination));
+        try waitSyncFileForTest(ready);
         const imported = try reader.importDmaBuf(.{
             .format = destination_format,
             .render_device = (try reader.dmabufDevice()).render,
@@ -6301,6 +6314,9 @@ test "typed ARGB export preserves premultiplication across actual external reads
     try ordinary.abort();
 
     const id = try producer.createRenderExportFormat(extent, admission.modifier, format_);
+    var release: ?ExportRelease = null;
+    var export_live = true;
+    defer if (export_live) producer.destroyExport(id, release) catch |err| std.debug.panic("alpha export retirement: {t}", .{err});
     const memory = try producer.exportMemory(id);
     // zig-audit: acknowledge discard
     // reason: Close consumes the owned descriptor even on error.
@@ -6331,7 +6347,6 @@ test "typed ARGB export preserves premultiplication across actual external reads
     const coverage_target = try render.Target.init(&coverage_bytes, .{ .width_px = 64, .height_px = 48, .stride_bytes = 64 * 4, .max_bytes = coverage_bytes.len });
     try coverage_target.clear(black);
     try (try render.Canvas.root(coverage_target)).roundedRect(.{ .x = 0, .y = 16, .width = 16, .height = 16 }, .{ .radius = 4, .color = white, .opacity = 128 });
-    var release: ?ExportRelease = null;
     for (0..2) |round| {
         const list = try producer.beginExportList(id);
         if (round == 0) {
@@ -6362,6 +6377,8 @@ test "typed ARGB export preserves premultiplication across actual external reads
             try std.testing.expectError(error.ExportReleaseRequired, list.submitExport(id, null));
         }
         const write = try list.submitExport(id, release);
+        release = null;
+        defer if (release == null) producer.cancelExport(write) catch |err| std.debug.panic("alpha unpublished write retirement: {t}", .{err});
         const acquire = try producer.exportCompletion(write);
         defer if (acquire >= 0) {
             // zig-audit: acknowledge discard
@@ -6369,7 +6386,11 @@ test "typed ARGB export preserves premultiplication across actual external reads
             _ = linux.close(acquire);
         };
         try producer.publishExport(write);
+        // The only external reader is retired within this round. Its
+        // release is known locally even if a later assertion fails.
+        release = .{ .write = write, .fd = -1 };
         try producer.finishExport(write);
+        try waitSyncFileForTest(acquire);
         const imported = try consumer.importDmaBuf(.{
             .binding = null,
             .format = memory.info.format,
@@ -6381,6 +6402,7 @@ test "typed ARGB export preserves premultiplication across actual external reads
             .memory_fd = memory.fd,
             .acquire_fd = acquire,
         });
+        defer consumer.releaseImportedTexture(imported) catch |err| std.debug.panic("alpha import retirement: {t}", .{err});
         const sample: Command = .{ .sample = .{
             .texture = imported,
             .destination = .{ .physical = extent.bounds() },
@@ -6416,9 +6438,8 @@ test "typed ARGB export preserves premultiplication across actual external reads
                 try std.testing.expectEqualSlices(u8, &expected, bytes[(y * 64 + x) * 4 ..][0..4]);
             };
         }
-        try consumer.releaseImportedTexture(imported);
-        release = .{ .write = write, .fd = -1 };
     }
     try producer.destroyExport(id, release);
+    export_live = false;
     try std.testing.expectEqual(@as(u32, 0), producer.info().export_count);
 }

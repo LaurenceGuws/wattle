@@ -178,7 +178,7 @@ pub const Renderer = opaque {
         std.debug.assert(impl.usage.texture_bytes >= bytes.len);
         impl.usage.textures -= 1;
         impl.usage.texture_bytes -= bytes.len;
-        impl.resources.slots[texture.slot] = null;
+        impl.resources.remove(texture);
         impl.allocator.free(bytes);
     }
 
