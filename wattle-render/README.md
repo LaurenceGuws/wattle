@@ -672,7 +672,7 @@ admits an explicit physical DRM render-node identity and a bounded
 export-image count (1..32). An owner selects export or driver WSI,
 not both. Admission requires Vulkan 1.2, the selected external
 memory/semaphore and DRM modifier extensions, and actual
-single-plane explicit-modifier BGRA8 export capability. No opaque
+single-plane explicit-modifier export capability for the selected usage. No opaque
 Vulkan timeline FD is assumed to be a DRM syncobj. The renderer
 has no Wayland transport dependency.
 
@@ -691,18 +691,26 @@ invalidates it. The copy path requires no CPU image transfer.
 The prior published write requires its exact external release
 sync-file; Vulkan consumes only a duplicate of that fd.
 
-The raster executor additionally admits direct external rendering with
+Both executors admit direct external rendering with
 `supportsRenderExport`, `createRenderExport` and
 an exact `beginExportList` / `Renderer.beginExport` lease followed by
-`Recording.submitExport` (also `Frame.submitExport`). The image is
-allocated as an actual color attachment, with input-attachment usage
+`Recording.submitExport` (also `Frame.submitExport`). Compute requires
+an exportable RGBA8 UNORM storage image. The tile shader keeps integer
+color arithmetic through blending and writes normalized B, G, R, zero
+channels for XRGB8888 memory order. Only full redraws are admitted.
+Reserve tile workspace with `reserve_tile_extent` when the export can
+exceed the internal target. A 1×1 internal target then suffices for
+an export-only scene. The compute path allocates no framebuffer or
+copy command for the export.
+
+Raster allocates the image as a color attachment, with input-attachment usage
 when source-over is selected. Its own extent controls clipping, canvas
-geometry and raster recording, independently of the selected internal
+geometry and command recording, independently of the selected internal
 target. A direct-export lease cannot submit to another export or the
 ordinary target. The selected internal image is not resized, written
 or copied by this submission. The same admitted painter-order commands
 render directly into the exported allocation, and the same export
-receipt and fence owner governs its lifetime. The shared composite
+receipt and fence owner governs its lifetime. The shared output
 descriptor is restored to the internal target after the exact producer
 fence. Copy and direct-render destinations remain distinct explicit
 capabilities; neither operation silently substitutes the other.

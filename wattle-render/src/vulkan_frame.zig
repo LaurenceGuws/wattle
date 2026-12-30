@@ -385,7 +385,7 @@ pub const Renderer = opaque {
         return impl.gpu.createExport(size, modifier);
     }
 
-    /// Check the exact modifier and direct raster attachment capability.
+    /// Check the exact modifier and direct write capability.
     pub fn supportsRenderExport(self: *Renderer, size: render.Extent, modifier: u64) vulkan.Error!bool {
         return self.state().gpu.supportsRenderExport(size, modifier);
     }
@@ -403,7 +403,7 @@ pub const Renderer = opaque {
         return self.state().gpu.supportsRenderExportFormat(size, modifier, format);
     }
 
-    /// Enumerate exact exportable raster modifiers without a sampling-import intersection.
+    /// Enumerate exact exportable direct-write modifiers without a sampling-import intersection.
     /// Insufficient caller storage refuses rather than returning a truncated result.
     pub fn renderExportModifiers(self: *Renderer, format: DmaBufFormat, extent_: render.Extent, destination: []u64) vulkan.Error![]const u64 {
         return self.state().gpu.renderExportModifiers(format, extent_, destination);
@@ -719,9 +719,8 @@ pub const Frame = struct {
         return .{ .owner = self.owner, .owner_identity = self.owner_identity, .serial = self.serial };
     }
 
-    /// Consume this frame into an exportable raster attachment, not the
-    /// selected internal target. Admission refusal leaves the lease
-    /// available for explicit abort or retry with another free export.
+    /// Submit to the exact export selected at beginExport. Admission
+    /// refusal leaves the lease available for explicit abort or retry.
     pub fn submitExport(self: Frame, id: ExportId, release: ?ExportRelease) vulkan.Error!ExportWrite {
         const impl = try self.recording();
         if (impl.pending_serial != null) return error.GpuBusy;

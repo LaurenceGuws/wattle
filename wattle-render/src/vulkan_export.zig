@@ -63,6 +63,19 @@ pub fn supports(physical: vk.VkPhysicalDevice, size: render.Extent, modifier: u6
     return supportsUsage(physical, format, size, modifier, vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT, vk.VK_FORMAT_FEATURE_TRANSFER_DST_BIT, false);
 }
 
+// tile.comp stores B,G,R,X bytes through an rgba8 storage view.
+const tile_format = vk.VK_FORMAT_R8G8B8A8_UNORM;
+
+/// Require single-plane exportable storage for the tile shader.
+pub fn supportsCompute(physical: vk.VkPhysicalDevice, size: render.Extent, modifier: u64) Error!bool {
+    return supportsUsage(physical, tile_format, size, modifier, vk.VK_IMAGE_USAGE_STORAGE_BIT, vk.VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT, false);
+}
+
+/// Enumerate modifiers for the same storage-image contract.
+pub fn computeModifiers(physical: vk.VkPhysicalDevice, size: render.Extent, destination: []u64) Error![]const u64 {
+    return enumerateUsage(physical, tile_format, size, vk.VK_IMAGE_USAGE_STORAGE_BIT, vk.VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT, false, destination);
+}
+
 const render_usage: vk.VkImageUsageFlags = vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 const render_features: vk.VkFormatFeatureFlags = vk.VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | vk.VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
 
@@ -189,7 +202,7 @@ pub const Image = struct {
     memory_fd: i32 = -1,
     image: vk.VkImage = null,
     memory: vk.VkDeviceMemory = null,
-    // Direct raster targets reuse the existing executor, rather than
+    // Direct targets reuse the existing executor, rather than
     // allocate or record an additional copy command.
     render_view: vk.VkImageView = null,
     framebuffer: vk.VkFramebuffer = null,
@@ -205,16 +218,24 @@ pub const Image = struct {
     serial: ?u64 = null,
     phase: enum { idle, submitted, consumed, ready, published } = .idle,
 
-    /// Allocate one exportable image for the explicit copy or raster role.
-    /// A raster attachment uses the existing compatible render pass.
-    pub fn init(device: vk.VkDevice, pool: vk.VkCommandPool, properties: vk.VkPhysicalDeviceMemoryProperties, size: render.Extent, modifier: u64, budget: u64, generation: u64, pass: vk.VkRenderPass, composite: bool, imported: ?owner.DmaBufDestination, role: Role) Error!Image {
+    /// Only a raster destination requires a compatible render pass.
+    pub const Writer = union(enum) { copy, raster: vk.VkRenderPass, compute };
+
+    /// Allocate the storage and exactly the submission resources for this writer.
+    pub fn init(device: vk.VkDevice, pool: vk.VkCommandPool, properties: vk.VkPhysicalDeviceMemoryProperties, size: render.Extent, modifier: u64, budget: u64, generation: u64, writer: Writer, composite: bool, imported: ?owner.DmaBufDestination, role: Role) Error!Image {
         var self: Image = .{ .generation = generation, .role = role, .info = .{ .extent = size, .modifier = modifier, .stride = 0, .offset = 0, .allocation_bytes = 0, .fd_bytes = 0 } };
         errdefer self.deinit(device, pool);
         const mi: vk.VkImageDrmFormatModifierListCreateInfoEXT = .{ .sType = vk.VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT, .drmFormatModifierCount = 1, .pDrmFormatModifiers = &modifier };
         const plane: vk.VkSubresourceLayout = if (imported) |source| .{ .offset = source.offset, .rowPitch = source.stride } else .{};
         const explicit: vk.VkImageDrmFormatModifierExplicitCreateInfoEXT = .{ .sType = vk.VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT, .drmFormatModifier = modifier, .drmFormatModifierPlaneCount = 1, .pPlaneLayouts = &plane };
         const ei: vk.VkExternalMemoryImageCreateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, .pNext = if (imported != null) &explicit else &mi, .handleTypes = external };
-        const ci: vk.VkImageCreateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &ei, .imageType = vk.VK_IMAGE_TYPE_2D, .format = format, .extent = .{ .width = size.width, .height = size.height, .depth = 1 }, .mipLevels = 1, .arrayLayers = 1, .samples = vk.VK_SAMPLE_COUNT_1_BIT, .tiling = vk.VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT, .usage = if (pass != null) renderUsage(composite) else vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT, .sharingMode = vk.VK_SHARING_MODE_EXCLUSIVE, .initialLayout = vk.VK_IMAGE_LAYOUT_UNDEFINED };
+        const image_format: vk.VkFormat = if (writer == .compute) tile_format else format;
+        const usage: vk.VkImageUsageFlags = switch (writer) {
+            .copy => vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            .raster => renderUsage(composite),
+            .compute => vk.VK_IMAGE_USAGE_STORAGE_BIT,
+        };
+        const ci: vk.VkImageCreateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &ei, .imageType = vk.VK_IMAGE_TYPE_2D, .format = image_format, .extent = .{ .width = size.width, .height = size.height, .depth = 1 }, .mipLevels = 1, .arrayLayers = 1, .samples = vk.VK_SAMPLE_COUNT_1_BIT, .tiling = vk.VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT, .usage = usage, .sharingMode = vk.VK_SHARING_MODE_EXCLUSIVE, .initialLayout = vk.VK_IMAGE_LAYOUT_UNDEFINED };
         var image: vk.VkImage = null;
         try checked(vk.vkCreateImage(device, &ci, null, &image));
         self.image = image;
@@ -224,7 +245,7 @@ pub const Image = struct {
         var memory_bits = req.memoryTypeBits;
         var bytes = req.size;
         if (imported) |source| {
-            std.debug.assert(pass != null or role == .capture_destination);
+            std.debug.assert(writer == .raster or role == .capture_destination);
             self.storage = try storageIdentity(source.memory_fd);
             const end = linux.lseek(source.memory_fd, 0, linux.SEEK.END);
             if (linux.errno(end) != .SUCCESS or end == 0) return error.DescriptorFailure;
@@ -288,18 +309,19 @@ pub const Image = struct {
             if (source.offset != self.info.offset or source.stride != self.info.stride) return error.InvalidStorage;
         }
         try self.ensureSemaphores(device, role != .local_capture_source);
-        if (pass != null) {
+        if (writer != .copy) {
             const view_info: vk.VkImageViewCreateInfo = .{
                 .sType = vk.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
                 .image = self.image,
                 .viewType = vk.VK_IMAGE_VIEW_TYPE_2D,
-                .format = format,
+                .format = image_format,
                 .subresourceRange = .{ .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1 },
             };
             try checked(vk.vkCreateImageView(device, &view_info, null, &self.render_view));
+            if (writer == .compute) return self;
             const framebuffer_info: vk.VkFramebufferCreateInfo = .{
                 .sType = vk.VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
-                .renderPass = pass,
+                .renderPass = writer.raster,
                 .attachmentCount = 1,
                 .pAttachments = &self.render_view,
                 .width = size.width,

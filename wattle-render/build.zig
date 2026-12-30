@@ -118,9 +118,13 @@ pub fn build(b: *std.Build) void {
             gpu.addAnonymousImport(b.fmt("{s}.spv", .{name}), .{ .root_source_file = admitted.addCopyFile(spv, b.fmt("{s}.spv", .{name})) });
         }
         if (selection.compute()) {
-            for ([_][]const u8{ "tile.comp", "tile-rounded.comp" }) |name| {
+            const kernels = [_][]const u8{ "tile.comp", "tile-rounded.comp", "tile-export.comp" };
+            for (kernels) |name| {
+                const external = std.mem.eql(u8, name, "tile-export.comp");
+                if (external and !selection.dmabuf) continue;
                 const tile_compile = b.addSystemCommand(&.{ "glslangValidator", "-V", "--target-env", "vulkan1.2" });
-                if (std.mem.eql(u8, name, "tile-rounded.comp")) {
+                if (external) tile_compile.addArg("-DWATTLE_EXPORT=1");
+                if (external or std.mem.eql(u8, name, "tile-rounded.comp")) {
                     tile_compile.addArg("-DWATTLE_ROUNDED=1");
                     tile_compile.addFileInput(b.path("src/shaders/rounded.glsl"));
                 }

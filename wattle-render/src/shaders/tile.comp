@@ -8,7 +8,11 @@
 #endif
 layout(local_size_x=8, local_size_y=16) in;
 layout(set=0,binding=0) uniform usampler2D images[512];
+#ifdef WATTLE_EXPORT
+layout(set=0,binding=1,rgba8) writeonly uniform image2D target_image;
+#else
 layout(set=0,binding=1,rgba8ui) uniform uimage2D target_image;
+#endif
 layout(std430,set=0,binding=2) readonly buffer Work {
     uint words[];
 } work;
@@ -107,12 +111,14 @@ void applyPair(inout uvec3 rgb,inout uvec3 next_rgb,uvec2 p,bool left,bool right
 
 void main() {
     uvec2 group=gl_WorkGroupID.xy;
+#ifndef WATTLE_EXPORT
     if (frame.preserve!=0u) {
         uint index=group.y*gl_NumWorkGroups.x+group.x;
         if (index>=frame.active_count) return;
         uint tile_id=work.words[frame.active_tiles+index];
         group=uvec2(tile_id%frame.columns,tile_id/frame.columns);
     }
+#endif
     uvec2 p=group*16u+gl_LocalInvocationID.xy*uvec2(2u,1u);
     if (any(greaterThanEqual(p,frame.extent))) return;
     uvec2 next=p+uvec2(1u,0u);
@@ -122,10 +128,12 @@ void main() {
     uint count=work.words[frame.headers+tile*2u+1u];
     uvec3 rgb=unpackColor(frame.background);
     uvec3 next_rgb=rgb;
+#ifndef WATTLE_EXPORT
     if (frame.preserve!=0u) {
         rgb=imageLoad(target_image,ivec2(p)).bgr;
         if (valid_next) next_rgb=imageLoad(target_image,ivec2(next)).bgr;
     }
+#endif
     for (uint i=0u;i<count;++i) {
         uint c=work.words[frame.links+begin+i]*16u;
         uvec2 origin=uvec2(work.words[c],work.words[c+1u]);
@@ -157,6 +165,12 @@ void main() {
         uvec4 dest=uvec4(work.words[c+12u],work.words[c+13u],work.words[c+14u],work.words[c+15u]);
         applyPair(rgb,next_rgb,p,left,right,slot,flags,tint,crop,dest);
     }
+#ifdef WATTLE_EXPORT
+    // XR24 byte order. Only the final store converts to normalized channels.
+    imageStore(target_image,ivec2(p),vec4(rgb.bgr,0u)/255.0);
+    if (valid_next) imageStore(target_image,ivec2(next),vec4(next_rgb.bgr,0u)/255.0);
+#else
     imageStore(target_image,ivec2(p),uvec4(rgb.bgr,0u));
     if (valid_next) imageStore(target_image,ivec2(next),uvec4(next_rgb.bgr,0u));
+#endif
 }
