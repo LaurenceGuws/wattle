@@ -74,7 +74,13 @@ const State = struct {
     pending_complete: bool = false,
     batch_uploads: bool,
 
+    // A recording takes precedence even when it overlaps a prior submission.
     fn requireIdle(self: *State) vulkan.Error!void {
+        if (self.active != null) return error.FrameActive;
+        try self.requireSubmissionIdle();
+    }
+
+    fn requireSubmissionIdle(self: *State) vulkan.Error!void {
         if (self.pending_serial != null) return error.GpuBusy;
         try self.gpu.requireIdle();
     }
@@ -156,7 +162,6 @@ pub const Renderer = opaque {
     /// active lease or unobserved submission must be retired first.
     pub fn resize(self: *Renderer, size: render.Extent) vulkan.Error!void {
         const impl = self.state();
-        if (impl.active != null) return error.FrameActive;
         try impl.requireIdle();
         try impl.gpu.resize(size);
     }
@@ -165,7 +170,6 @@ pub const Renderer = opaque {
     /// Callers retire optional retained targets before this transaction.
     pub fn resizeWithExecution(self: *Renderer, size: render.Extent) vulkan.Error!void {
         const impl = self.state();
-        if (impl.active != null) return error.FrameActive;
         try impl.requireIdle();
         try impl.gpu.resizeWithExecution(size);
     }
@@ -183,7 +187,6 @@ pub const Renderer = opaque {
     /// Create an independent uninitialized target within the owner budget.
     pub fn createTarget(self: *Renderer, size: render.Extent) vulkan.Error!TargetId {
         const impl = self.state();
-        if (impl.active != null) return error.FrameActive;
         try impl.requireIdle();
         return impl.gpu.createTarget(size);
     }
@@ -191,7 +194,6 @@ pub const Renderer = opaque {
     /// Select an exact target after recording and submission retirement.
     pub fn selectTarget(self: *Renderer, id: TargetId) vulkan.Error!void {
         const impl = self.state();
-        if (impl.active != null) return error.FrameActive;
         try impl.requireIdle();
         try impl.gpu.selectTarget(id);
     }
@@ -199,7 +201,6 @@ pub const Renderer = opaque {
     /// Transactionally replace one target while preserving all other targets.
     pub fn resizeTarget(self: *Renderer, id: TargetId, size: render.Extent) vulkan.Error!void {
         const impl = self.state();
-        if (impl.active != null) return error.FrameActive;
         try impl.requireIdle();
         try impl.gpu.resizeTarget(id, size);
     }
@@ -207,7 +208,6 @@ pub const Renderer = opaque {
     /// Retire an idle unselected target and invalidate its identity.
     pub fn destroyTarget(self: *Renderer, id: TargetId) vulkan.Error!void {
         const impl = self.state();
-        if (impl.active != null) return error.FrameActive;
         try impl.requireIdle();
         try impl.gpu.destroyTarget(id);
     }
@@ -242,7 +242,6 @@ pub const Renderer = opaque {
     /// Import an immutable external source into the existing texture owner.
     pub fn importDmaBuf(self: *Renderer, source: DmaBufSource) vulkan.Error!render.Texture {
         const impl = self.state();
-        if (impl.active != null) return error.FrameActive;
         try impl.requireIdle();
         try impl.drain();
         return impl.gpu.importDmaBuf(source);
@@ -253,7 +252,6 @@ pub const Renderer = opaque {
     /// outstanding GPU read and leave the caller's identity unchanged.
     pub fn retireTexture(self: *Renderer, texture: render.Texture) vulkan.Error!void {
         const impl = self.state();
-        if (impl.active != null) return error.FrameActive;
         try impl.requireIdle();
         if ((try impl.metadata(texture)).imported)
             try impl.gpu.releaseImportedTexture(texture)
@@ -280,7 +278,7 @@ pub const Renderer = opaque {
                 impl.pending_complete = true;
             }
             try impl.gpu.requireIdle();
-        } else try impl.requireIdle();
+        } else try impl.requireSubmissionIdle();
         if (impl.active == null) {
             try impl.drain();
         } else if (impl.batch_uploads) {
@@ -299,7 +297,6 @@ pub const Renderer = opaque {
     /// changing the last target. No outstanding lease may be consumed.
     pub fn flushUploads(self: *Renderer) vulkan.Error!void {
         const impl = self.state();
-        if (impl.active != null) return error.FrameActive;
         try impl.requireIdle();
         try impl.drain();
         try impl.gpu.flushUploads();
@@ -312,7 +309,6 @@ pub const Renderer = opaque {
         // zig-audit: acknowledge discard
         // reason: Validate the logical identity before updating raw GPU storage.
         _ = try impl.metadata(texture);
-        if (impl.active != null) return error.FrameActive;
         try impl.requireIdle();
         try impl.gpu.updateTexture(texture, origin, source);
     }
@@ -355,7 +351,7 @@ pub const Renderer = opaque {
         };
         const geometry = try render.Geometry.root(size, viewport);
         if (mode != .overlap or impl.pending_serial == null) {
-            try impl.requireIdle();
+            try impl.requireSubmissionIdle();
             try impl.drain();
         }
         const list = switch (mode) {
@@ -380,7 +376,6 @@ pub const Renderer = opaque {
     /// Admit external image storage in the existing GPU owner.
     pub fn createExport(self: *Renderer, size: render.Extent, modifier: u64) vulkan.Error!ExportId {
         const impl = self.state();
-        if (impl.active != null) return error.FrameActive;
         try impl.requireIdle();
         return impl.gpu.createExport(size, modifier);
     }
@@ -393,7 +388,6 @@ pub const Renderer = opaque {
     /// Admit a directly rendered export image under the shared budget.
     pub fn createRenderExport(self: *Renderer, size: render.Extent, modifier: u64) vulkan.Error!ExportId {
         const impl = self.state();
-        if (impl.active != null) return error.FrameActive;
         try impl.requireIdle();
         return impl.gpu.createRenderExport(size, modifier);
     }
@@ -412,7 +406,6 @@ pub const Renderer = opaque {
     /// Admit a typed direct export under the same shared budget.
     pub fn createRenderExportFormat(self: *Renderer, size: render.Extent, modifier: u64, format: DmaBufFormat) vulkan.Error!ExportId {
         const impl = self.state();
-        if (impl.active != null) return error.FrameActive;
         try impl.requireIdle();
         return impl.gpu.createRenderExportFormat(size, modifier, format);
     }
@@ -420,7 +413,6 @@ pub const Renderer = opaque {
     /// Allocate a local-only pair using the existing raster export owner.
     pub fn createLocalCaptureSource(self: *Renderer, size: render.Extent, modifier: u64, format: DmaBufFormat) vulkan.Error!ExportId {
         const impl = self.state();
-        if (impl.active != null) return error.FrameActive;
         try impl.requireIdle();
         return impl.gpu.createLocalCaptureSource(size, modifier, format);
     }
@@ -433,7 +425,6 @@ pub const Renderer = opaque {
     /// Admit one existing exclusively writable external client allocation.
     pub fn importCaptureDestination(self: *Renderer, destination: DmaBufDestination) vulkan.Error!ExportId {
         const impl = self.state();
-        if (impl.active != null) return error.FrameActive;
         try impl.requireIdle();
         return impl.gpu.importCaptureDestination(destination);
     }
@@ -446,7 +437,6 @@ pub const Renderer = opaque {
     /// Admit a caller-allocated writable export in the same GPU owner.
     pub fn importRenderExport(self: *Renderer, destination: DmaBufDestination) vulkan.Error!ExportId {
         const impl = self.state();
-        if (impl.active != null) return error.FrameActive;
         try impl.requireIdle();
         return impl.gpu.importRenderExport(destination);
     }
@@ -464,7 +454,6 @@ pub const Renderer = opaque {
     /// Queue a copy of the completed selected target into the exact image.
     pub fn queueExport(self: *Renderer, id: ExportId, release: ?ExportRelease) vulkan.Error!ExportWrite {
         const impl = self.state();
-        if (impl.active != null) return error.FrameActive;
         try impl.requireIdle();
         return impl.gpu.queueExport(id, release);
     }
@@ -473,7 +462,6 @@ pub const Renderer = opaque {
     /// destination reservation fence, preserving undamaged pixels.
     pub fn queueCaptureCopy(self: *Renderer, source: ExportWrite, destination: ExportId, acquire_fd: i32, regions: []const render.Rect) vulkan.Error!ExportWrite {
         const impl = self.state();
-        if (impl.active != null) return error.FrameActive;
         try impl.requireIdle();
         return impl.gpu.queueCaptureCopy(source, destination, acquire_fd, regions);
     }
@@ -481,7 +469,6 @@ pub const Renderer = opaque {
     /// Read exact local source pixels into the typed caller-owned rows.
     pub fn captureExport(self: *Renderer, source: ExportWrite, target: render.Target, format: DmaBufFormat, regions: []const render.Rect) vulkan.Error!void {
         const impl = self.state();
-        if (impl.active != null) return error.FrameActive;
         try impl.requireIdle();
         return impl.gpu.captureExport(source, target, format, regions);
     }
@@ -522,7 +509,6 @@ pub const Renderer = opaque {
     /// Retire one exact externally released allocation.
     pub fn destroyExport(self: *Renderer, id: ExportId, release: ?ExportRelease) vulkan.Error!void {
         const impl = self.state();
-        if (impl.active != null) return error.FrameActive;
         try impl.requireIdle();
         try impl.gpu.destroyExport(id, release);
     }
@@ -535,7 +521,6 @@ pub const Renderer = opaque {
     /// Attach an exact idle target to a pinned Wayland surface.
     pub fn attachWsi(self: *Renderer, target: TargetId, handles: WaylandSurface) vulkan.Error!PresentationId {
         const impl = self.state();
-        if (impl.active != null) return error.FrameActive;
         try impl.requireIdle();
         return impl.gpu.attachWsi(target, handles);
     }
@@ -543,7 +528,6 @@ pub const Renderer = opaque {
     /// Detach an exact binding without retiring its image or textures.
     pub fn detachWsi(self: *Renderer, id: PresentationId) vulkan.Error!void {
         const impl = self.state();
-        if (impl.active != null) return error.FrameActive;
         try impl.requireIdle();
         try impl.gpu.detachWsi(id);
     }
@@ -561,7 +545,6 @@ pub const Renderer = opaque {
     /// Present an exact selected binding after draw completion.
     pub fn presentSurface(self: *Renderer, id: PresentationId) vulkan.Error!PresentOutcome {
         const impl = self.state();
-        if (impl.active != null) return error.FrameActive;
         try impl.requireIdle();
         return impl.gpu.presentSurface(id);
     }
@@ -581,7 +564,6 @@ pub const Renderer = opaque {
     /// Present the selected completed GPU image using the explicit WSI lane.
     pub fn presentWsi(self: *Renderer) vulkan.Error!PresentOutcome {
         const impl = self.state();
-        if (impl.active != null) return error.FrameActive;
         try impl.requireIdle();
         return impl.gpu.presentWsi();
     }
@@ -597,7 +579,6 @@ pub const Renderer = opaque {
     /// Explicit diagnostic readback, never part of frame completion.
     pub fn capture(self: *Renderer, target: render.Target) vulkan.Error!void {
         const impl = self.state();
-        if (impl.active != null) return error.FrameActive;
         try impl.requireIdle();
         try impl.gpu.readback(target);
     }
@@ -1250,8 +1231,13 @@ test "overlap owns a staged snapshot and seals next host work before prior compl
     try first.clear(black);
     try (try first.canvas()).drawTexture(texture, full);
     const previous = try first.submit();
+    const foreign: ExportId = .{ .owner_identity = 0, .slot = 0, .generation = 0 };
     try std.testing.expectError(error.GpuBusy, owner.resize(extent));
+    try std.testing.expectError(error.GpuBusy, owner.destroyExport(foreign, null));
+    try std.testing.expectError(error.GpuBusy, owner.retireTexture(texture));
     const next = try owner.beginOverlap(null);
+    try std.testing.expectError(error.FrameActive, owner.destroyExport(foreign, null));
+    try std.testing.expectError(error.FrameActive, owner.retireTexture(texture));
     try std.testing.expectError(error.FrameActive, owner.resize(.{ .width = 17, .height = 9 }));
     try std.testing.expectError(error.FrameActive, owner.beginOverlap(null));
     try std.testing.expectError(error.ImageUnavailable, next.stageTexture(texture, green));
