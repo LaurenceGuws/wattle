@@ -269,10 +269,10 @@ share the owner/slot/generation registry. Allocate a texture identity before
 its first complete upload; partial updates require initialization. Draws
 may also admit a texture with explicitly staged first-upload bytes.
 A timeout leaves the exact upload identity known and prevents mutation or
-retirement until the fence completes. By default the owner reserves a reusable transfer
-allocation sized to the largest of the target, admitted per-texture
-payload limit, explicit minimum transfer reservation, and coordinate or
-compute work plus the selected upload reservations. Each texture owns an
+retirement until the fence completes. The reusable transfer allocation
+grows to admitted demand, bounded by the largest of the target, per-texture
+payload limit, explicit transfer reservation, and coordinate or compute
+work plus the selected upload reservations. Each texture owns an
 independent image; raster uses a descriptor set per texture, compute a
 shared bounded sampled-image array. The device, pipeline, sampler,
 descriptor pool and transfer buffer are shared. The transfer allocation prefers
@@ -534,12 +534,13 @@ retained target and simultaneous old/replacement allocations.
 live targets. Ordinary refusal preserves existing images and selection;
 device loss is terminal.
 
-`reserve_transfer_bytes` is an explicit minimum capacity (default zero)
-for upload, coordinates and diagnostic readback. Compute also accepts
-`reserve_tile_extent` for minimum host tile work and corresponding transfer
-capacity. With explicit `grow_transfer = true`, either Vulkan executor starts
-at the nonzero `reserve_transfer_bytes` minimum. The usual fixed capacity
-becomes the upper bound. Host tile work retains its full reservation.
+Both Vulkan executors start with up to 1 MiB of their admitted transfer
+limit. `reserve_transfer_bytes` overrides this initial capacity and sets
+the minimum across execution resize. Zero selects the default. A caller
+can reserve its full admitted requirement at construction to avoid later
+growth. Compute also accepts `reserve_tile_extent` for minimum host tile
+work and the corresponding transfer limit. Host tile work retains its
+full reservation.
 Uploads, mapped draws, compute dispatch and readback grow the shared
 transfer buffer only while idle. Growth rounds up to a power of two,
 capped at the limit. If rounding would exceed the available budget, the
@@ -550,14 +551,14 @@ allocation bytes. Smaller submissions reuse the current buffer.
 
 Single-target resize may transactionally replace execution
 allocations when their required capacities change. Multi-target owners
-retain the initial execution reservation, including these explicit minima,
+retain the initial execution limit, including these explicit minima,
 until explicit replacement; ordinary create/resize refuse requirements
 outside it. `resizeWithExecution` explicitly permits the selected sole
 live target and shared execution reservation to resize transactionally,
 even when additional target slots are reserved. Actual extent changes
 refuse while another target lives. Retire optional cached targets first;
 the renderer never evicts them. The same-size operation is a no-op.
-All targets share one transfer buffer. Only explicit growth or execution resize can replace it.
+All targets share one transfer buffer. Demand growth and execution resize can replace it.
 Command and mapping limits remain fixed; callers must admit sufficient
 capacity for their extents and scenes.
 

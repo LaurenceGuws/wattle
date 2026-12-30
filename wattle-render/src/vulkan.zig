@@ -303,7 +303,7 @@ pub const ExportMemory = struct {
 pub const Options = struct {
     extent: render.Extent,
     max_allocation_bytes: u64,
-    /// Includes the initial target. Above one, execution storage is fixed
+    /// Includes the initial target. Above one, the execution limit is fixed
     /// at the initial extent plus explicit transfer/tile reservations.
     max_targets: u32 = 1,
     /// Admit direct sampling of completed, unselected compute targets.
@@ -314,14 +314,12 @@ pub const Options = struct {
     /// Maximum resident images, with one reusable transfer allocation.
     /// Zero selects a fill-only owner and no descriptor pool or pipeline.
     max_textures: u32 = 0,
-    /// Maximum tight pixel payload of one texture; reserves upload capacity.
+    /// Maximum tight pixel payload of one texture; bounds upload capacity.
     max_texture_bytes: usize = 0,
     /// Explicit minimum reusable transfer capacity across target replacements.
+    /// Zero starts with up to 1 MiB of the admitted transfer limit.
     /// Counted against the actual allocation budget at admission.
     reserve_transfer_bytes: usize = 0,
-    /// Start at the explicit nonzero reservation and grow while idle,
-    /// up to the same limit as the fixed allocation.
-    grow_transfer: bool = false,
     /// Admit exact source-over and input-attachment access. The opaque-only
     /// owner does not acquire the extra descriptor or composite pipeline.
     composite: bool = false,
@@ -1558,6 +1556,10 @@ const Transfer = struct {
         return @max(pixel_bytes, options.max_texture_bytes, options.reserve_transfer_bytes, work + options.cold_upload_bytes);
     }
 
+    fn initialCapacity(options: Options, limit: usize) usize {
+        return if (options.reserve_transfer_bytes != 0) options.reserve_transfer_bytes else @min(limit, 1024 * 1024);
+    }
+
     fn init(device: *const Device, payload_bytes: u64, budget: u64, mapped: bool) Error!Transfer {
         var self: Transfer = .{ .capacity = payload_bytes };
         errdefer self.deinit(device.logical);
@@ -2752,7 +2754,6 @@ const State = struct {
     fn ensureTransfer(self: *State, required: u64) Error!void {
         if (required <= self.transfer.capacity) return;
         if (required > self.transfer_limit) return error.MemoryBudget;
-        std.debug.assert(self.options.grow_transfer);
         std.debug.assert(self.pending == .none);
         std.debug.assert(!self.wsiBusy());
         const count = self.textureAllocationCount() + self.idle_import_count +
@@ -3303,9 +3304,8 @@ pub const Offscreen = opaque {
             (options.cold_upload_bytes != 0 and options.max_textures == 0)) return error.TextureBudget;
         if (options.overlap_upload_bytes > options.max_texture_bytes or
             (options.overlap_upload_bytes != 0 and !options.compute_tiles)) return error.TextureBudget;
-        if (options.grow_transfer and options.reserve_transfer_bytes == 0) return error.MemoryBudget;
         const transfer_limit = Transfer.requiredCapacity(options, extent, bytes);
-        const transfer_bytes = if (options.grow_transfer) options.reserve_transfer_bytes else transfer_limit;
+        const transfer_bytes = Transfer.initialCapacity(options, transfer_limit);
         if (options.texture_pool_bytes != 0 and options.max_textures == 0) return error.TextureBudget;
         if (options.texture_pool_bytes > options.max_allocation_bytes) return error.MemoryBudget;
         const initial_budget = options.max_allocation_bytes - options.texture_pool_bytes;
@@ -3560,7 +3560,7 @@ pub const Offscreen = opaque {
         const mapping_bytes = @as(u64, impl.options.mapping_coordinates) * 4;
         const tile_bytes = if (compute) Tiles.workBytes(impl.options, size) else 0;
         const limit = Transfer.requiredCapacity(impl.options, size, bytes);
-        const capacity = if (impl.options.grow_transfer) @min(impl.transfer.capacity, limit) else limit;
+        const capacity = @min(limit, @max(impl.transfer.capacity, Transfer.initialCapacity(impl.options, limit)));
         if (compute and limit > impl.device.properties.limits.maxStorageBufferRange) return error.MappingBudget;
         const replace_transfer = !fixed and capacity != impl.transfer.capacity;
         const allocation_count = impl.textureAllocationCount() + impl.target_count + impl.export_count + 2 + @intFromBool(replace_transfer);
@@ -5460,7 +5460,6 @@ fn proveForeignGrant(compute: bool) !void {
         .extent = internal_extent,
         .compute_tiles = compute,
         .reserve_tile_extent = if (compute) extent else null,
-        .grow_transfer = true,
         .reserve_transfer_bytes = 16,
         .max_allocation_bytes = 16 * 1024 * 1024,
         .max_commands = 4,

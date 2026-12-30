@@ -525,11 +525,20 @@ test "explicit transfer reservation survives shrink and is admitted against budg
     try owner.resize(.{ .width = 9, .height = 7 });
     try std.testing.expectEqual(original.transfer_bytes, owner.info().transfer_bytes);
     try owner.resize(large);
+    try std.testing.expectEqual(original.transfer_bytes, owner.info().transfer_bytes);
+    const ink: render.Rgb = .{ .red = 9, .green = 33, .blue = 91 };
+    try owner.draw(ink, &.{});
+    var large_bytes: [large.width * large.height * 4]u8 = undefined;
+    try owner.readback(try render.Target.init(&large_bytes, .{
+        .width_px = large.width,
+        .height_px = large.height,
+        .stride_bytes = large.width * 4,
+        .max_bytes = large_bytes.len,
+    }));
     try std.testing.expect(owner.info().transfer_bytes >= @as(u64, large.width) * large.height * 4);
     try std.testing.expect(owner.info().transfer_bytes > original.transfer_bytes);
     try owner.resize(small);
     try std.testing.expectEqual(original.transfer_bytes, owner.info().transfer_bytes);
-    const ink: render.Rgb = .{ .red = 9, .green = 33, .blue = 91 };
     try owner.draw(ink, &.{});
     var bytes: [16 * 16 * 4]u8 = undefined;
     const target = try render.Target.init(&bytes, .{

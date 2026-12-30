@@ -22,7 +22,6 @@ test "cold uploads copy exact rows preserve abort and compact cancellation acros
             .composite = true,
             .max_allocation_bytes = 4 * 1024 * 1024,
             .texture_pool_bytes = case.pool_bytes,
-            .grow_transfer = case.reserve_bytes != 0,
             .reserve_transfer_bytes = case.reserve_bytes,
         });
         defer support.retire(owner);
@@ -362,11 +361,9 @@ test "transfer grows only at idle and charges both buffers before replacement" {
         .extent = extent,
         .max_commands = 4,
         .max_allocation_bytes = 4 * 1024 * 1024,
-        .grow_transfer = true,
+        .reserve_transfer_bytes = 1024,
     };
     const allocator = std.testing.allocator;
-    try std.testing.expectError(error.MemoryBudget, support.init(allocator, options));
-    options.reserve_transfer_bytes = 1024;
     const ink: render.Rgb = .{ .red = 19, .green = 47, .blue = 93 };
     const pixels = try allocator.alloc(u8, 128 * 128 * 4);
     defer allocator.free(pixels);
@@ -399,7 +396,6 @@ test "transfer covers immediate and staged texture payloads across resize" {
     const owner = try support.init(std.testing.allocator, .{
         .extent = .{ .width = 8, .height = 8 },
         .composite = true,
-        .grow_transfer = true,
         .reserve_transfer_bytes = 64,
         .max_commands = 4,
         .max_textures = 2,
@@ -447,7 +443,6 @@ test "raster mapped growth refusal preserves the previous image and binding" {
         .mapping_coordinates = coordinate_bytes / @sizeOf(u32),
         .composite = true,
         .max_allocation_bytes = 4 * 1024 * 1024,
-        .grow_transfer = true,
         .reserve_transfer_bytes = 16,
     };
     const geometry = try render.Geometry.root(extent, null);

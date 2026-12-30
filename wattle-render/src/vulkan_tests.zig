@@ -103,6 +103,8 @@ test "4K GPU raster and bounded repeated submission" {
     defer retire(owner);
     const info = owner.info();
     try std.testing.expect(info.image_bytes + info.transfer_bytes <= 128 * 1024 * 1024);
+    try std.testing.expect(info.transfer_bytes >= 1024 * 1024);
+    try std.testing.expect(info.transfer_bytes < size);
     std.debug.print("4K allocations: image={d} readback={d}\n", .{ info.image_bytes, info.transfer_bytes });
     const canvas = try render.Canvas.root(expected);
     var fills: [96]vulkan.Fill = undefined;
@@ -118,6 +120,7 @@ test "4K GPU raster and bounded repeated submission" {
         }
         try support.drawFills(owner, background, &fills);
         try owner.readback(actual);
+        try std.testing.expect(owner.info().transfer_bytes >= size);
         try std.testing.expectEqualSlices(u8, cpu, gpu);
     }
     const overflow: [97]vulkan.Fill = @splat(fills[0]);
