@@ -79,8 +79,19 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     root.addOptions("selection", selection);
     const exe = b.addExecutable(.{ .name = "wattle-zoo", .root_module = root, .use_llvm = optimize != .debug, .use_lld = false });
     build_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
-    const runner = b.addSystemCommand(&.{ "python3", "-B" });
-    runner.addFileArg(b.path("zoo/benchmark.py"));
+    const process = b.lazyDependency("process_mod", .{ .target = b.graph.host, .optimize = .debug });
+    const cli = b.lazyDependency("cli_mod", .{ .target = b.graph.host, .optimize = .debug });
+    if (process == null or cli == null) return;
+    const measurement = b.createModule(.{ .root_source_file = b.path("utils/measurement.zig"), .target = b.graph.host, .optimize = .debug });
+    measurement.addImport("process", process.?.module("process"));
+    const controller = b.createModule(.{ .root_source_file = b.path("zoo/measure.zig"), .target = b.graph.host, .optimize = .debug });
+    controller.addImport("measurement", measurement);
+    controller.addImport("cli", cli.?.module("cli"));
+    const measure_exe = b.addExecutable(.{ .name = "wattle-zoo-measure", .root_module = controller, .use_llvm = false, .use_lld = false });
+    test_step.dependOn(&measure_exe.step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = controller, .use_llvm = false, .use_lld = false })).step);
+    build_step.dependOn(&b.addInstallArtifact(measure_exe, .{}).step);
+    const runner = b.addRunArtifact(measure_exe);
     runner.addArg("--binary");
     runner.addArtifactArg2(exe, .{});
     runner.setCwd(b.path("."));
@@ -169,8 +180,7 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
             }
             if (!compute) vulkan_exe = gpu_exe;
             const gpu_bench = b.step(if (compute) "zoo-vulkan-compute-bench" else "zoo-vulkan-bench", "Measure matched actual CPU/Vulkan Zoo scenes");
-            const gpu_runner = b.addSystemCommand(&.{ "python3", "-B" });
-            gpu_runner.addFileArg(b.path("zoo/benchmark.py"));
+            const gpu_runner = b.addRunArtifact(measure_exe);
             gpu_runner.addArg("--binary");
             gpu_runner.addArtifactArg2(exe, .{});
             gpu_runner.addArg("--reference");
@@ -193,8 +203,7 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     if (sdl_enabled) {
         const sdl_build = b.step("zoo-sdl-build", "Build SDL software and Vulkan reference Zoo executables");
         const competition = b.step("zoo-competition", "Measure Wattle Vulkan/CPU and SDL references in one Zoo");
-        const competition_runner = b.addSystemCommand(&.{ "python3", "-B" });
-        competition_runner.addFileArg(b.path("zoo/benchmark.py"));
+        const competition_runner = b.addRunArtifact(measure_exe);
         competition_runner.setCwd(b.path("."));
         competition_runner.has_side_effects = true;
         if (vulkan_exe) |gpu_exe| {

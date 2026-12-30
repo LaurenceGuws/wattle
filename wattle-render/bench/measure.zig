@@ -1,7 +1,6 @@
 //! Linux renderer measurement controller for the exact finite workload protocol.
 const std = @import("std");
 const cli = @import("cli");
-const process = @import("process");
 const measure = @import("measurement");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -73,7 +72,7 @@ const grammar: G.Command = .{
 
 const Binary = struct { name: []const u8, path: []const u8 };
 const BinaryIdentity = measure.BinaryIdentity;
-const CpuTopology = [2][]const u8;
+const CpuTopology = measure.sampling.CpuTopology;
 const Wallpaper = struct { fixture: []const u8, sha256: []const u8, source_extent: measure.Extent, target_extent: measure.Extent, crop: [4]u32 };
 const wallpapers = [_]Wallpaper{
     .{ .fixture = "lake-mountain.jpg", .sha256 = "851d845b2be14f006dae46799dd28be86c923f885292a5feb950c3f66b8bb1d8", .source_extent = .{ 3840, 2560 }, .target_extent = .{ 1920, 1080 }, .crop = .{ 0, 200, 3840, 2160 } },
@@ -145,33 +144,9 @@ const Result = struct {
     }
 };
 
-fn command(init: std.process.Init, argv: []const []const u8) ![]const u8 {
-    const a = init.arena.allocator();
-    var result = try process.runBounded(a, init.io, argv, "/", null, .fromSeconds(10), null, .{});
-    defer result.deinit(a);
-    if (result.timed_out or result.truncated or result.term == null or !result.term.?.success()) return error.CommandFailed;
-    return a.dupe(u8, std.mem.trim(u8, result.stdout, " \r\n\t"));
-}
-
-fn cpuTopology(init: std.process.Init, cpu: u32) ?CpuTopology {
-    const a = init.arena.allocator();
-    var result: CpuTopology = undefined;
-    for ([_][]const u8{ "physical_package_id", "core_id" }, 0..) |key, i| {
-        var buffer: [160]u8 = undefined;
-        const path = std.fmt.bufPrint(&buffer, "/sys/devices/system/cpu/cpu{d}/topology/{s}", .{ cpu, key }) catch return null;
-        const bytes = measure.sampling.readPath(init.io, a, path) catch return null;
-        result[i] = std.mem.trim(u8, bytes, " \n\t");
-    }
-    return result;
-}
-fn sameTopology(first: ?CpuTopology, second: ?CpuTopology) bool {
-    if (first == null or second == null) return false;
-    return std.mem.eql(u8, first.?[0], second.?[0]) and std.mem.eql(u8, first.?[1], second.?[1]);
-}
-
 fn prepareWallpapers(init: std.process.Init, output: Io.Dir, stderr: Io.File, fixture_dir: []const u8, identity: *Identity) !void {
     const a = init.arena.allocator();
-    const version = try command(init, &.{ "magick", "-version" });
+    const version = try measure.command(init, &.{ "magick", "-version" });
     try output.createDir(init.io, "inputs", .fromMode(0o700));
     for (wallpapers, [_][]const u8{ "wallpaper_down", "wallpaper_up" }) |entry, name| {
         const fixture = try std.fs.path.join(a, &.{ fixture_dir, entry.fixture });
@@ -203,22 +178,9 @@ fn run(init: std.process.Init, call: G.Invocation) !void {
     if (repeats == 0 or repeats > measure.max_repeats) return error.RepeatLimit;
     const selection = call.effectiveOption("workloads").?.asEnum(Selection).?;
     if (call.option("require-reference-match") != null and call.option("reference") == null) return error.ReferenceRequired;
-    const allowed = try measure.sampling.allowedCpus();
-    const cpus = allowed.slice();
-    const cpu = if (call.option("cpu")) |value| std.math.cast(u32, value.unsigned) orelse return error.InvalidCpu else cpus[cpus.len - 1];
-    if (std.mem.indexOfScalar(u32, cpus, cpu) == null) return error.InvalidCpu;
-    const benchmark_topology = cpuTopology(init, cpu);
-    var controller = cpu;
-    for (cpus) |candidate| {
-        if (candidate == cpu) continue;
-        if (controller == cpu) controller = candidate;
-        if (!sameTopology(benchmark_topology, cpuTopology(init, candidate))) {
-            controller = candidate;
-            break;
-        }
-    }
-    if (call.option("controller-cpu")) |value| controller = std.math.cast(u32, value.unsigned) orelse return error.InvalidCpu;
-    if (std.mem.indexOfScalar(u32, cpus, controller) == null) return error.InvalidCpu;
+    const placement = try measure.sampling.chooseAffinity(init, if (call.option("cpu")) |value| std.math.cast(u32, value.unsigned) orelse return error.InvalidCpu else null, if (call.option("controller-cpu")) |value| std.math.cast(u32, value.unsigned) orelse return error.InvalidCpu else null);
+    const cpu = placement.benchmark;
+    const controller = placement.controller;
     const output_path = try measure.freshDirectory(init, "zig-out/bench/render", if (call.option("out")) |value| value.text else null);
     std.debug.print("Evidence: {s}\n", .{output_path});
     var output = try Io.Dir.openDirAbsolute(io, output_path, .{});
@@ -229,21 +191,21 @@ fn run(init: std.process.Init, call: G.Invocation) !void {
     try measure.sampling.pin(controller);
     const zig = try Io.Dir.cwd().realPathFileAlloc(io, call.option("zig").?.text, a);
     var identity: Identity = .{
-        .platform = try command(init, &.{ "uname", "-a" }),
-        .zig_version = try command(init, &.{ zig, "version" }),
+        .platform = try measure.command(init, &.{ "uname", "-a" }),
+        .zig_version = try measure.command(init, &.{ zig, "version" }),
         .zig_sha256 = try measure.digest(io, Io.Dir.cwd(), zig),
         .codegen = if (std.mem.eql(u8, call.option("optimize").?.text, "debug")) "zig" else "llvm",
         .optimization = call.option("optimize").?.text,
         .target_query = call.option("target").?.text,
         .cpu_query = call.option("cpu-query").?.text,
         .cpu_model = call.option("cpu-model").?.text,
-        .affinity_allowed = cpus,
+        .affinity_allowed = placement.allowed.slice(),
         .benchmark_cpu = cpu,
         .controller_cpu = controller,
-        .cpu_core = benchmark_topology,
-        .controller_core = cpuTopology(init, controller),
-        .clock_ticks_per_second = try std.fmt.parseInt(u64, try command(init, &.{ "getconf", "CLK_TCK" }), 10),
-        .page_size_bytes = try std.fmt.parseInt(u64, try command(init, &.{ "getconf", "PAGESIZE" }), 10),
+        .cpu_core = placement.benchmark_topology,
+        .controller_core = placement.controller_topology,
+        .clock_ticks_per_second = try std.fmt.parseInt(u64, try measure.command(init, &.{ "getconf", "CLK_TCK" }), 10),
+        .page_size_bytes = try std.fmt.parseInt(u64, try measure.command(init, &.{ "getconf", "PAGESIZE" }), 10),
         .repeats = @intCast(repeats),
         .require_reference_match = call.option("require-reference-match") != null,
         .host_cpu_pressure_before = measure.sampling.readPath(io, a, "/proc/pressure/cpu") catch null,

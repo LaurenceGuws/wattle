@@ -217,3 +217,45 @@ pub fn sameDescriptors(first: Descriptors, second: Descriptors) bool {
     }
     return true;
 }
+
+/// Linux physical package and core IDs for affinity calibration.
+pub const CpuTopology = [2][]const u8;
+fn cpuTopology(init: std.process.Init, cpu: u32) ?CpuTopology {
+    const a = init.arena.allocator();
+    var result: CpuTopology = undefined;
+    for ([_][]const u8{ "physical_package_id", "core_id" }, 0..) |key, i| {
+        var buffer: [160]u8 = undefined;
+        const path = std.fmt.bufPrint(&buffer, "/sys/devices/system/cpu/cpu{d}/topology/{s}", .{ cpu, key }) catch return null;
+        const bytes = readPath(init.io, a, path) catch return null;
+        result[i] = std.mem.trim(u8, bytes, " \n\t");
+    }
+    return result;
+}
+fn sameTopology(first: ?CpuTopology, second: ?CpuTopology) bool {
+    if (first == null or second == null) return false;
+    return std.mem.eql(u8, first.?[0], second.?[0]) and std.mem.eql(u8, first.?[1], second.?[1]);
+}
+
+/// CPU placement retains the original allowed mask and topology observations.
+pub const Affinity = struct { allowed: AllowedCpus, benchmark: u32, controller: u32, benchmark_topology: ?CpuTopology, controller_topology: ?CpuTopology };
+
+/// Pick separate physical cores where possible, respecting explicit CPU selections.
+pub fn chooseAffinity(init: std.process.Init, requested: ?u32, requested_controller: ?u32) !Affinity {
+    const allowed = try allowedCpus();
+    const cpus = allowed.slice();
+    const cpu = requested orelse cpus[cpus.len - 1];
+    if (std.mem.indexOfScalar(u32, cpus, cpu) == null) return error.InvalidCpu;
+    const benchmark_topology = cpuTopology(init, cpu);
+    var controller = cpu;
+    for (cpus) |candidate| {
+        if (candidate == cpu) continue;
+        if (controller == cpu) controller = candidate;
+        if (!sameTopology(benchmark_topology, cpuTopology(init, candidate))) {
+            controller = candidate;
+            break;
+        }
+    }
+    if (requested_controller) |selected| controller = selected;
+    if (std.mem.indexOfScalar(u32, cpus, controller) == null) return error.InvalidCpu;
+    return .{ .allowed = allowed, .benchmark = cpu, .controller = controller, .benchmark_topology = benchmark_topology, .controller_topology = cpuTopology(init, controller) };
+}

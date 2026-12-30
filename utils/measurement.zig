@@ -2,6 +2,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const process = @import("process");
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const receipts = @import("child_receipts.zig");
 const proc = @import("proc_sample.zig");
@@ -60,6 +61,15 @@ pub fn dump(io: Io, dir: Io.Dir, path: []const u8, value: anytype) !void {
     try file.writeStreamingAll(io, bytes);
     try file.writeStreamingAll(io, "\n");
     try dir.rename(temporary, dir, path, io);
+}
+
+/// Execute one finite local metadata command with bounded stdout and stderr.
+pub fn command(init: std.process.Init, argv: []const []const u8) ![]const u8 {
+    const a = init.arena.allocator();
+    var result = try process.runBounded(a, init.io, argv, "/", null, .fromSeconds(10), null, .{});
+    defer result.deinit(a);
+    if (result.timed_out or result.truncated or result.term == null or !result.term.?.success()) return error.CommandFailed;
+    return a.dupe(u8, std.mem.trim(u8, result.stdout, " \r\n\t"));
 }
 
 /// Exact copied executable identity for comparison with the caller's source.
@@ -179,7 +189,7 @@ pub fn run(io: Io, a: Allocator, output: Io.Dir, stderr: Io.File, binary: []cons
     const cold = try stage(io, a, &pipe, "cold");
     try pipe.send(io, workload.command);
     if (workload.source) |source| {
-        const bytes = try output.readFileAlloc(io, source, std.heap.page_allocator, .limited(max_frame_bytes));
+        const bytes = try output.readFileAlloc(io, source, std.heap.page_allocator, .limited(max_frame_bytes + 1));
         defer std.heap.page_allocator.free(bytes);
         try pipe.send(io, bytes);
     }
@@ -290,9 +300,9 @@ fn compare(first: []const u8, second: []const u8) !Pixels {
 pub fn pixelDifference(io: Io, output: Io.Dir, workload: Workload, first: []const u8, second: []const u8) !Pixels {
     var name: [128]u8 = undefined;
     const a = std.heap.page_allocator;
-    const left = try output.readFileAlloc(io, try captureName(&name, first, workload.name), a, .limited(max_frame_bytes));
+    const left = try output.readFileAlloc(io, try captureName(&name, first, workload.name), a, .limited(max_frame_bytes + 1));
     defer a.free(left);
-    const right = try output.readFileAlloc(io, try captureName(&name, second, workload.name), a, .limited(max_frame_bytes));
+    const right = try output.readFileAlloc(io, try captureName(&name, second, workload.name), a, .limited(max_frame_bytes + 1));
     defer a.free(right);
     if (left.len != @as(usize, workload.extent[0]) * workload.extent[1] * 4) return error.CaptureExtent;
     return compare(left, right);

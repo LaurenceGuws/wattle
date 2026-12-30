@@ -33,9 +33,10 @@ process-mod child streams, `proc_sample.zig` for Linux /proc observations
 and `measurement.zig` for the workload lifecycle, typed evidence and pixel
 comparison. The native Window transport benchmark also uses the shared process and
 evidence helpers and `snowman_session.zig`, which owns the foreground private
-session and verified attachment. The remaining Python Window simulation and
-Zoo callers use `controller.py` and `summarize.py` until their native lifecycle
-migration. Controllers may add domain-specific checkers.
+session and verified attachment. The native Zoo dose-curve benchmark reuses the same lifecycle and measures
+SDL reference lanes independently. The remaining Python Window simulation and
+live Zoo callers use `controller.py` until their native lifecycle migration.
+Controllers may add domain-specific checkers.
 
 The drawing lifecycle is cold, ready, warm, measured work, post, released.
 It separates timing repetitions from active-memory and idle samples.

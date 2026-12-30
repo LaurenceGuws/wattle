@@ -281,7 +281,7 @@ From the distribution root:
 
     zig build zoo-bench -Doptimize=ReleaseFast
     zig build zoo-build -Doptimize=ReleaseFast
-    python -B zoo/benchmark.py --binary zig-out/bin/wattle-zoo --doses 0 16 64 256 1024 4096 --frames 60 --repeats 3
+    zig-out/bin/wattle-zoo-measure --binary zig-out/bin/wattle-zoo --dose 0 --dose 16 --dose 64 --dose 256 --dose 1024 --dose 4096 --frames 60 --repeats 3
 
 The shared lifecycle controller uses the ordinary headless scene with
 `--measure`, ten warmup frames and identical seeded measured frames.
@@ -298,7 +298,7 @@ hardware qualification gate:
 
     zig build zoo-build -Drenderer-backends=vulkan_raster -Doptimize=ReleaseFast
     zig build zoo-vulkan-bench -Drenderer-backends=vulkan_raster -Doptimize=ReleaseFast
-    python -B zoo/benchmark.py --binary zig-out/bin/wattle-zoo --reference zig-out/bin/wattle-zoo-vulkan --width 3840 --height 2160 --frames 20 --doses 0 64 1024 4096 --repeats 3
+    zig-out/bin/wattle-zoo-measure --binary zig-out/bin/wattle-zoo --reference zig-out/bin/wattle-zoo-vulkan --width 3840 --height 2160 --frames 20 --dose 0 --dose 64 --dose 1024 --dose 4096 --repeats 3
 
 The comparison requires byte-identical final captures and records both
 frozen executable identities. Vulkan timing includes command recording,
@@ -322,7 +322,7 @@ idle or diagnostic capture. Compare explicit policies with
 `--native-async`, `--baseline-async` and `--reference-async` on their
 corresponding benchmark lanes. For example:
 
-    python -B zoo/benchmark.py --binary zig-out/bin/wattle-zoo-vulkan --reference zig-out/bin/wattle-zoo-vulkan --reference-async --doses 0 64 1024 4096 --frames 100 --repeats 5
+    zig-out/bin/wattle-zoo-measure --binary zig-out/bin/wattle-zoo-vulkan --reference zig-out/bin/wattle-zoo-vulkan --reference-async --dose 0 --dose 64 --dose 1024 --dose 4096 --frames 100 --repeats 5
 
 No extra frame in flight, frame skipping, presentation or automatic
 selection is implied. The CPU executable refuses --async.
@@ -331,8 +331,8 @@ selection is implied. The CPU executable refuses --async.
 The explicit headless resize workloads replace the target every frame,
 without recreating the GPU device or static textures:
 
-    python -B zoo/benchmark.py --binary zig-out/bin/wattle-zoo --reference zig-out/bin/wattle-zoo-vulkan --resize --width 3840 --height 2160 --frames 20 --doses 0 64 1024 4096 --repeats 3
-    python -B zoo/benchmark.py --binary zig-out/bin/wattle-zoo --reference zig-out/bin/wattle-zoo-vulkan --resize-letterbox --width 3840 --height 2160 --frames 20 --doses 0 64 1024 4096 --repeats 3
+    zig-out/bin/wattle-zoo-measure --binary zig-out/bin/wattle-zoo --reference zig-out/bin/wattle-zoo-vulkan --resize --width 3840 --height 2160 --frames 20 --dose 0 --dose 64 --dose 1024 --dose 4096 --repeats 3
+    zig-out/bin/wattle-zoo-measure --binary zig-out/bin/wattle-zoo --reference zig-out/bin/wattle-zoo-vulkan --resize-letterbox --width 3840 --height 2160 --frames 20 --dose 0 --dose 64 --dose 1024 --dose 4096 --repeats 3
 
 `--resize` alternates half and full extents, deliberately rebuilding the
 density-specific glyph cache. `--resize-letterbox` reduces half the
@@ -381,7 +381,7 @@ Wattle Vulkan executable:
 
 For explicit extents and doses:
 
-    python -B zoo/benchmark.py --binary zig-out/bin/wattle-zoo-vulkan --baseline /path/to/previous-vulkan-executable --reference zig-out/bin/wattle-zoo --sdl-vulkan zig-out/bin/wattle-zoo-sdl-vulkan --sdl-software zig-out/bin/wattle-zoo-sdl-software --width 3840 --height 2160 --doses 0 64 1024 4096 --frames 20 --repeats 3
+    zig-out/bin/wattle-zoo-measure --binary zig-out/bin/wattle-zoo-vulkan --baseline /path/to/previous-vulkan-executable --reference zig-out/bin/wattle-zoo --sdl-vulkan zig-out/bin/wattle-zoo-sdl-vulkan --sdl-software zig-out/bin/wattle-zoo-sdl-software --width 3840 --height 2160 --dose 0 --dose 64 --dose 1024 --dose 4096 --frames 20 --repeats 3
 
 The baseline and CPU reference are exact-raster gates. SDL references
 must be repeatable within each lane, but their filtering, geometry
