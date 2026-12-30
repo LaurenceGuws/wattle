@@ -35,8 +35,10 @@ snapshots. `measurement.zig` owns the drawing workload lifecycle and pixel
 comparison. The native Window transport benchmark also uses the shared process and
 evidence helpers and `snowman_session.zig`, which owns the foreground private
 session and verified attachment. The native Zoo dose-curve benchmark reuses the same lifecycle and measures
-SDL reference lanes independently. The remaining Python Window simulation and
-live Zoo callers use `controller.py` until their native lifecycle migration.
+SDL reference lanes independently. The native live Zoo WSI benchmark uses
+the same private Snowman session owner and `ppm.zig` for independent capture
+verification. The remaining frozen Window simulation and live Zoo callers
+use `controller.py` until their native lifecycle migration.
 Controllers may add domain-specific checkers.
 
 The drawing lifecycle is cold, ready, warm, measured work, post, released.

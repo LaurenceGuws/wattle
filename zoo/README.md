@@ -156,21 +156,18 @@ libwayland CPU caller, without changing a desktop or product pin:
 ```sh
 zig build zoo-wsi-build -Drenderer-backends=all \
   -Dvulkan-wsi=true -Doptimize=ReleaseFast
-python -B zoo/live_benchmark.py --binary-dir zig-out/bin \
-  --fixture-root /path/to/frozen-snowman \
-  --fixture-manifest /path/to/four-file-fixture.sha256 \
-  --scratch /path/to/short-owned-scratch --render-node /dev/dri/renderD128 \
-  --out /path/to/new-evidence --doses 128 1024 4096 --repeats 3
+zig-out/bin/wattle-zoo-live-measure --binary-dir zig-out/bin \
+  --snowman /absolute/path/to/snowman --render-node /dev/dri/renderD128 \
+  --out /path/to/new-evidence --dose 128 --dose 1024 --dose 4096 --repeats 3
 ```
 
-The manifest and isolated environment use the existing
-[window fixture contract](../wattle-window/simulation/README.md).
-The render node is explicit, never selected by a physical-session fallback.
-Controller, compositor and client use distinct admitted CPUs (defaults
-0, 3 and 11; override with the corresponding `--*-cpu` flags).
-Every run starts a fresh private GLES2 headless compositor, verifies
-its loaded SDL library and retires exact child processes. Python,
-NumPy, grim and Linux procfs are diagnostic dependencies only.
+The native controller uses Snowman’s foreground private-session contract
+and verifies the private attachment. Every trial records the exact Snowman
+and workload binary identities, launches one headless output with the
+explicit render node, captures that output through the owning CLI and
+retires the complete private session. Controller, compositor and client
+use distinct admitted CPUs (defaults 0, 3 and 11; override with the
+corresponding `--*-cpu` flags).
 
 All three lanes use the same libwayland transport, scene, seed and
 compositor callback pacing. Twelve warmup frames include initial

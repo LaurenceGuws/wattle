@@ -1,5 +1,6 @@
 #include <wayland-client.h>
 #include "xdg-shell.h"
+#include "xdg-output.h"
 #include "layer-shell.h"
 #include "viewporter.h"
 #include "fractional-scale.h"

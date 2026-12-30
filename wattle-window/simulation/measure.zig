@@ -232,10 +232,7 @@ fn run(init: std.process.Init, call: G.Invocation) !void {
     }
     const snowy = try Io.Dir.cwd().realPathFileAlloc(io, call.option("snowman").?.text, a);
     const render_node = call.option("render-node").?.text;
-    const config = .{ .schema = "snowman-config/v3", .backend = .{ .driver = "headless", .input = "none", .headless_outputs = @as(u8, 2) }, .renderer = .{ .render_node = render_node }, .session = .{ .publish_environment = false }, .outputs = .{
-        .{ .name = "HEADLESS-2", .mode = .{ .width = @as(u32, 1280), .height = @as(u32, 720), .refresh_mhz = @as(u32, 60000) }, .scale = .{ .numerator = @as(u32, 1), .denominator = @as(u32, 1) }, .at = .{ .x = @as(i32, 0), .y = @as(i32, 0) } },
-        .{ .name = "HEADLESS-1", .mode = .{ .width = @as(u32, 1536), .height = @as(u32, 960), .refresh_mhz = @as(u32, 60000) }, .scale = .{ .numerator = @as(u32, 3), .denominator = @as(u32, 2) }, .at = .{ .x = @as(i32, 1280), .y = @as(i32, 0) } },
-    } };
+    const config = try private.headlessConfig(render_node, 2, &private.mixed_density_outputs);
     try evidence.dump(io, output, "snowman.json", config);
     var identity: Identity = .{ .repeats = repeats, .instrument = instrument, .idle_sample = idle, .workloads = scenarios[0..if (count == 0) names.len else count], .affinity = affinity, .binaries = identities, .snowman = snowy, .snowman_sha256 = try evidence.digest(io, Io.Dir.cwd(), snowy), .config_sha256 = try evidence.digest(io, output, "snowman.json") };
     try evidence.dump(io, output, "identity.json", identity);

@@ -99,7 +99,7 @@ pub fn build(b: *std.Build) void {
         lib.addImport("protocols", protocols);
         lib.addImport("role-abi", abi.createModule());
         lib.addImport("resources", resources);
-        for ([_][]const u8{ "protocols/xdg-shell.c", "protocols/layer-shell.c", "protocols/viewporter.c", "protocols/fractional-scale.c", "protocols/tablet.c", "protocols/cursor-shape.c", "protocols/text-input.c", "protocols/primary-selection.c", "protocols/xdg-activation.c" }) |file| lib.addCSourceFile(.{ .file = b.path(file) });
+        for ([_][]const u8{ "protocols/xdg-shell.c", "protocols/xdg-output.c", "protocols/layer-shell.c", "protocols/viewporter.c", "protocols/fractional-scale.c", "protocols/tablet.c", "protocols/cursor-shape.c", "protocols/text-input.c", "protocols/primary-selection.c", "protocols/xdg-activation.c" }) |file| lib.addCSourceFile(.{ .file = b.path(file) });
         lib.linkSystemLibrary("wayland-client", .{});
         addConsumerModules(b, target, optimize, "libwayland", lib, wire, protocols, input_abi, model, entries);
         // The test executable borrows the production module's link recipe and

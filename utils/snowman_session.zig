@@ -16,11 +16,39 @@ const Attachment = struct {
     compositor_pid: i32,
 };
 
+/// Explicit private headless output geometry, refresh and density.
+pub const OutputSpec = struct {
+    name: []const u8,
+    mode: struct { width: u32, height: u32, refresh_mhz: u32 = 60000 },
+    scale: ?struct { numerator: u32 = 1, denominator: u32 = 1 } = null,
+    at: ?struct { x: i32 = 0, y: i32 = 0 } = null,
+};
+
+/// Matched two-output qualification topology with one fractional-density output.
+pub const mixed_density_outputs = [_]OutputSpec{
+    .{ .name = "HEADLESS-2", .mode = .{ .width = 1280, .height = 720 }, .scale = .{}, .at = .{} },
+    .{ .name = "HEADLESS-1", .mode = .{ .width = 1536, .height = 960 }, .scale = .{ .numerator = 3, .denominator = 2 }, .at = .{ .x = 1280 } },
+};
+const HeadlessConfig = struct {
+    schema: []const u8 = "snowman-config/v3",
+    backend: struct { driver: []const u8 = "headless", input: []const u8 = "none", headless_outputs: u8 },
+    renderer: struct { render_node: []const u8 },
+    session: struct { publish_environment: bool = false } = .{},
+    outputs: []const OutputSpec,
+};
+
+/// Compose the current private session configuration from caller-selected outputs.
+pub fn headlessConfig(render_node: []const u8, count: u8, outputs: []const OutputSpec) !HeadlessConfig {
+    if (count == 0 or count > 3 or (outputs.len != 0 and outputs.len != count)) return error.OutputCount;
+    return .{ .backend = .{ .headless_outputs = count }, .renderer = .{ .render_node = render_node }, .outputs = outputs };
+}
+
 /// A verified private launcher and its separately owned client environment.
 pub const Session = struct {
     owner: process.Child,
     runtime: []const u8,
     attachment_path: []const u8,
+    compositor_pid: i32,
     executable: []const u8,
     env: std.process.Environ.Map,
 
@@ -89,7 +117,38 @@ pub const Session = struct {
         try env.put("WAYLAND_DISPLAY", attachment.wayland_display);
         try env.put("DBUS_SESSION_BUS_ADDRESS", attachment.bus_address);
         try env.put("WATTLE_SIM_RUNTIME", runtime);
-        return .{ .owner = owner, .runtime = runtime, .attachment_path = attachment_path, .executable = absolute, .env = env };
+        return .{ .owner = owner, .runtime = runtime, .attachment_path = attachment_path, .compositor_pid = attachment.compositor_pid, .executable = absolute, .env = env };
+    }
+
+    fn invoke(self: *const Session, init: std.process.Init, args: []const []const u8) ![]const u8 {
+        const a = init.arena.allocator();
+        var argv: [64][]const u8 = undefined;
+        if (args.len == 0 or args.len > argv.len - 3) return error.ArgumentLimit;
+        @memcpy(argv[0..3], &[_][]const u8{ self.executable, "--session", self.attachment_path });
+        @memcpy(argv[3..][0..args.len], args);
+        var result = try process.runBounded(a, init.io, argv[0 .. 3 + args.len], "/", null, .fromSeconds(5), &self.env, .{});
+        defer result.deinit(a);
+        if (result.timed_out or result.truncated or result.term == null or !result.term.?.success()) {
+            std.log.err("private {s}: {s}{s}", .{ args[0], result.stdout, result.stderr });
+            return error.PrivateCommand;
+        }
+        return a.dupe(u8, result.stdout);
+    }
+
+    /// Issue an owning desktop command against this exact private attachment.
+    pub fn call(self: *const Session, init: std.process.Init, comptime T: type, args: []const []const u8) !T {
+        const a = init.arena.allocator();
+        const bytes = try self.invoke(init, args);
+        const reply = try std.json.parseFromSlice(struct { ok: bool, data: T }, a, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+        if (!reply.value.ok) return error.PrivateCommand;
+        return reply.value.data;
+    }
+
+    /// Capture a named private output through Snowman's distinct file receipt schema.
+    pub fn captureMonitor(self: *const Session, init: std.process.Init, name: []const u8, path: []const u8) !void {
+        const bytes = try self.invoke(init, &.{ "capture", "monitor", name, "--format", "ppm", "--file", path });
+        const receipt = (try std.json.parseFromSlice(struct { schema: []const u8, ok: bool, name: []const u8, format: []const u8, file: []const u8 }, init.arena.allocator(), bytes, .{ .ignore_unknown_fields = true })).value;
+        if (!receipt.ok or !std.mem.eql(u8, receipt.schema, "snowman-capture/v1") or !std.mem.eql(u8, receipt.name, name) or !std.mem.eql(u8, receipt.format, "ppm") or !std.mem.eql(u8, receipt.file, path)) return error.PrivateCapture;
     }
 
     /// Confirm the foreground launcher is still alive.

@@ -13,6 +13,7 @@ pub const wait = zig_client.wait;
 const c = @import("role-abi");
 const wl = @import("protocols").wl;
 const xdg = @import("protocols").xdg;
+const zxdg = @import("protocols").zxdg;
 const wp = @import("protocols").wp;
 const zwp = @import("protocols").zwp;
 const zwlr = @import("protocols").zwlr;
@@ -53,6 +54,8 @@ fn abiInterface(iface: *const Interface) ?*const c.wl_interface {
         .{ zwp.TextInputManagerV3, &c.zwp_text_input_manager_v3_interface },
         .{ zwp.TextInputV3, &c.zwp_text_input_v3_interface },
         .{ xdg.WmBase, &c.xdg_wm_base_interface },
+        .{ zxdg.OutputManagerV1, &c.zxdg_output_manager_v1_interface },
+        .{ zxdg.OutputV1, &c.zxdg_output_v1_interface },
         .{ xdg.Positioner, &c.xdg_positioner_interface },
         .{ xdg.Popup, &c.xdg_popup_interface },
         .{ xdg.ActivationV1, &c.xdg_activation_v1_interface },
@@ -1185,7 +1188,7 @@ fn sync(conn: *Connection) !wl.Callback {
 }
 
 test "generated Zig and C metadata agree for all admitted role and input interfaces" {
-    inline for (.{ wl.Display, wl.Registry, wl.Callback, wl.Compositor, wl.Surface, wl.Region, wl.Shm, wl.ShmPool, wl.Buffer, wl.Output, wl.Seat, wl.Keyboard, wl.Pointer, wl.DataDeviceManager, wl.DataDevice, wl.DataOffer, wl.DataSource, zwp.PrimarySelectionDeviceManagerV1, zwp.PrimarySelectionDeviceV1, zwp.PrimarySelectionOfferV1, zwp.PrimarySelectionSourceV1, wp.CursorShapeManagerV1, wp.CursorShapeDeviceV1, zwp.TextInputManagerV3, zwp.TextInputV3, xdg.WmBase, xdg.ActivationV1, xdg.ActivationTokenV1, xdg.Surface, xdg.Toplevel, zwlr.LayerShellV1, zwlr.LayerSurfaceV1, wp.Viewporter, wp.Viewport, wp.FractionalScaleManagerV1, wp.FractionalScaleV1 }) |T| {
+    inline for (.{ wl.Display, wl.Registry, wl.Callback, wl.Compositor, wl.Surface, wl.Region, wl.Shm, wl.ShmPool, wl.Buffer, wl.Output, wl.Seat, wl.Keyboard, wl.Pointer, wl.DataDeviceManager, wl.DataDevice, wl.DataOffer, wl.DataSource, zwp.PrimarySelectionDeviceManagerV1, zwp.PrimarySelectionDeviceV1, zwp.PrimarySelectionOfferV1, zwp.PrimarySelectionSourceV1, wp.CursorShapeManagerV1, wp.CursorShapeDeviceV1, zwp.TextInputManagerV3, zwp.TextInputV3, xdg.WmBase, zxdg.OutputManagerV1, zxdg.OutputV1, xdg.ActivationV1, xdg.ActivationTokenV1, xdg.Surface, xdg.Toplevel, zwlr.LayerShellV1, zwlr.LayerSurfaceV1, wp.Viewporter, wp.Viewport, wp.FractionalScaleManagerV1, wp.FractionalScaleV1 }) |T| {
         try testing.expect(metadataMatches(&T.interface, abiInterface(&T.interface).?));
     }
 }
