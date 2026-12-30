@@ -2,6 +2,7 @@
 const std = @import("std");
 const cli = @import("cli");
 const measure = @import("measurement");
+const evidence = measure.evidence;
 const private = @import("snowman_session");
 const Work = @import("benchmark_work.zig").Work;
 const Io = std.Io;
@@ -33,7 +34,7 @@ const Discovery = struct { globals: u64, formats: u64, cpu_ns: u64, wall_ns: u64
 const Timing = struct { rounds: u64, units: u64, cpu_ns: u64, wall_ns: u64, callbacks: u64, regions: u64, pools: u64, moves: u64, cpu_ns_per_unit: f64, wall_ns_per_unit: f64 };
 const Leases = struct { prepared: u64, completed: u64, cancelled: u64, blocked: u64 };
 const Idle = struct { cpu_ticks: u64, user_ticks: u64, system_ticks: u64 };
-const Trial = struct { lane: Lane, work: Work, rep: usize, artifact: measure.Hash, instrument: ?Instrument, cold: Stage, discovery: Discovery, ready: Stage, warm: Stage, timing: Timing, leases: Leases, post: Stage, idle: ?Idle, released: Stage };
+const Trial = struct { lane: Lane, work: Work, rep: usize, artifact: evidence.Hash, instrument: ?Instrument, cold: Stage, discovery: Discovery, ready: Stage, warm: Stage, timing: Timing, leases: Leases, post: Stage, idle: ?Idle, released: Stage };
 const Affinity = struct { client: u32, controller: u32, compositor: u32 };
 const Identity = struct {
     schema: []const u8 = "wattle.window-transport-bench/v3",
@@ -43,10 +44,10 @@ const Identity = struct {
     idle_sample: bool,
     workloads: []const Work,
     affinity: Affinity,
-    binaries: std.json.ArrayHashMap(measure.BinaryIdentity),
+    binaries: std.json.ArrayHashMap(evidence.BinaryIdentity),
     snowman: []const u8,
-    snowman_sha256: measure.Hash,
-    config_sha256: measure.Hash,
+    snowman_sha256: evidence.Hash,
+    config_sha256: evidence.Hash,
     runtime_cleaned: bool = false,
     runs: usize = 0,
     failure: ?[]const u8 = null,
@@ -75,7 +76,7 @@ fn number(x: u64) f64 {
     return @floatFromInt(x);
 }
 
-fn execute(init: std.process.Init, output: Io.Dir, output_path: []const u8, session: *const private.Session, binary: measure.FrozenBinary, lane: Lane, work: Work, rep: usize, cpu: u32, instrument: ?Instrument, idle_sample: bool, discovered: *?[2]u64) !Trial {
+fn execute(init: std.process.Init, output: Io.Dir, output_path: []const u8, session: *const private.Session, binary: evidence.FrozenBinary, lane: Lane, work: Work, rep: usize, cpu: u32, instrument: ?Instrument, idle_sample: bool, discovered: *?[2]u64) !Trial {
     const a = init.arena.allocator();
     const io = init.io;
     const label = try std.fmt.allocPrint(a, "{d}-{t}-{t}", .{ rep, work, lane });
@@ -157,7 +158,7 @@ fn summarize(a: Allocator, trials: []const *const Trial, instrument: ?Instrument
     }
     return .{ .cpu_ns_per_unit = measure.distribution(cpu[0..trials.len]), .wall_ns_per_unit = measure.distribution(wall[0..trials.len]), .discovery_cpu_ns = measure.distribution(discovery[0..trials.len]), .memory = memory };
 }
-fn cohort(init: std.process.Init, output: Io.Dir, output_path: []const u8, session: *private.Session, identity: *Identity, binaries: [2]measure.FrozenBinary) !void {
+fn cohort(init: std.process.Init, output: Io.Dir, output_path: []const u8, session: *private.Session, identity: *Identity, binaries: [2]evidence.FrozenBinary) !void {
     const a = init.arena.allocator();
     var trials: std.ArrayList(Trial) = .empty;
     var rng = std.Random.DefaultPrng.init(20261129);
@@ -173,7 +174,7 @@ fn cohort(init: std.process.Init, output: Io.Dir, output_path: []const u8, sessi
                 const trial = try execute(init, output, output_path, session, binaries[lane_index], lane, work, rep, identity.affinity.client, identity.instrument, identity.idle_sample, &discovery);
                 try trials.append(a, trial);
                 identity.runs += 1;
-                try measure.dump(init.io, output, "raw.json", trials.items);
+                try evidence.dump(init.io, output, "raw.json", trials.items);
                 std.debug.print("{d} {t} {t} {d:.3} ns/unit\n", .{ rep, work, lane, trial.timing.cpu_ns_per_unit });
             }
         }
@@ -188,9 +189,9 @@ fn cohort(init: std.process.Init, output: Io.Dir, output_path: []const u8, sessi
         for (0..identity.repeats) |rep| ratios[rep] = paired[1][rep].timing.cpu_ns_per_unit / paired[0][rep].timing.cpu_ns_per_unit;
         try summary.map.put(a, @tagName(work), .{ .native = try summarize(a, paired[0][0..identity.repeats], identity.instrument), .libwayland = try summarize(a, paired[1][0..identity.repeats], identity.instrument), .paired_c_over_native_cpu = measure.distribution(ratios[0..identity.repeats]) });
     }
-    try measure.dump(init.io, output, "summary.json", summary);
+    try evidence.dump(init.io, output, "summary.json", summary);
 }
-fn executeSession(init: std.process.Init, output: Io.Dir, output_path: []const u8, session: *private.Session, identity: *Identity, binaries: [2]measure.FrozenBinary) !void {
+fn executeSession(init: std.process.Init, output: Io.Dir, output_path: []const u8, session: *private.Session, identity: *Identity, binaries: [2]evidence.FrozenBinary) !void {
     const bytes = try Io.Dir.cwd().readFileAlloc(init.io, session.attachment_path, init.arena.allocator(), .limited(64 * 1024));
     try output.writeFile(init.io, .{ .sub_path = "attachment.json", .data = bytes });
     try cohort(init, output, output_path, session, identity, binaries);
@@ -216,17 +217,17 @@ fn run(init: std.process.Init, call: G.Invocation) !void {
     const affinity: Affinity = .{ .client = std.math.cast(u32, call.effectiveOption("cpu").?.unsigned) orelse return error.InvalidCpu, .controller = std.math.cast(u32, call.effectiveOption("controller-cpu").?.unsigned) orelse return error.InvalidCpu, .compositor = std.math.cast(u32, call.effectiveOption("compositor-cpu").?.unsigned) orelse return error.InvalidCpu };
     const allowed = try sampling.allowedCpus();
     for ([_]u32{ affinity.client, affinity.controller, affinity.compositor }) |cpu| if (std.mem.indexOfScalar(u32, allowed.slice(), cpu) == null) return error.InvalidCpu;
-    const output_path = try measure.freshDirectory(init, "zig-out/bench/window", if (call.option("out")) |option| option.text else null);
+    const output_path = try evidence.freshDirectory(init, "zig-out/bench/window", if (call.option("out")) |option| option.text else null);
     std.debug.print("Evidence: {s}\n", .{output_path});
     var output = try Io.Dir.openDirAbsolute(io, output_path, .{});
     defer output.close(io);
     try output.createDir(io, "bin", .fromMode(0o700));
     const bin_dir = call.option("binary-dir").?.text;
-    var binaries: [2]measure.FrozenBinary = undefined;
-    var identities: std.json.ArrayHashMap(measure.BinaryIdentity) = .{};
+    var binaries: [2]evidence.FrozenBinary = undefined;
+    var identities: std.json.ArrayHashMap(evidence.BinaryIdentity) = .{};
     for (std.enums.values(Lane), 0..) |lane, i| {
         const source = try std.fmt.allocPrint(a, "{s}/wattle-window-bench-{t}", .{ bin_dir, lane });
-        binaries[i] = try measure.freezeBinary(init, output, output_path, source, @tagName(lane));
+        binaries[i] = try evidence.freezeBinary(init, output, output_path, source, @tagName(lane));
         try identities.map.put(a, @tagName(lane), binaries[i].identity);
     }
     const snowy = try Io.Dir.cwd().realPathFileAlloc(io, call.option("snowman").?.text, a);
@@ -235,12 +236,12 @@ fn run(init: std.process.Init, call: G.Invocation) !void {
         .{ .name = "HEADLESS-2", .mode = .{ .width = @as(u32, 1280), .height = @as(u32, 720), .refresh_mhz = @as(u32, 60000) }, .scale = .{ .numerator = @as(u32, 1), .denominator = @as(u32, 1) }, .at = .{ .x = @as(i32, 0), .y = @as(i32, 0) } },
         .{ .name = "HEADLESS-1", .mode = .{ .width = @as(u32, 1536), .height = @as(u32, 960), .refresh_mhz = @as(u32, 60000) }, .scale = .{ .numerator = @as(u32, 3), .denominator = @as(u32, 2) }, .at = .{ .x = @as(i32, 1280), .y = @as(i32, 0) } },
     } };
-    try measure.dump(io, output, "snowman.json", config);
-    var identity: Identity = .{ .repeats = repeats, .instrument = instrument, .idle_sample = idle, .workloads = scenarios[0..if (count == 0) names.len else count], .affinity = affinity, .binaries = identities, .snowman = snowy, .snowman_sha256 = try measure.digest(io, Io.Dir.cwd(), snowy), .config_sha256 = try measure.digest(io, output, "snowman.json") };
-    try measure.dump(io, output, "identity.json", identity);
+    try evidence.dump(io, output, "snowman.json", config);
+    var identity: Identity = .{ .repeats = repeats, .instrument = instrument, .idle_sample = idle, .workloads = scenarios[0..if (count == 0) names.len else count], .affinity = affinity, .binaries = identities, .snowman = snowy, .snowman_sha256 = try evidence.digest(io, Io.Dir.cwd(), snowy), .config_sha256 = try evidence.digest(io, output, "snowman.json") };
+    try evidence.dump(io, output, "identity.json", identity);
     errdefer {
         identity.result = "failed";
-        measure.dump(io, output, "identity.json", identity) catch |write_err| std.log.err("receipt: {t}", .{write_err});
+        evidence.dump(io, output, "identity.json", identity) catch |write_err| std.log.err("receipt: {t}", .{write_err});
     }
     try sampling.pin(affinity.controller);
     const log = try output.createFile(io, "compositor.log", .{ .exclusive = true });
@@ -257,7 +258,7 @@ fn run(init: std.process.Init, call: G.Invocation) !void {
         return err;
     };
     identity.result = "pass";
-    try measure.dump(io, output, "identity.json", identity);
+    try evidence.dump(io, output, "identity.json", identity);
 }
 
 /// Admit finite scenarios and execute the private paired transport benchmark.

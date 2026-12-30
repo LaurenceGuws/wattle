@@ -11,7 +11,7 @@ names an immutable repository commit and a particular package version. Use
 independently. Multiple tags may identify the same tested commit. A Git tag
 alone does not select the child root or change its package hash.
 
-`tools/package-release PACKAGE COMMIT OUTPUT_DIRECTORY` prepares a source
+`wattle-package-release PACKAGE COMMIT OUTPUT_DIRECTORY` prepares a source
 archive from tracked Git bytes at the exact revision, never the dirty working
 tree or Zig cache. It requires that revision's `.zigversion`, refuses an
 existing output, and prints the exact commit, package version, proposed tag,
@@ -19,9 +19,10 @@ archive scope, Zig content hash and SHA-256. It creates no tag, GitHub release,
 installed binary or remote repository.
 
 ```sh
-./tools/package-release wattle-window HEAD /path/to/new-evidence
-./tools/package-release wattle-render HEAD /path/to/new-evidence
-./tools/package-release wattle HEAD /path/to/new-evidence
+zig build package-release-build
+zig-out/bin/wattle-package-release wattle-window HEAD /path/to/new-evidence
+zig-out/bin/wattle-package-release wattle-render HEAD /path/to/new-evidence
+zig-out/bin/wattle-package-release wattle HEAD /path/to/new-evidence
 ```
 
 Each child has its own source archive. Render and Window include the

@@ -2,6 +2,7 @@
 const std = @import("std");
 const cli = @import("cli");
 const measure = @import("measurement");
+const evidence = measure.evidence;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Selection = enum { all, synthetic, core, fractional, wallpaper, ui, @"opaque", linear, composite, rgba, mask, mixed, mapped, ordered, sampled };
@@ -71,7 +72,7 @@ const grammar: G.Command = .{
 };
 
 const Binary = struct { name: []const u8, path: []const u8 };
-const BinaryIdentity = measure.BinaryIdentity;
+const BinaryIdentity = evidence.BinaryIdentity;
 const CpuTopology = measure.sampling.CpuTopology;
 const Wallpaper = struct { fixture: []const u8, sha256: []const u8, source_extent: measure.Extent, target_extent: measure.Extent, crop: [4]u32 };
 const wallpapers = [_]Wallpaper{
@@ -84,7 +85,7 @@ const WallpaperIdentity = struct {
     source_extent: measure.Extent,
     target_extent: measure.Extent,
     crop: [4]u32,
-    decoded_sha256: measure.Hash,
+    decoded_sha256: evidence.Hash,
     decoded_bytes: usize,
     byteorder: []const u8,
     decoder: []const u8,
@@ -97,7 +98,7 @@ const Identity = struct {
     complete: bool = false,
     platform: []const u8,
     zig_version: []const u8,
-    zig_sha256: measure.Hash,
+    zig_sha256: evidence.Hash,
     codegen: []const u8,
     linker: []const u8 = "zig",
     optimization: []const u8,
@@ -146,11 +147,11 @@ const Result = struct {
 
 fn prepareWallpapers(init: std.process.Init, output: Io.Dir, stderr: Io.File, fixture_dir: []const u8, identity: *Identity) !void {
     const a = init.arena.allocator();
-    const version = try measure.command(init, &.{ "magick", "-version" });
+    const version = try evidence.command(init, &.{ "magick", "-version" });
     try output.createDir(init.io, "inputs", .fromMode(0o700));
     for (wallpapers, [_][]const u8{ "wallpaper_down", "wallpaper_up" }) |entry, name| {
         const fixture = try std.fs.path.join(a, &.{ fixture_dir, entry.fixture });
-        if (!std.mem.eql(u8, entry.sha256, &(try measure.digest(init.io, Io.Dir.cwd(), fixture)))) return error.FixtureHash;
+        if (!std.mem.eql(u8, entry.sha256, &(try evidence.digest(init.io, Io.Dir.cwd(), fixture)))) return error.FixtureHash;
         const count = @as(usize, entry.source_extent[0]) * entry.source_extent[1];
         const args = [_][]const u8{ "magick", fixture, "-alpha", "off", "-colorspace", "sRGB", "-depth", "8", "RGB:-" };
         const start = measure.child.now(init.io);
@@ -167,7 +168,7 @@ fn prepareWallpapers(init: std.process.Init, output: Io.Dir, stderr: Io.File, fi
         const path = try std.fmt.allocPrint(a, "inputs/{s}.xrgb", .{name});
         const bytes = std.mem.sliceAsBytes(words);
         try output.writeFile(init.io, .{ .sub_path = path, .data = bytes });
-        try identity.wallpaper_inputs.map.put(a, name, .{ .fixture = entry.fixture, .sha256 = entry.sha256, .source_extent = entry.source_extent, .target_extent = entry.target_extent, .crop = entry.crop, .decoded_sha256 = measure.hash(bytes), .decoded_bytes = bytes.len, .byteorder = @tagName(@import("builtin").cpu.arch.endian()), .decoder = version, .preparation_wall_ns = measure.child.now(init.io) - start, .command = try a.dupe([]const u8, &args), .input = path });
+        try identity.wallpaper_inputs.map.put(a, name, .{ .fixture = entry.fixture, .sha256 = entry.sha256, .source_extent = entry.source_extent, .target_extent = entry.target_extent, .crop = entry.crop, .decoded_sha256 = evidence.hash(bytes), .decoded_bytes = bytes.len, .byteorder = @tagName(@import("builtin").cpu.arch.endian()), .decoder = version, .preparation_wall_ns = measure.child.now(init.io) - start, .command = try a.dupe([]const u8, &args), .input = path });
     }
 }
 
@@ -181,7 +182,7 @@ fn run(init: std.process.Init, call: G.Invocation) !void {
     const placement = try measure.sampling.chooseAffinity(init, if (call.option("cpu")) |value| std.math.cast(u32, value.unsigned) orelse return error.InvalidCpu else null, if (call.option("controller-cpu")) |value| std.math.cast(u32, value.unsigned) orelse return error.InvalidCpu else null);
     const cpu = placement.benchmark;
     const controller = placement.controller;
-    const output_path = try measure.freshDirectory(init, "zig-out/bench/render", if (call.option("out")) |value| value.text else null);
+    const output_path = try evidence.freshDirectory(init, "zig-out/bench/render", if (call.option("out")) |value| value.text else null);
     std.debug.print("Evidence: {s}\n", .{output_path});
     var output = try Io.Dir.openDirAbsolute(io, output_path, .{});
     defer output.close(io);
@@ -191,9 +192,9 @@ fn run(init: std.process.Init, call: G.Invocation) !void {
     try measure.sampling.pin(controller);
     const zig = try Io.Dir.cwd().realPathFileAlloc(io, call.option("zig").?.text, a);
     var identity: Identity = .{
-        .platform = try measure.command(init, &.{ "uname", "-a" }),
-        .zig_version = try measure.command(init, &.{ zig, "version" }),
-        .zig_sha256 = try measure.digest(io, Io.Dir.cwd(), zig),
+        .platform = try evidence.command(init, &.{ "uname", "-a" }),
+        .zig_version = try evidence.command(init, &.{ zig, "version" }),
+        .zig_sha256 = try evidence.digest(io, Io.Dir.cwd(), zig),
         .codegen = if (std.mem.eql(u8, call.option("optimize").?.text, "debug")) "zig" else "llvm",
         .optimization = call.option("optimize").?.text,
         .target_query = call.option("target").?.text,
@@ -204,8 +205,8 @@ fn run(init: std.process.Init, call: G.Invocation) !void {
         .controller_cpu = controller,
         .cpu_core = placement.benchmark_topology,
         .controller_core = placement.controller_topology,
-        .clock_ticks_per_second = try std.fmt.parseInt(u64, try measure.command(init, &.{ "getconf", "CLK_TCK" }), 10),
-        .page_size_bytes = try std.fmt.parseInt(u64, try measure.command(init, &.{ "getconf", "PAGESIZE" }), 10),
+        .clock_ticks_per_second = try std.fmt.parseInt(u64, try evidence.command(init, &.{ "getconf", "CLK_TCK" }), 10),
+        .page_size_bytes = try std.fmt.parseInt(u64, try evidence.command(init, &.{ "getconf", "PAGESIZE" }), 10),
         .repeats = @intCast(repeats),
         .require_reference_match = call.option("require-reference-match") != null,
         .host_cpu_pressure_before = measure.sampling.readPath(io, a, "/proc/pressure/cpu") catch null,
@@ -220,7 +221,7 @@ fn run(init: std.process.Init, call: G.Invocation) !void {
         }
     }
     for (binaries[0..count]) |*binary| {
-        const frozen = try measure.freezeBinary(init, output, output_path, binary.path, binary.name);
+        const frozen = try evidence.freezeBinary(init, output, output_path, binary.path, binary.name);
         try identity.binaries.map.put(a, binary.name, frozen.identity);
         binary.path = frozen.path;
     }
@@ -233,9 +234,9 @@ fn run(init: std.process.Init, call: G.Invocation) !void {
         try identity.workloads.map.put(a, scenario.workload.name, scenario.workload.rounds);
         try identity.target_extents.map.put(a, scenario.workload.name, scenario.workload.extent);
     }
-    try measure.dump(io, output, "identity.json", identity);
+    try evidence.dump(io, output, "identity.json", identity);
     if (selection == .all or selection == .wallpaper) try prepareWallpapers(init, output, stderr, call.option("fixture-dir").?.text, &identity);
-    try measure.dump(io, output, "identity.json", identity);
+    try evidence.dump(io, output, "identity.json", identity);
     var trials: std.ArrayList(measure.Trial) = .empty;
     for (0..repeats) |rep| {
         for (workloads[0..workload_count]) |workload| {
@@ -243,7 +244,7 @@ fn run(init: std.process.Init, call: G.Invocation) !void {
                 const lane = binaries[(rep + index) % count];
                 const trial = try measure.run(io, a, output, stderr, lane.path, lane.name, workload, cpu, false, @intCast(rep), &.{}, null);
                 try trials.append(a, trial);
-                try measure.dump(io, output, "raw.json", trials.items);
+                try evidence.dump(io, output, "raw.json", trials.items);
                 std.debug.print("{d} {s} {s} CPU {d:.6} ms/frame\n", .{ rep, workload.name, lane.name, trial.cpu_ns_per_frame / 1e6 });
             }
         }
@@ -252,7 +253,7 @@ fn run(init: std.process.Init, call: G.Invocation) !void {
         for (0..count) |index| {
             const lane = binaries[count - 1 - index];
             try trials.append(a, try measure.run(io, a, output, stderr, lane.path, lane.name, workload, cpu, true, null, &.{}, null));
-            try measure.dump(io, output, "raw.json", trials.items);
+            try evidence.dump(io, output, "raw.json", trials.items);
         }
     }
     var summary: std.json.ArrayHashMap(Result) = .{};
@@ -272,11 +273,11 @@ fn run(init: std.process.Init, call: G.Invocation) !void {
         try summary.map.put(a, workload.name, row);
         std.debug.print("{s}: {d:.3} us CPU/frame\n", .{ workload.name, row.native.cpu_us.median });
     }
-    try measure.dump(io, output, "summary.json", summary);
+    try evidence.dump(io, output, "summary.json", summary);
     if (!match) return error.PixelMismatch;
     identity.complete = true;
     identity.completed_runs = trials.items.len;
-    try measure.dump(io, output, "identity.json", identity);
+    try evidence.dump(io, output, "identity.json", identity);
     std.debug.print("COMPLETE {d} runs: {s}\n", .{ trials.items.len, output_path });
 }
 

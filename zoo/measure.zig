@@ -2,6 +2,7 @@
 const std = @import("std");
 const cli = @import("cli");
 const measure = @import("measurement");
+const evidence = measure.evidence;
 const Io = std.Io;
 const Lane = enum { native, baseline, reference, @"sdl-vulkan", @"sdl-software" };
 const Resize = enum { none, density, letterbox };
@@ -35,12 +36,12 @@ const grammar: G.Command = .{
         .{ .name = "controller-cpu", .kind = .unsigned, .description = "Controller logical CPU" },
     },
 };
-const Library = struct { path: []const u8, sha256: measure.Hash };
-const Binary = struct { lane: Lane, frozen: measure.FrozenBinary, asynchronous: bool };
+const Library = struct { path: []const u8, sha256: evidence.Hash };
+const Binary = struct { lane: Lane, frozen: evidence.FrozenBinary, asynchronous: bool };
 const Identity = struct {
     schema: []const u8 = "wattle.zoo-bench/v1",
     complete: bool = false,
-    binaries: std.json.ArrayHashMap(measure.BinaryIdentity) = .{},
+    binaries: std.json.ArrayHashMap(evidence.BinaryIdentity) = .{},
     sdl_libraries: std.json.ArrayHashMap(Library) = .{},
     sdl_pixel_policy: []const u8 = "SDL filter/blend; report RGB differences, preserve Wattle exact gates",
     seed: u32,
@@ -107,7 +108,7 @@ fn isSdl(lane: Lane) bool {
 }
 fn sdlLibrary(init: std.process.Init, binary: []const u8) !Library {
     const a = init.arena.allocator();
-    const bytes = try measure.command(init, &.{ "ldd", binary });
+    const bytes = try evidence.command(init, &.{ "ldd", binary });
     var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
     var path: ?[]const u8 = null;
     while (lines.next()) |line| {
@@ -118,7 +119,7 @@ fn sdlLibrary(init: std.process.Init, binary: []const u8) !Library {
         path = try Io.Dir.cwd().realPathFileAlloc(init.io, fields.next() orelse return error.SdlLibrary, a);
     }
     const actual = path orelse return error.SdlLibrary;
-    return .{ .path = actual, .sha256 = try measure.digest(init.io, Io.Dir.cwd(), actual) };
+    return .{ .path = actual, .sha256 = try evidence.digest(init.io, Io.Dir.cwd(), actual) };
 }
 fn execute(init: std.process.Init, output: Io.Dir, log: Io.File, identity: *const Identity, binary: Binary, workload: measure.Workload, dose: u32, memory: bool, rep: ?u32, env: *const std.process.Environ.Map) !Row {
     const a = init.arena.allocator();
@@ -162,7 +163,7 @@ fn cohort(init: std.process.Init, output: Io.Dir, log: Io.File, identity: *Ident
                 const row = try execute(init, output, log, identity, binaries[selected], workloads.items[dose_index], identity.doses[dose_index], false, @intCast(rep), env);
                 try rows.append(a, row);
                 identity.completed_runs = rows.items.len;
-                try measure.dump(io, output, "raw.json", rows.items);
+                try evidence.dump(io, output, "raw.json", rows.items);
             }
         }
     }
@@ -170,7 +171,7 @@ fn cohort(init: std.process.Init, output: Io.Dir, log: Io.File, identity: *Ident
         for (0..binaries.len) |index| {
             try rows.append(a, try execute(init, output, log, identity, binaries[binaries.len - 1 - index], workload, dose, true, null, env));
             identity.completed_runs = rows.items.len;
-            try measure.dump(io, output, "raw.json", rows.items);
+            try evidence.dump(io, output, "raw.json", rows.items);
         }
     }
     const trials = try a.alloc(measure.Trial, rows.items.len);
@@ -192,7 +193,7 @@ fn cohort(init: std.process.Init, output: Io.Dir, log: Io.File, identity: *Ident
         }
         try summary.map.put(a, workload.name, result);
     }
-    try measure.dump(io, output, "summary.json", summary);
+    try evidence.dump(io, output, "summary.json", summary);
     if (!matched) return error.PixelMismatch;
     for (binaries) |binary| {
         if (!isSdl(binary.lane)) continue;
@@ -225,19 +226,19 @@ fn run(init: std.process.Init, call: G.Invocation) !void {
     const doses = if (dose_count == 0) &default_doses else dose_storage[0..dose_count];
     const placement = try measure.sampling.chooseAffinity(init, if (call.option("cpu") != null) try optionU32(call, "cpu") else null, if (call.option("controller-cpu") != null) try optionU32(call, "controller-cpu") else null);
     try measure.sampling.pin(placement.controller);
-    const output_path = try measure.freshDirectory(init, "zig-out/bench/zoo", if (call.option("out")) |value| value.text else null);
+    const output_path = try evidence.freshDirectory(init, "zig-out/bench/zoo", if (call.option("out")) |value| value.text else null);
     std.debug.print("Evidence: {s}\n", .{output_path});
     var output = try Io.Dir.openDirAbsolute(io, output_path, .{});
     defer output.close(io);
     try output.createDir(io, "bin", .fromMode(0o700));
     const log = try output.createFile(io, "stderr.log", .{ .read = true, .exclusive = true });
     defer log.close(io);
-    var identity: Identity = .{ .seed = seed, .frames = frames, .extent = extent, .doses = doses, .repeats = repeats, .affinity_allowed = placement.allowed.slice(), .benchmark_cpu = placement.benchmark, .controller_cpu = placement.controller, .platform = try measure.command(init, &.{ "uname", "-a" }), .resize = resize, .native_async = call.option("native-async") != null, .baseline_async = call.option("baseline-async") != null, .reference_async = call.option("reference-async") != null, .clock_ticks_per_second = try std.fmt.parseInt(u64, try measure.command(init, &.{ "getconf", "CLK_TCK" }), 10) };
+    var identity: Identity = .{ .seed = seed, .frames = frames, .extent = extent, .doses = doses, .repeats = repeats, .affinity_allowed = placement.allowed.slice(), .benchmark_cpu = placement.benchmark, .controller_cpu = placement.controller, .platform = try evidence.command(init, &.{ "uname", "-a" }), .resize = resize, .native_async = call.option("native-async") != null, .baseline_async = call.option("baseline-async") != null, .reference_async = call.option("reference-async") != null, .clock_ticks_per_second = try std.fmt.parseInt(u64, try evidence.command(init, &.{ "getconf", "CLK_TCK" }), 10) };
     var binaries: [5]Binary = undefined;
     var count: usize = 0;
     for (std.enums.values(Lane)) |lane| {
         const option = call.option(if (lane == .native) "binary" else @tagName(lane)) orelse continue;
-        const frozen = try measure.freezeBinary(init, output, output_path, option.text, @tagName(lane));
+        const frozen = try evidence.freezeBinary(init, output, output_path, option.text, @tagName(lane));
         binaries[count] = .{ .lane = lane, .frozen = frozen, .asynchronous = switch (lane) {
             .native => identity.native_async,
             .baseline => identity.baseline_async,
@@ -255,14 +256,14 @@ fn run(init: std.process.Init, call: G.Invocation) !void {
         // reason: An inherited display endpoint may already be absent.
         _ = env.swapRemove(key);
     }
-    try measure.dump(io, output, "identity.json", identity);
+    try evidence.dump(io, output, "identity.json", identity);
     cohort(init, output, log, &identity, binaries[0..count], &env) catch |err| {
         identity.@"error" = @errorName(err);
-        try measure.dump(io, output, "identity.json", identity);
+        try evidence.dump(io, output, "identity.json", identity);
         return err;
     };
     identity.complete = true;
-    try measure.dump(io, output, "identity.json", identity);
+    try evidence.dump(io, output, "identity.json", identity);
 }
 
 /// Admit deterministic workloads and execute the explicitly selected headless lanes.

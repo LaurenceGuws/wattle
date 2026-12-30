@@ -57,12 +57,28 @@ pub fn build(b: *std.Build) void {
     const audit_command = b.addSystemCommand(&.{ "zig-audit", "check" });
     audit_command.setCwd(b.path("."));
     audit.dependOn(&audit_command.step);
-    const format = b.addFmt(.{ .paths = &.{ b.path("utils"), b.path("zoo"), b.path("build.zig"), b.path("build.zig.zon") }, .check = true });
+    const format = b.addFmt(.{ .paths = &.{ b.path("utils"), b.path("zoo"), b.path("tools"), b.path("build.zig"), b.path("build.zig.zon") }, .check = true });
     const check = b.step("check", "Check root and selected child qualification");
     check.dependOn(&format.step);
     check.dependOn(audit);
     check.dependOn(test_step);
     b.default_step = check;
+    if (b.graph.host.result.os.tag == .linux) {
+        const process = b.lazyDependency("process_mod", .{ .target = b.graph.host, .optimize = .debug });
+        const cli = b.lazyDependency("cli_mod", .{ .target = b.graph.host, .optimize = .debug });
+        if (process != null and cli != null) {
+            const evidence = b.createModule(.{ .root_source_file = b.path("utils/evidence.zig"), .target = b.graph.host, .optimize = .debug });
+            evidence.addImport("process", process.?.module("process"));
+            const release = b.createModule(.{ .root_source_file = b.path("tools/package_release.zig"), .target = b.graph.host, .optimize = .debug });
+            release.addImport("evidence", evidence);
+            release.addImport("process", process.?.module("process"));
+            release.addImport("cli", cli.?.module("cli"));
+            const executable = b.addExecutable(.{ .name = "wattle-package-release", .root_module = release, .use_llvm = false, .use_lld = false });
+            b.step("package-release-build", "Build the native release packager").dependOn(&b.addInstallArtifact(executable, .{}).step);
+            test_step.dependOn(&executable.step);
+            test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = release, .use_llvm = false, .use_lld = false })).step);
+        }
+    }
     if (selected.contains(.ui)) {
         const ui = if (ui_editor_only)
             b.dependency("wattle_ui", .{ .target = target, .optimize = optimize, .@"editor-only" = true, .@"grapheme-editor" = grapheme_editor, .@"unicode-bidi" = unicode_bidi and editor_unicode, .@"unicode-scripts" = unicode_scripts and editor_unicode })

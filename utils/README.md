@@ -30,7 +30,8 @@ monotonic/process CPU clocks and bounded-work receipt I/O. Its counters
 track requested Zig allocations, not driver heaps or mapped storage.
 The Zig renderer controller uses `child_receipts.zig` for deadline-bounded
 process-mod child streams, `proc_sample.zig` for Linux /proc observations
-and `measurement.zig` for the workload lifecycle, typed evidence and pixel
+and `evidence.zig` for typed evidence, file identities and executable
+snapshots. `measurement.zig` owns the drawing workload lifecycle and pixel
 comparison. The native Window transport benchmark also uses the shared process and
 evidence helpers and `snowman_session.zig`, which owns the foreground private
 session and verified attachment. The native Zoo dose-curve benchmark reuses the same lifecycle and measures

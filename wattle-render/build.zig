@@ -78,6 +78,8 @@ pub fn build(b: *std.Build) void {
             test_step.dependOn(&executable.step);
             const runner_tests = b.addTest(.{ .root_module = runner_module, .use_llvm = false, .use_lld = false });
             test_step.dependOn(&b.addRunArtifact(runner_tests).step);
+            const utility_tests = b.addTest(.{ .root_module = runner_module.import_table.get("measurement").?, .use_llvm = false, .use_lld = false });
+            test_step.dependOn(&b.addRunArtifact(utility_tests).step);
         }
     }
 

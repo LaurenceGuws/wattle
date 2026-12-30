@@ -207,6 +207,7 @@ pub fn build(b: *std.Build) void {
             const executable = b.addExecutable(.{ .name = "wattle-window-measure", .root_module = controller, .use_llvm = false, .use_lld = false });
             test_step.dependOn(&executable.step);
             addTest(b, test_step, controller);
+            addTest(b, test_step, measure);
             bench.dependOn(&b.addInstallArtifact(executable, .{}).step);
         }
     }
