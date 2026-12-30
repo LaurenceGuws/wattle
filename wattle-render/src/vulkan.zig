@@ -319,6 +319,9 @@ pub const Options = struct {
     /// Explicit minimum reusable transfer capacity across target replacements.
     /// Counted against the actual allocation budget at admission.
     reserve_transfer_bytes: usize = 0,
+    /// Compute only. Start at the explicit nonzero reservation and grow
+    /// while idle, up to the same limit as the fixed allocation.
+    grow_transfer: bool = false,
     /// Admit exact source-over and input-attachment access. The opaque-only
     /// owner does not acquire the extra descriptor or composite pipeline.
     composite: bool = false,
@@ -2273,7 +2276,7 @@ const Tiles = struct {
         const header_start = coordinate_start + coordinate_count;
         const link_start = header_start + count * 2;
         const capacity: usize = @intCast(workBytes(impl.options, size) / 4);
-        std.debug.assert(capacity * 4 <= impl.transfer.capacity and link_start <= capacity);
+        std.debug.assert(capacity * 4 <= impl.transfer_limit and link_start <= capacity);
         const words = impl.tiles.work;
         std.debug.assert(words.len >= capacity);
         {
@@ -2358,7 +2361,8 @@ const Tiles = struct {
         const upload = impl.list.?.upload;
         const upload_bytes = if (upload) |u| u.bytes else 0;
         const cold_end = used_bytes + impl.cold.used;
-        std.debug.assert(cold_end + upload_bytes <= impl.transfer.capacity);
+        try impl.ensureTransfer(cold_end + upload_bytes);
+        if (destination) |entry| impl.bindTarget(entry.render_view, impl.transfer, false);
         {
             // zig-audit: acknowledge anyopaque
             // reason: Vulkan maps the coherent transfer allocation through void**.
@@ -2573,6 +2577,7 @@ const State = struct {
     pass: vk.VkRenderPass = null,
     preserve_pass: vk.VkRenderPass = null,
     transfer: Transfer = .{},
+    transfer_limit: u64 = 0,
     resources: Registry,
     prepared: []Prepared = &.{},
     axes: []MappedAxes = &.{},
@@ -2742,8 +2747,31 @@ const State = struct {
         return self.options.max_allocation_bytes - self.target_bytes - self.transfer.bytes - self.texture_commitment - self.export_bytes - self.import_bytes - self.idle_import_bytes;
     }
 
+    // The old allocation stays live and charged until its replacement
+    // is bound. No recorded submission may still reference the old buffer.
+    fn ensureTransfer(self: *State, required: u64) Error!void {
+        if (required <= self.transfer.capacity) return;
+        if (required > self.transfer_limit) return error.MemoryBudget;
+        std.debug.assert(self.options.compute_tiles and self.options.grow_transfer);
+        std.debug.assert(self.pending == .none and !self.wsiBusy());
+        const count = self.textureAllocationCount() + self.target_count + self.export_count + 2;
+        if (count > self.device.properties.limits.maxMemoryAllocationCount) return error.MemoryBudget;
+        const budget = self.targetBudget();
+        if (required > budget) return error.MemoryBudget;
+        // limit is bounded by maxStorageBufferRange (u32).
+        const rounded = @min(std.math.ceilPowerOfTwoAssert(u64, required), self.transfer_limit);
+        const capacity = if (rounded <= budget) rounded else required;
+        const next = Transfer.init(&self.device, capacity, budget, true) catch |err| {
+            if (err == error.DeviceLost) self.failed = true;
+            return err;
+        };
+        self.bindTarget(self.target().image.view, next, true);
+        self.transfer.deinit(self.device.logical);
+        self.transfer = next;
+    }
+
     fn checkTargetCapacity(self: *const State, size: render.Extent, bytes: usize) Error!void {
-        if (Transfer.requiredCapacity(self.options, size, bytes) > self.transfer.capacity) return error.MemoryBudget;
+        if (Transfer.requiredCapacity(self.options, size, bytes) > self.transfer_limit) return error.MemoryBudget;
         if (self.options.compute_tiles and Tiles.workBytes(self.options, size) / 4 > self.tiles.work.len) return error.MappingBudget;
     }
 
@@ -3270,7 +3298,10 @@ pub const Offscreen = opaque {
             (options.cold_upload_bytes != 0 and options.max_textures == 0)) return error.TextureBudget;
         if (options.overlap_upload_bytes > options.max_texture_bytes or
             (options.overlap_upload_bytes != 0 and !options.compute_tiles)) return error.TextureBudget;
-        const transfer_bytes = Transfer.requiredCapacity(options, extent, bytes);
+        if (options.grow_transfer and !options.compute_tiles) return error.BackendUnavailable;
+        if (options.grow_transfer and options.reserve_transfer_bytes == 0) return error.MemoryBudget;
+        const transfer_limit = Transfer.requiredCapacity(options, extent, bytes);
+        const transfer_bytes = if (options.grow_transfer) options.reserve_transfer_bytes else transfer_limit;
         if (options.texture_pool_bytes != 0 and options.max_textures == 0) return error.TextureBudget;
         if (options.texture_pool_bytes > options.max_allocation_bytes) return error.MemoryBudget;
         const initial_budget = options.max_allocation_bytes - options.texture_pool_bytes;
@@ -3299,7 +3330,7 @@ pub const Offscreen = opaque {
         if (mapping_bytes > impl.device.properties.limits.maxStorageBufferRange) return error.MappingBudget;
         if (options.compute_tiles) {
             try Tiles.validateExtent(&impl.device, extent);
-            if (transfer_bytes > impl.device.properties.limits.maxStorageBufferRange) return error.MappingBudget;
+            if (transfer_limit > impl.device.properties.limits.maxStorageBufferRange) return error.MappingBudget;
         }
         const axis_capacity = @min(options.max_commands, options.mapping_coordinates / 2);
         if (!options.compute_tiles) impl.prepared = try allocator.alloc(Prepared, options.max_commands);
@@ -3322,6 +3353,7 @@ pub const Offscreen = opaque {
             impl.preserve_pass = try Image.createPass(impl.device.logical, options.composite, true);
             try impl.target().image.createFramebuffer(impl.device.logical, extent, impl.pass);
         }
+        impl.transfer_limit = transfer_limit;
         impl.transfer = try Transfer.init(&impl.device, transfer_bytes, initial_budget - impl.target().image.bytes, mapping_bytes != 0 or options.compute_tiles);
         if (compute_enabled and options.compute_tiles) {
             impl.tiles = try Tiles.init(allocator, &impl.device, impl.target().image.view, impl.transfer, tile_bytes / 4, options.overlap_upload_bytes, options.rounded_geometry);
@@ -3523,8 +3555,9 @@ pub const Offscreen = opaque {
         if (fixed) try impl.checkTargetCapacity(size, bytes);
         const mapping_bytes = @as(u64, impl.options.mapping_coordinates) * 4;
         const tile_bytes = if (compute) Tiles.workBytes(impl.options, size) else 0;
-        const capacity = Transfer.requiredCapacity(impl.options, size, bytes);
-        if (compute and capacity > impl.device.properties.limits.maxStorageBufferRange) return error.MappingBudget;
+        const limit = Transfer.requiredCapacity(impl.options, size, bytes);
+        const capacity = if (impl.options.grow_transfer) @min(impl.transfer.capacity, limit) else limit;
+        if (compute and limit > impl.device.properties.limits.maxStorageBufferRange) return error.MappingBudget;
         const replace_transfer = !fixed and capacity != impl.transfer.capacity;
         const allocation_count = impl.textureAllocationCount() + impl.target_count + impl.export_count + 2 + @intFromBool(replace_transfer);
         if (allocation_count > impl.device.properties.limits.maxMemoryAllocationCount) return error.MemoryBudget;
@@ -3559,6 +3592,7 @@ pub const Offscreen = opaque {
             impl.transfer.deinit(impl.device.logical);
             impl.transfer = transfer;
         }
+        if (!fixed) impl.transfer_limit = limit;
         if (replace_work) {
             impl.allocator.free(impl.tiles.work);
             impl.tiles.work = work;
@@ -3831,6 +3865,7 @@ pub const Offscreen = opaque {
         try self.requireIdle();
         if (impl.list != null) return error.FrameActive;
         if (impl.cold.count == 0) return;
+        try impl.ensureTransfer(impl.cold.used);
         {
             // zig-audit: acknowledge anyopaque
             // reason: Map the exact bounded first-upload byte payload.
@@ -3923,6 +3958,7 @@ pub const Offscreen = opaque {
 
         const row_bytes = @as(usize, source.extent.width) * source.format.bytesPerPixel();
         const size = row_bytes * source.extent.height;
+        try impl.ensureTransfer(size);
         {
             // zig-audit: acknowledge anyopaque
             // reason: Vulkan maps the coherent transfer allocation through void**.
@@ -4540,7 +4576,7 @@ pub const Offscreen = opaque {
     fn readCaptureImage(self: *Offscreen, image: vk.VkImage, extent: render.Extent, target: render.Target, regions: []const render.Rect) Error!void {
         const impl = self.state();
         const bytes = @as(u64, extent.width) * extent.height * 4;
-        if (bytes > impl.transfer.capacity) return error.MemoryBudget;
+        try impl.ensureTransfer(bytes);
         try impl.begin();
         const copy: vk.VkBufferImageCopy = .{
             .imageSubresource = .{ .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1 },
@@ -4864,12 +4900,14 @@ pub const Recording = struct {
         };
         // Only the idle shared descriptor set is rebound. On refusal
         // with known no enqueue restore it; unknown work stays owned.
-        impl.bindTarget(entry.render_view, impl.transfer, false);
         errdefer if (!impl.failed) impl.bindTarget(impl.target().image.view, impl.transfer, false);
         if (compute_enabled and impl.options.compute_tiles) {
             const work = try Tiles.prepare(impl, active.used, active.coordinates, active.load.?);
             try Tiles.recordDispatch(impl, work, entry);
-        } else try recordRaster(impl, entry);
+        } else {
+            impl.bindTarget(entry.render_view, impl.transfer, false);
+            try recordRaster(impl, entry);
+        }
         try impl.checkExportResult(vk.vkEndCommandBuffer(impl.command));
         const write = try self.owner.queueExportWrite(id, entry, if (release) |receipt| receipt.fd else null, impl.command, serial);
         impl.list = null;
@@ -5345,6 +5383,8 @@ fn proveForeignGrant(compute: bool) !void {
         .extent = internal_extent,
         .compute_tiles = compute,
         .reserve_tile_extent = if (compute) extent else null,
+        .grow_transfer = compute,
+        .reserve_transfer_bytes = if (compute) 16 else 0,
         .max_allocation_bytes = 16 * 1024 * 1024,
         .max_commands = 4,
         .max_textures = 1,

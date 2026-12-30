@@ -358,3 +358,83 @@ test "explicit sole-target execution resize preserves fixed multi-target admissi
     try owner.readback(try render.Target.init(&pixels, .{ .width_px = 17, .height_px = 13, .stride_bytes = 68, .max_bytes = pixels.len }));
     for (0..17 * 13) |i| try std.testing.expectEqualSlices(u8, &.{ 79, 43, 11, 0 }, pixels[i * 4 ..][0..4]);
 }
+
+test "compute transfer grows only at idle and charges both buffers before replacement" {
+    const extent: render.Extent = .{ .width = 128, .height = 128 };
+    var options: vulkan.Options = .{
+        .extent = extent,
+        .compute_tiles = true,
+        .max_commands = 4,
+        .max_allocation_bytes = 4 * 1024 * 1024,
+        .grow_transfer = true,
+    };
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(error.MemoryBudget, vulkan.Offscreen.init(allocator, options));
+    options.reserve_transfer_bytes = 1024;
+    const ink: render.Rgb = .{ .red = 19, .green = 47, .blue = 93 };
+    const pixels = try allocator.alloc(u8, 128 * 128 * 4);
+    defer allocator.free(pixels);
+    const target = try render.Target.init(pixels, .{ .width_px = 128, .height_px = 128, .stride_bytes = 512, .max_bytes = pixels.len });
+    const owner = try vulkan.Offscreen.init(allocator, options);
+    defer retire(owner);
+    const initial = owner.info();
+    try owner.submitDraw(ink, &.{});
+    try std.testing.expectError(error.GpuBusy, owner.readback(target));
+    try owner.wait();
+    try std.testing.expectEqual(initial.transfer_bytes, owner.info().transfer_bytes);
+    try owner.readback(target);
+    const grown = owner.info().transfer_bytes;
+    try std.testing.expect(grown >= pixels.len);
+    try owner.draw(ink, &.{});
+    try owner.readback(target);
+    try std.testing.expectEqual(grown, owner.info().transfer_bytes);
+    for (0..128 * 128) |i| try std.testing.expectEqualSlices(u8, &.{ 93, 47, 19, 0 }, pixels[i * 4 ..][0..4]);
+
+    options.max_allocation_bytes = initial.image_bytes + initial.transfer_bytes + pixels.len - 1;
+    const tight = try vulkan.Offscreen.init(allocator, options);
+    defer retire(tight);
+    try tight.draw(ink, &.{});
+    try std.testing.expectError(error.MemoryBudget, tight.readback(target));
+    try std.testing.expectEqual(initial.transfer_bytes, tight.info().transfer_bytes);
+    try tight.draw(ink, &.{});
+}
+
+test "compute transfer covers immediate and staged texture payloads across resize" {
+    const owner = try vulkan.Offscreen.init(std.testing.allocator, .{
+        .extent = .{ .width = 8, .height = 8 },
+        .compute_tiles = true,
+        .composite = true,
+        .grow_transfer = true,
+        .reserve_transfer_bytes = 64,
+        .max_commands = 4,
+        .max_textures = 2,
+        .max_texture_bytes = 16384,
+        .cold_upload_bytes = 16384,
+        .max_allocation_bytes = 4 * 1024 * 1024,
+    });
+    defer retire(owner);
+    const pixels: [16384]u8 = @splat(255);
+    const small = try render.PixelView.init(pixels[0..4096], .{
+        .extent = .{ .width = 64, .height = 64 },
+        .stride_bytes = 64,
+        .max_bytes = 4096,
+        .format = .alpha8,
+    });
+    const texture = try owner.allocateTexture(small.extent, small.format);
+    try owner.updateTexture(texture, .{ .x = 0, .y = 0 }, small);
+    try std.testing.expect(owner.info().transfer_bytes >= 4096);
+    try owner.resize(.{ .width = 17, .height = 13 });
+    const large = try render.PixelView.init(&pixels, .{
+        .extent = .{ .width = 128, .height = 128 },
+        .stride_bytes = 128,
+        .max_bytes = pixels.len,
+        .format = .alpha8,
+    });
+    const list = try owner.beginList();
+    const staged = try owner.createStagedTexture(large);
+    try list.abort();
+    try owner.flushUploads();
+    try std.testing.expect(owner.info().transfer_bytes >= pixels.len);
+    try owner.destroyTexture(staged);
+    try owner.destroyTexture(texture);
+}

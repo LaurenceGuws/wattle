@@ -269,7 +269,7 @@ share the owner/slot/generation registry. Allocate a texture identity before
 its first complete upload; partial updates require initialization. Draws
 may also admit a texture with explicitly staged first-upload bytes.
 A timeout leaves the exact upload identity known and prevents mutation or
-retirement until the fence completes. The owner reserves a reusable transfer
+retirement until the fence completes. By default the owner reserves a reusable transfer
 allocation sized to the largest of the target, admitted per-texture
 payload limit, explicit minimum transfer reservation, and coordinate or
 compute work plus the selected upload reservations. Each texture owns an
@@ -537,7 +537,17 @@ device loss is terminal.
 `reserve_transfer_bytes` is an explicit minimum capacity (default zero)
 for upload, coordinates and diagnostic readback. Compute also accepts
 `reserve_tile_extent` for minimum host tile work and corresponding transfer
-capacity. Single-target resize may transactionally replace execution
+capacity. With explicit compute `grow_transfer = true`, the owner starts
+at the nonzero `reserve_transfer_bytes` minimum. The usual fixed capacity
+becomes the upper bound. Host tile work retains its full reservation.
+Uploads, dispatch and readback grow the shared transfer buffer only while
+idle. Growth rounds up to a power of two, capped at the limit. If rounding
+would exceed the available budget, the owner requests the exact payload.
+The old buffer stays live and charged until replacement succeeds. A budget
+refusal leaves its binding usable. `Info.transfer_bytes` reports actual
+allocation bytes. Smaller submissions reuse the current buffer.
+
+Single-target resize may transactionally replace execution
 allocations when their required capacities change. Multi-target owners
 retain the initial execution reservation, including these explicit minima,
 until explicit replacement; ordinary create/resize refuse requirements
@@ -546,7 +556,7 @@ live target and shared execution reservation to resize transactionally,
 even when additional target slots are reserved. Actual extent changes
 refuse while another target lives. Retire optional cached targets first;
 the renderer never evicts them. The same-size operation is a no-op.
-There is no hidden growth, fallback or additional per-target transfer allocation.
+All targets share one transfer buffer. Only explicit growth or execution resize can replace it.
 Command and mapping limits remain fixed; callers must admit sufficient
 capacity for their extents and scenes.
 
