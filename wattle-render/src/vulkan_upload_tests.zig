@@ -4,7 +4,12 @@ const vulkan = @import("vulkan");
 const support = @import("vulkan_test_support.zig");
 
 test "cold uploads copy exact rows preserve abort and compact cancellation across resize" {
-    for ([_]u64{ 0, 64 * 1024 }) |pool_bytes| {
+    const cases = [_]struct { pool_bytes: u64, reserve_bytes: usize }{
+        .{ .pool_bytes = 0, .reserve_bytes = 0 },
+        .{ .pool_bytes = 64 * 1024, .reserve_bytes = 0 },
+        .{ .pool_bytes = 0, .reserve_bytes = 4 },
+    };
+    for (cases) |case| {
         const initial: render.Extent = .{ .width = 4, .height = 2 };
         const extent: render.Extent = .{ .width = 7, .height = 3 };
         const owner = try support.init(std.testing.allocator, .{
@@ -16,7 +21,9 @@ test "cold uploads copy exact rows preserve abort and compact cancellation acros
             .mapping_coordinates = 64,
             .composite = true,
             .max_allocation_bytes = 4 * 1024 * 1024,
-            .texture_pool_bytes = pool_bytes,
+            .texture_pool_bytes = case.pool_bytes,
+            .grow_transfer = case.reserve_bytes != 0,
+            .reserve_transfer_bytes = case.reserve_bytes,
         });
         defer support.retire(owner);
         const ink: render.Rgb = .{ .red = 19, .green = 53, .blue = 97 };
@@ -347,4 +354,146 @@ test "independent targets reserve actual simultaneous image budget and retire ex
     const smaller = try render.Target.init(pixels[0 .. 16 * 16 * 4], .{ .width_px = 16, .height_px = 16, .stride_bytes = 64, .max_bytes = 16 * 16 * 4 });
     try owner.readback(smaller);
     for (0..16 * 16) |index| try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 0 }, pixels[index * 4 ..][0..4]);
+}
+
+test "transfer grows only at idle and charges both buffers before replacement" {
+    const extent: render.Extent = .{ .width = 128, .height = 128 };
+    var options: vulkan.Options = .{
+        .extent = extent,
+        .max_commands = 4,
+        .max_allocation_bytes = 4 * 1024 * 1024,
+        .grow_transfer = true,
+    };
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(error.MemoryBudget, support.init(allocator, options));
+    options.reserve_transfer_bytes = 1024;
+    const ink: render.Rgb = .{ .red = 19, .green = 47, .blue = 93 };
+    const pixels = try allocator.alloc(u8, 128 * 128 * 4);
+    defer allocator.free(pixels);
+    const target = try render.Target.init(pixels, .{ .width_px = 128, .height_px = 128, .stride_bytes = 512, .max_bytes = pixels.len });
+    const owner = try support.init(allocator, options);
+    defer support.retire(owner);
+    const initial = owner.info();
+    try owner.submitDraw(ink, &.{});
+    try std.testing.expectError(error.GpuBusy, owner.readback(target));
+    try owner.wait();
+    try std.testing.expectEqual(initial.transfer_bytes, owner.info().transfer_bytes);
+    try owner.readback(target);
+    const grown = owner.info().transfer_bytes;
+    try std.testing.expect(grown >= pixels.len);
+    try owner.draw(ink, &.{});
+    try owner.readback(target);
+    try std.testing.expectEqual(grown, owner.info().transfer_bytes);
+    for (0..128 * 128) |i| try std.testing.expectEqualSlices(u8, &.{ 93, 47, 19, 0 }, pixels[i * 4 ..][0..4]);
+
+    options.max_allocation_bytes = initial.image_bytes + initial.transfer_bytes + pixels.len - 1;
+    const tight = try support.init(allocator, options);
+    defer support.retire(tight);
+    try tight.draw(ink, &.{});
+    try std.testing.expectError(error.MemoryBudget, tight.readback(target));
+    try std.testing.expectEqual(initial.transfer_bytes, tight.info().transfer_bytes);
+    try tight.draw(ink, &.{});
+}
+
+test "transfer covers immediate and staged texture payloads across resize" {
+    const owner = try support.init(std.testing.allocator, .{
+        .extent = .{ .width = 8, .height = 8 },
+        .composite = true,
+        .grow_transfer = true,
+        .reserve_transfer_bytes = 64,
+        .max_commands = 4,
+        .max_textures = 2,
+        .max_texture_bytes = 16384,
+        .cold_upload_bytes = 16384,
+        .max_allocation_bytes = 4 * 1024 * 1024,
+    });
+    defer support.retire(owner);
+    const pixels: [16384]u8 = @splat(255);
+    const small = try render.PixelView.init(pixels[0..4096], .{
+        .extent = .{ .width = 64, .height = 64 },
+        .stride_bytes = 64,
+        .max_bytes = 4096,
+        .format = .alpha8,
+    });
+    const texture = try owner.allocateTexture(small.extent, small.format);
+    try owner.updateTexture(texture, .{ .x = 0, .y = 0 }, small);
+    try std.testing.expect(owner.info().transfer_bytes >= 4096);
+    try owner.resize(.{ .width = 17, .height = 13 });
+    const large = try render.PixelView.init(&pixels, .{
+        .extent = .{ .width = 128, .height = 128 },
+        .stride_bytes = 128,
+        .max_bytes = pixels.len,
+        .format = .alpha8,
+    });
+    const list = try owner.beginList();
+    const staged = try owner.createStagedTexture(large);
+    try list.abort();
+    try owner.flushUploads();
+    try std.testing.expect(owner.info().transfer_bytes >= pixels.len);
+    try owner.destroyTexture(staged);
+    try owner.destroyTexture(texture);
+}
+
+test "raster mapped growth refusal preserves the previous image and binding" {
+    if (@import("proof_selection").compute) return error.SkipZigTest;
+    const extent: render.Extent = .{ .width = 64, .height = 1 };
+    const commands = 4;
+    const coordinate_bytes = commands * (extent.width + extent.height) * @sizeOf(u32);
+    var options: vulkan.Options = .{
+        .extent = extent,
+        .max_commands = commands,
+        .max_textures = 1,
+        .max_texture_bytes = 4,
+        .mapping_coordinates = coordinate_bytes / @sizeOf(u32),
+        .composite = true,
+        .max_allocation_bytes = 4 * 1024 * 1024,
+        .grow_transfer = true,
+        .reserve_transfer_bytes = 16,
+    };
+    const geometry = try render.Geometry.root(extent, null);
+    const sample: render.Sample = .{ .destination = render.FractionalRect.fromRect(extent.bounds()), .filter = .nearest };
+    const white: render.Rgb = .{ .red = 255, .green = 255, .blue = 255 };
+    const background: render.Rgb = .{ .red = 19, .green = 47, .blue = 93 };
+    var pixels: [64 * 4]u8 = undefined;
+    const target = try render.Target.init(&pixels, .{ .width_px = 64, .height_px = 1, .stride_bytes = 256, .max_bytes = pixels.len });
+    for (0..2) |attempt| {
+        const owner = try support.init(std.testing.allocator, options);
+        defer support.retire(owner);
+        const texture = try owner.allocateTexture(.{ .width = 1, .height = 1 }, .rgba8);
+        defer owner.destroyTexture(texture) catch |err| std.debug.panic("texture retirement: {t}", .{err});
+        try owner.updateTexture(texture, .{ .x = 0, .y = 0 }, try render.PixelView.init(
+            &.{ 255, 0, 0, 255 },
+            .{ .extent = .{ .width = 1, .height = 1 }, .stride_bytes = 4, .max_bytes = 4, .format = .rgba8 },
+        ));
+        try owner.draw(background, &.{});
+        try owner.readback(target);
+        const previous = pixels;
+        const before = owner.info();
+        if (attempt == 0) {
+            // Leave enough memory for readback and a small mapped draw,
+            // but one byte less than a full new coordinate buffer.
+            options.max_allocation_bytes = before.image_bytes + before.texture_bytes +
+                before.transfer_bytes + coordinate_bytes - 1;
+            continue;
+        }
+        const refused = try owner.beginList();
+        try refused.clear(white);
+        for (0..commands) |_| try refused.sample(texture, geometry, sample, white, false);
+        try std.testing.expectError(error.MemoryBudget, refused.submit());
+        try std.testing.expectEqual(before, owner.info());
+        try std.testing.expectError(error.FrameActive, owner.readback(target));
+        try refused.abort();
+        try owner.readback(target);
+        try std.testing.expectEqualSlices(u8, &previous, &pixels);
+
+        const admitted = try owner.beginList();
+        try admitted.clear(background);
+        try admitted.sample(texture, geometry, sample, white, false);
+        try admitted.submit();
+        try std.testing.expectError(error.GpuBusy, owner.readback(target));
+        try owner.wait();
+        try owner.readback(target);
+        for (0..extent.width) |index|
+            try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255, 0 }, pixels[index * 4 ..][0..4]);
+    }
 }

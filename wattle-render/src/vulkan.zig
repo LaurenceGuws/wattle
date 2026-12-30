@@ -319,8 +319,8 @@ pub const Options = struct {
     /// Explicit minimum reusable transfer capacity across target replacements.
     /// Counted against the actual allocation budget at admission.
     reserve_transfer_bytes: usize = 0,
-    /// Compute only. Start at the explicit nonzero reservation and grow
-    /// while idle, up to the same limit as the fixed allocation.
+    /// Start at the explicit nonzero reservation and grow while idle,
+    /// up to the same limit as the fixed allocation.
     grow_transfer: bool = false,
     /// Admit exact source-over and input-attachment access. The opaque-only
     /// owner does not acquire the extra descriptor or composite pipeline.
@@ -2752,16 +2752,21 @@ const State = struct {
     fn ensureTransfer(self: *State, required: u64) Error!void {
         if (required <= self.transfer.capacity) return;
         if (required > self.transfer_limit) return error.MemoryBudget;
-        std.debug.assert(self.options.compute_tiles and self.options.grow_transfer);
-        std.debug.assert(self.pending == .none and !self.wsiBusy());
-        const count = self.textureAllocationCount() + self.target_count + self.export_count + 2;
+        std.debug.assert(self.options.grow_transfer);
+        std.debug.assert(self.pending == .none);
+        std.debug.assert(!self.wsiBusy());
+        const count = self.textureAllocationCount() + self.idle_import_count +
+            self.target_count + self.export_count + 2;
         if (count > self.device.properties.limits.maxMemoryAllocationCount) return error.MemoryBudget;
         const budget = self.targetBudget();
         if (required > budget) return error.MemoryBudget;
-        // limit is bounded by maxStorageBufferRange (u32).
-        const rounded = @min(std.math.ceilPowerOfTwoAssert(u64, required), self.transfer_limit);
+        const rounded = @min(
+            std.math.ceilPowerOfTwo(u64, required) catch required,
+            self.transfer_limit,
+        );
         const capacity = if (rounded <= budget) rounded else required;
-        const next = Transfer.init(&self.device, capacity, budget, true) catch |err| {
+        const mapped = self.options.mapping_coordinates != 0 or self.options.compute_tiles;
+        const next = Transfer.init(&self.device, capacity, budget, mapped) catch |err| {
             if (err == error.DeviceLost) self.failed = true;
             return err;
         };
@@ -2796,7 +2801,7 @@ const State = struct {
         } else if (self.options.composite or (replace_transfer and self.options.mapping_coordinates != 0)) {
             const coordinates: ?vk.VkDescriptorBufferInfo = if (self.options.mapping_coordinates != 0) .{
                 .buffer = transfer.buffer,
-                .range = @as(u64, self.options.mapping_coordinates) * 4,
+                .range = @min(transfer.capacity, @as(u64, self.options.mapping_coordinates) * 4),
             } else null;
             self.sampling.bindFrame(self.device.logical, if (self.options.composite) view else null, coordinates);
         }
@@ -3298,7 +3303,6 @@ pub const Offscreen = opaque {
             (options.cold_upload_bytes != 0 and options.max_textures == 0)) return error.TextureBudget;
         if (options.overlap_upload_bytes > options.max_texture_bytes or
             (options.overlap_upload_bytes != 0 and !options.compute_tiles)) return error.TextureBudget;
-        if (options.grow_transfer and !options.compute_tiles) return error.BackendUnavailable;
         if (options.grow_transfer and options.reserve_transfer_bytes == 0) return error.MemoryBudget;
         const transfer_limit = Transfer.requiredCapacity(options, extent, bytes);
         const transfer_bytes = if (options.grow_transfer) options.reserve_transfer_bytes else transfer_limit;
@@ -4904,10 +4908,7 @@ pub const Recording = struct {
         if (compute_enabled and impl.options.compute_tiles) {
             const work = try Tiles.prepare(impl, active.used, active.coordinates, active.load.?);
             try Tiles.recordDispatch(impl, work, entry);
-        } else {
-            impl.bindTarget(entry.render_view, impl.transfer, false);
-            try recordRaster(impl, entry);
-        }
+        } else try recordRaster(impl, entry);
         try impl.checkExportResult(vk.vkEndCommandBuffer(impl.command));
         const write = try self.owner.queueExportWrite(id, entry, if (release) |receipt| receipt.fd else null, impl.command, serial);
         impl.list = null;
@@ -4920,11 +4921,14 @@ pub const Recording = struct {
         const coordinate_count = active.coordinates;
         const commands = impl.prepared[0..active.used];
         const coordinate_bytes = @as(usize, coordinate_count) * 4;
-        if (coordinate_count != 0 or impl.cold.used != 0) {
+        const payload_bytes = coordinate_bytes + impl.cold.used;
+        try impl.ensureTransfer(payload_bytes);
+        if (destination) |entry| impl.bindTarget(entry.render_view, impl.transfer, false);
+        if (payload_bytes != 0) {
             // zig-audit: acknowledge anyopaque
             // reason: Vulkan maps the coherent transfer allocation through void**.
             var mapped: ?*anyopaque = null;
-            checked(vk.vkMapMemory(impl.device.logical, impl.transfer.memory, 0, coordinate_bytes + impl.cold.used, 0, &mapped)) catch |err| {
+            checked(vk.vkMapMemory(impl.device.logical, impl.transfer.memory, 0, payload_bytes, 0, &mapped)) catch |err| {
                 if (err == error.DeviceLost) impl.failed = true;
                 return err;
             };
@@ -5456,8 +5460,8 @@ fn proveForeignGrant(compute: bool) !void {
         .extent = internal_extent,
         .compute_tiles = compute,
         .reserve_tile_extent = if (compute) extent else null,
-        .grow_transfer = compute,
-        .reserve_transfer_bytes = if (compute) 16 else 0,
+        .grow_transfer = true,
+        .reserve_transfer_bytes = 16,
         .max_allocation_bytes = 16 * 1024 * 1024,
         .max_commands = 4,
         .max_textures = 1,
@@ -5547,13 +5551,29 @@ fn proveForeignGrant(compute: bool) !void {
     invalid_layout.modifier = 0x00ff_ffff_ffff_ffff;
     try std.testing.expectError(error.FormatUnavailable, consumer.validateImport(invalid_layout));
     try std.testing.expectEqualDeep(try export_image.storageIdentity(memory.fd), try export_image.storageIdentity(duplicate.fd));
+    const fringe_texture = try producer.allocateTexture(.{ .width = 1, .height = 1 }, .rgba8);
+    defer producer.destroyTexture(fringe_texture) catch |err|
+        std.debug.panic("fringe retirement: {t}", .{err});
+    try producer.updateTexture(fringe_texture, .{ .x = 0, .y = 0 }, try render.PixelView.init(
+        &.{ 7, 181, 93, 128 },
+        .{ .extent = .{ .width = 1, .height = 1 }, .stride_bytes = 4, .max_bytes = 4, .format = .rgba8 },
+    ));
+    const initial_capacity = producer.state().transfer.capacity;
+    try std.testing.expectEqual(@as(u64, 16), initial_capacity);
     const list = try producer.beginExportList(id);
     const red: render.Rgb = .{ .red = 231, .green = 17, .blue = 5 };
     try list.clear(red);
-    // A fill beyond the selected internal target must survive admission.
+    // Growth and rebinding must preserve the export's own input attachment.
     const fringe: render.Rect = .{ .x = 40, .y = 30, .width = 24, .height = 18 };
-    try list.drawPhysical(.{ .fill = .{ .rect = fringe, .color = .{ .red = 7, .green = 181, .blue = 93 } } });
+    try list.sample(
+        fringe_texture,
+        try render.Geometry.root(extent, null),
+        .{ .destination = render.FractionalRect.fromRect(fringe), .filter = .nearest },
+        .{ .red = 255, .green = 255, .blue = 255 },
+        false,
+    );
     const write = try list.submitExport(id, null);
+    try std.testing.expect(producer.state().transfer.capacity > initial_capacity);
     const acquire = try producer.exportCompletion(write);
     defer if (acquire >= 0) {
         // zig-audit: acknowledge discard
@@ -5618,7 +5638,7 @@ fn proveForeignGrant(compute: bool) !void {
         try consumer.readback(target);
         for (0..64 * 48) |i| {
             const expected: []const u8 = if (i % 64 >= 40 and i / 64 >= 30)
-                &.{ 93, 181, 7, 0 }
+                &.{ 49, 99, 119, 0 }
             else
                 &.{ 5, 17, 231, 0 };
             try std.testing.expectEqualSlices(u8, expected, pixels[i * 4 ..][0..4]);

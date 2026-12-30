@@ -537,12 +537,13 @@ device loss is terminal.
 `reserve_transfer_bytes` is an explicit minimum capacity (default zero)
 for upload, coordinates and diagnostic readback. Compute also accepts
 `reserve_tile_extent` for minimum host tile work and corresponding transfer
-capacity. With explicit compute `grow_transfer = true`, the owner starts
+capacity. With explicit `grow_transfer = true`, either Vulkan executor starts
 at the nonzero `reserve_transfer_bytes` minimum. The usual fixed capacity
 becomes the upper bound. Host tile work retains its full reservation.
-Uploads, dispatch and readback grow the shared transfer buffer only while
-idle. Growth rounds up to a power of two, capped at the limit. If rounding
-would exceed the available budget, the owner requests the exact payload.
+Uploads, mapped draws, compute dispatch and readback grow the shared
+transfer buffer only while idle. Growth rounds up to a power of two,
+capped at the limit. If rounding would exceed the available budget, the
+owner requests the exact payload.
 The old buffer stays live and charged until replacement succeeds. A budget
 refusal leaves its binding usable. `Info.transfer_bytes` reports actual
 allocation bytes. Smaller submissions reuse the current buffer.

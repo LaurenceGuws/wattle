@@ -188,3 +188,5 @@ Retire the test-only concrete Menu. Keep row rectangles and visible range
 calculation in UI; callers own painting, input, selection and actions.
 
 - 2026-12-24 Captain: maintain one canonical Zig Wayland fork shared by Wattle and Snowman rather than independent vendored copies and individual versions. Pin the exact reviewed source in each consumer; preserve upstream lineage, Wattle transport changes, and lazy selection.
+
+- 2026-12-30 Captain: “remember to read the style bible every now and then for bias re-calibration”.
