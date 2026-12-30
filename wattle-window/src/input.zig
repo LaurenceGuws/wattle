@@ -19,6 +19,8 @@ const max_buttons = 16;
 /// Surface-local logical coordinates in Wayland fixed-point units.
 pub const Point = struct { x: wire.Fixed, y: wire.Fixed };
 /// Conventional shortcut modifier bits, independent of lock keys.
+// zig-audit: acknowledge vague_name
+// reason: These are the XKB core modifier names Shift, Control, Mod1 and Mod4.
 pub const CoreModifiers = packed struct(u8) {
     shift: bool = false,
     control: bool = false,
@@ -899,7 +901,7 @@ pub fn SeatInput(comptime client: type, comptime xkb: type) type {
             return if (index < 32) @as(u32, 1) << @intCast(index) else 0;
         }
 
-        fn coreModifiers(map: *xkb.struct_xkb_keymap, mask: u32) CoreModifiers {
+        fn shortcutModifiers(map: *xkb.struct_xkb_keymap, mask: u32) CoreModifiers {
             return .{
                 .shift = mask & modBit(map, "Shift") != 0,
                 .control = mask & modBit(map, "Control") != 0,
@@ -923,18 +925,18 @@ pub fn SeatInput(comptime client: type, comptime xkb: type) type {
                 const effective = xkb.xkb_state_serialize_mods(state, xkb.XKB_STATE_MODS_EFFECTIVE);
                 const locked = xkb.xkb_state_serialize_mods(state, xkb.XKB_STATE_MODS_LOCKED);
                 const map = p.map.?;
-                const core = coreModifiers(map, effective);
+                const effective_shortcuts = shortcutModifiers(map, effective);
                 p.modifiers = .{
-                    .shift = core.shift,
-                    .control = core.control,
-                    .alt = core.alt,
-                    .logo = core.logo,
+                    .shift = effective_shortcuts.shift,
+                    .control = effective_shortcuts.control,
+                    .alt = effective_shortcuts.alt,
+                    .logo = effective_shortcuts.logo,
                     .caps_lock = locked & modBit(map, "Lock") != 0,
                     .num_lock = locked & modBit(map, "Mod2") != 0,
                     .sources = if (p.extended_keyboard) .{
-                        .depressed = coreModifiers(map, xkb.xkb_state_serialize_mods(state, xkb.XKB_STATE_MODS_DEPRESSED)),
-                        .latched = coreModifiers(map, xkb.xkb_state_serialize_mods(state, xkb.XKB_STATE_MODS_LATCHED)),
-                        .locked = coreModifiers(map, locked),
+                        .depressed = shortcutModifiers(map, xkb.xkb_state_serialize_mods(state, xkb.XKB_STATE_MODS_DEPRESSED)),
+                        .latched = shortcutModifiers(map, xkb.xkb_state_serialize_mods(state, xkb.XKB_STATE_MODS_LATCHED)),
+                        .locked = shortcutModifiers(map, locked),
                     } else null,
                 };
                 p.refreshInherited();

@@ -38,18 +38,20 @@ pub fn inspect(bytes: []const u8, limits: image.Limits) image.Error!image.Geomet
     if (header != 12 and header != 40 and header != 56 and header != 108 and header != 124) return error.UnsupportedFormat;
     if (header > bytes.len - 14) return error.InvalidImage;
     var start = 14 + header;
-    const core = header == 12;
-    const width = if (core) @as(u32, u16le(bytes, 18)) else u32le(bytes, 18);
-    const signed_height: i32 = if (core) @intCast(u16le(bytes, 20)) else @bitCast(u32le(bytes, 22));
+    // zig-audit: acknowledge vague_name
+    // reason: BITMAPCOREHEADER is the specified 12-byte DIB header layout.
+    const bitmap_core_header = header == 12;
+    const width = if (bitmap_core_header) @as(u32, u16le(bytes, 18)) else u32le(bytes, 18);
+    const signed_height: i32 = if (bitmap_core_header) @intCast(u16le(bytes, 20)) else @bitCast(u32le(bytes, 22));
     if (width == 0 or width > std.math.maxInt(i32) or signed_height == 0 or signed_height == std.math.minInt(i32)) return error.InvalidImage;
     const height = @abs(signed_height);
     const geometry = try image.Geometry.init(width, height, limits);
-    const planes = u16le(bytes, if (core) 22 else 26);
-    const depth = u16le(bytes, if (core) 24 else 28);
+    const planes = u16le(bytes, if (bitmap_core_header) 22 else 26);
+    const depth = u16le(bytes, if (bitmap_core_header) 24 else 28);
     if (planes != 1) return error.InvalidImage;
     if (depth != 1 and depth != 4 and depth != 8 and depth != 16 and depth != 24 and depth != 32) return error.UnsupportedFormat;
-    if (core and (depth == 16 or depth == 32)) return error.UnsupportedFormat;
-    const compression = if (core) 0 else u32le(bytes, 30);
+    if (bitmap_core_header and (depth == 16 or depth == 32)) return error.UnsupportedFormat;
+    const compression = if (bitmap_core_header) 0 else u32le(bytes, 30);
     if (compression != 0 and compression != 3) return error.UnsupportedFormat;
     if (compression == 3) {
         if (depth != 16 and depth != 32) return error.InvalidImage;
@@ -66,11 +68,11 @@ pub fn inspect(bytes: []const u8, limits: image.Limits) image.Error!image.Geomet
     if (offset < start or offset > bytes.len) return error.InvalidImage;
     const gap = offset - start;
     if (depth <= 8) {
-        const entry_size: usize = if (core) 3 else 4;
+        const entry_size: usize = if (bitmap_core_header) 3 else 4;
         if (gap == 0 or gap % entry_size != 0) return error.InvalidImage;
         const entries = gap / entry_size;
         if (entries > (@as(usize, 1) << @as(u4, @intCast(depth)))) return error.InvalidImage;
-        if (!core) {
+        if (!bitmap_core_header) {
             const colors = u32le(bytes, 46);
             if (colors != 0 and colors != entries) return error.InvalidImage;
         }
@@ -78,7 +80,7 @@ pub fn inspect(bytes: []const u8, limits: image.Limits) image.Error!image.Geomet
     const row_bytes = ((@as(u64, width) * depth + 31) / 32) * 4;
     const pixel_bytes = row_bytes * height;
     if (pixel_bytes != bytes.len - offset) return error.InvalidImage;
-    if (!core) {
+    if (!bitmap_core_header) {
         const declared = u32le(bytes, 34);
         if (declared != 0 and declared != pixel_bytes) return error.InvalidImage;
     }

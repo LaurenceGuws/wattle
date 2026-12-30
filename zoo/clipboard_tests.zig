@@ -1692,11 +1692,11 @@ test "two selection channels share the seat but not offers, read jobs, sources o
         try t.expectEqual(@as(u32, 2), word(selection.payload[4..]));
         try t.expectEqual(p.length, p.offset);
 
-        // Primary withdrawal cannot clear core or cancel a core send.
-        const core_fd = try p.sendRequest(source, "text/plain");
-        defer proof.close(core_fd);
-        const core_send = (try ordinary.sendInterest(0)).?.id;
-        defer if (!ordinary_closed) cancelSend(ordinary, core_send);
+        // Primary withdrawal cannot clear the ordinary clipboard or cancel a clipboard send.
+        const clipboard_fd = try p.sendRequest(source, "text/plain");
+        defer proof.close(clipboard_fd);
+        const clipboard_send = (try ordinary.sendInterest(0)).?.id;
+        defer if (!ordinary_closed) cancelSend(ordinary, clipboard_send);
         var pipe: [2]wire.Fd = undefined;
         try t.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&pipe, .{ .CLOEXEC = true, .NONBLOCK = true })));
         defer proof.close(pipe[0]);
@@ -1708,7 +1708,7 @@ test "two selection channels share the seat but not offers, read jobs, sources o
         var primary_send_live = true;
         defer if (primary_send_live) primary.cancelSend(primary_send) catch |err| std.debug.panic("primary send retirement: {t}", .{err});
         try t.expectError(error.StaleSend, ordinary.cancelSend(primary_send));
-        try t.expectError(error.StaleSend, primary.cancelSend(core_send));
+        try t.expectError(error.StaleSend, primary.cancelSend(clipboard_send));
         try p.event(primary_device, &zwp.PrimarySelectionDeviceV1.interface, 1, &.{.{ .object = .null }});
         try p.event(ps, &zwp.PrimarySelectionSourceV1.interface, 1, &.{});
         try p.flushMetadata();
@@ -1745,7 +1745,7 @@ test "two selection channels share the seat but not offers, read jobs, sources o
         try t.expectEqualStrings("prim", bytes[0..4]);
         try verifyEof(pipe[0]);
         try t.expectEqual(@as(usize, 0), primary.retainedBytes());
-        try drainSend(ordinary, core_send, core_fd, "core");
+        try drainSend(ordinary, clipboard_send, clipboard_fd, "core");
 
         // Global removal revokes the removed channel, not the sibling's
         // delivered publication authority or existing source.
@@ -1827,8 +1827,8 @@ test "copy drop requires exact hover consent, selected action, real drop, EOF an
 
         const read = try clip.receive(ordinary, "text/plain", 0, bounds(4));
         defer cancelRead(clip, read);
-        var core_writer = try p.receiveFd(first, "text/plain");
-        defer if (core_writer >= 0) proof.close(core_writer);
+        var clipboard_writer = try p.receiveFd(first, "text/plain");
+        defer if (clipboard_writer >= 0) proof.close(clipboard_writer);
         try t.expectError(error.ReadBudget, clip.receiveDrop(drop.id, 0, bounds(9)));
         const allocs = account.allocations;
         const drag_read = try clip.receiveDrop(drop.id, 0, bounds(8));
@@ -1855,9 +1855,9 @@ test "copy drop requires exact hover consent, selected action, real drop, EOF an
         try t.expectError(error.StaleDrop, clip.finishDrop(drop.id));
         try t.expect((try clip.pendingDrop()) == null);
         try t.expectEqual(@as(usize, 4), clip.committedBytes());
-        try t.expectEqual(@as(usize, 4), linux.write(core_writer, "core", 4));
-        proof.close(core_writer);
-        core_writer = -1;
+        try t.expectEqual(@as(usize, 4), linux.write(clipboard_writer, "core", 4));
+        proof.close(clipboard_writer);
+        clipboard_writer = -1;
         try t.expectEqual(platform.transfer.Progress{ .bytes = 4 }, try clip.step(read, 3, true, &bytes));
         try t.expectEqualStrings("core", bytes[0..4]);
         try t.expectEqual(platform.transfer.Progress.complete, try clip.step(read, 4, true, &bytes));
@@ -2261,8 +2261,8 @@ test "outgoing copy source retains immutable representations and exact sends thr
         try t.expectError(error.StaleDragSource, clip.cancelDrag(id));
         const a = try p.sendRequest(selection, "text/plain");
         defer proof.close(a);
-        const core_send = (try clip.sendInterest(0)).?.id;
-        defer cancelSend(clip, core_send);
+        const clipboard_send = (try clip.sendInterest(0)).?.id;
+        defer cancelSend(clip, clipboard_send);
         const b = try p.sendRequest(new_source, "text/plain");
         defer proof.close(b);
         const drag_send = (try clip.sendInterest(1)).?.id;
@@ -2276,7 +2276,7 @@ test "outgoing copy source retains immutable representations and exact sends thr
         try t.expectEqual(@as(u64, 1), view.failed_sends);
         try t.expectEqual(@as(u8, 0), view.pending_sends);
         try t.expectEqual(@as(usize, 9), clip.retainedBytes());
-        try drainSend(clip, core_send, a, "clipboard");
+        try drainSend(clip, clipboard_send, a, "clipboard");
         try p.cancelSource(selection);
         try t.expectEqual(@as(usize, 0), clip.retainedBytes());
     }

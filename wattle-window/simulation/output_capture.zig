@@ -1,8 +1,8 @@
 //! Private compositor witness: one explicitly named output, two real copies.
 const std = @import("std");
 const linux = std.os.linux;
-const native = @import("zig-cpu");
-const Display = native.Window.Display;
+const cpu = @import("zig-cpu");
+const Display = cpu.Window.Display;
 
 fn drive(d: *Display, deadline: u64) !void {
     switch (try d.flushSome()) {
@@ -12,7 +12,7 @@ fn drive(d: *Display, deadline: u64) !void {
     var pending = true;
     defer if (pending) d.cancel(interest) catch |err| std.log.err("capture witness lease: {t}", .{err});
     var fds = [_]linux.pollfd{interest.poll};
-    switch (try native.wait.until(&fds, deadline)) {
+    switch (try cpu.wait.until(&fds, deadline)) {
         .timeout => return error.CaptureWitnessTimedOut,
         .interrupted => return,
         .ready => {},
@@ -27,7 +27,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len != 3) return error.ExpectedOutputAndCursorMode;
     const embedded = if (std.mem.eql(u8, args[2], "embedded")) true else if (std.mem.eql(u8, args[2], "hidden")) false else return error.ExpectedOutputAndCursorMode;
-    var domain = native.Domain.init(1);
+    var domain = cpu.Domain.init(1);
     defer domain.deinit() catch |err| std.log.err("capture witness domain: {t}", .{err});
     const display = try Display.open(init.gpa, &domain, init.environ_map, .{
         .surfaces = 1,
@@ -38,9 +38,9 @@ pub fn main(init: std.process.Init) !void {
         .output_capture = true,
     });
     defer display.destroy() catch |err| std.log.err("capture witness display: {t}", .{err});
-    var deadline = (try native.wait.nowNs()) + 4 * std.time.ns_per_s;
+    var deadline = (try cpu.wait.nowNs()) + 4 * std.time.ns_per_s;
     while (!display.ready()) try drive(display, deadline);
-    var output: ?native.Window.OutputId = null;
+    var output: ?cpu.Window.OutputId = null;
     for (display.outputSnapshot()) |slot| if (slot) |info| {
         if (std.mem.eql(u8, info.name, args[1])) {
             if (output != null) return error.AmbiguousOutput;
@@ -57,7 +57,7 @@ pub fn main(init: std.process.Init) !void {
         }
         try display.requestCapture();
         if (display.capturedPixels() != null) return error.PartialCaptureVisible;
-        deadline = (try native.wait.nowNs()) + 4 * std.time.ns_per_s;
+        deadline = (try cpu.wait.nowNs()) + 4 * std.time.ns_per_s;
         while (display.captureStatus() == .copying) try drive(display, deadline);
         const frame = display.capturedPixels() orelse return error.CaptureNotReady;
         const packed_rgb = frame.format == .bgr888;
@@ -76,7 +76,7 @@ pub fn main(init: std.process.Init) !void {
     try display.endCapture();
     const sync = display.syncs;
     try display.barrier();
-    deadline = (try native.wait.nowNs()) + 4 * std.time.ns_per_s;
+    deadline = (try cpu.wait.nowNs()) + 4 * std.time.ns_per_s;
     while (display.syncs == sync) try drive(display, deadline);
     if (display.captureStatus() != .idle or display.capturedPixels() != null) return error.RetiredCaptureVisible;
 }
