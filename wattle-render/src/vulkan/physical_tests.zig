@@ -16,6 +16,7 @@ test "physical operations mix with logical views and preserve their exact clippe
         .composite = true,
         .compute_tiles = compute,
         .rounded_geometry = true,
+        .group_extent = if (compute) null else .{ .width = 12, .height = 12 },
         .max_allocation_bytes = 4 * 1024 * 1024,
     });
     defer owner.deinit() catch |err| std.debug.panic("proof retirement: {t}", .{err});
@@ -201,6 +202,8 @@ test "physical operations mix with logical views and preserve their exact clippe
         try std.testing.expectEqualSlices(u8, &expected, &actual);
     }
 
+    try proveRoundedGroups(owner, image, rgba, cpu, target);
+
     // A replacement target cannot inherit completed-content readiness.
     // Retained textures keep their identity across the idle replacement.
     const size: render.Extent = .{ .width = 7, .height = 5 };
@@ -229,6 +232,93 @@ test "physical operations mix with logical views and preserve their exact clippe
     });
     try owner.capture(resized_target);
     try std.testing.expectEqualSlices(u8, &resized_expected, &resized_actual);
+}
+
+fn proveRoundedGroups(owner: *gpu.Renderer, texture: render.Texture, rgba: render.PixelView, reference: render.Target, actual: render.Target) !void {
+    const extent: render.Extent = .{ .width = reference.width_px, .height = reference.height_px };
+    const background: render.Rgb = .{ .red = 23, .green = 71, .blue = 103 };
+    const ink: render.Rgb = .{ .red = 219, .green = 32, .blue = 117 };
+    const region: render.Rect = .{ .x = 2, .y = 2, .width = 8, .height = 6 };
+    const clip: render.RoundedClip = .{ .bounds = .{ .x = -1, .y = 2, .width = 18, .height = 12 }, .radius = 5 };
+    const fill: gpu.Frame.PhysicalCommand = .{ .fill = .{ .rect = extent.bounds(), .color = ink } };
+    const sample: gpu.Frame.PhysicalCommand = .{ .sample = .{
+        .texture = texture,
+        .destination = .{ .physical_fractional = .{ .x = -0.25, .y = 0, .width = 20, .height = 17 } },
+        .filter = .linear,
+        .opacity = 173,
+    } };
+    const frame = try owner.begin(null);
+    try frame.clear(background);
+    if (compute) {
+        try std.testing.expectError(error.BackendUnavailable, frame.drawRoundedGroup(region, clip, &.{ fill, sample }));
+        try frame.abort();
+        return;
+    }
+    var invalid = sample;
+    invalid.sample.source = .{ .x = 2, .y = 0, .width = 2, .height = 2 };
+    try std.testing.expectError(error.InvalidSourceRegion, frame.drawRoundedGroup(region, clip, &.{ fill, invalid }));
+    try std.testing.expectError(error.GroupBudget, frame.drawRoundedGroup(extent.bounds(), .{ .bounds = extent.bounds(), .radius = 4 }, &.{fill}));
+    try frame.drawRoundedGroup(region, clip, &.{ fill, sample });
+    // A later draw still sees the rounded group in original painter order.
+    const overlay: gpu.Frame.PhysicalCommand = .{ .fill = .{ .rect = .{ .x = 8, .y = 5, .width = 2, .height = 2 }, .color = background } };
+    try frame.drawPhysical(overlay);
+    try std.testing.expectError(error.CommandBudget, frame.drawRoundedGroup(region, clip, &.{fill}));
+    const submission = try frame.submit();
+    try std.testing.expectError(error.GpuBusy, owner.capture(actual));
+    try submission.wait();
+
+    var layer_bytes: [19 * 17 * 4]u8 = undefined;
+    const layer_target = try render.Target.init(&layer_bytes, .{ .width_px = 19, .height_px = 17, .stride_bytes = 76, .max_bytes = layer_bytes.len });
+    try layer_target.clear(ink);
+    try (try render.Canvas.root(layer_target)).drawImage(rgba, .{ .destination = sample.sample.destination.physical_fractional, .filter = .linear, .opacity = 173 });
+    const view = try render.PixelView.init(&layer_bytes, .{ .extent = extent, .stride_bytes = 76, .max_bytes = layer_bytes.len, .format = .xrgb8888 });
+    const root = try render.Canvas.root(reference);
+    try reference.clear(background);
+    try root.drawImage(view, .{ .source = region, .destination = render.FractionalRect.fromRect(region), .filter = .nearest, .rounded_clip = clip });
+    try root.fillRect(overlay.fill.rect, background);
+    try owner.capture(actual);
+    try std.testing.expectEqualSlices(u8, reference.pixels, actual.pixels);
+
+    // Two half-alpha red layers over transparent black yield premultiplied
+    // R=A=191. Apply the original edge coverage to that value only once.
+    const red_layer: gpu.Frame.PhysicalCommand = .{ .sample = .{
+        .texture = texture,
+        .source = .{ .x = 0, .y = 0, .width = 1, .height = 1 },
+        .destination = .{ .physical = region },
+    } };
+    const transparent = try owner.begin(null);
+    try transparent.clear(background);
+    try transparent.drawRoundedGroup(region, clip, &.{ red_layer, red_layer });
+    try transparent.end();
+    const word: u32 = 0xbfbf0000;
+    const premultiplied = try render.PixelView.init(std.mem.asBytes(&word), .{ .extent = .{ .width = 1, .height = 1 }, .stride_bytes = 4, .max_bytes = 4, .format = .argb8888_premultiplied });
+    try reference.clear(background);
+    try root.drawImage(premultiplied, .{ .destination = render.FractionalRect.fromRect(region), .filter = .nearest, .rounded_clip = clip });
+    try owner.capture(actual);
+    try std.testing.expectEqualSlices(u8, reference.pixels, actual.pixels);
+
+    // The second group resides on a different atlas row. Neither group may
+    // sample the other's texels, including through the final curve.
+    const second: render.Rect = .{ .x = 12, .y = 10, .width = 5, .height = 5 };
+    const second_clip: render.RoundedClip = .{ .bounds = .{ .x = 10, .y = 8, .width = 9, .height = 9 }, .radius = 4 };
+    const second_fill: gpu.Frame.PhysicalCommand = .{ .fill = .{ .rect = second, .color = .{ .red = 5, .green = 233, .blue = 10 } } };
+    const pair = try owner.begin(null);
+    try pair.clear(background);
+    try pair.drawRoundedGroup(region, clip, &.{fill});
+    try std.testing.expectError(error.GroupBudget, pair.drawRoundedGroup(.{ .x = 10, .y = 9, .width = 7, .height = 7 }, .{ .bounds = extent.bounds(), .radius = 4 }, &.{second_fill}));
+    try pair.drawRoundedGroup(second, second_clip, &.{second_fill});
+    try pair.end();
+    try reference.clear(background);
+    for ([_]struct { area: render.Rect, curve: render.RoundedClip, color: render.Rgb }{
+        .{ .area = region, .curve = clip, .color = ink },
+        .{ .area = second, .curve = second_clip, .color = second_fill.fill.color },
+    }) |item| {
+        const pixel = item.color.word();
+        const source = try render.PixelView.init(std.mem.asBytes(&pixel), .{ .extent = .{ .width = 1, .height = 1 }, .stride_bytes = 4, .max_bytes = 4, .format = .xrgb8888 });
+        try root.drawImage(source, .{ .destination = render.FractionalRect.fromRect(item.area), .filter = .nearest, .rounded_clip = item.curve });
+    }
+    try owner.capture(actual);
+    try std.testing.expectEqualSlices(u8, reference.pixels, actual.pixels);
 }
 
 test "orthogonal raw crop orientations retain exact clipped sampling" {

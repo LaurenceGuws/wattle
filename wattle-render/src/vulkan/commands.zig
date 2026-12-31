@@ -37,6 +37,12 @@ pub const Prepared = union(enum) {
     fill: Fill,
     sample: PreparedSample,
     rounded: PreparedRounded,
+    group: PreparedGroup,
+};
+const PreparedGroup = struct {
+    rect: render.Rect,
+    layers: u32,
+    mapping: Mapping,
 };
 const PreparedRounded = struct {
     rect: render.Rect,

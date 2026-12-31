@@ -138,6 +138,28 @@ five coordinate words for a nonzero rounded radius in its existing bounded
 coordinate budget. Radius zero is a rectangular scissor. No additional draw
 or target is needed.
 
+Overlapping layers at a curved boundary use Vulkan raster
+`drawRoundedGroup(region, clip, layers)` on a live physical recording or frame.
+Reserve a bounded `Options.group_extent` at owner creation. Each group consumes
+one command plus its admitted physical fill and sample layers, and packs its
+visible region into the reusable premultiplied scratch image. Layer geometry
+remains in output coordinates; the renderer applies the region, preserves
+source mapping, and translates the admitted draws into scratch coordinates.
+Sample layers may have rectangular clips. The original rounded clip belongs
+to the group, so layer `rounded_clip` is refused. Draw ordinary portions and
+group regions in painter order, with each region painted once.
+
+The raster command buffer records a transparent scratch pass for all groups,
+an image dependency, then the normal output pass sampling each group's result
+through its original curve. Imported DMA-BUF layers use the same admitted
+source grants and exact submission fence. The scratch image is charged to
+`Info.image_bytes`; its capacity is reserved once and reused after retirement.
+`GroupBudget` refuses a region or aggregate packing that cannot fit, while
+`CommandBudget` and `MappingBudget` retain their normal meaning. Failed group
+admission restores the prior list. Ordinary frames skip the scratch pass.
+No host capture, upload, wait between passes, or second queue submission is
+required. The facility is explicit raster composite admission.
+
 No implicit fallback, application style or retained widget is added.
 
 ## Transparent raster preparation

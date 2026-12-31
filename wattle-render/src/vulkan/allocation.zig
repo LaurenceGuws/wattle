@@ -141,7 +141,7 @@ pub const Image = struct {
             .target => |options| if (compute)
                 @as(vk.VkImageUsageFlags, vk.VK_IMAGE_USAGE_STORAGE_BIT | vk.VK_IMAGE_USAGE_TRANSFER_SRC_BIT) | (if (options.sampled) @as(vk.VkImageUsageFlags, vk.VK_IMAGE_USAGE_SAMPLED_BIT) else 0)
             else
-                image_usage | (if (options.composite) @as(vk.VkImageUsageFlags, vk.VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) else 0),
+                image_usage | (if (options.composite) @as(vk.VkImageUsageFlags, vk.VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) else 0) | (if (options.sampled) @as(vk.VkImageUsageFlags, vk.VK_IMAGE_USAGE_SAMPLED_BIT) else 0),
             .texture => vk.VK_IMAGE_USAGE_SAMPLED_BIT | vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT,
         };
         const image_format: vk.VkFormat = switch (kind) {
@@ -237,7 +237,7 @@ pub const Image = struct {
         var view: vk.VkImageView = null;
         try checked(vk.vkCreateImageView(device.logical, &view_info, null, &view));
         self.view = view;
-        if (kind == .target and kind.target.sampled) {
+        if (kind == .target and kind.target.sampled and compute) {
             const sampled_usage: vk.VkImageViewUsageCreateInfo = .{
                 .sType = vk.VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
                 .usage = vk.VK_IMAGE_USAGE_SAMPLED_BIT,

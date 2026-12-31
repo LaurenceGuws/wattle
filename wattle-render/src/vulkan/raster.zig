@@ -33,6 +33,8 @@ pub const Raster = struct {
     set_layout: vk.VkDescriptorSetLayout = null,
     frame_layout: vk.VkDescriptorSetLayout = null,
     frame_set: vk.VkDescriptorSet = null,
+    group_frame_set: vk.VkDescriptorSet = null,
+    group_source_set: vk.VkDescriptorSet = null,
     pool: vk.VkDescriptorPool = null,
     layout: vk.VkPipelineLayout = null,
     pipelines: PipelineSet = .{},
@@ -52,9 +54,12 @@ pub const Raster = struct {
     };
 
     /// Create the pipelines and bounded descriptor owner.
-    pub fn init(device: vk.VkDevice, pass: vk.VkRenderPass, count: u32, composite: bool, mapped: bool, rounded_geometry: bool, imports: bool) Error!Raster {
+    pub fn init(device: vk.VkDevice, pass: vk.VkRenderPass, count: u32, composite: bool, mapped: bool, rounded_geometry: bool, imports: bool, group_view: vk.VkImageView) Error!Raster {
         var self: Raster = .{};
         errdefer self.deinit(device);
+        const groups: u32 = @intFromBool(group_view != null);
+        std.debug.assert(groups == 0 or composite);
+        const source_count = count + groups;
         const sampler_info: vk.VkSamplerCreateInfo = .{
             .sType = vk.VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
             .magFilter = vk.VK_FILTER_NEAREST,
@@ -99,17 +104,17 @@ pub const Raster = struct {
             self.frame_layout = frame_layout;
         }
         var sizes = [_]vk.VkDescriptorPoolSize{
-            .{ .type = vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = count },
-            .{ .type = vk.VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, .descriptorCount = 1 },
-            .{ .type = vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1 },
+            .{ .type = vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = source_count },
+            .{ .type = vk.VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, .descriptorCount = 1 + groups },
+            .{ .type = vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1 + groups },
         };
         if (mapped and !composite) sizes[1] = sizes[2];
         const pool_info: vk.VkDescriptorPoolCreateInfo = .{
             .sType = vk.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
             .flags = vk.VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
-            .maxSets = count + @as(u32, @intFromBool(shared)),
-            .poolSizeCount = @as(u32, @intFromBool(count != 0)) + @as(u32, @intFromBool(composite)) + @as(u32, @intFromBool(mapped)),
-            .pPoolSizes = if (count != 0) &sizes else &sizes[1],
+            .maxSets = source_count + @as(u32, @intFromBool(shared)) + groups,
+            .poolSizeCount = @as(u32, @intFromBool(source_count != 0)) + @as(u32, @intFromBool(composite)) + @as(u32, @intFromBool(mapped)),
+            .pPoolSizes = if (source_count != 0) &sizes else &sizes[1],
         };
         var pool: vk.VkDescriptorPool = null;
         try checked(vk.vkCreateDescriptorPool(device, &pool_info, null, &pool));
@@ -124,6 +129,7 @@ pub const Raster = struct {
             var set: vk.VkDescriptorSet = null;
             try checked(vk.vkAllocateDescriptorSets(device, &allocation, &set));
             self.frame_set = set;
+            if (groups != 0) try checked(vk.vkAllocateDescriptorSets(device, &allocation, &self.group_frame_set));
         }
         const range: vk.VkPushConstantRange = .{
             .stageFlags = vk.VK_SHADER_STAGE_FRAGMENT_BIT,
@@ -142,8 +148,12 @@ pub const Raster = struct {
         try checked(vk.vkCreatePipelineLayout(device, &layout_info, null, &layout));
         self.layout = layout;
         if (count != 0) self.pipelines.sample = try createPipeline(device, pass, layout, composite, mapped, false, false, false);
-        if (imports) self.pipelines.foreign = try createPipeline(device, pass, layout, composite, mapped, false, true, false);
+        if (imports or groups != 0) self.pipelines.foreign = try createPipeline(device, pass, layout, composite, mapped, false, true, false);
         if (rounded_geometry) self.pipelines.rounded = try createPipeline(device, pass, layout, true, false, true, false, false);
+        if (groups != 0) {
+            self.group_source_set = try self.allocateSet(device, group_view);
+            try self.admitAlpha(device, pass, mapped);
+        }
         return self;
     }
 
@@ -174,15 +184,25 @@ pub const Raster = struct {
         return set;
     }
 
-    // One destination/coordinate set belongs to the serialized command
-    // lane, not to each independently retained sampled texture.
+    // A frame set belongs to one attachment and its shared mapping table.
+    // The scratch pass has its own set so neither pass mutates a live binding.
     /// Bind the current target and mapping buffer.
     pub fn bindFrame(self: *const Raster, device: vk.VkDevice, prior: ?vk.VkImageView, coordinates: ?vk.VkDescriptorBufferInfo) void {
-        if (self.frame_set == null) return;
+        bindFrameSet(device, self.frame_set, prior, coordinates);
+    }
+
+    /// Bind the independently owned group attachment to the same mapping table.
+    pub fn bindGroupFrame(self: *const Raster, device: vk.VkDevice, prior: vk.VkImageView, coordinates: ?vk.VkDescriptorBufferInfo) void {
+        std.debug.assert(self.group_frame_set != null);
+        bindFrameSet(device, self.group_frame_set, prior, coordinates);
+    }
+
+    fn bindFrameSet(device: vk.VkDevice, set: vk.VkDescriptorSet, prior: ?vk.VkImageView, coordinates: ?vk.VkDescriptorBufferInfo) void {
+        if (set == null) return;
         const prior_info: vk.VkDescriptorImageInfo = .{ .imageView = prior orelse null, .imageLayout = vk.VK_IMAGE_LAYOUT_GENERAL };
         var writes = [_]vk.VkWriteDescriptorSet{
-            .{ .sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = self.frame_set, .dstBinding = 1, .descriptorCount = 1, .descriptorType = vk.VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, .pImageInfo = &prior_info },
-            .{ .sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = self.frame_set, .dstBinding = 2, .descriptorCount = 1, .descriptorType = vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = if (coordinates) |*info| info else null },
+            .{ .sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 1, .descriptorCount = 1, .descriptorType = vk.VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, .pImageInfo = &prior_info },
+            .{ .sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 2, .descriptorCount = 1, .descriptorType = vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = if (coordinates) |*info| info else null },
         };
         if (prior == null) writes[0] = writes[1];
         const count = @as(u32, @intFromBool(prior != null)) + @as(u32, @intFromBool(coordinates != null));
@@ -296,16 +316,22 @@ pub const Raster = struct {
     }
 
     /// Record the admitted painter-ordered operations.
-    pub fn record(self: *const Raster, command: vk.VkCommandBuffer, options: Options, extent: render.Extent, resources: []const ?Resource, commands: []const Prepared, alpha: bool) void {
+    pub fn record(self: *const Raster, command: vk.VkCommandBuffer, options: Options, extent: render.Extent, resources: []const ?Resource, commands: []const Prepared, alpha: bool, frame_set: vk.VkDescriptorSet) void {
         const pipelines = if (alpha) self.alpha_pipelines.? else self.pipelines;
         var overlap: render.CoverageGroup = .{};
         var bound_slot: ?u32 = null;
         var bound: enum { none, sample, foreign, rounded } = .none;
-        for (commands) |*operation| {
+        var index: usize = 0;
+        while (index < commands.len) {
+            const operation = &commands[index];
+            index += 1;
+            if (operation.* == .group) index += operation.group.layers;
+            std.debug.assert(index <= commands.len);
             const rect = switch (operation.*) {
                 .fill => |fill| fill.rect,
                 .sample => |sample| sample.rect,
                 .rounded => |shape| shape.rect,
+                .group => |group| group.rect,
             };
             // Leading clears/fills need only rasterization order. The first
             // sample must see all those writes. After that, track every
@@ -343,7 +369,7 @@ pub const Raster = struct {
             if (operation.* == .rounded) {
                 if (bound != .rounded) {
                     vk.vkCmdBindPipeline(command, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines.rounded);
-                    vk.vkCmdBindDescriptorSets(command, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, self.layout, 1, 1, &self.frame_set, 0, null);
+                    vk.vkCmdBindDescriptorSets(command, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, self.layout, 1, 1, &frame_set, 0, null);
                     bound = .rounded;
                     bound_slot = null;
                 }
@@ -351,22 +377,25 @@ pub const Raster = struct {
                 vk.vkCmdDraw(command, 3, 1, 0, 0);
                 continue;
             }
-            const sample = &operation.sample;
-            // Admission resolved the same live slot before recording.
-            const resource = &resources[sample.slot].?;
-            const pipeline = if (dmabuf_enabled and resource.foreign != null) pipelines.foreign else pipelines.sample;
-            const binding: @TypeOf(bound) = if (dmabuf_enabled and resource.foreign != null) .foreign else .sample;
+            // The scratch source has no registry slot.
+            const slot = if (operation.* == .group) std.math.maxInt(u32) else operation.sample.slot;
+            const resource = if (operation.* == .group) null else &resources[slot].?;
+            const source_set = if (resource) |source| source.set else self.group_source_set;
+            const mapping = if (operation.* == .group) &operation.group.mapping else &operation.sample.mapping;
+            const normalized = if (resource) |source| dmabuf_enabled and source.foreign != null else true;
+            const pipeline = if (normalized) pipelines.foreign else pipelines.sample;
+            const binding: @TypeOf(bound) = if (normalized) .foreign else .sample;
             if (bound != binding) {
                 vk.vkCmdBindPipeline(command, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
                 bound = binding;
             }
-            if (bound_slot != sample.slot) {
-                const sets = [_]vk.VkDescriptorSet{ resource.set, self.frame_set };
-                const count: u32 = if (bound_slot == null and self.frame_set != null) 2 else 1;
+            if (bound_slot != slot) {
+                const sets = [_]vk.VkDescriptorSet{ source_set, frame_set };
+                const count: u32 = if (bound_slot == null and frame_set != null) 2 else 1;
                 vk.vkCmdBindDescriptorSets(command, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, self.layout, 0, count, &sets, 0, null);
-                bound_slot = sample.slot;
+                bound_slot = slot;
             }
-            vk.vkCmdPushConstants(command, self.layout, vk.VK_SHADER_STAGE_FRAGMENT_BIT, 0, if (options.composite) @sizeOf(Mapping) else opaque_mapping_bytes, &sample.mapping);
+            vk.vkCmdPushConstants(command, self.layout, vk.VK_SHADER_STAGE_FRAGMENT_BIT, 0, if (options.composite) @sizeOf(Mapping) else opaque_mapping_bytes, mapping);
             vk.vkCmdDraw(command, 3, 1, 0, 0);
         }
     }

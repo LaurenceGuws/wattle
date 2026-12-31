@@ -22,7 +22,8 @@ const Raster = raster_executor.Raster;
 const Tiles = @import("compute.zig").Tiles;
 
 const timeout_ns = 5 * std.time.ns_per_s;
-const max_commands = 64 * 1024;
+/// Absolute command admission limit, including group layer commands.
+pub const max_commands = 64 * 1024;
 const max_sample_side = 8192;
 const max_textures = 4096;
 const max_targets = 64;
@@ -40,6 +41,7 @@ pub const Error = render.Error || std.mem.Allocator.Error || error{
     DedicatedAllocationRequired,
     MemoryBudget,
     CommandBudget,
+    GroupBudget,
     VulkanFailure,
     DeviceLost,
     DeviceMemoryExhausted,
@@ -244,7 +246,10 @@ pub const Options = struct {
     /// Admit direct sampling of completed, unselected compute targets.
     /// Each target reserves one descriptor in addition to max_textures.
     sample_targets: bool = false,
-    /// Maximum total physical fills and sampled draws per submission.
+    /// Bounded raster scratch for isolated sampled groups, reserved once.
+    /// Null admits no groups. Includes all groups in one recording.
+    group_extent: ?render.Extent = null,
+    /// Maximum total physical fills, sampled draws and group composites per submission.
     max_commands: usize,
     /// Maximum resident images, with one reusable transfer allocation.
     /// Zero selects a fill-only owner and no descriptor pool or pipeline.
@@ -412,7 +417,7 @@ pub const Info = struct {
     driver_version: u32,
     api_version: u32,
     queue_family: u32,
-    /// Aggregate actual allocation size of all independently owned targets.
+    /// Aggregate actual bytes of targets and reserved group scratch.
     image_bytes: u64,
     target_count: u32,
     export_bytes: u64,
@@ -903,6 +908,30 @@ const ActiveList = struct {
     sampled_targets: u64 = 0,
     // Indices into the bounded source list, not a second texture registry.
     imported_reads: u32 = 0,
+    group_space: GroupSpace = .{},
+};
+
+const GroupSpace = struct {
+    x: u32 = 0,
+    y: u32 = 0,
+    height: u32 = 0,
+
+    fn reserve(self: *GroupSpace, extent: render.Extent, width: u32, height: u32) Error!render.Rect {
+        std.debug.assert(width != 0 and height != 0);
+        if (width > extent.width or height > extent.height) return error.GroupBudget;
+        var next = self.*;
+        if (width > extent.width - next.x) {
+            next.x = 0;
+            next.y += next.height;
+            next.height = 0;
+        }
+        if (height > extent.height - next.y) return error.GroupBudget;
+        const rect: render.Rect = .{ .x = @intCast(next.x), .y = @intCast(next.y), .width = width, .height = height };
+        next.x += width;
+        next.height = @max(next.height, height);
+        self.* = next;
+        return rect;
+    }
 };
 
 const ForeignRead = struct {
@@ -1048,6 +1077,7 @@ const State = struct {
     next_target_generation: u64 = 2,
     target_bytes: u64 = 0,
     target_count: u32 = 0,
+    group_image: ?Image = null,
     pass: vk.VkRenderPass = null,
     preserve_pass: vk.VkRenderPass = null,
     transfer: Transfer = .{},
@@ -1269,6 +1299,10 @@ const State = struct {
         return if (self.texture_memory.capacity != 0) 1 else self.usage.textures;
     }
 
+    fn imageAllocationCount(self: *const State) u64 {
+        return self.textureAllocationCount() + self.target_count + self.export_count + @intFromBool(self.group_image != null);
+    }
+
     fn invalidateExportSource(self: *State, source: vk.VkImage) void {
         if (comptime dmabuf_enabled) {
             for (self.exports) |*slot| {
@@ -1315,7 +1349,7 @@ const State = struct {
         std.debug.assert(self.pending == .none);
         std.debug.assert(!self.wsiBusy());
         self.discardIdleImports();
-        const count = self.textureAllocationCount() + self.target_count + self.export_count + 2;
+        const count = self.imageAllocationCount() + 2;
         if (count > self.device.properties.limits.maxMemoryAllocationCount) return error.MemoryBudget;
         const budget = self.targetBudget();
         if (required > budget) return error.MemoryBudget;
@@ -1363,6 +1397,7 @@ const State = struct {
                 .range = @min(transfer.capacity, @as(u64, self.options.mapping_coordinates) * 4),
             } else null;
             self.sampling.bindFrame(self.device.logical, if (self.options.composite) view else null, coordinates);
+            if (replace_transfer) if (self.group_image) |image| self.sampling.bindGroupFrame(self.device.logical, image.view, coordinates);
         }
     }
 
@@ -1393,6 +1428,7 @@ const State = struct {
         self.allocator.free(self.axes);
         self.allocator.free(self.prepared);
         self.transfer.deinit(device);
+        if (self.group_image) |*image| image.deinit(device);
         if (self.initial_target) |*entry| entry.image.deinit(device);
         for (self.extra_targets) |*slot| {
             if (slot.*) |*entry| entry.image.deinit(device);
@@ -1843,6 +1879,14 @@ pub const Offscreen = opaque {
             if (options.mapping_coordinates == 0) return error.MappingUnavailable;
             if (options.max_textures > Tiles.image_slots - options.max_targets) return error.TextureLimit;
         }
+        if (options.group_extent) |size| {
+            if (options.compute_tiles) return error.BackendUnavailable;
+            if (!options.composite) return error.CompositeUnavailable;
+            if (options.max_textures == 0) return error.TextureUnavailable;
+            if (options.max_commands < 2) return error.CommandBudget;
+            try size.validate();
+            if (size.width > max_sample_side or size.height > max_sample_side) return error.InvalidExtent;
+        }
         if (options.rounded_geometry and !options.composite) return error.CompositeUnavailable;
         if (options.max_textures == 0) {
             if ((options.composite and !options.rounded_geometry) or options.max_texture_bytes != 0 or options.mapping_coordinates != 0) return error.TextureUnavailable;
@@ -1885,7 +1929,7 @@ pub const Offscreen = opaque {
         errdefer impl.deinit();
         const texture_allocations: u64 = if (options.texture_pool_bytes != 0) 1 else options.max_textures;
         const export_limit = if (options.dmabuf) |config| config.max_images else 0;
-        if (texture_allocations + options.max_targets + 1 + export_limit > impl.device.properties.limits.maxMemoryAllocationCount) return error.TextureLimit;
+        if (texture_allocations + options.max_targets + 1 + export_limit + @as(u32, @intFromBool(options.group_extent != null)) > impl.device.properties.limits.maxMemoryAllocationCount) return error.TextureLimit;
         if (dmabuf_enabled and export_limit != 0) {
             impl.exports = try allocator.alloc(?export_image.Image, export_limit);
             @memset(impl.exports, null);
@@ -1919,15 +1963,20 @@ pub const Offscreen = opaque {
             impl.pass = try Image.createPass(impl.device.logical, options.composite, false);
             impl.preserve_pass = try Image.createPass(impl.device.logical, options.composite, true);
             try impl.target().image.createFramebuffer(impl.device.logical, extent, impl.pass);
+            if (options.group_extent) |size| {
+                impl.group_image = try Image.init(&impl.device, size, initial_budget - impl.target_bytes, .{ .target = .{ .composite = true, .sampled = true } }, false, null);
+                try impl.group_image.?.createFramebuffer(impl.device.logical, size, impl.pass);
+                impl.target_bytes += impl.group_image.?.bytes;
+            }
         }
         impl.transfer_limit = transfer_limit;
-        impl.transfer = try Transfer.init(&impl.device, transfer_bytes, initial_budget - impl.target().image.bytes, mapping_bytes != 0 or options.compute_tiles);
+        impl.transfer = try Transfer.init(&impl.device, transfer_bytes, initial_budget - impl.target_bytes, mapping_bytes != 0 or options.compute_tiles);
         if (compute_enabled and options.compute_tiles) {
             const sampled_images = @max(1, options.max_textures + if (options.sample_targets) options.max_targets else 0);
             impl.tiles = try Tiles.init(allocator, &impl.device, impl.target().image.view, impl.transfer, tile_bytes / 4, options.overlap_upload_bytes, sampled_images, options.rounded_geometry);
             if (axis_capacity != 0) impl.tiles.centres = try allocator.alloc(f64, 2 * 4096);
         } else if (options.max_textures != 0 or options.rounded_geometry) {
-            impl.sampling = try Raster.init(impl.device.logical, impl.pass, options.max_textures, options.composite, mapping_bytes != 0, options.rounded_geometry, if (options.dmabuf) |config| config.max_imports != 0 else false);
+            impl.sampling = try Raster.init(impl.device.logical, impl.pass, options.max_textures, options.composite, mapping_bytes != 0, options.rounded_geometry, if (options.dmabuf) |config| config.max_imports != 0 else false, if (impl.group_image) |image| image.view else null);
             impl.bindTarget(impl.target().image.view, impl.transfer, true);
         }
         const pool_info: vk.VkCommandPoolCreateInfo = .{
@@ -2040,7 +2089,7 @@ pub const Offscreen = opaque {
         if (impl.next_target_generation == std.math.maxInt(u64)) return error.IdentityExhausted;
         const bytes = try impl.targetPayload(size);
         try impl.checkTargetCapacity(size, bytes);
-        if (impl.textureAllocationCount() + impl.target_count + impl.export_count + 2 > impl.device.properties.limits.maxMemoryAllocationCount)
+        if (impl.imageAllocationCount() + 2 > impl.device.properties.limits.maxMemoryAllocationCount)
             return error.MemoryBudget;
         impl.discardIdleImports();
         const budget = impl.targetBudget();
@@ -2127,7 +2176,7 @@ pub const Offscreen = opaque {
         const capacity = @min(limit, @max(impl.transfer.capacity, transferInitialCapacity(impl.options, limit)));
         if (compute and limit > impl.device.properties.limits.maxStorageBufferRange) return error.MappingBudget;
         const replace_transfer = !fixed and capacity != impl.transfer.capacity;
-        const allocation_count = impl.textureAllocationCount() + impl.target_count + impl.export_count + 2 + @intFromBool(replace_transfer);
+        const allocation_count = impl.imageAllocationCount() + 2 + @intFromBool(replace_transfer);
         if (allocation_count > impl.device.properties.limits.maxMemoryAllocationCount) return error.MemoryBudget;
         impl.discardIdleImports();
         const budget = impl.targetBudget();
@@ -2267,7 +2316,7 @@ pub const Offscreen = opaque {
         // Charge the temporary memory object against the same actual
         // aggregate budget, including idle bindings and the transfer
         // allocation. No slot limit, eviction, wait or grant is involved.
-        const allocations = impl.textureAllocationCount() + impl.idle_import_count + impl.target_count + impl.export_count + 2;
+        const allocations = impl.imageAllocationCount() + impl.idle_import_count + 2;
         if (bytes > impl.targetBudget() or allocations > impl.device.properties.limits.maxMemoryAllocationCount) return error.MemoryBudget;
         var image = Image.importDmaBuf(&impl.device, layout, bytes) catch |err| {
             if (err == error.DeviceLost) impl.failed = true;
@@ -2792,7 +2841,7 @@ pub const Offscreen = opaque {
         if (impl.export_count == impl.exports.len) return error.ExportLimit;
         if (impl.next_export_generation == std.math.maxInt(u64)) return error.IdentityExhausted;
         if (writer == .copy and imported == null and !try self.supportsExport(size, modifier)) return error.FormatUnavailable;
-        if (impl.textureAllocationCount() + impl.target_count + impl.export_count + 2 > impl.device.properties.limits.maxMemoryAllocationCount) return error.MemoryBudget;
+        if (impl.imageAllocationCount() + 2 > impl.device.properties.limits.maxMemoryAllocationCount) return error.MemoryBudget;
         const slot: u32 = for (impl.exports, 0..) |entry, i| {
             if (entry == null) break @intCast(i);
         } else return error.ExportLimit;
@@ -3231,6 +3280,7 @@ pub const Recording = struct {
         impl.list.?.upload = null;
         impl.list.?.sampled_targets = 0;
         impl.list.?.imported_reads = 0;
+        impl.list.?.group_space = .{};
     }
 
     /// Clear to transparent black, only on an explicit ARGB export.
@@ -3257,6 +3307,7 @@ pub const Recording = struct {
         impl.list.?.upload = null;
         impl.list.?.sampled_targets = 0;
         impl.list.?.imported_reads = 0;
+        impl.list.?.group_space = .{};
     }
 
     /// Admit a command already expressed in physical target coordinates.
@@ -3271,6 +3322,73 @@ pub const Recording = struct {
                 try impl.admitSample(.texture, value, null);
             },
         }
+    }
+
+    /// Composite painter-ordered physical layers inside one region, then
+    /// sample their premultiplied result through the original curve once.
+    /// Admission is atomic and consumes one command plus visible layers.
+    pub fn drawRoundedGroup(self: Recording, region: render.Rect, clip: render.RoundedClip, layers: []const Command) Error!void {
+        const impl = try self.writable();
+        const extent = impl.options.group_extent orelse return error.BackendUnavailable;
+        const active = &impl.list.?;
+        try region.validate();
+        const projected = try clip.project(active.extent);
+        const visible = if (projected) |p| p.visible.intersect(region) else null;
+        if (layers.len > impl.options.max_commands) return error.CommandBudget;
+        if (layers.len == 0) return;
+        const before = active.*;
+        errdefer active.* = before;
+        const first = if (visible != null) try impl.reserveCommand() else active.used;
+        const bounds = visible orelse render.Rect{ .x = 0, .y = 0, .width = 0, .height = 0 };
+        for (layers) |layer| switch (layer) {
+            .fill => |fill| {
+                try fill.rect.validate();
+                if (fill.rect.intersect(bounds)) |rect| try impl.admitFill(.{ .rect = rect, .color = fill.color });
+            },
+            .sample => |value| {
+                if (value.destination == .logical or value.rounded_clip != null) return error.InvalidGeometry;
+                var clipped_sample = value;
+                if (clipped_sample.clip) |scissor| {
+                    try scissor.validate();
+                    clipped_sample.clip = bounds.intersect(scissor) orelse .{ .x = 0, .y = 0, .width = 0, .height = 0 };
+                } else clipped_sample.clip = bounds;
+                try impl.admitSample(.texture, clipped_sample, null);
+            },
+        };
+        if (visible == null or active.used == first + 1) {
+            active.* = before;
+            return;
+        }
+        const shape = projected.?.shape;
+        const placement = try active.group_space.reserve(extent, bounds.width, bounds.height);
+        const shift: render.Rect = .{ .x = placement.x - bounds.x, .y = placement.y - bounds.y, .width = 0, .height = 0 };
+        for (impl.prepared[first + 1 .. active.used]) |*operation| {
+            switch (operation.*) {
+                .fill => |*fill| fill.rect = try fill.rect.translated(shift),
+                .sample => |*entry| {
+                    entry.rect = try entry.rect.translated(shift);
+                    entry.mapping.destination[0] = std.math.add(i32, entry.mapping.destination[0], shift.x) catch return error.InvalidGeometry;
+                    entry.mapping.destination[1] = std.math.add(i32, entry.mapping.destination[1], shift.y) catch return error.InvalidGeometry;
+                },
+                // zig-audit: acknowledge unreachable
+                // reason: Only physical fill and sample layers are admitted above.
+                .rounded, .group => unreachable,
+            }
+        }
+        impl.prepared[first] = .{ .group = .{
+            .rect = bounds,
+            .layers = @intCast(active.used - first - 1),
+            .mapping = .{
+                .source = .{ placement.x, placement.y, @intCast(placement.width), @intCast(placement.height) },
+                .destination = .{ bounds.x, bounds.y, @intCast(bounds.width), @intCast(bounds.height) },
+                .linear_filter = 0,
+                .source_format = 3,
+                .opacity = 255,
+                .tint = 0xffffff,
+                .clip_bounds = .{ shape.bounds.x, shape.bounds.y, @intCast(shape.bounds.width), @intCast(shape.bounds.height) },
+                .clip_radius = shape.rx,
+            },
+        } };
     }
 
     /// Project and admit a logical fill without a second validation pass.
@@ -3537,6 +3655,40 @@ pub const Recording = struct {
         }
         impl.recordCold(coordinate_bytes);
         impl.transitionImportedReads(true);
+        if (active.group_space.height != 0) {
+            const group = impl.group_image.?;
+            const size = impl.options.group_extent.?;
+            const transparent = std.mem.zeroes(vk.VkClearValue);
+            const group_begin: vk.VkRenderPassBeginInfo = .{
+                .sType = vk.VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                .renderPass = impl.pass,
+                .framebuffer = group.framebuffer,
+                .renderArea = .{ .extent = .{ .width = size.width, .height = active.group_space.y + active.group_space.height } },
+                .clearValueCount = 1,
+                .pClearValues = &transparent,
+            };
+            vk.vkCmdBeginRenderPass(impl.command, &group_begin, vk.VK_SUBPASS_CONTENTS_INLINE);
+            var index: usize = 0;
+            while (index < commands.len) : (index += 1) {
+                if (commands[index] != .group) continue;
+                const end = index + 1 + commands[index].group.layers;
+                impl.sampling.record(impl.command, impl.options, size, impl.resources.slots, commands[index + 1 .. end], true, impl.sampling.group_frame_set);
+                index = end - 1;
+            }
+            vk.vkCmdEndRenderPass(impl.command);
+            const barrier: vk.VkImageMemoryBarrier = .{
+                .sType = vk.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .srcAccessMask = vk.VK_ACCESS_MEMORY_WRITE_BIT,
+                .dstAccessMask = vk.VK_ACCESS_SHADER_READ_BIT,
+                .oldLayout = vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                .newLayout = vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                .srcQueueFamilyIndex = vk.VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = vk.VK_QUEUE_FAMILY_IGNORED,
+                .image = group.handle,
+                .subresourceRange = .{ .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1 },
+            };
+            vk.vkCmdPipelineBarrier(impl.command, vk.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, vk.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, null, 0, null, 1, &barrier);
+        }
         const extent = active.extent;
         const alpha = if (destination) |entry| entry.info.format == .argb8888_premultiplied else false;
         const clear_value = if (load == .clear) raster_executor.clearColor(load.clear, alpha and !active.transparent) else std.mem.zeroes(vk.VkClearValue);
@@ -3549,7 +3701,7 @@ pub const Recording = struct {
             .pClearValues = if (load == .clear) &clear_value else null,
         };
         vk.vkCmdBeginRenderPass(impl.command, &begin, vk.VK_SUBPASS_CONTENTS_INLINE);
-        impl.sampling.record(impl.command, impl.options, extent, impl.resources.slots, commands, alpha);
+        impl.sampling.record(impl.command, impl.options, extent, impl.resources.slots, commands, alpha, impl.sampling.frame_set);
         vk.vkCmdEndRenderPass(impl.command);
         impl.transitionImportedReads(false);
         if (destination) |entry| entry.releaseRender(impl.command, impl.device.family);
@@ -3981,6 +4133,7 @@ fn proveForeignGrant(compute: bool) !void {
         .max_texture_bytes = 4,
         .composite = true,
         .rounded_geometry = true,
+        .group_extent = if (compute) null else .{ .width = 24, .height = 18 },
         .mapping_coordinates = 128,
         .dmabuf = admission.config,
     });
@@ -3994,10 +4147,15 @@ fn proveForeignGrant(compute: bool) !void {
         .max_textures = 2,
         .max_texture_bytes = 64 * 48 * 4,
         .composite = true,
+        .group_extent = .{ .width = 16, .height = 16 },
         .mapping_coordinates = 128,
         .dmabuf = config,
     });
     defer consumer.deinit() catch |err| std.debug.panic("reader proof retirement: {t}", .{err});
+    if (producer.state().group_image) |group| {
+        try std.testing.expectEqual(producer.state().target().image.bytes + group.bytes, producer.info().image_bytes);
+        std.debug.print("raster groups: producer atlas 24x18 actual={d} bytes; reader atlas 16x16 actual={d} bytes\n", .{ group.bytes, consumer.state().group_image.?.bytes });
+    }
     var choices: [256]u64 = undefined;
     const chosen = for (try producer.renderExportModifiers(.xrgb8888, extent, &choices)) |candidate| {
         if (try consumer.supportsImport(.xrgb8888, extent, candidate)) break candidate;
@@ -4185,7 +4343,14 @@ fn proveForeignGrant(compute: bool) !void {
         .opacity = 173,
         .rounded_clip = .{ .bounds = .{ .x = 38, .y = 28, .width = 26, .height = 20 }, .radius = 8 },
     };
-    try next.sample(fringe_texture, try render.Geometry.root(extent, null), curve, .{ .red = 255, .green = 255, .blue = 255 }, false);
+    if (compute) {
+        try next.sample(fringe_texture, try render.Geometry.root(extent, null), curve, .{ .red = 255, .green = 255, .blue = 255 }, false);
+    } else {
+        try next.drawRoundedGroup(fringe, curve.rounded_clip.?, &.{
+            .{ .fill = .{ .rect = fringe, .color = green } },
+            .{ .sample = .{ .texture = fringe_texture, .destination = .{ .physical_fractional = .{ .x = 39.75, .y = 29.75, .width = 24.5, .height = 18.5 } }, .filter = .linear, .opacity = 173 } },
+        });
+    }
     try std.testing.expectError(error.ExportReleaseRequired, next.submitExport(id, null));
     const reused = try next.submitExport(id, .{ .write = write, .fd = -1 });
     const second = try producer.exportCompletion(reused);
@@ -4202,25 +4367,48 @@ fn proveForeignGrant(compute: bool) !void {
     try std.testing.expectEqual(original, (try consumer.state().resources.lookup(fresh)).image.handle);
     try std.testing.expectEqual(@as(u64, 0), consumer.info().idle_import_bytes);
     try std.testing.expectError(error.StaleTexture, consumer.releaseImportedTexture(texture));
-    var fresh_sample = sample;
-    fresh_sample.sample.texture = fresh;
-    try consumer.draw(red, &.{fresh_sample});
-    try consumer.readback(target);
     var expected: [pixels.len]u8 = undefined;
     const reference = try render.Target.init(&expected, .{ .width_px = extent.width, .height_px = extent.height, .stride_bytes = extent.width * 4, .max_bytes = expected.len });
     try reference.clear(green);
     const fringe_view = try render.PixelView.init(&.{ 7, 181, 93, 128 }, .{ .extent = .{ .width = 1, .height = 1 }, .stride_bytes = 4, .max_bytes = 4, .format = .rgba8 });
-    try (try render.Canvas.root(reference)).drawImage(fringe_view, curve);
-    try std.testing.expectEqualSlices(u8, &expected, &pixels);
-
-    // Raster sampling of a foreign backing shares the same physical clip.
+    const reference_canvas = try render.Canvas.root(reference);
+    if (compute) {
+        try reference_canvas.drawImage(fringe_view, curve);
+    } else {
+        var blended_bytes: [4]u8 = undefined;
+        const blended = try render.Target.init(&blended_bytes, .{ .width_px = 1, .height_px = 1, .stride_bytes = 4, .max_bytes = 4 });
+        try blended.clear(green);
+        try (try render.Canvas.root(blended)).drawImage(fringe_view, .{ .destination = .{ .x = 0, .y = 0, .width = 1, .height = 1 }, .filter = .linear, .opacity = 173 });
+        const view = try render.PixelView.init(&blended_bytes, .{ .extent = .{ .width = 1, .height = 1 }, .stride_bytes = 4, .max_bytes = 4, .format = .xrgb8888 });
+        var clipped = curve;
+        clipped.opacity = 255;
+        try reference_canvas.drawImage(view, clipped);
+    }
+    var fresh_sample = sample;
+    fresh_sample.sample.texture = fresh;
     const imported_clip: render.RoundedClip = .{ .bounds = extent.bounds(), .radius = 9 };
-    fresh_sample.sample.rounded_clip = imported_clip;
-    try consumer.draw(red, &.{fresh_sample});
+    const group_region: render.Rect = .{ .x = 0, .y = 0, .width = 12, .height = 12 };
+    const grouped = try consumer.beginList();
+    try grouped.clear(red);
+    try grouped.drawRoundedGroup(group_region, imported_clip, &.{ fresh_sample, fresh_sample });
+    try grouped.submit();
+    try std.testing.expectError(error.GpuBusy, consumer.releaseImportedTexture(fresh));
+    try consumer.wait();
     try consumer.readback(target);
     const imported_view = try render.PixelView.init(&expected, .{ .extent = extent, .stride_bytes = extent.width * 4, .max_bytes = expected.len, .format = .xrgb8888 });
     var clipped_pixels: [pixels.len]u8 = undefined;
     const clipped_target = try render.Target.init(&clipped_pixels, .{ .width_px = extent.width, .height_px = extent.height, .stride_bytes = extent.width * 4, .max_bytes = clipped_pixels.len });
+    try clipped_target.clear(red);
+    try (try (try render.Canvas.root(clipped_target)).child(group_region)).drawImage(imported_view, .{ .destination = render.FractionalRect.fromRect(extent.bounds()), .filter = .nearest, .rounded_clip = imported_clip });
+    try std.testing.expectEqualSlices(u8, &clipped_pixels, &pixels);
+    try consumer.draw(red, &.{fresh_sample});
+    try consumer.readback(target);
+    try std.testing.expectEqualSlices(u8, &expected, &pixels);
+
+    // Raster sampling of a foreign backing shares the same physical clip.
+    fresh_sample.sample.rounded_clip = imported_clip;
+    try consumer.draw(red, &.{fresh_sample});
+    try consumer.readback(target);
     try clipped_target.clear(red);
     try (try render.Canvas.root(clipped_target)).drawImage(imported_view, .{ .destination = render.FractionalRect.fromRect(extent.bounds()), .filter = .nearest, .rounded_clip = imported_clip });
     try std.testing.expectEqualSlices(u8, &clipped_pixels, &pixels);
@@ -4880,7 +5068,9 @@ test "typed ARGB export preserves premultiplication across actual external reads
     };
     const producer = try Offscreen.init(std.testing.allocator, options);
     defer producer.deinit() catch |err| std.debug.panic("alpha producer retirement: {t}", .{err});
-    const consumer = try Offscreen.init(std.testing.allocator, options);
+    var reader_options = options;
+    reader_options.group_extent = .{ .width = 12, .height = 12 };
+    const consumer = try Offscreen.init(std.testing.allocator, reader_options);
     defer consumer.deinit() catch |err| std.debug.panic("alpha reader retirement: {t}", .{err});
     const format_: DmaBufFormat = .argb8888_premultiplied;
     // Compare the complete actual driver table against exact typed admission.
@@ -5064,6 +5254,27 @@ test "typed ARGB export preserves premultiplication across actual external reads
                 for (rgb, 0..) |channel, i| expected[i] = @intCast(channel + (bg * (255 - a) + 127) / 255);
                 try std.testing.expectEqualSlices(u8, &expected, bytes[(y * 64 + x) * 4 ..][0..4]);
             };
+        }
+        if (round == 0) {
+            const region: render.Rect = .{ .x = 0, .y = 0, .width = 12, .height = 12 };
+            const clip: render.RoundedClip = .{ .bounds = .{ .x = 0, .y = 0, .width = 16, .height = 16 }, .radius = 5 };
+            const parent: render.Rgb = .{ .red = 64, .green = 128, .blue = 191 };
+            const grouped = try consumer.beginList();
+            try grouped.clear(black);
+            try grouped.drawRoundedGroup(region, clip, &.{ .{ .fill = .{ .rect = region, .color = parent } }, sample });
+            try grouped.submit();
+            try std.testing.expectError(error.GpuBusy, consumer.releaseImportedTexture(imported));
+            try consumer.wait();
+            try consumer.readback(target);
+            // The imported child is premultiplied red 192/255. Blend it
+            // over the opaque parent before applying the corner coverage.
+            const word: u32 = 0x00d0202f;
+            const view = try render.PixelView.init(std.mem.asBytes(&word), .{ .extent = .{ .width = 1, .height = 1 }, .stride_bytes = 4, .max_bytes = 4, .format = .xrgb8888 });
+            var expected: [bytes.len]u8 = undefined;
+            const reference = try render.Target.init(&expected, .{ .width_px = 64, .height_px = 48, .stride_bytes = 64 * 4, .max_bytes = expected.len });
+            try reference.clear(black);
+            try (try render.Canvas.root(reference)).drawImage(view, .{ .destination = render.FractionalRect.fromRect(region), .filter = .nearest, .rounded_clip = clip });
+            try std.testing.expectEqualSlices(u8, &expected, &bytes);
         }
     }
     try producer.destroyExport(id, release);

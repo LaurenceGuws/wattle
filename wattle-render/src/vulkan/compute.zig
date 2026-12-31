@@ -263,6 +263,9 @@ pub const Tiles = struct {
                     record[16..20].* = @bitCast(m.clip_bounds);
                 } else std.debug.assert(m.clip_radius == 0);
             },
+            // zig-audit: acknowledge unreachable
+            // reason: Group admission is restricted to the raster executor.
+            .group => unreachable,
         }
     }
 

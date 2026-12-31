@@ -138,7 +138,7 @@ pub const Renderer = opaque {
 
     /// Reserve command and retirement storage once. No display or CPU target.
     pub fn init(allocator: std.mem.Allocator, options: vulkan.Options) vulkan.Error!*Renderer {
-        if (!options.composite or (options.mapping_coordinates == 0 and !options.rounded_geometry)) return error.MappingUnavailable;
+        if (!options.composite or (options.mapping_coordinates == 0 and !options.rounded_geometry and options.group_extent == null)) return error.MappingUnavailable;
         const gpu = try vulkan.Offscreen.init(allocator, options);
         errdefer gpu.deinit() catch |err| std.debug.panic("constructor retirement: {t}", .{err});
         const impl = try allocator.create(State);
@@ -657,6 +657,14 @@ pub const Frame = struct {
         const impl = try self.recording();
         if (operation == .sample) try impl.checkRevocation(operation.sample.texture);
         try impl.active.?.list.?.drawPhysical(operation);
+    }
+
+    /// Record a bounded isolated layer group and its original physical curve.
+    pub fn drawRoundedGroup(self: Frame, region: render.Rect, clip: render.RoundedClip, layers: []const PhysicalCommand) vulkan.Error!void {
+        const impl = try self.recording();
+        if (layers.len > vulkan.max_commands) return error.CommandBudget;
+        for (layers) |layer| if (layer == .sample) try impl.checkRevocation(layer.sample.texture);
+        try impl.active.?.list.?.drawRoundedGroup(region, clip, layers);
     }
 
     /// Stage one whole-image update for this frame, copied immediately.
