@@ -113,6 +113,8 @@ pub const Sample = struct {
     destination: FractionalRect,
     filter: Filter,
     opacity: u8 = 255,
+    /// Target-relative physical clip independent of the canvas viewport.
+    rounded_clip: ?render.RoundedClip = null,
 };
 
 /// One nearest, unscaled alpha crop. Destination size is the crop size.

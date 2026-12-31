@@ -76,8 +76,7 @@ void main() {
 #ifdef WATTLE_COMPOSITE
     uint opacity = mapping.opacity;
     if (mapping.clip_radius != 0u) {
-        uint coverage = roundFill(ivec2(gl_FragCoord.xy), mapping.clip_bounds, uvec2(mapping.clip_radius), 0u);
-        opacity = (opacity * coverage + 32u) / 64u;
+        opacity = roundOpacity(ivec2(gl_FragCoord.xy), mapping.clip_bounds, mapping.clip_radius, opacity);
     }
 #endif
 #ifdef WATTLE_MAPPED

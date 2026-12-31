@@ -259,7 +259,7 @@ pub const Options = struct {
     /// owner does not acquire the extra descriptor or composite pipeline.
     composite: bool = false,
     /// Explicit analytic rounded geometry, using the same coverage and
-    /// one-round source-over contract as CPU. No mask texture required.
+    /// one-round source-over contract as CPU. Also admits compute sample clips.
     rounded_geometry: bool = false,
     /// Bound total Q16 row/column entries in one mapped submission.
     /// Zero selects only the physical integer path.
@@ -388,9 +388,9 @@ pub const Sample = struct {
     transform: SourceTransform = .normal,
     destination: Destination,
     clip: ?render.Rect = null,
-    /// Raster composite only. Full physical bounds before scissoring; radius
+    /// Composite sampling. Full physical bounds before scissoring; radius
     /// clamps to half the shorter side. Coverage scales this sample's opacity.
-    rounded_clip: ?struct { bounds: render.Rect, radius: u32 } = null,
+    rounded_clip: ?render.RoundedClip = null,
     filter: render.Filter = .nearest,
     opacity: u8 = 255,
     /// Tint for alpha8 coverage; ignored by colour textures.
@@ -1455,6 +1455,7 @@ const State = struct {
         source: ?render.Rect,
         destination: Destination,
         clip: ?render.Rect = null,
+        rounded_clip: ?render.RoundedClip = null,
         filter: render.Filter,
         opacity: u8,
         tint: render.Rgb = .{ .red = 255, .green = 255, .blue = 255 },
@@ -1476,12 +1477,11 @@ const State = struct {
         }
         if (!self.options.composite and sample.opacity != 255) return error.CompositeUnavailable;
         if (sample.clip) |clip| try clip.validate();
-        const rounded_clip = if (kind == .texture) sample.rounded_clip else null;
-        if (rounded_clip) |clip| {
+        const rounded_clip = if (sample.rounded_clip) |clip| blk: {
             if (!self.options.composite) return error.CompositeUnavailable;
-            if (self.options.compute_tiles) return error.BackendUnavailable;
-            try clip.bounds.validate();
-        }
+            if (self.options.compute_tiles and !self.options.rounded_geometry) return error.BackendUnavailable;
+            break :blk try clip.project(self.list.?.extent);
+        } else null;
         const transform: SourceTransform = if (kind == .texture) sample.transform else .normal;
         const fractional_source = if (kind == .texture) sample.fractional_source else null;
         const normalized: ?FractionalCrop = if (fractional_source) |region| blk: {
@@ -1567,17 +1567,12 @@ const State = struct {
                 }
             },
         }
-        if (rounded_clip) |clip| {
-            const extent = self.list.?.extent;
-            const root = try render.Geometry.root(extent, null);
-            const rounded = (try root.roundedProjection(extent, render.FractionalRect.fromRect(clip.bounds), .{
-                .radius = @floatFromInt(clip.radius),
-                .color = .{ .red = 0, .green = 0, .blue = 0 },
-            })) orelse return;
+        if (sample.rounded_clip != null) {
+            const rounded = rounded_clip orelse return;
             entry.rect = entry.rect.intersect(rounded.visible) orelse return;
             const box = rounded.shape.bounds;
             entry.mapping.clip_bounds = .{ box.x, box.y, @intCast(box.width), @intCast(box.height) };
-            entry.mapping.clip_radius = @min(rounded.shape.rx, rounded.shape.ry);
+            entry.mapping.clip_radius = rounded.shape.rx;
         }
         if (sample.opacity == 0) return;
         const command = try self.reserveCommand();
@@ -1610,6 +1605,7 @@ const State = struct {
             }
         }
         self.putCommand(command, .{ .sample = entry });
+        if (entry.mapping.clip_radius != 0) self.list.?.has_rounding = true;
         if (kind == .target) self.list.?.sampled_targets |= @as(u64, 1) << @as(u6, @intCast(resource.slot));
         if (comptime dmabuf_enabled and kind == .texture) {
             if (resource.foreign != null) {
@@ -2808,7 +2804,7 @@ pub const Offscreen = opaque {
         };
         errdefer entry.deinit(impl.device.logical, impl.pool);
         if (compute_enabled and writer == .compute and impl.tiles.export_pipeline == null) {
-            impl.tiles.export_pipeline = Tiles.createPipeline(impl.device.logical, impl.tiles.layout, impl.tiles.sampled_images, @embedFile("tile-export.comp.spv")) catch |err| {
+            impl.tiles.export_pipeline = impl.tiles.createPipeline(impl.device.logical, @embedFile("tile-export.comp.spv")) catch |err| {
                 if (err == error.DeviceLost) impl.failed = true;
                 return err;
             };
@@ -3361,6 +3357,7 @@ pub const Recording = struct {
             .texture = texture,
             .source = options.source,
             .destination = .{ .logical = &logical },
+            .rounded_clip = options.rounded_clip,
             .filter = options.filter,
             .opacity = options.opacity,
             .tint = tint,
@@ -3377,6 +3374,7 @@ pub const Recording = struct {
             .target = id,
             .source = options.source,
             .destination = .{ .logical = &logical },
+            .rounded_clip = options.rounded_clip,
             .filter = options.filter,
             .opacity = options.opacity,
         }, null);
@@ -3982,6 +3980,7 @@ fn proveForeignGrant(compute: bool) !void {
         .max_textures = 1,
         .max_texture_bytes = 4,
         .composite = true,
+        .rounded_geometry = true,
         .mapping_coordinates = 128,
         .dmabuf = admission.config,
     });
@@ -4178,7 +4177,15 @@ fn proveForeignGrant(compute: bool) !void {
     // A new producer write changes every pixel. The binding survives,
     // but the former texture and binary acquire must never be reused.
     const next = try producer.beginExportList(id);
-    try next.clear(.{ .red = 23, .green = 149, .blue = 79 });
+    const green: render.Rgb = .{ .red = 23, .green = 149, .blue = 79 };
+    try next.clear(green);
+    const curve: render.Sample = .{
+        .destination = render.FractionalRect.fromRect(fringe),
+        .filter = .linear,
+        .opacity = 173,
+        .rounded_clip = .{ .bounds = .{ .x = 38, .y = 28, .width = 26, .height = 20 }, .radius = 8 },
+    };
+    try next.sample(fringe_texture, try render.Geometry.root(extent, null), curve, .{ .red = 255, .green = 255, .blue = 255 }, false);
     try std.testing.expectError(error.ExportReleaseRequired, next.submitExport(id, null));
     const reused = try next.submitExport(id, .{ .write = write, .fd = -1 });
     const second = try producer.exportCompletion(reused);
@@ -4199,7 +4206,24 @@ fn proveForeignGrant(compute: bool) !void {
     fresh_sample.sample.texture = fresh;
     try consumer.draw(red, &.{fresh_sample});
     try consumer.readback(target);
-    for (0..64 * 48) |i| try std.testing.expectEqualSlices(u8, &.{ 79, 149, 23, 0 }, pixels[i * 4 ..][0..4]);
+    var expected: [pixels.len]u8 = undefined;
+    const reference = try render.Target.init(&expected, .{ .width_px = extent.width, .height_px = extent.height, .stride_bytes = extent.width * 4, .max_bytes = expected.len });
+    try reference.clear(green);
+    const fringe_view = try render.PixelView.init(&.{ 7, 181, 93, 128 }, .{ .extent = .{ .width = 1, .height = 1 }, .stride_bytes = 4, .max_bytes = 4, .format = .rgba8 });
+    try (try render.Canvas.root(reference)).drawImage(fringe_view, curve);
+    try std.testing.expectEqualSlices(u8, &expected, &pixels);
+
+    // Raster sampling of a foreign backing shares the same physical clip.
+    const imported_clip: render.RoundedClip = .{ .bounds = extent.bounds(), .radius = 9 };
+    fresh_sample.sample.rounded_clip = imported_clip;
+    try consumer.draw(red, &.{fresh_sample});
+    try consumer.readback(target);
+    const imported_view = try render.PixelView.init(&expected, .{ .extent = extent, .stride_bytes = extent.width * 4, .max_bytes = expected.len, .format = .xrgb8888 });
+    var clipped_pixels: [pixels.len]u8 = undefined;
+    const clipped_target = try render.Target.init(&clipped_pixels, .{ .width_px = extent.width, .height_px = extent.height, .stride_bytes = extent.width * 4, .max_bytes = clipped_pixels.len });
+    try clipped_target.clear(red);
+    try (try render.Canvas.root(clipped_target)).drawImage(imported_view, .{ .destination = render.FractionalRect.fromRect(extent.bounds()), .filter = .nearest, .rounded_clip = imported_clip });
+    try std.testing.expectEqualSlices(u8, &clipped_pixels, &pixels);
     try consumer.releaseImportedTexture(fresh);
     try std.testing.expectEqual(@as(u32, 1), consumer.info().idle_import_count);
     // An owned allocation can reclaim idle residency without a client release.

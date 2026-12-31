@@ -132,6 +132,65 @@ test "rounded projection preserves unclipped corners and signed half-open edges 
     try std.testing.expectError(error.InvalidGeometry, identity.roundedProjection(extent, local, bad));
 }
 
+test "rounded sampled pixels match independent coverage and scalar sampling" {
+    const extent: render.Extent = .{ .width = 23, .height = 19 };
+    const viewport: render.Viewport = .{ .logical = .{ .width = 12, .height = 10 }, .physical = .{ .x = 1, .y = 2, .width = 18, .height = 15 } };
+    const source = try render.PixelView.init(&.{ 255, 0, 13, 127, 0, 255, 42, 255, 113, 6, 255, 31, 255, 255, 0, 0 }, .{
+        .extent = .{ .width = 2, .height = 2 },
+        .stride_bytes = 8,
+        .max_bytes = 16,
+        .format = .rgba8,
+    });
+    const destination: render.FractionalRect = .{ .x = -1.25, .y = 0.5, .width = 13.5, .height = 9.5 };
+    const projection = (try (try render.Geometry.root(extent, viewport)).samplingProjection(extent, destination)).?;
+    const bounds: render.Rect = .{ .x = -1, .y = 3, .width = 18, .height = 13 };
+    const stride = extent.width * 4 + 3;
+    const target_options: render.Target.Options = .{ .width_px = extent.width, .height_px = extent.height, .stride_bytes = stride, .max_bytes = stride * extent.height };
+    inline for ([_]render.Filter{ .nearest, .linear }) |filter| {
+        for ([_]u32{ 0, 3, 40 }) |radius| {
+            for ([_]u8{ 1, 173, 255 }) |opacity| {
+                var actual: [stride * extent.height + 5]u8 = @splat(0x5a);
+                var expected = actual;
+                const target = try render.Target.init(&actual, target_options);
+                const reference = try render.Target.init(&expected, target_options);
+                const canvas = try render.Canvas.rootMapped(target, viewport);
+                const admitted_radius = @min(radius, bounds.width / 2, bounds.height / 2);
+                const shape: rounded.Shape = .{ .bounds = bounds, .rx = admitted_radius, .ry = admitted_radius, .inset_x = 0, .inset_y = 0 };
+                try canvas.drawImage(source, .{ .destination = destination, .filter = filter, .opacity = opacity, .rounded_clip = .{ .bounds = bounds, .radius = radius } });
+                const visible = projection.visible;
+                for (0..visible.height) |row| for (0..visible.width) |column| {
+                    const x = visible.x + @as(i32, @intCast(column));
+                    const y = visible.y + @as(i32, @intCast(row));
+                    const amount: u8 = @intCast((@as(u32, opacity) * oracle(shape, x, y) + 32) / 64);
+                    if (amount == 0) continue;
+                    @import("sampling_reference.zig").paint(reference, viewport, source, source.extent.bounds(), projection.absolute, .{ .x = x, .y = y, .width = 1, .height = 1 }, amount, .{ .red = 255, .green = 255, .blue = 255 }, .rgba8, filter);
+                };
+                try std.testing.expectEqualSlices(u8, &expected, &actual);
+            }
+        }
+    }
+}
+
+test "physical sample clips admit the original shape before visibility" {
+    const extent: render.Extent = .{ .width = 7, .height = 5 };
+    const bounds: render.Rect = .{ .x = -4090, .y = -4090, .width = 8192, .height = 8192 };
+    const maximum = (try (render.RoundedClip{ .bounds = bounds, .radius = 2048 }).project(extent)).?;
+    try std.testing.expectEqual(bounds, maximum.shape.bounds);
+    try std.testing.expectEqual(extent.bounds(), maximum.visible);
+    try std.testing.expectEqual(@as(u32, 2048), maximum.shape.rx);
+    const invisible: render.RoundedClip = .{ .bounds = .{ .x = 50, .y = 50, .width = 4098, .height = 4098 }, .radius = 2048 };
+    try std.testing.expectEqual(@as(?rounded.Projection, null), try invisible.project(extent));
+    var invalid = invisible;
+    invalid.radius += 1;
+    try std.testing.expectError(error.InvalidGeometry, invalid.project(extent));
+    invalid = invisible;
+    invalid.bounds.width = 8193;
+    try std.testing.expectError(error.InvalidGeometry, invalid.project(extent));
+    invalid = invisible;
+    invalid.radius = std.math.maxInt(u32);
+    try std.testing.expectError(error.InvalidGeometry, invalid.project(extent));
+}
+
 test "rounded zero radius opaque fill is exact existing rectangular coverage" {
     var actual: [67 * 49 * 4]u8 = @splat(0x5a);
     var expected = actual;

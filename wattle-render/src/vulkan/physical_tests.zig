@@ -15,6 +15,7 @@ test "physical operations mix with logical views and preserve their exact clippe
         .mapping_coordinates = 32,
         .composite = true,
         .compute_tiles = compute,
+        .rounded_geometry = true,
         .max_allocation_bytes = 4 * 1024 * 1024,
     });
     defer owner.deinit() catch |err| std.debug.panic("proof retirement: {t}", .{err});
@@ -162,14 +163,6 @@ test "physical operations mix with logical views and preserve their exact clippe
             .destination = if (filter == .linear) .{ .physical_fractional = .{ .x = -0.25, .y = 0, .width = 20, .height = 17 } } else .{ .physical = extent.bounds() },
             .rounded_clip = .{ .bounds = .{ .x = -1, .y = 2, .width = 18, .height = 12 }, .radius = 5 },
         } };
-        if (compute) {
-            try std.testing.expectError(error.BackendUnavailable, frame.drawPhysical(rounded));
-            var invisible = rounded;
-            invisible.sample.destination = .{ .physical = .{ .x = 50, .y = 50, .width = 2, .height = 2 } };
-            try std.testing.expectError(error.BackendUnavailable, frame.drawPhysical(invisible));
-            try frame.abort();
-            break;
-        }
         try frame.drawPhysical(rounded);
         try frame.end();
         try owner.capture(target);
@@ -177,7 +170,7 @@ test "physical operations mix with logical views and preserve their exact clippe
     }
     try owner.destroyTexture(solid);
 
-    if (!compute) {
+    for ([_]u32{ 0, 4, 20 }) |radius| {
         // A narrower clip must preserve inverse mapping into a nonuniform
         // fractional sample. Radius zero has exactly rectangular coverage.
         const bounds: render.Rect = .{ .x = 5, .y = 3, .width = 9, .height = 10 };
@@ -187,7 +180,7 @@ test "physical operations mix with logical views and preserve their exact clippe
             .texture = image,
             .destination = .{ .physical_fractional = .{ .x = -0.25, .y = 0, .width = 20, .height = 17 } },
             .clip = scissor,
-            .rounded_clip = .{ .bounds = bounds, .radius = 0 },
+            .rounded_clip = .{ .bounds = bounds, .radius = radius },
             .filter = .linear,
             .opacity = 173,
         } };
@@ -202,6 +195,7 @@ test "physical operations mix with logical views and preserve their exact clippe
             .destination = .{ .x = -5.25, .y = -3, .width = 20, .height = 17 },
             .filter = .linear,
             .opacity = 173,
+            .rounded_clip = .{ .bounds = bounds, .radius = radius },
         });
         try owner.capture(target);
         try std.testing.expectEqualSlices(u8, &expected, &actual);

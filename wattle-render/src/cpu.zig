@@ -503,7 +503,19 @@ pub const Canvas = struct {
         const target_size = target.stride_bytes * target.height_px;
         const source_size = source.stride_bytes * source.extent.height;
         if (render.spansOverlap(target.pixels[0..target_size], source.pixels[0..source_size])) return error.AliasedStorage;
-        const visible = geometry_ops.projectAbsolute(self.geometry(), absolute) orelse return;
+        const clip = if (options.rounded_clip) |shape| try shape.project(.{ .width = target.width_px, .height = target.height_px }) else null;
+        var visible = geometry_ops.projectAbsolute(self.geometry(), absolute) orelse return;
+        if (options.rounded_clip != null) {
+            var projection = clip orelse return;
+            visible = visible.intersect(projection.visible) orelse return;
+            projection.visible = visible;
+            if (options.opacity == 0) return;
+            switch (options.filter) {
+                .nearest => sampling.paintRounded(target, self.viewport, source, crop, absolute, projection, options.opacity, tint, format, .nearest),
+                .linear => sampling.paintRounded(target, self.viewport, source, crop, absolute, projection, options.opacity, tint, format, .linear),
+            }
+            return;
+        }
         if (options.opacity == 0) return;
         switch (options.filter) {
             .nearest => sampling.paint(target, self.viewport, source, crop, absolute, visible, options.opacity, tint, format, .nearest),

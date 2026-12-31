@@ -49,6 +49,10 @@ uint roundCoverage(ivec2 p,ivec4 bounds,uvec4 params,uint corner_style) {
     return outer-roundFill(p,inner,radii,corner_style);
 }
 
+uint roundOpacity(ivec2 p,ivec4 bounds,uint radius,uint opacity) {
+    return (opacity*roundFill(p,bounds,uvec2(radius),0u)+32u)/64u;
+}
+
 uvec3 roundBlend(uvec3 prior,uvec3 ink,uint coverage,uint opacity) {
     uint a=coverage*opacity;
     const uint d=64u*255u;

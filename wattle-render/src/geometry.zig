@@ -371,6 +371,30 @@ pub const CornerStyle = enum(u1) {
     continuous,
 };
 
+/// A circular sample clip in original target-relative physical pixels.
+pub const RoundedClip = struct {
+    bounds: Rect,
+    radius: u32,
+
+    /// Admit the original shape before intersecting the target.
+    pub fn project(self: RoundedClip, extent: Extent) Error!?rounded.Projection {
+        try self.bounds.validate();
+        try extent.validate();
+        if (self.bounds.width > rounded.max_side or self.bounds.height > rounded.max_side or
+            self.radius > std.math.maxInt(i32)) return error.InvalidGeometry;
+        const radius = @min(self.radius, self.bounds.width / 2, self.bounds.height / 2);
+        if (radius > rounded.max_radius) return error.InvalidGeometry;
+        const visible = self.bounds.intersect(extent.bounds()) orelse return null;
+        return .{ .shape = .{
+            .bounds = self.bounds,
+            .rx = radius,
+            .ry = radius,
+            .inset_x = 0,
+            .inset_y = 0,
+        }, .visible = visible };
+    }
+};
+
 /// Logical rounded paint. Uniform logical radius, optional positive
 /// inset border, explicit encoded RGB and opacity. Physical radii and
 /// border insets are snapped independently on each viewport axis.

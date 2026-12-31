@@ -50,9 +50,16 @@ void main() {
         return;
     }
     uint format = parameters.y & 3u;
+    uint opacity = parameters.z & 255u;
+    uint clip_index = parameters.z >> 8u;
+    if (clip_index != 0u) {
+        uint start = clip_index - 1u;
+        ivec4 bounds = ivec4(edge(start), edge(start + 1u), edge(start + 2u), edge(start + 3u));
+        opacity = roundOpacity(ivec2(gl_FragCoord.xy), bounds, edge(start + 4u), opacity);
+    }
     uvec2 at = uvec2(ivec2(gl_FragCoord.xy) - rectangle.xy);
     if ((parameters.y & 16u) != 0u) {
-        color = vec4(sourceOverNearest(bytesAt(ivec2(at), format), parameters.z, 0u)) / 255.0;
+        color = vec4(sourceOverNearest(bytesAt(ivec2(at), format), opacity, 0u)) / 255.0;
         return;
     }
     // Bounded integral nearest sampling uses the original destination,
@@ -61,13 +68,13 @@ void main() {
         uvec2 span = uvec2(parameters.x & 65535u, parameters.x >> 16u);
         uvec2 offset = uvec2((parameters.y >> 6u) & 4095u, (parameters.y >> 18u) & 4095u);
         uvec2 nearest = ((2u * (at + offset) + 1u) * uvec2(source_rect.zw)) / (2u * span);
-        color = vec4(sourceOverNearest(bytesAt(ivec2(nearest), format), parameters.z, 0u)) / 255.0;
+        color = vec4(sourceOverNearest(bytesAt(ivec2(nearest), format), opacity, 0u)) / 255.0;
         return;
     }
     uvec2 value = uvec2(edge(parameters.x + at.x), edge(parameters.x + uint(rectangle.z) + at.y));
     uvec2 side = uvec2(source_rect.zw);
     if ((parameters.y & 4u) == 0u) {
-        color = vec4(sourceOverNearest(bytesAt(ivec2(min(value >> 16u, side - 1u)), format), parameters.z, 0u)) / 255.0;
+        color = vec4(sourceOverNearest(bytesAt(ivec2(min(value >> 16u, side - 1u)), format), opacity, 0u)) / 255.0;
         return;
     }
     uvec2 q = min(max(value, uvec2(32768u)) - 32768u, (side - 1u) * 65536u);
@@ -81,5 +88,5 @@ void main() {
     umulExtended(bottom, uvec4(fraction.y), bottom_hi, bottom_lo);
     uvec4 low = top_lo + bottom_lo;
     uvec4 high = top_hi + bottom_hi + uvec4(lessThan(low, top_lo));
-    color = vec4(sourceOver(high, low, parameters.z, 0u)) / 255.0;
+    color = vec4(sourceOver(high, low, opacity, 0u)) / 255.0;
 }

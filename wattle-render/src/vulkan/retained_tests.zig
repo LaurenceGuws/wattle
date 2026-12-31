@@ -16,6 +16,7 @@ test "sparse preservation reuses initialized pixels and keeps unaddressed target
         .max_targets = 2,
         .mapping_coordinates = 64,
         .composite = true,
+        .rounded_geometry = true,
         .compute_tiles = compute,
         .max_allocation_bytes = 8 * 1024 * 1024,
     });
@@ -56,7 +57,7 @@ test "sparse preservation reuses initialized pixels and keeps unaddressed target
     try owner.wait();
     try owner.readback(actual);
     try std.testing.expectEqualSlices(u8, &cpu_bytes, &actual_bytes);
-    const left: render.Sample = .{ .destination = .{ .x = 15.25, .y = 14.5, .width = 5, .height = 4 }, .filter = .linear, .opacity = 117 };
+    const left: render.Sample = .{ .destination = .{ .x = 15.25, .y = 14.5, .width = 5, .height = 4 }, .filter = .linear, .opacity = 117, .rounded_clip = .{ .bounds = .{ .x = 15, .y = 14, .width = 5, .height = 5 }, .radius = 2 } };
     const edge: render.Sample = .{ .destination = .{ .x = 33, .y = 31, .width = 2, .height = 2 }, .filter = .nearest };
     const tiny: render.Rect = .{ .x = 0, .y = 0, .width = 1, .height = 2 };
     const patch = try owner.beginList();

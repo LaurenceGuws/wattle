@@ -564,6 +564,12 @@ test "GPU exact direct source-over for every alpha and opacity byte" {
             .format = format_,
         });
         try owner.updateTexture(gpu_texture, .{ .x = 0, .y = 0 }, view);
+        if (compute) {
+            var unavailable = samples[0];
+            unavailable.destination = .{ .physical = .{ .x = 500, .y = 500, .width = 2, .height = 2 } };
+            unavailable.rounded_clip = .{ .bounds = extent.bounds(), .radius = 5 };
+            try std.testing.expectError(error.BackendUnavailable, support.drawSamples(owner, background, &.{}, &.{unavailable}));
+        }
         try support.drawSamples(owner, background, &.{}, &samples);
         try owner.readback(target);
         for (samples, 0..) |sample, row| {

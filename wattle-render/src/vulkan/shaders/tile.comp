@@ -8,6 +8,7 @@
 #endif
 layout(local_size_x=8, local_size_y=16) in;
 layout(constant_id=0) const uint sampled_images=512u;
+layout(constant_id=1) const uint record_words=16u;
 layout(set=0,binding=0) uniform usampler2D images[sampled_images];
 #ifdef WATTLE_EXPORT
 layout(set=0,binding=1,rgba8) writeonly uniform image2D target_image;
@@ -30,8 +31,9 @@ layout(push_constant) uniform Frame {
 } frame;
 
 // Record: 0..3 clipped rectangle, 4 texture slot (UINT_MAX fill),
-// 5 packed format/filter/opacity, 6 tint, 7 reserved,
+// 5 packed format/filter/opacity, 6 tint, 7 circular clip radius,
 // 8..11 source crop, 12..15 destination or Q16 table address.
+// Rounded-capable records append 16..19 original clip bounds.
 uvec3 unpackColor(uint rgb) {
     return uvec3(rgb >> 16u, (rgb >> 8u)&255u, rgb&255u);
 }
@@ -58,12 +60,11 @@ uvec3 blendLinear(uvec3 rgb,uvec4 a,uvec4 b,uint f,uint opacity) {
     return uvec3((weighted.rgb+u64vec3(rgb)*(D-weighted.a)+D/2ul)>>32u)/65025u;
 }
 void applyPair(inout uvec3 rgb,inout uvec3 next_rgb,uvec2 p,bool left,bool right,
-               uint slot,uint flags,uvec3 tint,ivec4 crop,uvec4 dest) {
+               uint slot,uint flags,uvec3 tint,ivec4 crop,uvec4 dest,uvec2 opacity) {
     // If only one pixel is covered, use its position for both indices.
     // No coordinate read or texture fetch can address the uncovered pixel.
     uvec3 position=uvec3(p.x+uint(!left)-dest.x,p.x+uint(right)-dest.x,p.y-dest.y);
     uint format=(flags>>2u)&3u;
-    uint opacity=(flags>>8u)&255u;
     bool linear=(flags&1u)!=0u;
     bool mapped=(flags&2u)!=0u;
     uint transform=(flags>>16u)&7u;
@@ -84,12 +85,12 @@ void applyPair(inout uvec3 rgb,inout uvec3 next_rgb,uvec2 p,bool left,bool right
         } else nearest=numerator/denominator;
     }
     if (!linear) {
-        uvec4 a=bytesAt(slot,format,tint,crop,ivec2(nearest.x,nearest.z),transform)*opacity;
-        if (left) rgb=blendNearest(rgb,a);
+        uvec4 a=bytesAt(slot,format,tint,crop,ivec2(nearest.x,nearest.z),transform);
+        if (left) rgb=blendNearest(rgb,a*opacity.x);
         if (right) {
             uvec4 b=a;
-            if (nearest.y!=nearest.x) b=bytesAt(slot,format,tint,crop,ivec2(nearest.y,nearest.z),transform)*opacity;
-            next_rgb=blendNearest(next_rgb,b);
+            if (nearest.y!=nearest.x) b=bytesAt(slot,format,tint,crop,ivec2(nearest.y,nearest.z),transform);
+            next_rgb=blendNearest(next_rgb,b*opacity.y);
         }
     } else {
         uvec3 q=min(max(edge,uvec3(32768u))-32768u,(extent-1u)*65536u);
@@ -99,13 +100,13 @@ void applyPair(inout uvec3 rgb,inout uvec3 next_rgb,uvec2 p,bool left,bool right
         uvec2 y=uvec2(first.z,second.z);
         uvec4 a=column(slot,format,tint,crop,first.x,y,f.z,transform);
         uvec4 b=column(slot,format,tint,crop,second.x,y,f.z,transform);
-        if (left) rgb=blendLinear(rgb,a,b,f.x,opacity);
+        if (left) rgb=blendLinear(rgb,a,b,f.x,opacity.x);
         if (right) {
             if (first.y!=first.x) {
                 a=first.y==second.x?b:column(slot,format,tint,crop,first.y,y,f.z,transform);
                 b=column(slot,format,tint,crop,second.y,y,f.z,transform);
             }
-            next_rgb=blendLinear(next_rgb,a,b,f.y,opacity);
+            next_rgb=blendLinear(next_rgb,a,b,f.y,opacity.y);
         }
     }
 }
@@ -136,7 +137,7 @@ void main() {
     }
 #endif
     for (uint i=0u;i<count;++i) {
-        uint c=work.words[frame.links+begin+i]*16u;
+        uint c=work.words[frame.links+begin+i]*record_words;
         uvec2 origin=uvec2(work.words[c],work.words[c+1u]);
         uvec2 size=uvec2(work.words[c+2u],work.words[c+3u]);
         bool left=all(lessThan(p-origin,size));
@@ -162,9 +163,18 @@ void main() {
         }
 #endif
         uint flags=work.words[c+5u];
+        uvec2 opacity=uvec2((flags>>8u)&255u);
+#ifdef WATTLE_ROUNDED
+        uint radius=work.words[c+7u];
+        if(radius!=0u) {
+            ivec4 bounds=ivec4(work.words[c+16u],work.words[c+17u],work.words[c+18u],work.words[c+19u]);
+            if(left) opacity.x=roundOpacity(ivec2(p),bounds,radius,opacity.x);
+            if(right) opacity.y=roundOpacity(ivec2(next),bounds,radius,opacity.y);
+        }
+#endif
         ivec4 crop=ivec4(work.words[c+8u],work.words[c+9u],work.words[c+10u],work.words[c+11u]);
         uvec4 dest=uvec4(work.words[c+12u],work.words[c+13u],work.words[c+14u],work.words[c+15u]);
-        applyPair(rgb,next_rgb,p,left,right,slot,flags,tint,crop,dest);
+        applyPair(rgb,next_rgb,p,left,right,slot,flags,tint,crop,dest,opacity);
     }
 #ifdef WATTLE_EXPORT
     // XR24 byte order. Only the final store converts to normalized channels.

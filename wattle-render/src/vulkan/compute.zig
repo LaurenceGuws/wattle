@@ -23,13 +23,15 @@ pub const Tiles = struct {
     /// Maximum representable sampled image slots.
     pub const image_slots = 512;
     const max_links = 1024 * 1024;
-    const record_words = 16;
+    const plain_words = 16;
+    const rounded_words = 20;
     const CentreKey = struct { logical: f64, physical: f64 };
     work: []u32 = &.{},
     upload: []u8 = &.{},
     centres: []f64 = &.{},
     centre_keys: [2]?CentreKey = @splat(null),
     sampled_images: u32 = 0,
+    record_words: usize = plain_words,
     sampler: vk.VkSampler = null,
     set_layout: vk.VkDescriptorSetLayout = null,
     pool: vk.VkDescriptorPool = null,
@@ -73,7 +75,8 @@ pub const Tiles = struct {
         const cells = grid(size);
         const reserved = grid(options.reserve_tile_extent orelse size);
         const count = @max(@as(usize, cells.width) * cells.height, @as(usize, reserved.width) * reserved.height);
-        return 4 * (@as(usize, options.mapping_coordinates) + options.max_commands * record_words +
+        const words: usize = if (options.rounded_geometry) rounded_words else plain_words;
+        return 4 * (@as(usize, options.mapping_coordinates) + options.max_commands * words +
             count * 3 + @min(max_links, count *| options.max_commands));
     }
 
@@ -88,7 +91,7 @@ pub const Tiles = struct {
             limits.maxComputeWorkGroupSize[0] < local_width or limits.maxComputeWorkGroupSize[1] < side or
             transfer.capacity > limits.maxStorageBufferRange) return error.DeviceUnavailable;
         const logical = device.logical;
-        var self: Tiles = .{ .sampled_images = sampled_images };
+        var self: Tiles = .{ .sampled_images = sampled_images, .record_words = if (rounded_geometry) rounded_words else plain_words };
         errdefer self.deinit(allocator, logical);
         self.work = try allocator.alloc(u32, words);
         if (upload_bytes != 0) self.upload = try allocator.alloc(u8, upload_bytes);
@@ -151,19 +154,23 @@ pub const Tiles = struct {
             .pPushConstantRanges = &range,
         };
         try checked(vk.vkCreatePipelineLayout(logical, &layout_info, null, &self.layout));
-        self.pipeline = try createPipeline(logical, self.layout, sampled_images, @embedFile("tile.comp.spv"));
-        if (rounded_geometry) self.rounded_pipeline = try createPipeline(logical, self.layout, sampled_images, @embedFile("tile-rounded.comp.spv"));
+        self.pipeline = try self.createPipeline(logical, @embedFile("tile.comp.spv"));
+        if (rounded_geometry) self.rounded_pipeline = try self.createPipeline(logical, @embedFile("tile-rounded.comp.spv"));
         self.bindTarget(logical, image, transfer);
         return self;
     }
 
-    /// Specialize a compute shader to the admitted image count.
-    pub fn createPipeline(device: vk.VkDevice, layout: vk.VkPipelineLayout, sampled_images: u32, comptime bytes: []const u8) Error!vk.VkPipeline {
+    /// Specialize a compute shader to the admitted image count and record size.
+    pub fn createPipeline(self: *const Tiles, device: vk.VkDevice, comptime bytes: []const u8) Error!vk.VkPipeline {
         const module = try shader.create(device, bytes);
         defer vk.vkDestroyShaderModule(device, module, null);
-        const entry: vk.VkSpecializationMapEntry = .{ .constantID = 0, .offset = 0, .size = @sizeOf(u32) };
-        const specialization: vk.VkSpecializationInfo = .{ .mapEntryCount = 1, .pMapEntries = &entry, .dataSize = @sizeOf(u32), .pData = &sampled_images };
-        const info: vk.VkComputePipelineCreateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .stage = .{ .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = vk.VK_SHADER_STAGE_COMPUTE_BIT, .module = module, .pName = "main", .pSpecializationInfo = &specialization }, .layout = layout, .basePipelineIndex = -1 };
+        const entries = [_]vk.VkSpecializationMapEntry{
+            .{ .constantID = 0, .offset = 0, .size = @sizeOf(u32) },
+            .{ .constantID = 1, .offset = @sizeOf(u32), .size = @sizeOf(u32) },
+        };
+        const values = [_]u32{ self.sampled_images, @intCast(self.record_words) };
+        const specialization: vk.VkSpecializationInfo = .{ .mapEntryCount = entries.len, .pMapEntries = &entries, .dataSize = @sizeOf(@TypeOf(values)), .pData = &values };
+        const info: vk.VkComputePipelineCreateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .stage = .{ .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = vk.VK_SHADER_STAGE_COMPUTE_BIT, .module = module, .pName = "main", .pSpecializationInfo = &specialization }, .layout = self.layout, .basePipelineIndex = -1 };
         var pipeline: vk.VkPipeline = null;
         checked(vk.vkCreateComputePipelines(device, null, 1, &info, null, &pipeline)) catch |err| {
             if (pipeline != null) vk.vkDestroyPipeline(device, pipeline, null);
@@ -229,7 +236,7 @@ pub const Tiles = struct {
     // followed by the exact coordinate table, tile headers and links.
     /// Encode an admitted operation into the cached work prefix.
     pub inline fn encode(self: *Tiles, index: usize, op: Prepared) void {
-        const record = self.work[index * record_words ..][0..record_words];
+        const record = self.work[index * self.record_words ..][0..self.record_words];
         const rect = switch (op) {
             inline else => |value| value.rect,
         };
@@ -241,15 +248,20 @@ pub const Tiles = struct {
                 record[6] = fill.color.word();
             },
             .rounded => |shape| {
+                std.debug.assert(self.record_words == rounded_words);
                 record[4..8].* = .{ std.math.maxInt(u32) - 1, shape.mapping.opacity, shape.mapping.tint, shape.mapping.linear_filter };
                 record[8..12].* = @bitCast(shape.mapping.source);
                 record[12..16].* = @bitCast(shape.mapping.destination);
+                record[16..20].* = @splat(0);
             },
             .sample => |sample| {
                 const m = sample.mapping;
-                record[4..8].* = .{ sample.slot, m.linear_filter | (m.source_format << 2) | (m.opacity << 8), m.tint, 0 };
+                record[4..8].* = .{ sample.slot, m.linear_filter | (m.source_format << 2) | (m.opacity << 8), m.tint, m.clip_radius };
                 record[8..12].* = @bitCast(m.source);
                 record[12..16].* = @bitCast(m.destination);
+                if (self.record_words == rounded_words) {
+                    record[16..20].* = @bitCast(m.clip_bounds);
+                } else std.debug.assert(m.clip_radius == 0);
             },
         }
     }
@@ -258,7 +270,7 @@ pub const Tiles = struct {
     pub fn prepare(self: *Tiles, size: render.Extent, capacity: usize, command_count: usize, coordinate_count: u32, mapped_axes: []const MappedAxes, load: Load) Error!Work {
         const cells = grid(size);
         const count: usize = @as(usize, cells.width) * cells.height;
-        const coordinate_start = command_count * record_words;
+        const coordinate_start = command_count * self.record_words;
         const header_start = coordinate_start + coordinate_count;
         const link_start = header_start + count * 2;
         std.debug.assert(link_start <= capacity);
@@ -270,7 +282,7 @@ pub const Tiles = struct {
             var total: usize = 0;
             var axis_index: usize = 0;
             for (0..command_count) |index| {
-                const record = words[index * record_words ..][0..record_words];
+                const record = words[index * self.record_words ..][0..self.record_words];
                 const x, const y, const width, const height = record[0..4].*;
                 const left = x / side;
                 const right = (x + width - 1) / side;
@@ -309,7 +321,7 @@ pub const Tiles = struct {
             std.debug.assert(offset == total);
             const links = words[link_start..][0..total];
             for (0..command_count) |index| {
-                const x, const y, const width, const height = words[index * record_words ..][0..4].*;
+                const x, const y, const width, const height = words[index * self.record_words ..][0..4].*;
                 for (y / side..(y + height - 1) / side + 1) |row| {
                     for (x / side..(x + width - 1) / side + 1) |col| {
                         const tile = (row * cells.width + col) * 2;

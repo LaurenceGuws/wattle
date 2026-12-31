@@ -34,6 +34,7 @@ pub const Options = struct {
     max_target_bytes: u64,
     limits: render.Limits,
     max_commands: u32,
+    /// Q16 mapping axes and five words per nonzero rounded sample clip.
     max_coordinates: u32,
 };
 
@@ -824,9 +825,9 @@ pub const Canvas = struct {
         return clipped;
     }
 
-    fn appendDirect(impl: *State, source: SampleSource, visible: render.Rect, crop: render.Rect, opacity: u8, tint: render.Rgb) void {
+    fn appendDirect(impl: *State, source: SampleSource, visible: render.Rect, crop: render.Rect, opacity: u32, tint: render.Rgb) void {
         const active = &impl.active.?;
-        std.debug.assert(active.used < impl.commands.len and opacity != 0);
+        std.debug.assert(active.used < impl.commands.len and opacity & 255 != 0);
         std.debug.assert(visible.width == crop.width and visible.height == crop.height);
         impl.commands[active.used] = .{
             .visible = rectangle(visible),
@@ -841,13 +842,31 @@ pub const Canvas = struct {
         const active = &impl.active.?;
         const entry = try impl.lookup(active.target);
         const crop = try source.extent.crop(options.source);
+        const rounded = if (options.rounded_clip) |clip| try clip.project(entry.image.info.extent) else null;
         const projection = (try self.geometry().samplingProjection(entry.image.info.extent, options.destination)) orelse return;
         if (options.opacity == 0) return;
+        var visible = projection.visible;
+        if (options.rounded_clip != null) visible = visible.intersect((rounded orelse return).visible) orelse return;
         if (active.used == impl.commands.len) return error.CommandBudget;
-        const visible = projection.visible;
+        const start_coordinates = active.coordinates;
+        errdefer active.coordinates = start_coordinates;
+        var opacity: u32 = options.opacity;
+        if (rounded) |clip| {
+            if (clip.shape.rx != 0) {
+                const start = active.coordinates;
+                if (5 > impl.options.max_coordinates - start) return error.MappingBudget;
+                std.debug.assert(start + 1 < 1 << 24);
+                impl.coordinates[start..][0..4].* = @bitCast(rectangle(clip.shape.bounds));
+                impl.coordinates[start + 4] = clip.shape.rx;
+                active.coordinates += 5;
+                // The byte opacity stays in the low eight bits. The rest
+                // directly addresses the five original physical clip words.
+                opacity |= @as(u32, @intCast(start + 1)) << 8;
+            }
+        }
         if (options.filter == .nearest) if (projection.integral) |physical| {
             if (physical.width == crop.width and physical.height == crop.height) {
-                appendDirect(impl, source, visible, directCrop(crop, physical, visible), options.opacity, tint);
+                appendDirect(impl, source, visible, directCrop(crop, physical, visible), opacity, tint);
                 return;
             }
             if (physical.width <= scaled_nearest_side_limit and physical.height <= scaled_nearest_side_limit) {
@@ -867,7 +886,7 @@ pub const Canvas = struct {
                     .metadata = .{
                         physical.width | (physical.height << 16),
                         texture.sampleCode(source.format) | 32 | (offset_x << 6) | (offset_y << 18),
-                        options.opacity,
+                        opacity,
                         tint.word(),
                     },
                     .texture = source.name,
@@ -887,7 +906,7 @@ pub const Canvas = struct {
         impl.commands[active.used] = .{
             .visible = rectangle(visible),
             .crop = rectangle(crop),
-            .metadata = .{ @intCast(start), texture.sampleCode(source.format) | (@as(u32, @intFromBool(options.filter == .linear)) << 2), options.opacity, tint.word() },
+            .metadata = .{ @intCast(start), texture.sampleCode(source.format) | (@as(u32, @intFromBool(options.filter == .linear)) << 2), opacity, tint.word() },
             .texture = source.name,
         };
         active.coordinates += count;
@@ -985,9 +1004,9 @@ test "owner host allocation failures unwind every acquired allocation" {
 fn paintProof(canvas: anytype, image: render.Texture, mask: render.Texture, packed_source: render.Texture) !void {
     const child = try canvas.child(.{ .x = -3, .y = 2, .width = 39, .height = 29 });
     try child.fillFractionalRect(.{ .x = 1.25, .y = 0.5, .width = 31.5, .height = 22.75 }, .{ .red = 16, .green = 40, .blue = 191 });
-    try child.drawTexture(image, .{ .destination = .{ .x = 1.5, .y = 0.25, .width = 24.5, .height = 19 }, .filter = .linear, .opacity = 171 });
-    try canvas.drawTextureMask(mask, .{ .destination = .{ .x = 6.2, .y = 10, .width = 12, .height = 7 }, .filter = .nearest }, .{ .red = 231, .green = 41, .blue = 7 });
-    try canvas.drawTexture(packed_source, .{ .destination = .{ .x = 9, .y = 12, .width = 15.5, .height = 11.25 }, .filter = .linear, .opacity = 217 });
+    try child.drawTexture(image, .{ .destination = .{ .x = 1.5, .y = 0.25, .width = 24.5, .height = 19 }, .filter = .linear, .opacity = 171, .rounded_clip = .{ .bounds = .{ .x = -2, .y = 6, .width = 45, .height = 35 }, .radius = 8 } });
+    try canvas.drawTextureMask(mask, .{ .destination = .{ .x = 6.2, .y = 10, .width = 12, .height = 7 }, .filter = .nearest, .rounded_clip = .{ .bounds = .{ .x = 9, .y = 15, .width = 25, .height = 20 }, .radius = 7 } }, .{ .red = 231, .green = 41, .blue = 7 });
+    try canvas.drawTexture(packed_source, .{ .destination = .{ .x = 9, .y = 12, .width = 15.5, .height = 11.25 }, .filter = .linear, .opacity = 217, .rounded_clip = .{ .bounds = .{ .x = 16, .y = 21, .width = 28, .height = 21 }, .radius = 6 } });
 }
 
 test "real GLES exact retained textures and independent published DMA-BUF pixels" {
@@ -1367,6 +1386,40 @@ fn proveDirectSamples(gpu: *Renderer, first: TargetId, sibling: TargetId, destin
     try t.expectEqual(@as(usize, 2), gpu.state().active.?.used);
     try t.expect(gpu.state().active.?.coordinates > 0);
     try mapped_frame.end();
+    try gpu.capture(first, destination);
+    try t.expectEqualSlices(u8, &expected, destination.pixels);
+
+    // Rounded metadata shares bounded coordinate storage without expanding
+    // ordinary instances. Prove direct, scaled and mapped draws, then fail
+    // a mapping after clip reservation without losing the admitted prefix.
+    try cpu.clear(background);
+    const rounded_frame = try gpu.begin(first, null);
+    try rounded_frame.clear(background);
+    const rounded_canvas = try rounded_frame.canvas();
+    var direct = sample;
+    direct.rounded_clip = .{ .bounds = .{ .x = -2, .y = -2, .width = 12, .height = 10 }, .radius = 4 };
+    try rounded_canvas.drawTarget(sibling, direct);
+    try cpu_canvas.drawImage(view, direct);
+    var scaled = enlarged;
+    scaled.rounded_clip = .{ .bounds = .{ .x = -3, .y = 11, .width = 13, .height = 12 }, .radius = 4 };
+    try rounded_canvas.drawTexture(color_texture, scaled);
+    try cpu_canvas.drawImage(rgba, scaled);
+    try t.expectEqual(@as(usize, 10), gpu.state().active.?.coordinates);
+    const mapped_sample: render.Sample = .{
+        .destination = .{ .x = -0.25, .y = -0.25, .width = 96.5, .height = 64.5 },
+        .filter = .linear,
+        .opacity = 173,
+        .rounded_clip = .{ .bounds = .{ .x = 0, .y = 0, .width = 96, .height = 64 }, .radius = 9 },
+    };
+    for (0..3) |_| {
+        try rounded_canvas.drawTexture(color_texture, mapped_sample);
+        try cpu_canvas.drawImage(rgba, mapped_sample);
+    }
+    try t.expectEqual(@as(usize, 505), gpu.state().active.?.coordinates);
+    try t.expectError(error.MappingBudget, rounded_canvas.drawTexture(color_texture, mapped_sample));
+    try t.expectEqual(@as(usize, 5), gpu.state().active.?.used);
+    try t.expectEqual(@as(usize, 505), gpu.state().active.?.coordinates);
+    try rounded_frame.end();
     try gpu.capture(first, destination);
     try t.expectEqualSlices(u8, &expected, destination.pixels);
 }

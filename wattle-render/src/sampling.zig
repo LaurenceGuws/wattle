@@ -2,6 +2,7 @@
 //! a validated crop, and the clipped physical coverage of the destination.
 const std = @import("std");
 const render = @import("root.zig");
+const rounded_coverage = @import("rounded.zig");
 
 const weight_one: u32 = 65536;
 const endian = @import("builtin").cpu.arch.endian();
@@ -498,6 +499,42 @@ pub fn paint(target: render.Target, viewport: render.Viewport, source: render.Pi
         paintNearest(target, viewport, source, crop, destination, visible, opacity, ink, format, true);
     } else {
         paintNearest(target, viewport, source, crop, destination, visible, opacity, ink, format, false);
+    }
+}
+
+/// Keep the ordinary sampling kernels and original inverse mapping for every
+/// span. Only partial corner pixels need a separate opacity calculation.
+pub fn paintRounded(target: render.Target, viewport: render.Viewport, source: render.PixelView, crop: render.Rect, destination: render.FractionalRect, projection: rounded_coverage.Projection, opacity: u8, tint: render.Rgb, comptime format: render.PixelFormat, comptime filter: render.Filter) void {
+    const shape = projection.shape;
+    const visible = projection.visible;
+    const end_x = visible.x + @as(i32, @intCast(visible.width));
+    const end_y = visible.y + @as(i32, @intCast(visible.height));
+    const middle = shape.bounds.y + @as(i32, @intCast(shape.ry));
+    const middle_end = shape.bounds.y + @as(i32, @intCast(shape.bounds.height - shape.ry));
+    var y = visible.y;
+    while (y < end_y) {
+        if (y >= middle and y < middle_end) {
+            const after = @min(end_y, middle_end);
+            paint(target, viewport, source, crop, destination, .{ .x = visible.x, .y = y, .width = visible.width, .height = @intCast(after - y) }, opacity, tint, format, filter);
+            y = after;
+            continue;
+        }
+        const row = rounded_coverage.rowBounds(shape, y);
+        var x = visible.x;
+        while (x < end_x) {
+            const run = row.run(x, end_x);
+            std.debug.assert(run.after > x);
+            if (run.count == rounded_coverage.samples) {
+                paint(target, viewport, source, crop, destination, .{ .x = x, .y = y, .width = @intCast(run.after - x), .height = 1 }, opacity, tint, format, filter);
+            } else if (run.count == null) {
+                while (x < run.after) : (x += 1) {
+                    const amount: u8 = @intCast((@as(u32, opacity) * rounded_coverage.coverage(shape, x, y) + rounded_coverage.samples / 2) / rounded_coverage.samples);
+                    if (amount != 0) paint(target, viewport, source, crop, destination, .{ .x = x, .y = y, .width = 1, .height = 1 }, amount, tint, format, filter);
+                }
+            }
+            x = run.after;
+        }
+        y += 1;
     }
 }
 

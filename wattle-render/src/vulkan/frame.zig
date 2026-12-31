@@ -1532,6 +1532,7 @@ test "completed target sampling borrows exact storage through frame retirement" 
         .mapping_coordinates = 256,
         .overlap_upload_bytes = 16,
         .composite = true,
+        .rounded_geometry = true,
         .compute_tiles = true,
         .max_allocation_bytes = 16 * 1024 * 1024,
     };
@@ -1556,7 +1557,7 @@ test "completed target sampling borrows exact storage through frame retirement" 
     const background: render.Rgb = .{ .red = 11, .green = 37, .blue = 193 };
     const red: render.Rgb = .{ .red = 249, .green = 5, .blue = 17 };
     const green: render.Rgb = .{ .red = 22, .green = 211, .blue = 71 };
-    const sample: render.Sample = .{ .destination = .{ .x = 1.25, .y = 2.5, .width = 11, .height = 7.75 }, .filter = .linear, .opacity = 173, .source = .{ .x = 1, .y = 0, .width = 4, .height = 3 } };
+    const sample: render.Sample = .{ .destination = .{ .x = 1.25, .y = 2.5, .width = 11, .height = 7.75 }, .filter = .linear, .opacity = 173, .source = .{ .x = 1, .y = 0, .width = 4, .height = 3 }, .rounded_clip = .{ .bounds = .{ .x = 2, .y = 2, .width = 12, .height = 9 }, .radius = 3 } };
     const empty = try owner.begin(null);
     try empty.clear(background);
     const ec = try empty.canvas();

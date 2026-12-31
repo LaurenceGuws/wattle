@@ -122,7 +122,8 @@ pub fn coverage(shape: Shape, x: i32, y: i32) u32 {
     return outer - cut;
 }
 
-const Row = struct {
+/// Exact full, partial and empty coverage spans for one physical row.
+pub const Row = struct {
     first: i32,
     full_first: i32,
     full_after: i32,
@@ -130,7 +131,8 @@ const Row = struct {
 
     const Run = struct { count: ?u32, after: i32 };
 
-    fn run(self: Row, x: i32, end: i32) Run {
+    /// Bound the next constant-coverage or partial-coverage span.
+    pub fn run(self: Row, x: i32, end: i32) Run {
         if (x < self.first) return .{ .count = 0, .after = @min(end, self.first) };
         if (x < self.full_first) return .{ .count = null, .after = @min(end, self.full_first) };
         if (x < self.full_after) return .{ .count = samples, .after = @min(end, self.full_after) };
@@ -155,7 +157,8 @@ fn edge(shape: Shape, dy: u32, comptime full: bool) u32 {
     return left;
 }
 
-fn rowBounds(shape: ?Shape, y: i32) Row {
+/// Find the original shape's full and partial spans on one row.
+pub fn rowBounds(shape: ?Shape, y: i32) Row {
     const empty: Row = .{ .first = 0, .full_first = 0, .full_after = 0, .after = 0 };
     const s = shape orelse return empty;
     const local = @as(i64, y) - s.bounds.y;
