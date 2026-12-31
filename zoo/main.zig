@@ -153,6 +153,13 @@ const MeasuredScene = struct {
 
     /// Capture once after the measured loop.
     pub fn capture(self: MeasuredScene) !void {
+        if (use_gpu) {
+            const info = self.scene.renderer.info();
+            // Observe the completed frame before diagnostic readback may grow transfer storage.
+            std.debug.print("gpu allocation bytes: image={d} texture={d} transfer={d} export={d} import={d} idle_import={d}\n", .{
+                info.image_bytes, info.texture_bytes, info.transfer_bytes, info.export_bytes, info.import_bytes, info.idle_import_bytes,
+            });
+        }
         try self.scene.capture(self.target);
     }
 };

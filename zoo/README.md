@@ -314,7 +314,9 @@ The comparison requires byte-identical final captures and records both
 frozen executable identities. Vulkan timing includes command recording,
 coordinate preparation, texture upload and fence completion, excluding
 the diagnostic readback. GPU host-target pages need not be resident during
-timing; host PSS is not total GPU memory. The sprite and text workloads
+timing; host PSS is not total GPU memory. GPU trials record explicit image,
+texture, transfer, export and import allocation bytes before readback in
+their bounded stderr receipt. The sprite and text workloads
 and their input generation are shared, not two renderer-specific scenes.
 
 The raster executable accepts `--async` to overlap CPU generation of the
@@ -352,9 +354,9 @@ Both Vulkan lanes explicitly reserve 128 KiB for batched cold glyph
 initialization in the fixed Zoo scene. They also reserve a 1 MiB shared
 texture-memory arena, based on the measured fixed-scene requirements.
 Both require even frame counts and full sides >=192, and finish at the
-full extent for the independent capture. The GPU Zoo reserves transfer
-capacity for its initially admitted full extent; the compute Zoo also
-reserves the corresponding tile work. The time includes
+full extent for the independent capture. The GPU Zoo grows transfer storage
+to admitted work on demand. The compute Zoo reserves the corresponding
+tile work for its initially admitted full extent. The time includes
 target replacement and any cold glyph uploads; this is not a claim
 about compositor resize behavior. Async resize retires the previous
 submission explicitly before changing the target. No live GPU surface

@@ -94,7 +94,6 @@ pub const Scene = struct {
             .max_wsi_payload_bytes = budget,
             .max_textures = ui.glyph_cache_capacity * 2 + 2,
             .max_texture_bytes = 1024 * 1024,
-            .reserve_transfer_bytes = @as(usize, extent.width) * extent.height * 4,
             .max_allocation_bytes = 192 * 1024 * 1024,
             .max_commands = dose + 1024,
             .mapping_coordinates = 65536 + dose * 72 * scale_bound,
