@@ -469,7 +469,9 @@ same pending ownership. Successful observed completion consumes every
 copy of the token and drains revoked textures when no live recording
 retains them. Ordinary new frame admission, texture creation/update and
 capture refuse pending work even if the physical fence has signaled. Logical destruction remains
-possible; physical images stay resident until retirement. No extra
+possible; physical images stay resident until retirement. Idle allocation
+admission, including target replacement, external images and transfer
+growth, drains revoked textures before calculating the shared budget. No extra
 framebuffer, command buffer, transfer allocation, implicit retry or
 background thread is introduced. Owner destruction explicitly drains
 outstanding work. A failed synchronous frame lease must be aborted;

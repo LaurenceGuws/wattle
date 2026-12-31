@@ -80,6 +80,13 @@ const State = struct {
         try self.requireSubmissionIdle();
     }
 
+    // Allocation admission can reuse every logically retired texture once
+    // both the recording and the exact submission have retired.
+    fn drainIdle(self: *State) vulkan.Error!void {
+        try self.requireIdle();
+        try self.drain();
+    }
+
     fn requireSubmissionIdle(self: *State) vulkan.Error!void {
         if (self.pending_serial != null) return error.GpuBusy;
         try self.gpu.requireIdle();
@@ -162,7 +169,7 @@ pub const Renderer = opaque {
     /// active lease or unobserved submission must be retired first.
     pub fn resize(self: *Renderer, size: render.Extent) vulkan.Error!void {
         const impl = self.state();
-        try impl.requireIdle();
+        try impl.drainIdle();
         try impl.gpu.resize(size);
     }
 
@@ -170,7 +177,7 @@ pub const Renderer = opaque {
     /// Callers retire optional retained targets before this transaction.
     pub fn resizeWithExecution(self: *Renderer, size: render.Extent) vulkan.Error!void {
         const impl = self.state();
-        try impl.requireIdle();
+        try impl.drainIdle();
         try impl.gpu.resizeWithExecution(size);
     }
 
@@ -187,7 +194,7 @@ pub const Renderer = opaque {
     /// Create an independent uninitialized target within the owner budget.
     pub fn createTarget(self: *Renderer, size: render.Extent) vulkan.Error!TargetId {
         const impl = self.state();
-        try impl.requireIdle();
+        try impl.drainIdle();
         return impl.gpu.createTarget(size);
     }
 
@@ -201,7 +208,7 @@ pub const Renderer = opaque {
     /// Transactionally replace one target while preserving all other targets.
     pub fn resizeTarget(self: *Renderer, id: TargetId, size: render.Extent) vulkan.Error!void {
         const impl = self.state();
-        try impl.requireIdle();
+        try impl.drainIdle();
         try impl.gpu.resizeTarget(id, size);
     }
 
@@ -242,8 +249,7 @@ pub const Renderer = opaque {
     /// Import an immutable external source into the existing texture owner.
     pub fn importDmaBuf(self: *Renderer, source: DmaBufSource) vulkan.Error!render.Texture {
         const impl = self.state();
-        try impl.requireIdle();
-        try impl.drain();
+        try impl.drainIdle();
         return impl.gpu.importDmaBuf(source);
     }
 
@@ -297,8 +303,7 @@ pub const Renderer = opaque {
     /// changing the last target. No outstanding lease may be consumed.
     pub fn flushUploads(self: *Renderer) vulkan.Error!void {
         const impl = self.state();
-        try impl.requireIdle();
-        try impl.drain();
+        try impl.drainIdle();
         try impl.gpu.flushUploads();
     }
 
@@ -309,7 +314,7 @@ pub const Renderer = opaque {
         // zig-audit: acknowledge discard
         // reason: Validate the logical identity before updating raw GPU storage.
         _ = try impl.metadata(texture);
-        try impl.requireIdle();
+        try impl.drainIdle();
         try impl.gpu.updateTexture(texture, origin, source);
     }
 
@@ -376,7 +381,7 @@ pub const Renderer = opaque {
     /// Admit external image storage in the existing GPU owner.
     pub fn createExport(self: *Renderer, size: render.Extent, modifier: u64) vulkan.Error!ExportId {
         const impl = self.state();
-        try impl.requireIdle();
+        try impl.drainIdle();
         return impl.gpu.createExport(size, modifier);
     }
 
@@ -388,7 +393,7 @@ pub const Renderer = opaque {
     /// Admit a directly rendered export image under the shared budget.
     pub fn createRenderExport(self: *Renderer, size: render.Extent, modifier: u64) vulkan.Error!ExportId {
         const impl = self.state();
-        try impl.requireIdle();
+        try impl.drainIdle();
         return impl.gpu.createRenderExport(size, modifier);
     }
 
@@ -406,14 +411,14 @@ pub const Renderer = opaque {
     /// Admit a typed direct export under the same shared budget.
     pub fn createRenderExportFormat(self: *Renderer, size: render.Extent, modifier: u64, format: DmaBufFormat) vulkan.Error!ExportId {
         const impl = self.state();
-        try impl.requireIdle();
+        try impl.drainIdle();
         return impl.gpu.createRenderExportFormat(size, modifier, format);
     }
 
     /// Allocate a local-only pair using the existing raster export owner.
     pub fn createLocalCaptureSource(self: *Renderer, size: render.Extent, modifier: u64, format: DmaBufFormat) vulkan.Error!ExportId {
         const impl = self.state();
-        try impl.requireIdle();
+        try impl.drainIdle();
         return impl.gpu.createLocalCaptureSource(size, modifier, format);
     }
 
@@ -425,7 +430,7 @@ pub const Renderer = opaque {
     /// Admit one existing exclusively writable external client allocation.
     pub fn importCaptureDestination(self: *Renderer, destination: DmaBufDestination) vulkan.Error!ExportId {
         const impl = self.state();
-        try impl.requireIdle();
+        try impl.drainIdle();
         return impl.gpu.importCaptureDestination(destination);
     }
 
@@ -437,7 +442,7 @@ pub const Renderer = opaque {
     /// Admit a caller-allocated writable export in the same GPU owner.
     pub fn importRenderExport(self: *Renderer, destination: DmaBufDestination) vulkan.Error!ExportId {
         const impl = self.state();
-        try impl.requireIdle();
+        try impl.drainIdle();
         return impl.gpu.importRenderExport(destination);
     }
 
@@ -469,7 +474,7 @@ pub const Renderer = opaque {
     /// Read exact local source pixels into the typed caller-owned rows.
     pub fn captureExport(self: *Renderer, source: ExportWrite, target: render.Target, format: DmaBufFormat, regions: []const render.Rect) vulkan.Error!void {
         const impl = self.state();
-        try impl.requireIdle();
+        try impl.drainIdle();
         return impl.gpu.captureExport(source, target, format, regions);
     }
 
@@ -579,7 +584,7 @@ pub const Renderer = opaque {
     /// Explicit diagnostic readback, never part of frame completion.
     pub fn capture(self: *Renderer, target: render.Target) vulkan.Error!void {
         const impl = self.state();
-        try impl.requireIdle();
+        try impl.drainIdle();
         try impl.gpu.readback(target);
     }
 
@@ -1436,6 +1441,80 @@ test "batched glyph identities remain usable after frame abort and exact async c
             const expected: [4]u8 = if (green_pixel) .{ 0, 255, 0, 0 } else .{ 0, 0, 255, 0 };
             try std.testing.expectEqualSlices(u8, &expected, bytes[i * 4 ..][0..4]);
         }
+    }
+}
+
+test "revoked texture storage returns to idle target admission" {
+    const allocator = std.testing.allocator;
+    const extent: render.Extent = .{ .width = 256, .height = 128 };
+    const small: render.Extent = .{ .width = 128, .height = 64 };
+    const pixels = try allocator.alloc(u8, extent.width * extent.height * 4);
+    defer allocator.free(pixels);
+    @memset(pixels, 255);
+    const source = try render.PixelView.init(pixels, .{ .extent = extent, .stride_bytes = extent.width * 4, .max_bytes = pixels.len, .format = .rgba8 });
+    const capture = try render.Target.init(pixels, .{ .width_px = extent.width, .height_px = extent.height, .stride_bytes = extent.width * 4, .max_bytes = pixels.len });
+    const ink: render.Rgb = .{ .red = 19, .green = 47, .blue = 93 };
+    for ([_]bool{ false, true }) |compute| {
+        if (compute and !@import("executor_selection").compute_enabled) continue;
+        var options: vulkan.Options = .{
+            .extent = extent,
+            .max_targets = 3,
+            .max_commands = 4,
+            .max_textures = 1,
+            .max_texture_bytes = pixels.len,
+            .mapping_coordinates = 1024,
+            .reserve_transfer_bytes = pixels.len,
+            .composite = true,
+            .compute_tiles = compute,
+            .max_allocation_bytes = 16 * 1024 * 1024,
+        };
+        const replacement_bytes = measured: {
+            const probe = try Renderer.init(allocator, options);
+            defer probe.deinit() catch |err| std.debug.panic("admission probe retirement: {t}", .{err});
+            const parked = try probe.createTarget(small);
+            const replacement = try probe.createTarget(extent);
+            const texture = try probe.createTexture(source);
+            const info = probe.info();
+            const bytes = (try probe.targetInfo(replacement)).image_bytes;
+            options.max_allocation_bytes = info.image_bytes - bytes + info.transfer_bytes + @max(bytes, info.texture_bytes);
+            try probe.retireTexture(texture);
+            try probe.destroyTarget(parked);
+            try probe.destroyTarget(replacement);
+            break :measured bytes;
+        };
+        const owner = try Renderer.init(allocator, options);
+        defer owner.deinit() catch |err| std.debug.panic("target admission retirement: {t}", .{err});
+        const primary = owner.currentTarget();
+        const parked = try owner.createTarget(small);
+        const frame = try owner.begin(null);
+        try frame.clear(ink);
+        try frame.end();
+        const initial = try owner.targetInfo(primary);
+        const hidden = try owner.createTexture(source);
+        const full = owner.info();
+        try std.testing.expectError(error.MemoryBudget, owner.resizeTarget(parked, extent));
+        try std.testing.expectError(error.MemoryBudget, owner.createTarget(extent));
+        try std.testing.expectEqual(full, owner.info());
+
+        try owner.destroyTexture(hidden);
+        try std.testing.expectError(error.StaleTexture, owner.updateTexture(hidden, .{ .x = 0, .y = 0 }, source));
+        try owner.resizeTarget(parked, extent);
+        try std.testing.expectEqual(@as(u64, 0), owner.info().texture_bytes);
+        try std.testing.expectEqual(replacement_bytes, (try owner.targetInfo(parked)).image_bytes);
+        try std.testing.expectEqual(initial, try owner.targetInfo(primary));
+        try std.testing.expectEqual(primary, owner.currentTarget());
+        try owner.destroyTarget(parked);
+
+        const next = try owner.createTarget(small);
+        const other = try owner.createTexture(source);
+        try owner.destroyTexture(other);
+        const added = try owner.createTarget(extent);
+        try std.testing.expectEqual(@as(u32, 0), owner.info().texture_count);
+        try owner.destroyTarget(added);
+        try owner.destroyTarget(next);
+        try owner.capture(capture);
+        for (0..extent.width * extent.height) |i| try std.testing.expectEqualSlices(u8, &.{ ink.blue, ink.green, ink.red, 0 }, pixels[i * 4 ..][0..4]);
+        std.debug.print("idle target admission: compute={} revoked={d} replacement={d} budget={d}\n", .{ compute, full.texture_bytes, replacement_bytes, options.max_allocation_bytes });
     }
 }
 
