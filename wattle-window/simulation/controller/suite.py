@@ -52,10 +52,15 @@ def main():
         cmd += options
         # The existing scenario controllers own finite waits and child-group
         # retirement in finally. Do not asynchronously kill their owner.
-        with (out / (label + ".log")).open("wb") as log:
+        with (out / (label + ".log")).open("w+b") as log:
             proc = subprocess.run(cmd, env=env, stdout=log, stderr=log)
+            if proc.returncode != 0:
+                log.seek(max(0, log.tell() - 4096))
+                lines = log.read(4096).decode(errors="replace").strip().splitlines()
+                reason = lines[-1][:512] if lines else "no diagnostic"
+                raise RuntimeError(f"{label}: exit {proc.returncode}: {reason} (see {label}.log)")
         receipt = json.loads((out / label / "receipt.json").read_text())
-        require(proc.returncode == 0 and receipt["result"] == "pass" and receipt["runtime_cleaned"], label)
+        require(receipt["result"] == "pass" and receipt["runtime_cleaned"], label)
         require(receipt["artifact"] == digest(binary), "artifact binding " + label)
         result["runs"].append({"label": label, "artifact": receipt["artifact"], "receipt": label + "/receipt.json"})
         dump(out / "suite.json", result)
