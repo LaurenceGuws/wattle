@@ -18,6 +18,7 @@ const max_sample_side = 8192;
 const max_textures = 4096;
 const max_targets = 64;
 const max_imports = 64;
+const max_capture_regions = 256;
 const max_mapping_coordinates = 2 * 1024 * 1024;
 
 /// Admission, ownership and GPU operation failures.
@@ -4314,7 +4315,7 @@ pub const Offscreen = opaque {
 
     fn captureRegions(extent: render.Extent, regions: []const render.Rect) Error!void {
         if (regions.len == 0) return error.InvalidSourceRegion;
-        if (regions.len > 256) return error.CommandBudget;
+        if (regions.len > max_capture_regions) return error.CommandBudget;
         for (regions, 0..) |region, i| {
             // zig-audit: acknowledge discard
             // reason: Validate the exact nonempty crop; no clipping is implied.
@@ -4563,7 +4564,7 @@ pub const Offscreen = opaque {
         if (impl.failed) return error.BackendFailed;
         if (impl.pending != .none or impl.wsiBusy()) return error.GpuBusy;
         if (!impl.target().ready) return error.ImageUnavailable;
-        return self.readCaptureImage(impl.target().image.handle, extent, target, &.{extent.bounds()});
+        return self.readCaptureImage(impl.target().image.handle, target, &.{extent.bounds()});
     }
 
     /// Read the exact completed local capture occurrence into caller-owned
@@ -4576,19 +4577,30 @@ pub const Offscreen = opaque {
         try captureRegions(entry.info.extent, regions);
         try target.validate();
         if (target.width_px != entry.info.extent.width or target.height_px != entry.info.extent.height) return error.InvalidExtent;
-        return self.readCaptureImage(entry.image, entry.info.extent, target, regions);
+        return self.readCaptureImage(entry.image, target, regions);
     }
 
-    fn readCaptureImage(self: *Offscreen, image: vk.VkImage, extent: render.Extent, target: render.Target, regions: []const render.Rect) Error!void {
+    fn readCaptureImage(self: *Offscreen, image: vk.VkImage, target: render.Target, regions: []const render.Rect) Error!void {
         const impl = self.state();
-        const bytes = @as(u64, extent.width) * extent.height * 4;
+        std.debug.assert(regions.len != 0);
+        std.debug.assert(regions.len <= max_capture_regions);
+        // The caller admitted disjoint nonempty regions within the validated
+        // target. Pack each into tight rows, bounded by its full pixel span.
+        var copies: [max_capture_regions]vk.VkBufferImageCopy = undefined;
+        var bytes: usize = 0;
+        for (regions, copies[0..regions.len]) |region, *copy| {
+            copy.* = .{
+                .bufferOffset = bytes,
+                .imageSubresource = .{ .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1 },
+                .imageOffset = .{ .x = region.x, .y = region.y, .z = 0 },
+                .imageExtent = .{ .width = region.width, .height = region.height, .depth = 1 },
+            };
+            bytes += @as(usize, region.width) * region.height * 4;
+        }
+        std.debug.assert(bytes <= target.pixels.len);
         try impl.ensureTransfer(bytes);
         try impl.begin();
-        const copy: vk.VkBufferImageCopy = .{
-            .imageSubresource = .{ .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1 },
-            .imageExtent = .{ .width = extent.width, .height = extent.height, .depth = 1 },
-        };
-        vk.vkCmdCopyImageToBuffer(impl.command, image, vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, impl.transfer.buffer, 1, &copy);
+        vk.vkCmdCopyImageToBuffer(impl.command, image, vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, impl.transfer.buffer, @intCast(regions.len), &copies);
         const barrier: vk.VkBufferMemoryBarrier = .{
             .sType = vk.VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
             .srcAccessMask = vk.VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -4611,13 +4623,13 @@ pub const Offscreen = opaque {
         // zig-audit: acknowledge ptr_cast
         // reason: The mapped coherent range is exactly bytes readable bytes.
         const source: [*]const u8 = @ptrCast(mapped orelse return error.VulkanFailure);
-        const row_bytes = @as(usize, extent.width) * 4;
-        for (regions) |region| {
+        for (regions, copies[0..regions.len]) |region, copy| {
             const x = @as(usize, @intCast(region.x)) * 4;
             const y: usize = @intCast(region.y);
             const count = @as(usize, region.width) * 4;
-            for (y..y + region.height) |row| {
-                @memcpy(target.pixels[row * target.stride_bytes + x ..][0..count], source[row * row_bytes + x ..][0..count]);
+            const start: usize = @intCast(copy.bufferOffset);
+            for (0..region.height) |row| {
+                @memcpy(target.pixels[(y + row) * target.stride_bytes + x ..][0..count], source[start + row * count ..][0..count]);
             }
         }
     }
@@ -6053,6 +6065,7 @@ test "local paired capture uses exact completed source and preserves destination
         .max_texture_bytes = 64 * 48 * 4,
         .composite = true,
         .mapping_coordinates = 128,
+        .reserve_transfer_bytes = 2048,
         .dmabuf = admission.config,
     };
     const capture = try Offscreen.init(std.testing.allocator, options);
@@ -6084,6 +6097,7 @@ test "local paired capture uses exact completed source and preserves destination
     const black: render.Rgb = .{ .red = 0, .green = 0, .blue = 0 };
     const background: render.Rgb = .{ .red = 17, .green = 67, .blue = 137 };
     const screen: render.Rgb = .{ .red = 149, .green = 73, .blue = 19 };
+    const accent: render.Rgb = .{ .red = 9, .green = 183, .blue = 41 };
     const visible = try capture.createRenderExport(extent, modifier);
     const visible_list = try capture.beginExportList(visible);
     try visible_list.clear(black);
@@ -6124,6 +6138,7 @@ test "local paired capture uses exact completed source and preserves destination
     }));
     var local_list = try capture.beginExportList(local);
     try local_list.clear(screen);
+    try local_list.drawPhysical(.{ .fill = .{ .rect = damage[1], .color = accent } });
     try std.testing.expectError(error.PresentationUnavailable, local_list.submitExport(local, null));
     const local_write = try local_list.submitLocalExport(local);
     var current: ?ExportWrite = local_write;
@@ -6141,12 +6156,18 @@ test "local paired capture uses exact completed source and preserves destination
     try capture.finishExport(local_write);
     try waitSyncFileForTest(local_completion);
     try std.testing.expectError(error.PresentationUnavailable, capture.publishExport(local_write));
-    try capture.captureExport(local_write, host, .argb8888_premultiplied, &damage);
+    const before_capture = capture.info();
+    try std.testing.expectError(error.InvalidSourceRegion, capture.captureExport(local_write, host, .argb8888_premultiplied, &.{ damaged, damaged }));
+    try std.testing.expectEqual(before_capture, capture.info());
+    for (&padded) |byte| try std.testing.expectEqual(@as(u8, 0x55), byte);
+    // Admitted damage occupies 1484 bytes, fits the 2048-byte transfer,
+    // and may be supplied in either order.
+    try capture.captureExport(local_write, host, .argb8888_premultiplied, &.{ damage[1], damage[0] });
+    try std.testing.expectEqual(before_capture.transfer_bytes, capture.info().transfer_bytes);
     for (0..extent.height) |y| {
         const row = padded[y * host.stride_bytes ..][0..host.stride_bytes];
         for (0..extent.width) |x| {
-            const inside = (x >= 11 and x < 34 and y >= 7 and y < 20) or (x >= 43 and x < 52 and y >= 30 and y < 38);
-            const expected: []const u8 = if (inside) &.{ screen.blue, screen.green, screen.red, 255 } else &.{ 0x55, 0x55, 0x55, 0x55 };
+            const expected: []const u8 = if (x >= 11 and x < 34 and y >= 7 and y < 20) &.{ screen.blue, screen.green, screen.red, 255 } else if (x >= 43 and x < 52 and y >= 30 and y < 38) &.{ accent.blue, accent.green, accent.red, 255 } else &.{ 0x55, 0x55, 0x55, 0x55 };
             try std.testing.expectEqualSlices(u8, expected, row[x * 4 ..][0..4]);
         }
         try std.testing.expectEqualSlices(u8, &.{ 0x55, 0x55, 0x55, 0x55 }, row[extent.width * 4 ..]);
@@ -6274,7 +6295,7 @@ test "local paired capture uses exact completed source and preserves destination
         try reader.readback(read_target);
         for (0..extent.height) |y| for (0..extent.width) |x| {
             const inside = (x >= 11 and x < 34 and y >= 7 and y < 20) or (x >= 43 and x < 52 and y >= 30 and y < 38);
-            const expected: []const u8 = if (!inside) &.{ background.blue, background.green, background.red, 0 } else if (index == 2) &.{ 16, 32, 64, 0 } else &.{ screen.blue, screen.green, screen.red, 0 };
+            const expected: []const u8 = if (!inside) &.{ background.blue, background.green, background.red, 0 } else if (index == 2) &.{ 16, 32, 64, 0 } else if (x >= 43) &.{ accent.blue, accent.green, accent.red, 0 } else &.{ screen.blue, screen.green, screen.red, 0 };
             try std.testing.expectEqualSlices(u8, expected, pixels[(y * extent.width + x) * 4 ..][0..4]);
         };
         // Composite the cursor over an opaque contrasting color to show

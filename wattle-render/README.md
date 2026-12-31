@@ -216,6 +216,9 @@ Unknown enqueue and timeout do not grant a release.
 `captureExport` reads a completed local capture to caller-owned typed
 packed rows, writes only admitted regions and preserves padding, and
 changes no caller bytes until the transfer fence and map succeed.
+The shared transfer stores tightly packed admitted regions in a single
+GPU copy submission. Sparse damage requires only the sum of their pixel
+payloads, so it does not grow transfer storage to the full image extent.
 Same-format XR24 or AR24 copies preserve pixel bytes; an AR24 source
 may drop alpha into XR24 (the X byte is ignored). XR24 to AR24 is
 refused rather than inventing opaque alpha from ignored bits.
