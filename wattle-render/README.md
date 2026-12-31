@@ -270,7 +270,26 @@ Hardware proofs are explicit with `-Dgles-tests=true`. The Zoo and hardware
 proofs take `WATTLE_GLES_RENDER_NODE`, `WATTLE_GLES_MODIFIER`, and
 `WATTLE_GLES_READ=texture_barrier|framebuffer_fetch` from their process
 environment. Renderer construction itself receives the descriptor and
-capability choice. The first admitted capability covers synchronous offscreen
+capability choice.
+
+For the Zig 0.17.0 native AArch64 test compiler issue, the renderer owns an
+explicit ReleaseSafe LLVM diagnostic step. From this package root, run
+`zig build gles-arm-llvm-proof -Dbackends=gles -Dgles-tests=true`
+on AArch64 Linux with the device environment above. Cross-build the same
+proof for physical execution using the target's EGL/GLES/GBM headers,
+libraries and pkg-config metadata, for example:
+
+```sh
+PKG_CONFIG_LIBDIR=/path/to/arm/pkgconfig zig build gles-arm-llvm-proof-build \
+  -Dbackends=gles -Dgles-tests=true -Doptimize=ReleaseSafe \
+  -Dtarget=aarch64-linux-gnu.2.41 -Dcpu=baseline --search-prefix /path/to/arm
+```
+
+The installed executable is `wattle-gles-arm-llvm-proof`. Both steps require
+the AArch64 target, GLES hardware proofs and ReleaseSafe. The ordinary test
+graph uses Zig codegen.
+
+The first admitted capability covers synchronous offscreen
 drawing, exact local capture and direct export ownership. Rounded geometry,
 sampled targets, foreign input grants, asynchronous overlap and live consumer
 integration require their own qualification.

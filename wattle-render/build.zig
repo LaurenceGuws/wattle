@@ -113,6 +113,20 @@ pub fn build(b: *std.Build) void {
         const run = b.addRunArtifact(gles_tests);
         run.has_side_effects = selection.gles_tests;
         test_step.dependOn(&run.step);
+        if (selection.gles_tests and target.result.cpu.arch == .aarch64 and optimize == .safe) {
+            // Explicit diagnostic for the native AArch64 test compiler issue.
+            // The ordinary test graph always uses native Zig codegen.
+            const arm_proof = b.addTest(.{
+                .name = "wattle-gles-arm-llvm-proof",
+                .root_module = gles,
+                .use_llvm = true,
+                .use_lld = false,
+            });
+            b.step("gles-arm-llvm-proof-build", "Build the explicit AArch64 ReleaseSafe LLVM GLES proof").dependOn(&b.addInstallArtifact(arm_proof, .{}).step);
+            const arm_run = b.addRunArtifact(arm_proof);
+            arm_run.has_side_effects = true;
+            b.step("gles-arm-llvm-proof", "Run the explicit AArch64 ReleaseSafe LLVM GLES proof").dependOn(&arm_run.step);
+        }
     }
 
     if (selection.vulkan()) {
