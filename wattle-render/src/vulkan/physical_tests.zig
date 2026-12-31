@@ -459,3 +459,89 @@ test "fractional raw source windows preserve exact oriented Q16 sampling" {
     try std.testing.expectEqualSlices(u8, &expected_bytes, &actual);
     try owner.destroyTexture(texture);
 }
+
+test "mask runs match ordered draws and roll back invalid crops, geometry and command overflow" {
+    const black: render.Rgb = .{ .red = 0, .green = 0, .blue = 0 };
+    const red: render.Rgb = .{ .red = 255, .green = 0, .blue = 0 };
+    const green: render.Rgb = .{ .red = 0, .green = 255, .blue = 0 };
+    const owner = try gpu.Renderer.init(std.testing.allocator, .{
+        .extent = .{ .width = 8, .height = 4 },
+        .max_commands = 2,
+        .max_textures = 2,
+        .max_texture_bytes = 4,
+        .mapping_coordinates = 10,
+        .composite = true,
+        .compute_tiles = compute,
+        .max_allocation_bytes = 4 * 1024 * 1024,
+    });
+    defer owner.deinit() catch |err| std.debug.panic("mask retirement {t}", .{err});
+    const alpha = try owner.createTexture(try render.PixelView.init(&.{ 32, 64, 144, 255 }, .{
+        .extent = .{ .width = 4, .height = 1 },
+        .stride_bytes = 4,
+        .max_bytes = 4,
+        .format = .alpha8,
+    }));
+    const color = try owner.createTexture(try render.PixelView.init(&.{ 32, 64, 144, 255 }, .{
+        .extent = .{ .width = 1, .height = 1 },
+        .stride_bytes = 4,
+        .max_bytes = 4,
+        .format = .rgba8,
+    }));
+    const a: gpu.Canvas.Mask = .{ .source = .{ .x = 1, .y = 0, .width = 3, .height = 1 }, .x = -1, .y = 0, .tint = red };
+    const b: gpu.Canvas.Mask = .{ .source = .{ .x = 0, .y = 0, .width = 2, .height = 1 }, .x = 1, .y = 0, .opacity = 183, .tint = green };
+    var wrong = b;
+    wrong.x = 40;
+    wrong.source.x = 3;
+    var hidden = a;
+    hidden.x = 50;
+    var transparent = b;
+    transparent.opacity = 0;
+    var overflow = a;
+    overflow.x = std.math.maxInt(i32);
+    // Unit, integral, fractional up/down and asymmetric projection.
+    for ([_][3]u32{ .{ 6, 6, 2 }, .{ 6, 3, 2 }, .{ 5, 4, 3 }, .{ 6, 4, 3 }, .{ 7, 4, 3 }, .{ 5, 6, 2 } }) |size| {
+        const vp: render.Viewport = .{ .logical = .{ .width = size[1], .height = 2 }, .physical = .{ .x = 1, .y = 1, .width = size[0], .height = size[2] } };
+        var captures: [2][128]u8 = undefined;
+        for (&captures, 0..) |*pixels, index| {
+            const frame = try owner.begin(vp);
+            try frame.clear(black);
+            const canvas = try (try frame.canvas()).child(.{ .x = 0, .y = 0, .width = 3, .height = 1 });
+            if (index == 0) {
+                for ([_]gpu.Canvas.Mask{ a, b }) |m| try canvas.drawTextureMask(alpha, .{
+                    .destination = .{
+                        .x = @floatFromInt(m.x),
+                        .y = @floatFromInt(m.y),
+                        .width = @floatFromInt(m.source.width),
+                        .height = 1,
+                    },
+                    .source = m.source,
+                    .filter = .nearest,
+                    .opacity = m.opacity,
+                }, m.tint);
+            } else {
+                try std.testing.expectError(error.FormatMismatch, canvas.drawTextureMasks(color, &.{a}));
+                try std.testing.expectError(error.InvalidSourceRegion, canvas.drawTextureMasks(alpha, &.{ a, wrong }));
+                try std.testing.expectError(error.InvalidGeometry, canvas.drawTextureMasks(alpha, &.{ a, overflow }));
+                try std.testing.expectError(error.CommandBudget, canvas.drawTextureMasks(alpha, &.{ a, b, a }));
+                var forged = canvas;
+                forged.clip.?.x = -1;
+                try std.testing.expectError(error.InvalidGeometry, forged.drawTextureMasks(alpha, &.{a}));
+                try canvas.drawTextureMasks(alpha, &.{});
+                try canvas.drawTextureMasks(alpha, &.{ a, hidden, transparent, b });
+            }
+            try frame.end();
+            try std.testing.expectError(error.StaleFrame, canvas.drawTextureMasks(alpha, &.{a}));
+            try owner.capture(try render.Target.init(pixels, .{ .width_px = 8, .height_px = 4, .stride_bytes = 32, .max_bytes = 128 }));
+        }
+        try std.testing.expectEqualSlices(u8, &captures[0], &captures[1]);
+        try std.testing.expect(!std.mem.eql(u8, captures[1][0..4], captures[1][36..40]));
+    }
+    const last = try owner.begin(null);
+    try last.clear(black);
+    const canvas = try last.canvas();
+    try canvas.drawTextureMasks(alpha, &.{a});
+    try owner.destroyTexture(alpha);
+    try std.testing.expectError(error.StaleTexture, canvas.drawTextureMasks(alpha, &.{a}));
+    try last.end();
+    try owner.destroyTexture(color);
+}
