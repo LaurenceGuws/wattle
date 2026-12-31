@@ -1,4 +1,4 @@
-//! Bounded, synchronous GLES frames into independently owned DMA-BUF targets.
+//! Bounded GLES frames into independently owned DMA-BUF targets.
 //! One caller-serialized context owns all images and exact frame identities.
 const std = @import("std");
 const render = @import("wattle_render");
@@ -58,17 +58,19 @@ pub const Info = struct {
 };
 
 const Registry = render.texture_registry.Table(texture.Resource);
+const Publication = enum { local, acquire_exported, published, released };
 const Target = struct {
     generation: u64,
     image: target.Image,
     write: ?u64 = null,
     completion_fd: i32 = -1,
-    published: bool = false,
+    publication: Publication = .local,
 
     fn clearWrite(self: *Target) void {
         device.close(self.completion_fd);
         self.completion_fd = -1;
         self.write = null;
+        self.publication = .local;
     }
 };
 
@@ -79,6 +81,11 @@ const Active = struct {
     load: ?pipeline.Load = null,
     used: usize = 0,
     coordinates: usize = 0,
+};
+const Pending = struct {
+    const Kind = enum { synchronous, external };
+    write: ExportWrite,
+    kind: Kind,
 };
 const CentreKey = struct { logical: f64, physical: f64 };
 const State = struct {
@@ -99,7 +106,7 @@ const State = struct {
     usage: render.Usage = .{ .textures = 0, .texture_bytes = 0 },
     retired: u32 = 0,
     active: ?Active = null,
-    pending: ?ExportWrite = null,
+    pending: ?Pending = null,
     failed: bool = false,
 
     fn lookup(self: *State, id: TargetId) Error!*Target {
@@ -115,6 +122,18 @@ const State = struct {
         try self.device.requireThread();
         if (self.failed) return error.BackendFailed;
         if (self.pending != null) return error.GpuBusy;
+    }
+
+    fn exportEntry(self: *State, write: ExportWrite) Error!*Target {
+        try self.device.requireThread();
+        if (self.failed) return error.BackendFailed;
+        if (self.active != null) return error.FrameActive;
+        const entry = try self.lookup(write.image);
+        if (entry.write != write.serial) return error.StaleExport;
+        if (self.pending) |pending| {
+            if (pending.kind != .external or !std.meta.eql(pending.write, write)) return error.GpuBusy;
+        }
+        return entry;
     }
 
     fn requireIdle(self: *State) Error!void {
@@ -149,7 +168,8 @@ const State = struct {
     }
 
     fn finishPending(self: *State) Error!void {
-        const write = self.pending orelse return;
+        const pending = self.pending orelse return;
+        const write = pending.write;
         const entry = try self.lookup(write.image);
         std.debug.assert(entry.write == write.serial and entry.completion_fd >= 0);
         try device.wait(entry.completion_fd);
@@ -231,7 +251,7 @@ pub const Renderer = opaque {
         const impl = self.state();
         try impl.device.requireThread();
         for (impl.targets) |slot| if (slot) |entry| {
-            if (entry.published) return error.ExportBusy;
+            if (entry.publication == .published) return error.ExportBusy;
         };
         if (impl.pending != null) try impl.finishPending();
         try impl.device.activate();
@@ -276,7 +296,7 @@ pub const Renderer = opaque {
         try impl.requireIdle();
         try validateExtent(impl.options.max_extent, extent);
         const entry = try impl.lookup(id);
-        if (entry.published) return error.ExportBusy;
+        if (entry.publication == .published) return error.ExportBusy;
         if (std.meta.eql(entry.image.info.extent, extent)) return;
         try impl.device.activate();
         const replacement = try target.Image.init(&impl.device, extent, entry.image.info.modifier, impl.options.max_target_bytes - impl.target_bytes);
@@ -292,7 +312,7 @@ pub const Renderer = opaque {
         const impl = self.state();
         try impl.requireIdle();
         const entry = try impl.lookup(id);
-        if (entry.published) return error.ExportBusy;
+        if (entry.publication == .published) return error.ExportBusy;
         try impl.device.activate();
         impl.target_bytes -= entry.image.info.allocation_bytes;
         impl.target_count -= 1;
@@ -309,8 +329,8 @@ pub const Renderer = opaque {
         return .{
             .extent = entry.image.info.extent,
             .image_bytes = entry.image.info.allocation_bytes,
-            .ready = entry.write != null and (impl.pending == null or !std.meta.eql(impl.pending.?.image, id)),
-            .published = entry.published,
+            .ready = entry.write != null and (impl.pending == null or !std.meta.eql(impl.pending.?.write.image, id)),
+            .published = entry.publication == .published,
             .modifier = entry.image.info.modifier,
         };
     }
@@ -411,7 +431,7 @@ pub const Renderer = opaque {
         const impl = self.state();
         try impl.requireIdle();
         const entry = try impl.lookup(id);
-        if (entry.published) return error.ExportBusy;
+        if (entry.publication == .published) return error.ExportBusy;
         if (impl.next_frame == std.math.maxInt(u64)) return error.IdentityExhausted;
         const geometry = try render.Geometry.root(entry.image.info.extent, viewport);
         const serial = impl.next_frame;
@@ -425,6 +445,7 @@ pub const Renderer = opaque {
         const impl = self.state();
         try impl.device.requireThread();
         if (impl.active != null) return error.FrameActive;
+        if (impl.pending) |pending| if (pending.kind == .external) return error.GpuBusy;
         try impl.finishPending();
         if (impl.failed) return error.BackendFailed;
     }
@@ -437,24 +458,47 @@ pub const Renderer = opaque {
         return .{ .image = id, .serial = entry.write orelse return error.ImageUnavailable };
     }
 
-    /// Borrow the exact completed write's acquire fence as a new owned fd.
+    /// Borrow the exact queued or completed write's acquire fence.
     pub fn exportCompletion(self: *Renderer, write: ExportWrite) Error!i32 {
-        const impl = self.state();
-        try impl.requireIdle();
-        const entry = try impl.lookup(write.image);
-        if (entry.write != write.serial) return error.StaleExport;
-        if (entry.published) return error.ExportBusy;
-        return device.duplicate(entry.completion_fd);
+        const entry = try self.state().exportEntry(write);
+        switch (entry.publication) {
+            .published => return error.ExportBusy,
+            .released => return error.StaleExport,
+            .local, .acquire_exported => {},
+        }
+        const fd = try device.duplicate(entry.completion_fd);
+        entry.publication = .acquire_exported;
+        return fd;
     }
 
-    /// Record the caller's committed external read occurrence.
+    /// Record an exact external read only after exporting its acquire fence.
     pub fn publishExport(self: *Renderer, write: ExportWrite) Error!void {
+        const entry = try self.state().exportEntry(write);
+        switch (entry.publication) {
+            .local => return error.ExportCompletionRequired,
+            .published => return error.ExportBusy,
+            .released => return error.StaleExport,
+            .acquire_exported => entry.publication = .published,
+        }
+    }
+
+    /// Observe only the specified producer fence, preserving publication.
+    pub fn finishExport(self: *Renderer, write: ExportWrite) Error!void {
         const impl = self.state();
-        try impl.requireIdle();
-        const entry = try impl.lookup(write.image);
-        if (entry.write != write.serial) return error.StaleExport;
-        if (entry.published) return error.ExportBusy;
-        entry.published = true;
+        // zig-audit: acknowledge discard
+        // reason: Validation binds the wait to this exact producer occurrence.
+        _ = try impl.exportEntry(write);
+        try impl.finishPending();
+    }
+
+    /// Retire an exact unpublished write without inventing a consumer release.
+    pub fn cancelExport(self: *Renderer, write: ExportWrite) Error!void {
+        const impl = self.state();
+        const entry = try impl.exportEntry(write);
+        if (entry.publication == .published) return error.ExportReleaseRequired;
+        if (entry.publication == .released) return error.StaleExport;
+        try impl.finishPending();
+        entry.clearWrite();
     }
 
     /// Reclaim a published image using only its matching signaled release.
@@ -462,9 +506,9 @@ pub const Renderer = opaque {
         const impl = self.state();
         try impl.device.requireThread();
         const entry = try impl.lookup(receipt.write.image);
-        if (!entry.published or entry.write != receipt.write.serial) return error.StaleExport;
+        if (entry.publication != .published or entry.write != receipt.write.serial) return error.StaleExport;
         try render.dmabuf.requireSignaled(receipt.fd);
-        entry.published = false;
+        entry.publication = .released;
     }
 
     /// Capture a completed local image to a caller-owned padded XRGB target.
@@ -473,7 +517,7 @@ pub const Renderer = opaque {
         const impl = self.state();
         try impl.requireIdle();
         const entry = try impl.lookup(id);
-        if (entry.published) return error.ExportBusy;
+        if (entry.publication == .published) return error.ExportBusy;
         if (entry.write == null) return error.ImageUnavailable;
         try destination.validate();
         const size = entry.image.info.extent;
@@ -556,10 +600,9 @@ pub const Frame = struct {
         impl.active.?.coordinates = 0;
     }
 
-    /// Record once into the selected target and observe its exact native fence.
-    /// On timeout the owner retains the pending write until explicit recovery.
-    pub fn end(self: Frame) Error!void {
-        const impl = try self.recording();
+    fn queue(impl: *State, kind: Pending.Kind) Error!void {
+        std.debug.assert(impl.active != null);
+        std.debug.assert(impl.pending == null);
         const active = impl.active.?;
         const load = active.load orelse return error.ImageUnavailable;
         const entry = try impl.lookup(active.target);
@@ -576,9 +619,26 @@ pub const Frame = struct {
             return err;
         };
         entry.write = active.serial;
-        impl.pending = .{ .image = active.target, .serial = active.serial };
+        impl.pending = .{ .write = .{ .image = active.target, .serial = active.serial }, .kind = kind };
+    }
+
+    /// Record once and observe the exact native fence before returning.
+    /// On timeout the owner retains the pending write for explicit recovery.
+    pub fn end(self: Frame) Error!void {
+        const impl = try self.recording();
+        try queue(impl, .synchronous);
         try impl.finishPending();
         impl.active = null;
+    }
+
+    /// Queue the selected target and close its recording lease. No new
+    /// recording or resource mutation is admitted before exact completion.
+    pub fn submitExport(self: Frame) Error!ExportWrite {
+        const impl = try self.recording();
+        try queue(impl, .external);
+        const write = impl.pending.?.write;
+        impl.active = null;
+        return write;
     }
 
     /// End the recording lease without changing an unsubmitted image.
@@ -682,7 +742,7 @@ pub const Canvas = struct {
         const impl = try self.live();
         const source = try impl.lookup(id);
         if (std.meta.eql(impl.active.?.target, id)) return error.TargetActive;
-        if (source.published) return error.ExportBusy;
+        if (source.publication == .published) return error.ExportBusy;
         if (source.write == null) return error.ImageUnavailable;
         try self.appendSample(impl, .{ .name = source.image.view.texture, .extent = source.image.info.extent, .format = .xrgb8888 }, options, .{ .red = 255, .green = 255, .blue = 255 });
     }
@@ -1008,6 +1068,7 @@ test "real GLES exact retained textures and independent published DMA-BUF pixels
     try proveTargetLifetimes(gpu, id, sibling, modifier, gpu_target, expected[0..]);
     try proveRetainedTargets(gpu, id, sibling, gpu_target);
     try proveDirectSamples(gpu, id, sibling, gpu_target);
+    try proveQueuedExport(gpu, id, sibling);
     try gpu.destroyTarget(sibling);
     try gpu.destroyTarget(id);
     try t.expectEqual(@as(u64, 0), gpu.info().target_bytes);
@@ -1028,6 +1089,11 @@ fn provePublished(gpu: *Renderer, id: TargetId, expected: []const u8) !void {
     try t.expectError(error.ExportBusy, gpu.destroyTarget(id));
     try t.expectError(error.ExportBusy, gpu.deinit());
     try t.expectError(error.StaleExport, gpu.release(.{ .write = .{ .image = id, .serial = write.serial + 1 }, .fd = -1 }));
+    try provePeerRead(gpu, write, memory, expected);
+}
+
+fn provePeerRead(gpu: *Renderer, write: ExportWrite, memory: render.dmabuf.ExportMemory, expected: []const u8) !void {
+    const t = std.testing;
     const impl = gpu.state();
     const peer = try impl.device.createContext();
     defer result.egl(gl.eglDestroyContext(impl.device.display, peer)) catch |err| std.debug.panic("peer context retirement: {t}", .{err});
@@ -1049,6 +1115,58 @@ fn provePublished(gpu: *Renderer, id: TargetId, expected: []const u8) !void {
     try device.wait(release);
     try gpu.release(.{ .write = write, .fd = release });
     try t.expectError(error.StaleExport, gpu.release(.{ .write = write, .fd = release }));
+}
+
+fn proveQueuedExport(gpu: *Renderer, id: TargetId, sibling: TargetId) !void {
+    const t = std.testing;
+    const memory = try gpu.exportMemory(id);
+    defer device.close(memory.fd);
+    var expected: [96 * 64 * 4]u8 = undefined;
+    const cpu = try render.Target.init(&expected, .{ .width_px = 96, .height_px = 64, .stride_bytes = 96 * 4, .max_bytes = expected.len });
+    const background: render.Rgb = .{ .red = 11, .green = 137, .blue = 73 };
+    const ink: render.Rgb = .{ .red = 171, .green = 21, .blue = 83 };
+    const rect: render.Rect = .{ .x = 2, .y = 3, .width = 91, .height = 54 };
+    try cpu.clear(background);
+    try (try render.Canvas.root(cpu)).fillRect(rect, ink);
+
+    const frame = try gpu.begin(id, null);
+    try frame.clear(background);
+    try (try frame.canvas()).fillRect(rect, ink);
+    const write = try frame.submitExport();
+    try t.expectError(error.StaleFrame, frame.abort());
+    try t.expectError(error.GpuBusy, gpu.begin(sibling, null));
+    try t.expectError(error.GpuBusy, gpu.completedWrite(id));
+    try t.expectError(error.GpuBusy, gpu.recover());
+    try t.expect(!(try gpu.targetInfo(id)).ready);
+    const stale: ExportWrite = .{ .image = id, .serial = write.serial + 1 };
+    try t.expectError(error.StaleExport, gpu.finishExport(stale));
+    try t.expectError(error.StaleExport, gpu.cancelExport(stale));
+    try t.expectError(error.ExportCompletionRequired, gpu.publishExport(write));
+    const acquire = try gpu.exportCompletion(write);
+    defer device.close(acquire);
+    try gpu.publishExport(write);
+    try t.expectError(error.ExportReleaseRequired, gpu.cancelExport(write));
+    try t.expectError(error.ExportBusy, gpu.deinit());
+
+    // The independent peer observes the acquire before the producer retires
+    // its command storage. Its release cannot retire that storage.
+    try device.wait(acquire);
+    try provePeerRead(gpu, write, memory, &expected);
+    try t.expect(!(try gpu.targetInfo(id)).ready);
+    try gpu.finishExport(write);
+    try gpu.finishExport(write);
+    try t.expect((try gpu.targetInfo(id)).ready);
+    try t.expectError(error.StaleExport, gpu.publishExport(write));
+    try t.expectError(error.StaleExport, gpu.exportCompletion(write));
+    try t.expectError(error.StaleExport, gpu.cancelExport(write));
+
+    const abandoned = try gpu.begin(sibling, null);
+    try abandoned.clear(background);
+    const cancelled = try abandoned.submitExport();
+    try gpu.cancelExport(cancelled);
+    try t.expectError(error.ImageUnavailable, gpu.completedWrite(sibling));
+    try t.expectError(error.StaleExport, gpu.exportCompletion(cancelled));
+    try t.expectError(error.StaleExport, gpu.finishExport(cancelled));
 }
 
 fn proveTargetLifetimes(gpu: *Renderer, first: TargetId, sibling: TargetId, modifier: u64, destination: render.Target, expected: []const u8) !void {

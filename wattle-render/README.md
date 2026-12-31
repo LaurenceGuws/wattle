@@ -272,16 +272,20 @@ permutation preserve the 52-byte instance record. The owner reserves
 four bytes per maximum-extent tile and two eight-byte order entries per
 admitted command. Coherent framebuffer-fetch uses the direct ordered
 submission path. Retired texture identities become stale immediately;
-their admitted recorded uses remain pinned through completion. A completed
-frame carries a native fence. Timeout retains its exact pending write until
-explicit recovery.
+their admitted recorded uses remain pinned through completion. One producer
+write occupies the renderer at a time. `Frame.end` submits and waits for
+local completion. `Frame.submitExport` queues the selected target and
+returns its exact write identity, consuming the recording lease. The owner
+holds all admitted resources until `finishExport` observes that write;
+a timeout retains ownership for explicit retirement.
 
 The caller exports allocation metadata and an owned DMA-BUF descriptor
 independently of rendering. It obtains an owned acquire-fence descriptor
-for an exact completed write and records publication after external commit.
-The caller returns its exact signaled release before the published target
-can be written, replaced or retired. Capture reads a
-completed local target into caller-owned XRGB rows. The bounds and
+for the queued or completed write, then records publication after queuing
+the external commit and before transport flush. `cancelExport` retires
+an unpublished write. Each published occurrence accepts one exact signaled
+release before its target can be written, replaced or retired. Capture reads
+a completed local target into caller-owned XRGB rows. The bounds and
 allocation receipts distinguish actual DMA-BUF fd bytes, logical texture
 payload, requested GL command/coordinate storage, reserved host scheduling
 bytes and driver process memory.
@@ -310,9 +314,8 @@ the AArch64 target, GLES hardware proofs and ReleaseSafe. The ordinary test
 graph uses Zig codegen.
 
 Hardware proofs cover synchronous offscreen drawing, shared rounded
-geometry, sampled sibling targets, exact local capture and direct export
-ownership. Foreign input grants and asynchronous overlap require their
-own qualification.
+geometry, sampled sibling targets, exact local capture, queued external
+publication, producer and release retirement, and cancellation.
 
 ## Vulkan qualification
 

@@ -24,6 +24,8 @@ pub const Error = render.Error || std.mem.Allocator.Error || error{
     TargetActive,
     StaleExport,
     ExportBusy,
+    ExportCompletionRequired,
+    ExportReleaseRequired,
     ImageUnavailable,
     DescriptorFailure,
     BackendFailed,
