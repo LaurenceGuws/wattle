@@ -399,6 +399,8 @@ pub const FontSet = struct {
     library: c.FT_Library,
     /// Owns copied font sources and initialized FreeType/HarfBuzz faces.
     faces: []Face,
+    /// The configured cascade precedes faces admitted by on-demand discovery.
+    configured_count: usize,
     /// Retains validated font metrics for the configured size.
     metrics: Metrics,
     /// Preserves the exact size for on-demand faces without changing cell geometry.
@@ -454,6 +456,7 @@ pub const FontSet = struct {
             .allocator = allocator,
             .library = library,
             .faces = faces,
+            .configured_count = count,
             .metrics = metrics,
             .size = size,
         };
@@ -590,16 +593,18 @@ pub const FontSet = struct {
             return self.shapeOnFace(detailed, false, buffer, text, glyph_storage, @intCast(face_index), detail);
         }
         const preferred = preferredColour(text.codepoints);
-        // An exact variation mapping outranks nominal coverage; within
-        // each rank retain the caller's face order. A failed candidate
-        // never writes caller glyph storage.
-        for (0..3) |rank| {
-            for (self.faces, 0..) |face, index| {
-                if (faceRank(face, text.codepoints, preferred) != @as(u2, @intCast(rank))) continue;
-                return self.shapeOnFace(detailed, false, buffer, text, glyph_storage, @intCast(index), detail) catch |failure| switch (failure) {
-                    error.MissingGlyph, error.InvalidGlyphIdentity => continue,
-                    else => return failure,
-                };
+        // Search the configured cascade before discovered faces. Within
+        // each cascade, exact mappings precede nominal coverage and ties
+        // retain face order. A failed candidate never writes caller storage.
+        for ([_]usize{ 0, self.configured_count }, [_]usize{ self.configured_count, self.faces.len }) |first, end| {
+            for (0..3) |rank| {
+                for (self.faces[first..end], first..) |face, index| {
+                    if (faceRank(face, text.codepoints, preferred) != @as(u2, @intCast(rank))) continue;
+                    return self.shapeOnFace(detailed, false, buffer, text, glyph_storage, @intCast(index), detail) catch |failure| switch (failure) {
+                        error.MissingGlyph, error.InvalidGlyphIdentity => continue,
+                        else => return failure,
+                    };
+                }
             }
         }
         return error.MissingGlyph;
@@ -900,24 +905,30 @@ pub const FontSet = struct {
     }
 
     fn selectFace(self: *FontSet, codepoints: []const u32) ?usize {
-        // Preserve the fast ordinary/exact-variant path and caller order.
-        for (self.faces, 0..) |face, index| {
-            if (faceSupportsSequence(face.hb, codepoints, false)) return index;
-        }
-        const preferred = preferredColour(codepoints);
-        var fallback: ?usize = null;
-        for (codepoints) |codepoint| {
-            if (!isVariationSelector(codepoint)) continue;
-            for (self.faces, 0..) |face, index| {
-                if (!faceSupportsSequence(face.hb, codepoints, true)) continue;
-                if (preferred == null or preferred.? == faceHasColour(face)) return index;
-                if (fallback == null) fallback = index;
-            }
-            return fallback;
-        }
-        return null;
+        if (selectFaceIn(self.faces[0..self.configured_count], codepoints)) |index| return index;
+        const index = selectFaceIn(self.faces[self.configured_count..], codepoints) orelse return null;
+        return self.configured_count + index;
     }
 };
+
+fn selectFaceIn(faces: []const Face, codepoints: []const u32) ?usize {
+    // Preserve the fast ordinary/exact-variant path and caller order.
+    for (faces, 0..) |face, index| {
+        if (faceSupportsSequence(face.hb, codepoints, false)) return index;
+    }
+    const preferred = preferredColour(codepoints);
+    var fallback: ?usize = null;
+    for (codepoints) |codepoint| {
+        if (!isVariationSelector(codepoint)) continue;
+        for (faces, 0..) |face, index| {
+            if (!faceSupportsSequence(face.hb, codepoints, true)) continue;
+            if (preferred == null or preferred.? == faceHasColour(face)) return index;
+            if (fallback == null) fallback = index;
+        }
+        return fallback;
+    }
+    return null;
+}
 
 // Glyph raster, font metrics, and external-library validation.
 

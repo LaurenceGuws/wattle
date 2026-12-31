@@ -107,6 +107,43 @@ test "on-demand fallback preserves selected face indices and releases rejected c
     try std.testing.expectEqual(@as(?u8, 1), try set.faceFor(&symbol));
 }
 
+test "on-demand discovery cannot displace configured variation coverage" {
+    const a = std.testing.allocator;
+    const font = try text.FontSet.init(a, .{
+        .primary = fonts.primary_font,
+        .fallbacks = &.{fonts.colour_font},
+        .size = .{ .pixels = 20 },
+    });
+    defer font.deinit();
+
+    const text_smiley = [_]u32{ 0x263a, 0xfe0e };
+    const exact_variant = [_]u32{ '0', 0xfe00 };
+    const missing = [_]u32{0xe0b0};
+    try std.testing.expectEqual(@as(?u8, null), try font.faceFor(&missing));
+    for (0..2) |stage| {
+        // The discovered symbol font would outrank configured nominal
+        // coverage if all faces participated in a single selection pass.
+        try std.testing.expectEqual(@as(?u8, 1), try font.faceFor(&text_smiley));
+        try std.testing.expectEqual(@as(?u8, 0), try font.faceFor(&exact_variant));
+        for ([_]bool{ false, true }) |single_glyph| {
+            var smiley = try shapeOwned(font, a, .{ .codepoints = &text_smiley, .clusters = &.{ 0, 0 }, .single_glyph = single_glyph });
+            defer smiley.deinit();
+            try std.testing.expectEqual(@as(u8, 1), smiley.face_index);
+            var raster = try font.rasterizeGlyph(a, smiley.face_index, smiley.glyphs[0].id);
+            defer raster.deinit();
+            try std.testing.expectEqual(text.RasterFormat.rgba8, raster.format);
+
+            var variant = try shapeOwned(font, a, .{ .codepoints = &exact_variant, .clusters = &.{ 0, 0 }, .single_glyph = single_glyph });
+            defer variant.deinit();
+            try std.testing.expectEqual(@as(u8, 0), variant.face_index);
+        }
+        if (stage == 0) {
+            try std.testing.expect(try font.appendFallback(.{ .path = fonts.symbol_font }, &missing));
+            try std.testing.expectEqual(@as(?u8, 2), try font.faceFor(&missing));
+        }
+    }
+}
+
 test "on-demand fallback respects the same finite configured face bound" {
     const fallbacks: [text.max_fallbacks][]const u8 = @splat(fonts.symbol_font);
     const set = try text.FontSet.init(std.testing.allocator, .{

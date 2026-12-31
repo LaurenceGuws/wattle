@@ -289,7 +289,11 @@ pretend-generic abstraction; they can be added when a real consumer earns that
 requirement.
 
 Font discovery is also caller-owned. `Config` takes explicit font paths;
-`MemoryConfig` takes bytes copied into the font owner.
+`MemoryConfig` takes bytes copied into the font owner. An on-demand face
+admitted for missing coverage is considered only after the configured cascade
+has no usable face. Within each cascade, exact variation mappings precede
+nominal coverage and explicit text/colour preference applies to nominal
+variants. Loading a discovered face cannot change configured glyph selection.
 
 ## Build
 
