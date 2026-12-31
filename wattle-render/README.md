@@ -236,6 +236,45 @@ For opaque screen or clean capture, use AR24 with an opaque background;
 cursor AR24 retains its actual premultiplied fractional alpha. No
 additional sampling pass, implicit conversion or scanout borrow.
 
+## Headless GLES
+
+Select the Linux `wattle_render_gles` module with `-Dbackends=gles`
+(`-Drenderer-backends=gles` at the distribution root). It links the system
+EGL, GLESv2 and GBM ABIs and admits a caller-borrowed DRM render-node
+descriptor. One thread-bound surfaceless context owns all of its
+independently admitted XRGB8888 DMA-BUF targets and retained textures.
+The caller explicitly selects texture-barrier or coherent framebuffer-fetch
+destination reads at construction. Both consume the same fragment
+compositing math as Vulkan. Device admission requires the actual
+corresponding extensions, EGL native fences and a renderable single-plane
+modifier for each target.
+
+The renderer admits exact extent, target count/bytes, texture payload,
+command and coordinate budgets. Create, select through an exact frame
+lease, resize and destroy targets independently. Clear or preserve the
+completed local pixels, draw fractional rectangular fills, and sample
+retained XRGB, straight RGBA, alpha8 and premultiplied ARGB with the exact
+nearest/linear mapping. Retired texture identities become stale immediately;
+their admitted recorded uses remain pinned through completion. A completed
+frame carries a native fence. Timeout retains its exact pending write until
+explicit recovery.
+
+Publishing an exact completed write returns owned DMA-BUF and acquire-fence
+descriptors. The caller returns its exact signaled release before the
+published target can be written, replaced or retired. Capture reads a
+completed local target into caller-owned XRGB rows. The bounds and
+allocation receipts distinguish actual DMA-BUF fd bytes, logical texture
+payload, requested GL command/coordinate storage and driver process memory.
+
+Hardware proofs are explicit with `-Dgles-tests=true`. The Zoo and hardware
+proofs take `WATTLE_GLES_RENDER_NODE`, `WATTLE_GLES_MODIFIER`, and
+`WATTLE_GLES_READ=texture_barrier|framebuffer_fetch` from their process
+environment. Renderer construction itself receives the descriptor and
+capability choice. The first admitted capability covers synchronous offscreen
+drawing, exact local capture and direct export ownership. Rounded geometry,
+sampled targets, foreign input grants, asynchronous overlap and live consumer
+integration require their own qualification.
+
 ## Vulkan qualification
 
 Packed DMA-BUF admission separates allocation compatibility from the

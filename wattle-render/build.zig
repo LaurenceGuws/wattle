@@ -4,28 +4,35 @@ pub const benchmark = @import("bench/build_steps.zig");
 
 /// Explicit inclusion of private GPU implementations alongside the CPU
 /// module. No claim of a unified public runtime renderer.
-pub const BackendSet = enum { cpu, vulkan_raster, all };
+pub const BackendSet = enum { cpu, vulkan_raster, all, gles };
 
 /// Implementation inclusion and hardware test selection are independent.
 pub const Selection = struct {
     backends: BackendSet,
     vulkan_tests: bool,
+    gles_tests: bool,
     wsi: bool,
     dmabuf: bool,
 
     /// Read the one renderer-owned option vocabulary at either composition root.
     pub fn read(b: *std.Build, comptime backend_option: []const u8) Selection {
         return .{
-            .backends = b.option(BackendSet, backend_option, "Renderer modules: CPU, CPU + private raster, or CPU + both Vulkan executors") orelse .cpu,
+            .backends = b.option(BackendSet, backend_option, "Renderer modules: CPU, CPU + private raster, or CPU + both Vulkan executors, or CPU + GLES") orelse .cpu,
             .vulkan_tests = b.option(bool, "vulkan-tests", "Execute hardware proofs for included Vulkan executors") orelse false,
+            .gles_tests = b.option(bool, "gles-tests", "Execute actual GLES hardware proofs with explicit device admission") orelse false,
             .wsi = b.option(bool, "vulkan-wsi", "Include private Wayland WSI presentation") orelse false,
             .dmabuf = b.option(bool, "vulkan-dmabuf", "Include private explicit DMA-BUF image export") orelse false,
         };
     }
 
     /// Whether this graph includes the private Vulkan module.
-    pub fn gpu(self: Selection) bool {
-        return self.backends != .cpu;
+    pub fn vulkan(self: Selection) bool {
+        return self.backends == .vulkan_raster or self.backends == .all;
+    }
+
+    /// Whether this graph includes the explicit Linux GLES renderer.
+    pub fn gles(self: Selection) bool {
+        return self.backends == .gles;
     }
 
     /// Whether the included Vulkan module admits the compute executor.
@@ -35,10 +42,12 @@ pub const Selection = struct {
 
     /// Reject impossible selections during configuration, before exposing modules.
     pub fn validate(self: Selection, target: std.Build.ResolvedTarget, selected: bool) void {
-        if (!selected and (self.gpu() or self.vulkan_tests or self.wsi or self.dmabuf))
+        if (!selected and (self.vulkan() or self.gles() or self.vulkan_tests or self.gles_tests or self.wsi or self.dmabuf))
             refuse("Renderer selection requires the render or ui package");
-        if (!self.gpu() and (self.vulkan_tests or self.wsi or self.dmabuf))
+        if (!self.vulkan() and (self.vulkan_tests or self.wsi or self.dmabuf))
             refuse("Vulkan features and tests require vulkan_raster or all renderer backends");
+        if (!self.gles() and self.gles_tests) refuse("GLES hardware proofs require the GLES backend");
+        if (self.gles() and target.result.os.tag != .linux) refuse("GLES DMA-BUF requires Linux");
         if ((self.wsi or self.dmabuf) and target.result.os.tag != .linux)
             refuse("Wayland WSI and DMA-BUF require Linux");
     }
@@ -87,7 +96,26 @@ pub fn build(b: *std.Build) void {
         }
     }
 
-    if (selection.gpu()) {
+    if (selection.gles()) {
+        const abi = b.addTranslateC(.{ .root_source_file = b.path("src/gles/abi.h"), .target = target, .optimize = optimize, .link_libc = true });
+        const gles = b.addModule("wattle_render_gles", .{ .root_source_file = b.path("src/gles/renderer.zig"), .target = target, .optimize = optimize });
+        for ([_][]const u8{ "EGL", "GLESv2", "gbm" }) |name| {
+            abi.linkSystemLibrary(name, .{});
+            gles.linkSystemLibrary(name, .{});
+        }
+        gles.addImport("wattle_render", module);
+        gles.addImport("gles_abi", abi.createModule());
+        gles.addAnonymousImport("composite.glsl", .{ .root_source_file = b.path("src/shaders/composite.glsl") });
+        const proof_selection = b.addOptions();
+        proof_selection.addOption(bool, "hardware_tests", selection.gles_tests);
+        gles.addOptions("gles_selection", proof_selection);
+        const gles_tests = b.addTest(.{ .name = "wattle-gles-tests", .root_module = gles, .use_llvm = false, .use_lld = false });
+        const run = b.addRunArtifact(gles_tests);
+        run.has_side_effects = selection.gles_tests;
+        test_step.dependOn(&run.step);
+    }
+
+    if (selection.vulkan()) {
         const headers = b.dependency("vulkan_headers", .{});
         // Keep libc startup for the tested Linux Vulkan loader and driver.
         const abi = b.addTranslateC(.{ .root_source_file = headers.path("include/vulkan/vulkan.h"), .target = target, .optimize = optimize, .link_libc = true });
@@ -118,7 +146,10 @@ pub fn build(b: *std.Build) void {
             const composite = std.mem.endsWith(u8, variant, "composite.frag");
             if (unorm) compile.addArg("-DWATTLE_SOURCE_UNORM=1");
             if (std.mem.startsWith(u8, variant, "mapped-")) compile.addArg("-DWATTLE_MAPPED=1");
-            if (composite) compile.addArg("-DWATTLE_COMPOSITE=1");
+            if (composite) {
+                compile.addArg("-DWATTLE_COMPOSITE=1");
+                compile.addFileInput(b.path("src/shaders/composite.glsl"));
+            }
             compile.addFileArg(b.path(b.fmt("src/vulkan/shaders/{s}", .{if (std.mem.eql(u8, name, "sampled.vert") or std.mem.eql(u8, name, "rounded.frag")) name else "sampled.frag"})));
             if (std.mem.eql(u8, name, "rounded.frag"))
                 compile.addFileInput(b.path("src/vulkan/shaders/rounded.glsl"))

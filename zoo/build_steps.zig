@@ -2,7 +2,7 @@ const std = @import("std");
 const Sdl = enum { none, software, vulkan };
 
 /// Build the real cross-package canary, without acquiring unselected packages.
-pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, test_step: *std.Build.Step, vulkan_tests: bool, compute_enabled: bool, wsi_enabled: bool, dmabuf_enabled: bool) void {
+pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, test_step: *std.Build.Step, vulkan_tests: bool, gles_tests: bool, compute_enabled: bool, wsi_enabled: bool, dmabuf_enabled: bool) void {
     const sdl_enabled = b.option(bool, "sdl-bench", "Build opt-in SDL3 reference Zoo executables") orelse false;
     const build_step = b.step("zoo-build", "Build Wattle Zoo");
     const bench = b.step("zoo-bench", "Measure the finite CPU sprite dose curve");
@@ -74,6 +74,7 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     const selection = b.addOptions();
     selection.addOption(bool, "live", window != null);
     selection.addOption(bool, "gpu", false);
+    selection.addOption(bool, "gles", false);
     selection.addOption(bool, "compute", false);
     selection.addOption(Sdl, "sdl", .none);
     root.addOptions("selection", selection);
@@ -132,6 +133,7 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
         const live_selection = b.addOptions();
         live_selection.addOption(bool, "live", true);
         live_selection.addOption(bool, "gpu", false);
+        live_selection.addOption(bool, "gles", false);
         live_selection.addOption(bool, "compute", false);
         live_selection.addOption(Sdl, "sdl", .none);
         cpu_live.addOptions("selection", live_selection);
@@ -139,6 +141,32 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
         const install = b.addInstallArtifact(cpu_live_exe, .{});
         build_step.dependOn(&install.step);
         if (wsi_enabled) wsi_build.dependOn(&install.step);
+    }
+    if (b.modules.get("wattle_render_gles")) |gles| {
+        const gles_root = b.createModule(.{ .root_source_file = b.path("zoo/main.zig"), .target = target, .optimize = optimize });
+        var imports = root.import_table.iterator();
+        while (imports.next()) |entry| {
+            if (!std.mem.eql(u8, entry.key_ptr.*, "selection") and !std.mem.eql(u8, entry.key_ptr.*, "window") and !std.mem.eql(u8, entry.key_ptr.*, "reactor") and !std.mem.eql(u8, entry.key_ptr.*, "private_fixture"))
+                gles_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
+        }
+        const gles_selection = b.addOptions();
+        gles_selection.addOption(bool, "live", false);
+        gles_selection.addOption(bool, "gpu", false);
+        gles_selection.addOption(bool, "gles", true);
+        gles_selection.addOption(bool, "compute", false);
+        gles_selection.addOption(Sdl, "sdl", .none);
+        gles_root.addOptions("selection", gles_selection);
+        gles_root.addImport("wattle_render_gles", gles);
+        const gles_exe = b.addExecutable(.{ .name = "wattle-zoo-gles", .root_module = gles_root, .use_llvm = optimize != .debug, .use_lld = false });
+        build_step.dependOn(&b.addInstallArtifact(gles_exe, .{}).step);
+        runner.addArg("--reference");
+        runner.addArtifactArg2(gles_exe, .{});
+        if (gles_tests) {
+            const proof = b.addTest(.{ .name = "zoo-gles-tests", .root_module = gles_root, .use_llvm = false, .use_lld = false });
+            const run = b.addRunArtifact(proof);
+            run.has_side_effects = true;
+            test_step.dependOn(&run.step);
+        }
     }
     var vulkan_exe: ?*std.Build.Step.Compile = null;
     if (!wsi_enabled or b.modules.get("wattle_render_vulkan_frame") == null or b.modules.get("wattle_window_libwayland_cpu") == null)
@@ -156,6 +184,7 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
             const gpu_selection = b.addOptions();
             gpu_selection.addOption(bool, "live", false);
             gpu_selection.addOption(bool, "gpu", true);
+            gpu_selection.addOption(bool, "gles", false);
             gpu_selection.addOption(bool, "compute", compute);
             gpu_selection.addOption(Sdl, "sdl", .none);
             gpu_root.addOptions("selection", gpu_selection);
@@ -254,6 +283,7 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
             const sdl_selection = b.addOptions();
             sdl_selection.addOption(bool, "live", false);
             sdl_selection.addOption(bool, "gpu", false);
+            sdl_selection.addOption(bool, "gles", false);
             sdl_selection.addOption(bool, "compute", false);
             sdl_selection.addOption(Sdl, "sdl", backend);
             sdl_root.addOptions("selection", sdl_selection);

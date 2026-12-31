@@ -7,8 +7,9 @@ const api = if (live_enabled) @import("window") else struct {};
 const Window = if (live_enabled) api.Window else struct {};
 const Scene = @import("scene.zig").Scene;
 const use_gpu = @import("selection").gpu;
+const use_gles = @import("selection").gles;
 const use_sdl = @import("selection").sdl != .none;
-const offscreen = use_gpu or use_sdl;
+const offscreen = use_gpu or use_gles or use_sdl;
 const reactor = @import("reactor");
 const harness = @import("harness");
 const live_profile = @import("live_profile.zig");
@@ -120,6 +121,9 @@ fn drawAtExtent(scene: *Scene, options: Options, target: @import("scene.zig").Dr
         try scene.finish();
         try scene.renderer.resize(size);
         try scene.draw({}, options.seed, iteration, options.dose);
+    } else if (use_gles) {
+        try scene.renderer.resizeTarget(scene.gles_target, size);
+        try scene.draw({}, options.seed, iteration, options.dose);
     } else {
         const resized = try render.Target.init(target.pixels, .{
             .width_px = size.width,
@@ -159,6 +163,10 @@ const MeasuredScene = struct {
             std.debug.print("gpu allocation bytes: image={d} texture={d} transfer={d} export={d} import={d} idle_import={d}\n", .{
                 info.image_bytes, info.texture_bytes, info.transfer_bytes, info.export_bytes, info.import_bytes, info.idle_import_bytes,
             });
+        }
+        if (use_gles) {
+            const info = self.scene.renderer.info();
+            std.debug.print("gles allocation bytes: target={d} texture_payload={d} commands={d} coordinates={d}\n", .{ info.target_bytes, info.textures.texture_bytes, info.command_bytes, info.coordinate_bytes });
         }
         try self.scene.capture(self.target);
     }
@@ -331,7 +339,7 @@ pub fn main(init: std.process.Init) !void {
         try harness.stage("cold", &tracker, 0);
         {
             const allocator = tracker.allocator();
-            var scene = try Scene.init(allocator, .{ .width = options.width, .height = options.height }, options.dose);
+            var scene = if (use_gles) try Scene.initGles(allocator, .{ .width = options.width, .height = options.height }, options.dose, init.minimal.environ) else try Scene.init(allocator, .{ .width = options.width, .height = options.height }, options.dose);
             defer scene.deinit();
             scene.asynchronous = options.asynchronous;
             try headless(allocator, options, &scene, &tracker);
@@ -340,7 +348,7 @@ pub fn main(init: std.process.Init) !void {
         if (try harness.readByte() != 'q') return error.Protocol;
         return;
     }
-    var scene = try Scene.init(init.gpa, .{ .width = options.width, .height = options.height }, options.dose);
+    var scene = if (use_gles) try Scene.initGles(init.gpa, .{ .width = options.width, .height = options.height }, options.dose, init.minimal.environ) else try Scene.init(init.gpa, .{ .width = options.width, .height = options.height }, options.dose);
     defer scene.deinit();
     scene.asynchronous = options.asynchronous;
     if (live_enabled and options.live) try live(init, options, &scene) else try headless(init.gpa, options, &scene, null);

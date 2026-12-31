@@ -5,14 +5,17 @@ const render = @import("wattle_render");
 const image = @import("wattle_image");
 const ui = @import("wattle_ui");
 const use_gpu = @import("selection").gpu;
+const use_gles = @import("selection").gles;
+const gles = if (use_gles) @import("wattle_render_gles") else struct {};
 const compute = @import("selection").compute;
 const gpu = if (use_gpu) @import("wattle_render_vulkan_frame") else struct {};
 const sdl_backend = @import("selection").sdl;
 const use_sdl = sdl_backend != .none;
-const offscreen = use_gpu or use_sdl;
+const offscreen = use_gpu or use_gles or use_sdl;
 const sdl = if (use_sdl) @import("sdl_reference") else struct {};
-const Renderer = if (use_gpu) gpu.Renderer else if (use_sdl) sdl.Renderer else render.Renderer;
-const Painter = if (use_gpu) ui.PainterFor(gpu.Renderer, gpu.Canvas) else if (use_sdl) ui.PainterFor(sdl.Renderer, sdl.Canvas) else ui.Painter;
+const Renderer = if (use_gpu) gpu.Renderer else if (use_gles) gles.Renderer else if (use_sdl) sdl.Renderer else render.Renderer;
+const GlesConfig = if (use_gles) struct { device: gles.DeviceOptions, modifier: u64 } else void;
+const Painter = if (use_gpu) ui.PainterFor(gpu.Renderer, gpu.Canvas) else if (use_gles) ui.PainterFor(gles.Renderer, gles.Canvas) else if (use_sdl) ui.PainterFor(sdl.Renderer, sdl.Canvas) else ui.Painter;
 /// GPU drawing uses its owned extent; CPU drawing borrows actual pixels.
 pub const DrawTarget = if (offscreen) void else render.Target;
 
@@ -44,6 +47,7 @@ pub const Scene = struct {
     video_texture: render.Texture,
     sprite: render.Texture,
     painter: ?*Painter = null,
+    gles_target: if (use_gles) gles.TargetId else void,
     scale: f32 = 0,
     asynchronous: bool = false,
     pending: if (use_gpu) ?gpu.Submission else void = if (use_gpu) null else {},
@@ -53,35 +57,53 @@ pub const Scene = struct {
         return initWithTargets(allocator, extent, dose, 1);
     }
 
+    /// Admit the explicit device for this headless GLES scene.
+    pub fn initGles(allocator: std.mem.Allocator, extent: render.Extent, dose: u32, environ: std.process.Environ) !Scene {
+        if (comptime !use_gles) return error.BackendUnavailable;
+        const linux = std.os.linux;
+        const node = environ.getPosix("WATTLE_GLES_RENDER_NODE") orelse return error.DeviceUnavailable;
+        const modifier = try std.fmt.parseInt(u64, environ.getPosix("WATTLE_GLES_MODIFIER") orelse return error.InvalidOptions, 0);
+        const read = std.meta.stringToEnum(gles.DestinationRead, environ.getPosix("WATTLE_GLES_READ") orelse return error.InvalidOptions) orelse return error.InvalidOptions;
+        const rc = linux.openat(linux.AT.FDCWD, node.ptr, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+        if (linux.errno(rc) != .SUCCESS) return error.DeviceUnavailable;
+        const fd: i32 = @intCast(rc);
+        defer {
+            // zig-audit: acknowledge discard
+            // reason: Linux consumes the local descriptor; GLES duplicates it at admission.
+            _ = linux.close(fd);
+        }
+        return initOwner(allocator, extent, dose, 1, {}, null, {}, .{ .device = .{ .render_fd = fd, .destination_read = read }, .modifier = modifier });
+    }
+
     fn initWithTargets(allocator: std.mem.Allocator, extent: render.Extent, dose: u32, count: u32) !Scene {
-        return initOwner(allocator, extent, dose, count, if (use_gpu) null else {}, null, if (use_gpu) null else {});
+        return initOwner(allocator, extent, dose, count, if (use_gpu) null else {}, null, if (use_gpu) null else {}, if (use_gles) null else {});
     }
 
     /// Diagnostic actual WSI scene on the same renderer and resource path.
     pub fn initWsi(allocator: std.mem.Allocator, extent: render.Extent, dose: u32, wayland: if (use_gpu) gpu.WaylandSurface else void) !Scene {
         if (comptime !use_gpu) return error.BackendUnavailable;
-        return initOwner(allocator, extent, dose, 1, wayland, null, null);
+        return initOwner(allocator, extent, dose, 1, wayland, null, null, {});
     }
 
     /// Shared-device diagnostic with a fixed target and WSI reservation.
     pub fn initWsiTargets(allocator: std.mem.Allocator, extent: render.Extent, dose: u32, count: u32, wayland: if (use_gpu) gpu.WaylandSurface else void, budget: u64) !Scene {
         if (comptime !use_gpu) return error.BackendUnavailable;
-        return initOwner(allocator, extent, dose, count, wayland, budget, null);
+        return initOwner(allocator, extent, dose, count, wayland, budget, null, {});
     }
 
     /// Explicit exported-image owner, retaining the ordinary scene renderer.
     pub fn initDmaBuf(allocator: std.mem.Allocator, extent: render.Extent, dose: u32, config: if (use_gpu) gpu.DmaBufOptions else void) !Scene {
         if (comptime !use_gpu) return error.BackendUnavailable;
-        return initOwner(allocator, extent, dose, 1, null, null, config);
+        return initOwner(allocator, extent, dose, 1, null, null, config, {});
     }
 
     /// Shared direct-export device with fixed target and execution capacity.
     pub fn initDmaBufTargets(allocator: std.mem.Allocator, extent: render.Extent, dose: u32, count: u32, config: if (use_gpu) gpu.DmaBufOptions else void) !Scene {
         if (comptime !use_gpu) return error.BackendUnavailable;
-        return initOwner(allocator, extent, dose, count, null, null, config);
+        return initOwner(allocator, extent, dose, count, null, null, config, {});
     }
 
-    fn initOwner(allocator: std.mem.Allocator, extent: render.Extent, dose: u32, count: u32, wayland: if (use_gpu) ?gpu.WaylandSurface else void, budget: ?u64, dmabuf: if (use_gpu) ?gpu.DmaBufOptions else void) !Scene {
+    fn initOwner(allocator: std.mem.Allocator, extent: render.Extent, dose: u32, count: u32, wayland: if (use_gpu) ?gpu.WaylandSurface else void, budget: ?u64, dmabuf: if (use_gpu) ?gpu.DmaBufOptions else void, gles_config: if (use_gles) ?GlesConfig else void) !Scene {
         try extent.validate();
         if (dose > max_dose) return error.DoseLimit;
         if (offscreen and (extent.width > 4096 or extent.height > 4096)) return error.InvalidExtent;
@@ -105,6 +127,14 @@ pub const Scene = struct {
             .compute_tiles = compute,
             .reserve_tile_extent = if (compute) extent else null,
             .overlap_upload_bytes = if (compute) @as(usize, video.width) * video.height * 4 else 0,
+        }) else if (use_gles) try Renderer.init(allocator, .{
+            .device = (gles_config orelse return error.DeviceUnavailable).device,
+            .max_extent = extent,
+            .max_targets = 1,
+            .max_target_bytes = 192 * 1024 * 1024,
+            .limits = .{ .max_textures = ui.glyph_cache_capacity * 2 + 2, .max_texture_bytes = 1024 * 1024, .max_total_texture_bytes = 16 * 1024 * 1024 },
+            .max_commands = dose + 1024,
+            .max_coordinates = 65536 + dose * 72 * scale_bound,
         }) else if (use_sdl) try Renderer.init(allocator, extent, .{
             .max_textures = ui.glyph_cache_capacity + 2,
             .max_texture_bytes = 4 * 1024 * 1024,
@@ -116,7 +146,8 @@ pub const Scene = struct {
                 .max_total_texture_bytes = 16 * 1024 * 1024,
             },
         });
-        errdefer if (use_gpu) renderer.deinit() catch |err| std.debug.panic("GPU constructor retirement: {t}", .{err}) else renderer.deinit();
+        errdefer if (use_gpu or use_gles) renderer.deinit() catch |err| std.debug.panic("GPU constructor retirement: {t}", .{err}) else renderer.deinit();
+        const gles_target = if (use_gles) try renderer.createTarget(extent, gles_config.?.modifier) else {};
         var sprite = try image.decode(allocator, .pnm, sprite_ppm, .{
             .max_encoded_bytes = sprite_ppm.len,
             .max_side = 4,
@@ -131,13 +162,13 @@ pub const Scene = struct {
         errdefer allocator.free(raster);
         @memset(raster, 0);
         const video_texture = if (use_sdl) try renderer.createStreamingTexture(try view(raster, video)) else try renderer.createTexture(try view(raster, video));
-        return .{ .allocator = allocator, .renderer = renderer, .raster = raster, .video_texture = video_texture, .sprite = sprite_texture };
+        return .{ .allocator = allocator, .renderer = renderer, .raster = raster, .video_texture = video_texture, .sprite = sprite_texture, .gles_target = gles_target };
     }
 
     /// Release the painter before its renderer and free the producer storage.
     pub fn deinit(self: *Scene) void {
         if (self.painter) |painter| painter.deinit();
-        if (use_gpu) self.renderer.deinit() catch |err| std.debug.panic("GPU retirement: {t}", .{err}) else self.renderer.deinit();
+        if (use_gpu or use_gles) self.renderer.deinit() catch |err| std.debug.panic("GPU retirement: {t}", .{err}) else self.renderer.deinit();
         self.allocator.free(self.raster);
         self.* = undefined;
     }
@@ -146,7 +177,7 @@ pub const Scene = struct {
     /// frame; the caller explicitly drains the final completion.
     pub fn draw(self: *Scene, target: DrawTarget, seed: u32, iteration: u32, dose: u32) !void {
         if (dose > max_dose) return error.DoseLimit;
-        const viewport = if (offscreen) try render.Viewport.fitExtent(self.renderer.extent(), logical) else try render.Viewport.fit(target, logical);
+        const viewport = if (use_gles) try render.Viewport.fitExtent((try self.renderer.targetInfo(self.gles_target)).extent, logical) else if (offscreen) try render.Viewport.fitExtent(self.renderer.extent(), logical) else try render.Viewport.fit(target, logical);
         const scale = @min(@as(f32, @floatFromInt(viewport.physical.width)) / logical.width, @as(f32, @floatFromInt(viewport.physical.height)) / logical.height);
         if (self.painter == null or self.scale != scale) {
             const painter = try Painter.init(self.allocator, self.renderer, .{ .font_size = 18, .scale = scale });
@@ -175,7 +206,7 @@ pub const Scene = struct {
         }
         const frame = if (use_gpu)
             (if (overlap) try self.renderer.beginOverlap(viewport) else try self.renderer.begin(viewport))
-        else if (offscreen) try self.renderer.begin(viewport) else try self.renderer.begin(target, viewport);
+        else if (use_gles) try self.renderer.begin(self.gles_target, viewport) else if (offscreen) try self.renderer.begin(viewport) else try self.renderer.begin(target, viewport);
         errdefer frame.abort() catch |err| std.debug.panic("zoo frame retirement: {t}", .{err});
         try frame.clear(color(16, 21, 28));
         if (overlap) try frame.stageTexture(self.video_texture, try view(self.raster, video));
@@ -230,7 +261,7 @@ pub const Scene = struct {
 
     /// Capture the completed GPU image explicitly outside measured work.
     pub fn capture(self: *Scene, target: render.Target) !void {
-        if (offscreen) try self.renderer.capture(target);
+        if (use_gles) try self.renderer.capture(self.gles_target, target) else if (offscreen) try self.renderer.capture(target);
     }
 };
 
@@ -245,7 +276,7 @@ test "seeded scene is repeatable, dose sensitive, and invalid dose preserves pix
     const opts: render.Target.Options = .{ .width_px = extent.width, .height_px = extent.height, .stride_bytes = extent.width * 4, .max_bytes = len };
     const a = try render.Target.init(first, opts);
     const b = try render.Target.init(second, opts);
-    var scene = try Scene.init(allocator, extent, max_dose);
+    var scene = if (use_gles) try Scene.initGles(allocator, extent, max_dose, std.testing.environ) else try Scene.init(allocator, extent, max_dose);
     defer scene.deinit();
     try scene.draw(if (offscreen) {} else a, 19, 3, 16);
     try scene.capture(a);

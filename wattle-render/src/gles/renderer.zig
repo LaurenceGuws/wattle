@@ -1,0 +1,844 @@
+//! Bounded, synchronous GLES frames into independently owned DMA-BUF targets.
+//! One caller-serialized context owns all images and exact frame identities.
+const std = @import("std");
+const render = @import("wattle_render");
+const gl = @import("gles_abi");
+const device = @import("device.zig");
+const target = @import("target.zig");
+const texture = @import("texture.zig");
+const pipeline = @import("pipeline.zig");
+const result = @import("result.zig");
+
+/// Explicit renderer operation failures.
+pub const Error = result.Error;
+/// Borrowed render-node admission and exact destination read selection.
+pub const DeviceOptions = device.Options;
+/// Explicit GLES feedback mechanism.
+pub const DestinationRead = device.DestinationRead;
+/// Exact independently owned target identity.
+pub const TargetId = render.dmabuf.ExportId;
+/// Exact completed producer write identity.
+pub const ExportWrite = render.dmabuf.ExportWrite;
+/// Exact external release receipt.
+pub const ExportRelease = render.dmabuf.ExportRelease;
+
+/// Fixed owner bounds. Actual target backing bytes and retained texture
+/// payloads have separate explicit budgets.
+pub const Options = struct {
+    device: DeviceOptions,
+    max_extent: render.Extent,
+    max_targets: u32,
+    max_target_bytes: u64,
+    limits: render.Limits,
+    max_commands: u32,
+    max_coordinates: u32,
+};
+
+/// A published buffer and its owned acquire fence. The consumer returns
+/// a signaled exact release before the image can be written or retired.
+pub const Export = struct {
+    write: ExportWrite,
+    memory: render.dmabuf.ExportMemory,
+    acquire_fd: i32,
+};
+
+/// Caller-visible budget and usage snapshot.
+pub const Info = struct {
+    render_device: u64,
+    targets: u32,
+    target_bytes: u64,
+    textures: render.Usage,
+    command_bytes: usize,
+    coordinate_bytes: usize,
+};
+
+const Registry = render.texture_registry.Table(texture.Resource);
+const Target = struct {
+    generation: u64,
+    image: target.Image,
+    write: ?u64 = null,
+    completion_fd: i32 = -1,
+    published: bool = false,
+
+    fn clearWrite(self: *Target) void {
+        device.close(self.completion_fd);
+        self.completion_fd = -1;
+        self.write = null;
+    }
+};
+
+const Active = struct {
+    serial: u64,
+    target: TargetId,
+    viewport: render.Viewport,
+    load: ?pipeline.Load = null,
+    used: usize = 0,
+    coordinates: usize = 0,
+};
+const CentreKey = struct { logical: f64, physical: f64 };
+const State = struct {
+    allocator: std.mem.Allocator,
+    options: Options,
+    device: device.Device,
+    pipeline: pipeline.Pipeline,
+    resources: Registry,
+    targets: []?Target,
+    commands: []pipeline.Instance,
+    coordinates: []u32,
+    centres: []f64,
+    centre_keys: [2]?CentreKey = @splat(null),
+    next_target: u64 = 1,
+    next_frame: u64 = 1,
+    target_bytes: u64 = 0,
+    target_count: u32 = 0,
+    usage: render.Usage = .{ .textures = 0, .texture_bytes = 0 },
+    retired: u32 = 0,
+    active: ?Active = null,
+    pending: ?ExportWrite = null,
+    failed: bool = false,
+
+    fn lookup(self: *State, id: TargetId) Error!*Target {
+        if (id.owner_identity != self.resources.identity) return error.WrongOwner;
+        if (id.slot >= self.targets.len) return error.StaleExport;
+        if (self.targets[id.slot]) |*entry| {
+            if (entry.generation == id.generation) return entry;
+        }
+        return error.StaleExport;
+    }
+
+    fn requireUsable(self: *State) Error!void {
+        try self.device.requireThread();
+        if (self.failed) return error.BackendFailed;
+        if (self.pending != null) return error.GpuBusy;
+    }
+
+    fn requireIdle(self: *State) Error!void {
+        try self.requireUsable();
+        if (self.active != null) return error.FrameActive;
+    }
+
+    fn textureLookup(self: *State, handle: render.Texture) Error!*texture.Resource {
+        const resource = try self.resources.lookup(handle);
+        if (resource.retired) return error.StaleTexture;
+        return resource;
+    }
+
+    fn retireTexture(self: *State, handle: render.Texture, resource: *const texture.Resource) void {
+        std.debug.assert(self.usage.textures > 0 and self.usage.texture_bytes >= resource.payload());
+        gl.glDeleteTextures(1, &resource.name);
+        self.usage.textures -= 1;
+        self.usage.texture_bytes -= resource.payload();
+        self.resources.remove(handle);
+    }
+
+    fn drain(self: *State) void {
+        if (self.retired == 0) return;
+        for (self.resources.slots, 0..) |*slot, index| {
+            if (slot.*) |*resource| {
+                if (!resource.retired) continue;
+                self.retireTexture(.{ .owner_identity = self.resources.identity, .slot = @intCast(index), .generation = resource.generation }, resource);
+                self.retired -= 1;
+            }
+        }
+        std.debug.assert(self.retired == 0);
+    }
+
+    fn finishPending(self: *State) Error!void {
+        const write = self.pending orelse return;
+        const entry = try self.lookup(write.image);
+        std.debug.assert(entry.write == write.serial and entry.completion_fd >= 0);
+        try device.wait(entry.completion_fd);
+        self.pending = null;
+        self.device.activate() catch |err| {
+            self.failed = true;
+            return err;
+        };
+        self.drain();
+    }
+
+    fn writeAxis(self: *State, lane: usize, axis: render.sampling_mapping.Axis, start: u32, output: []u32) void {
+        const count: usize = @intFromFloat(axis.physical_extent);
+        const reserve = if (lane == 0) self.options.max_extent.width else self.options.max_extent.height;
+        const offset = if (lane == 0) 0 else self.options.max_extent.width;
+        std.debug.assert(lane < 2 and count <= reserve and start + output.len <= count);
+        const key: CentreKey = .{ .logical = axis.logical_extent, .physical = axis.physical_extent };
+        const centres = self.centres[offset..][0..count];
+        if (self.centre_keys[lane] == null or !std.meta.eql(self.centre_keys[lane].?, key)) {
+            axis.writeCentres(0, centres);
+            self.centre_keys[lane] = key;
+        }
+        axis.writeCoordinatesFromCentres(centres[start..][0..output.len], output);
+    }
+};
+
+/// Opaque renderer authority. Its context, borrowed frames, targets and
+/// textures remain exclusively owned for their admitted lifetimes.
+// zig-audit: acknowledge opaque_type
+// reason: The public renderer cannot mutate the stable owner or its leases.
+pub const Renderer = opaque {
+    fn state(self: *Renderer) *State {
+        // zig-audit: acknowledge ptr_cast
+        // reason: This is the exact stable State allocation made at admission.
+        // zig-audit: acknowledge align_cast
+        // reason: The originating allocator establishes State alignment.
+        return @ptrCast(@alignCast(self));
+    }
+
+    /// Reserve bounded host work and create one admitted headless GLES context.
+    pub fn init(allocator: std.mem.Allocator, options: Options) Error!*Renderer {
+        try validateOptions(options);
+        const impl = try allocator.create(State);
+        errdefer allocator.destroy(impl);
+        const resources = try Registry.init(allocator, options.limits.max_textures);
+        errdefer resources.deinit(allocator);
+        const targets = try allocator.alloc(?Target, options.max_targets);
+        errdefer allocator.free(targets);
+        @memset(targets, null);
+        const commands = try allocator.alloc(pipeline.Instance, options.max_commands);
+        errdefer allocator.free(commands);
+        const coordinates = try allocator.alloc(u32, std.mem.alignForward(usize, options.max_coordinates, 1024));
+        errdefer allocator.free(coordinates);
+        const centres = try allocator.alloc(f64, @as(usize, options.max_extent.width) + options.max_extent.height);
+        errdefer allocator.free(centres);
+        var gpu = try device.Device.init(options.device);
+        errdefer gpu.deinit();
+        if (options.max_extent.width > gpu.max_texture_side or options.max_extent.height > gpu.max_texture_side or coordinates.len / 1024 > gpu.max_texture_side) return error.InvalidExtent;
+        const drawing = try pipeline.Pipeline.init(&gpu);
+        impl.* = .{
+            .allocator = allocator,
+            .options = options,
+            .device = gpu,
+            .pipeline = drawing,
+            .resources = resources,
+            .targets = targets,
+            .commands = commands,
+            .coordinates = coordinates,
+            .centres = centres,
+        };
+        // zig-audit: acknowledge ptr_cast
+        // reason: Hide the stable state allocation behind the opaque owner.
+        return @ptrCast(impl);
+    }
+
+    /// Retire every local resource after exact completion. A published image
+    /// or timed-out fence keeps this owner live until explicit retirement.
+    pub fn deinit(self: *Renderer) Error!void {
+        const impl = self.state();
+        try impl.device.requireThread();
+        for (impl.targets) |slot| if (slot) |entry| {
+            if (entry.published) return error.ExportBusy;
+        };
+        if (impl.pending != null) try impl.finishPending();
+        try impl.device.activate();
+        for (impl.resources.slots) |slot| if (slot) |resource| gl.glDeleteTextures(1, &resource.name);
+        for (impl.targets) |*slot| if (slot.*) |*entry| {
+            entry.clearWrite();
+            entry.image.deinit(&impl.device);
+        };
+        impl.pipeline.deinit();
+        impl.device.deinit();
+        const allocator = impl.allocator;
+        impl.resources.deinit(allocator);
+        allocator.free(impl.targets);
+        allocator.free(impl.commands);
+        allocator.free(impl.coordinates);
+        allocator.free(impl.centres);
+        allocator.destroy(impl);
+    }
+
+    /// Admit a target with its exact caller-selected extent and modifier.
+    pub fn createTarget(self: *Renderer, extent: render.Extent, modifier: u64) Error!TargetId {
+        const impl = self.state();
+        try impl.requireIdle();
+        try validateExtent(impl.options.max_extent, extent);
+        if (impl.next_target == std.math.maxInt(u64)) return error.IdentityExhausted;
+        const index = for (impl.targets, 0..) |slot, index| {
+            if (slot == null) break index;
+        } else return error.TargetLimit;
+        try impl.device.activate();
+        const image = try target.Image.init(&impl.device, extent, modifier, impl.options.max_target_bytes - impl.target_bytes);
+        const generation = impl.next_target;
+        impl.targets[index] = .{ .generation = generation, .image = image };
+        impl.target_count += 1;
+        impl.target_bytes += image.info.allocation_bytes;
+        impl.next_target += 1;
+        return .{ .owner_identity = impl.resources.identity, .slot = @intCast(index), .generation = generation };
+    }
+
+    /// Replace a local target transactionally, retaining its exact identity.
+    pub fn resizeTarget(self: *Renderer, id: TargetId, extent: render.Extent) Error!void {
+        const impl = self.state();
+        try impl.requireIdle();
+        try validateExtent(impl.options.max_extent, extent);
+        const entry = try impl.lookup(id);
+        if (entry.published) return error.ExportBusy;
+        if (std.meta.eql(entry.image.info.extent, extent)) return;
+        try impl.device.activate();
+        const replacement = try target.Image.init(&impl.device, extent, entry.image.info.modifier, impl.options.max_target_bytes - impl.target_bytes);
+        impl.target_bytes -= entry.image.info.allocation_bytes;
+        entry.clearWrite();
+        entry.image.deinit(&impl.device);
+        entry.image = replacement;
+        impl.target_bytes += replacement.info.allocation_bytes;
+    }
+
+    /// Retire one exact local target after its write and any release complete.
+    pub fn destroyTarget(self: *Renderer, id: TargetId) Error!void {
+        const impl = self.state();
+        try impl.requireIdle();
+        const entry = try impl.lookup(id);
+        if (entry.published) return error.ExportBusy;
+        try impl.device.activate();
+        impl.target_bytes -= entry.image.info.allocation_bytes;
+        impl.target_count -= 1;
+        entry.clearWrite();
+        entry.image.deinit(&impl.device);
+        impl.targets[id.slot] = null;
+    }
+
+    /// Report the selected target's actual admitted allocation metadata.
+    pub fn targetInfo(self: *Renderer, id: TargetId) Error!render.dmabuf.ExportInfo {
+        const impl = self.state();
+        try impl.device.requireThread();
+        return (try impl.lookup(id)).image.info;
+    }
+
+    /// Observe committed payloads and actual explicit target bytes.
+    pub fn info(self: *Renderer) Info {
+        const impl = self.state();
+        return .{
+            .render_device = impl.device.identity,
+            .targets = impl.target_count,
+            .target_bytes = impl.target_bytes,
+            .textures = impl.usage,
+            .command_bytes = impl.pipeline.instance_bytes,
+            .coordinate_bytes = impl.pipeline.coordinate_rows * 1024 * 4,
+        };
+    }
+
+    /// Report retained texture payload accounting.
+    pub fn usage(self: *Renderer) render.Usage {
+        return self.state().usage;
+    }
+
+    /// Copy one checked source view into a retained texture.
+    pub fn createTexture(self: *Renderer, source: render.PixelView) Error!render.Texture {
+        const impl = self.state();
+        try impl.requireUsable();
+        try source.validate();
+        if (source.extent.width > 4096 or source.extent.height > 4096 or source.extent.width > impl.device.max_texture_side or source.extent.height > impl.device.max_texture_side) return error.InvalidExtent;
+        const bytes = @as(usize, source.extent.width) * source.extent.height * source.format.bytesPerPixel();
+        if (bytes > impl.options.limits.max_texture_bytes or bytes > impl.options.limits.max_total_texture_bytes - impl.usage.texture_bytes) return error.TextureBudget;
+        const handle = try impl.resources.next();
+        try impl.device.activate();
+        const name = texture.create(source) catch |err| {
+            impl.failed = true;
+            return err;
+        };
+        impl.resources.insert(handle, .{ .generation = handle.generation, .name = name, .extent = source.extent, .format = source.format });
+        impl.usage.textures += 1;
+        impl.usage.texture_bytes += bytes;
+        return handle;
+    }
+
+    /// Update a contained retained texture before recording any dependent draw.
+    pub fn updateTexture(self: *Renderer, handle: render.Texture, origin: render.Offset, source: render.PixelView) Error!void {
+        const impl = self.state();
+        try impl.requireIdle();
+        const resource = try impl.textureLookup(handle);
+        try source.validate();
+        if (resource.format != source.format) return error.FormatMismatch;
+        if (@as(u64, origin.x) + source.extent.width > resource.extent.width or @as(u64, origin.y) + source.extent.height > resource.extent.height) return error.InvalidSourceRegion;
+        try impl.device.activate();
+        texture.upload(resource.name, origin, source) catch |err| {
+            impl.failed = true;
+            return err;
+        };
+    }
+
+    /// Revoke a texture immediately; retain its storage through admitted draws.
+    pub fn destroyTexture(self: *Renderer, handle: render.Texture) Error!void {
+        const impl = self.state();
+        try impl.device.requireThread();
+        const resource = try impl.textureLookup(handle);
+        if (impl.active != null or impl.pending != null or impl.failed) {
+            resource.retired = true;
+            impl.retired += 1;
+            return;
+        }
+        try impl.device.activate();
+        impl.retireTexture(handle, resource);
+    }
+
+    /// Borrow one exact local target for recording.
+    pub fn begin(self: *Renderer, id: TargetId, viewport: ?render.Viewport) Error!Frame {
+        const impl = self.state();
+        try impl.requireIdle();
+        const entry = try impl.lookup(id);
+        if (entry.published) return error.ExportBusy;
+        if (impl.next_frame == std.math.maxInt(u64)) return error.IdentityExhausted;
+        const geometry = try render.Geometry.root(entry.image.info.extent, viewport);
+        const serial = impl.next_frame;
+        impl.next_frame += 1;
+        impl.active = .{ .serial = serial, .target = id, .viewport = geometry.viewport };
+        return .{ .owner = self, .owner_identity = impl.resources.identity, .serial = serial };
+    }
+
+    /// Explicitly observe any retained timed-out producer completion.
+    pub fn recover(self: *Renderer) Error!void {
+        const impl = self.state();
+        try impl.device.requireThread();
+        if (impl.active != null) return error.FrameActive;
+        try impl.finishPending();
+        if (impl.failed) return error.BackendFailed;
+    }
+
+    /// Report the exact completed local target occurrence.
+    pub fn completedWrite(self: *Renderer, id: TargetId) Error!ExportWrite {
+        const impl = self.state();
+        try impl.requireIdle();
+        const entry = try impl.lookup(id);
+        return .{ .image = id, .serial = entry.write orelse return error.ImageUnavailable };
+    }
+
+    /// Publish one exact completed image and its acquire fence.
+    /// Both new descriptors belong to the caller after success.
+    pub fn publish(self: *Renderer, write: ExportWrite) Error!Export {
+        const impl = self.state();
+        try impl.requireIdle();
+        const entry = try impl.lookup(write.image);
+        if (entry.write != write.serial) return error.StaleExport;
+        if (entry.published) return error.ExportBusy;
+        const fd = try device.duplicate(entry.image.fd);
+        errdefer device.close(fd);
+        const acquire = try device.duplicate(entry.completion_fd);
+        entry.published = true;
+        return .{ .write = write, .memory = .{ .info = entry.image.info, .fd = fd }, .acquire_fd = acquire };
+    }
+
+    /// Reclaim a published image using only its matching signaled release.
+    pub fn release(self: *Renderer, receipt: ExportRelease) Error!void {
+        const impl = self.state();
+        try impl.device.requireThread();
+        const entry = try impl.lookup(receipt.write.image);
+        if (!entry.published or entry.write != receipt.write.serial) return error.StaleExport;
+        try render.dmabuf.requireSignaled(receipt.fd);
+        entry.published = false;
+    }
+
+    /// Capture a completed local image to a caller-owned padded XRGB target.
+    /// Failure leaves caller storage untouched.
+    pub fn capture(self: *Renderer, id: TargetId, destination: render.Target) Error!void {
+        const impl = self.state();
+        try impl.requireIdle();
+        const entry = try impl.lookup(id);
+        if (entry.published) return error.ExportBusy;
+        if (entry.write == null) return error.ImageUnavailable;
+        try destination.validate();
+        const size = entry.image.info.extent;
+        if (destination.width_px != size.width or destination.height_px != size.height) return error.InvalidExtent;
+        try impl.device.activate();
+        const buffer = try impl.allocator.alloc(u8, @as(usize, size.width) * size.height * 4);
+        defer impl.allocator.free(buffer);
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, entry.image.view.framebuffer);
+        gl.glPixelStorei(gl.GL_PACK_ALIGNMENT, 1);
+        gl.glReadPixels(0, 0, @intCast(size.width), @intCast(size.height), gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, buffer.ptr);
+        result.check() catch |err| {
+            impl.failed = true;
+            return err;
+        };
+        for (0..size.height) |y| for (0..size.width) |x| {
+            const rgba = buffer[(y * size.width + x) * 4 ..][0..4];
+            const ink: render.Rgb = .{ .red = rgba[0], .green = rgba[1], .blue = rgba[2] };
+            destination.pixels[y * destination.stride_bytes + x * 4 ..][0..4].* = std.mem.toBytes(ink.word());
+        };
+    }
+};
+
+fn validateOptions(options: Options) Error!void {
+    try options.max_extent.validate();
+    if (options.max_extent.width > 4096 or options.max_extent.height > 4096) return error.InvalidExtent;
+    if (options.max_targets == 0 or options.max_targets > 64 or options.max_target_bytes == 0) return error.MemoryBudget;
+    if (options.limits.max_textures > 4096 or options.limits.max_texture_bytes > options.limits.max_total_texture_bytes) return error.TextureBudget;
+    if (options.max_commands == 0 or options.max_commands > 65536) return error.CommandBudget;
+    if (options.max_coordinates == 0 or options.max_coordinates > 2 * 1024 * 1024) return error.MappingBudget;
+}
+
+fn validateExtent(maximum: render.Extent, extent: render.Extent) Error!void {
+    try extent.validate();
+    if (extent.width > maximum.width or extent.height > maximum.height) return error.InvalidExtent;
+}
+
+/// Copyable identity of one exclusive recording lease.
+pub const Frame = struct {
+    owner: *Renderer,
+    owner_identity: u64,
+    serial: u64,
+
+    fn live(self: Frame) Error!*State {
+        const impl = self.owner.state();
+        try impl.device.requireThread();
+        if (self.owner_identity != impl.resources.identity) return error.WrongOwner;
+        if (impl.active == null or impl.active.?.serial != self.serial) return error.StaleFrame;
+        return impl;
+    }
+
+    fn recording(self: Frame) Error!*State {
+        const impl = try self.live();
+        try impl.requireUsable();
+        return impl;
+    }
+
+    /// Borrow the admitted logical mapping of this exact frame.
+    pub fn canvas(self: Frame) Error!Canvas {
+        const impl = try self.recording();
+        const active = impl.active.?;
+        const image = try impl.lookup(active.target);
+        return Canvas.fromGeometry(self, try render.Geometry.root(image.image.info.extent, active.viewport));
+    }
+
+    /// Clear the entire selected target, discarding previous unsubmitted operations.
+    pub fn clear(self: Frame, color: render.Rgb) Error!void {
+        const impl = try self.recording();
+        impl.active.?.load = .{ .clear = color };
+        impl.active.?.used = 0;
+        impl.active.?.coordinates = 0;
+    }
+
+    /// Retain the exact last completed local contents of this target.
+    pub fn preserve(self: Frame) Error!void {
+        const impl = try self.recording();
+        const entry = try impl.lookup(impl.active.?.target);
+        if (entry.write == null) return error.ImageUnavailable;
+        impl.active.?.load = .preserve;
+        impl.active.?.used = 0;
+        impl.active.?.coordinates = 0;
+    }
+
+    /// Record once into the selected target and observe its exact native fence.
+    /// On timeout the owner retains the pending write until explicit recovery.
+    pub fn end(self: Frame) Error!void {
+        const impl = try self.recording();
+        const active = impl.active.?;
+        const load = active.load orelse return error.ImageUnavailable;
+        const entry = try impl.lookup(active.target);
+        const padded = std.mem.alignForward(usize, active.coordinates, 1024);
+        @memset(impl.coordinates[active.coordinates..padded], 0);
+        try impl.device.activate();
+        entry.clearWrite();
+        impl.pipeline.draw(&impl.device, &entry.image, load, impl.commands[0..active.used], impl.coordinates[0..padded]) catch |err| {
+            impl.failed = true;
+            return err;
+        };
+        entry.completion_fd = impl.device.completion() catch |err| {
+            impl.failed = true;
+            return err;
+        };
+        entry.write = active.serial;
+        impl.pending = .{ .image = active.target, .serial = active.serial };
+        try impl.finishPending();
+        impl.active = null;
+    }
+
+    /// End the recording lease without changing an unsubmitted image.
+    /// A timed-out producer stays owned until recovery.
+    pub fn abort(self: Frame) Error!void {
+        const impl = try self.live();
+        impl.active = null;
+        if (impl.pending == null and !impl.failed and impl.retired != 0) {
+            try impl.device.activate();
+            impl.drain();
+        }
+    }
+};
+
+/// A retained-only canvas with the same checked geometry as CPU and Vulkan.
+pub const Canvas = struct {
+    frame: Frame,
+    viewport: render.Viewport,
+    bounds: render.Rect,
+    clip: ?render.Rect,
+
+    fn fromGeometry(frame: Frame, mapping: render.Geometry) Canvas {
+        return .{ .frame = frame, .viewport = mapping.viewport, .bounds = mapping.bounds, .clip = mapping.clip };
+    }
+
+    fn geometry(self: Canvas) render.Geometry {
+        return .{ .viewport = self.viewport, .bounds = self.bounds, .clip = self.clip };
+    }
+
+    fn live(self: Canvas) Error!*State {
+        const impl = try self.frame.recording();
+        if (!std.meta.eql(self.viewport, impl.active.?.viewport)) return error.InvalidGeometry;
+        return impl;
+    }
+
+    /// Validate the exact retained owner, lifetime and inherited geometry.
+    pub fn validateOwner(self: Canvas, owner: *Renderer) Error!void {
+        const impl = try self.live();
+        if (self.frame.owner != owner) return error.WrongOwner;
+        const entry = try impl.lookup(impl.active.?.target);
+        try self.geometry().validate(entry.image.info.extent);
+    }
+
+    /// Derive a child view without allocation or mutable clip state.
+    pub fn child(self: Canvas, local: render.Rect) Error!Canvas {
+        const impl = try self.live();
+        const entry = try impl.lookup(impl.active.?.target);
+        return fromGeometry(self.frame, try self.geometry().child(entry.image.info.extent, local));
+    }
+
+    /// Fill the admitted visible bounds.
+    pub fn fill(self: Canvas, color: render.Rgb) Error!void {
+        try self.fillRect(.{ .x = 0, .y = 0, .width = self.bounds.width, .height = self.bounds.height }, color);
+    }
+
+    /// Fill a contained local integer rectangle.
+    pub fn fillRect(self: Canvas, local: render.Rect, color: render.Rgb) Error!void {
+        try local.validate();
+        try self.fillFractionalRect(render.FractionalRect.fromRect(local), color);
+    }
+
+    /// Project exact fractional edges and append one painter-ordered fill.
+    pub fn fillFractionalRect(self: Canvas, local: render.FractionalRect, color: render.Rgb) Error!void {
+        const impl = try self.live();
+        const active = &impl.active.?;
+        const entry = try impl.lookup(active.target);
+        const visible = (try self.geometry().project(entry.image.info.extent, local)) orelse return;
+        if (active.used == impl.commands.len) return error.CommandBudget;
+        impl.commands[active.used] = .{ .visible = rectangle(visible), .crop = @splat(0), .metadata = .{ 0, 8, 255, color.word() }, .texture = 0 };
+        active.used += 1;
+    }
+
+    /// Sample a retained colour image.
+    pub fn drawTexture(self: Canvas, handle: render.Texture, options: render.Sample) Error!void {
+        try self.sample(handle, options, .{ .red = 255, .green = 255, .blue = 255 }, false);
+    }
+
+    /// Sample a retained coverage image with explicit tint.
+    pub fn drawTextureMask(self: Canvas, handle: render.Texture, options: render.Sample, tint: render.Rgb) Error!void {
+        try self.sample(handle, options, tint, true);
+    }
+
+    fn sample(self: Canvas, handle: render.Texture, options: render.Sample, tint: render.Rgb, mask: bool) Error!void {
+        const impl = try self.live();
+        const active = &impl.active.?;
+        const entry = try impl.lookup(active.target);
+        const resource = try impl.textureLookup(handle);
+        if ((resource.format == .alpha8) != mask) return error.FormatMismatch;
+        const crop = try resource.extent.crop(options.source);
+        const projection = (try self.geometry().samplingProjection(entry.image.info.extent, options.destination)) orelse return;
+        if (options.opacity == 0) return;
+        if (active.used == impl.commands.len) return error.CommandBudget;
+        const visible = projection.visible;
+        const count = @as(usize, visible.width) + visible.height;
+        const start = active.coordinates;
+        if (count > impl.options.max_coordinates - start) return error.MappingBudget;
+        const mapping = render.sampling_mapping.Mapping.init(projection.viewport, projection.absolute, crop);
+        const x: u32 = @intCast(visible.x - projection.viewport.physical.x);
+        const y: u32 = @intCast(visible.y - projection.viewport.physical.y);
+        impl.writeAxis(0, mapping.horizontal, x, impl.coordinates[start..][0..visible.width]);
+        impl.writeAxis(1, mapping.vertical, y, impl.coordinates[start + visible.width ..][0..visible.height]);
+        impl.commands[active.used] = .{
+            .visible = rectangle(visible),
+            .crop = rectangle(crop),
+            .metadata = .{ @intCast(start), texture.sampleCode(resource.format) | (@as(u32, @intFromBool(options.filter == .linear)) << 2), options.opacity, tint.word() },
+            .texture = resource.name,
+        };
+        active.coordinates += count;
+        active.used += 1;
+    }
+};
+
+fn rectangle(value: render.Rect) [4]i32 {
+    return .{ value.x, value.y, @intCast(value.width), @intCast(value.height) };
+}
+
+test {
+    // zig-audit: acknowledge discard
+    // reason: Include the exact allocation layout and extension admission proofs.
+    _ = target;
+    // zig-audit: acknowledge discard
+    // reason: Include the exact extension matching proof.
+    _ = result;
+}
+
+fn testOptions(fd: i32, read: DestinationRead) Options {
+    return .{
+        .device = .{ .render_fd = fd, .destination_read = read },
+        .max_extent = .{ .width = 96, .height = 64 },
+        .max_targets = 2,
+        .max_target_bytes = 1024 * 1024,
+        .limits = .{ .max_textures = 4, .max_texture_bytes = 4096, .max_total_texture_bytes = 16384 },
+        .max_commands = 8,
+        .max_coordinates = 512,
+    };
+}
+
+test "owner rejects impossible bounds and invalid descriptor before context creation" {
+    var options = testOptions(-1, .texture_barrier);
+    options.max_targets = 0;
+    try std.testing.expectError(error.MemoryBudget, Renderer.init(std.testing.allocator, options));
+    options.max_targets = 2;
+    options.max_commands = 0;
+    try std.testing.expectError(error.CommandBudget, Renderer.init(std.testing.allocator, options));
+    options.max_commands = 8;
+    try std.testing.expectError(error.DescriptorFailure, Renderer.init(std.testing.allocator, options));
+}
+
+test "owner host allocation failures unwind every acquired allocation" {
+    const t = std.testing;
+    for (0..6) |index| {
+        var failing = t.FailingAllocator.init(t.allocator, .{ .fail_index = index });
+        try t.expectError(error.OutOfMemory, Renderer.init(failing.allocator(), testOptions(-1, .texture_barrier)));
+        try t.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    }
+}
+
+// zig-audit: acknowledge anytype
+// reason: The actual same checked drawing sequence runs against CPU and GLES canvases.
+fn paintProof(canvas: anytype, image: render.Texture, mask: render.Texture, packed_source: render.Texture) !void {
+    const child = try canvas.child(.{ .x = -3, .y = 2, .width = 39, .height = 29 });
+    try child.fillFractionalRect(.{ .x = 1.25, .y = 0.5, .width = 31.5, .height = 22.75 }, .{ .red = 16, .green = 40, .blue = 191 });
+    try child.drawTexture(image, .{ .destination = .{ .x = 1.5, .y = 0.25, .width = 24.5, .height = 19 }, .filter = .linear, .opacity = 171 });
+    try canvas.drawTextureMask(mask, .{ .destination = .{ .x = 6.2, .y = 10, .width = 12, .height = 7 }, .filter = .nearest }, .{ .red = 231, .green = 41, .blue = 7 });
+    try canvas.drawTexture(packed_source, .{ .destination = .{ .x = 9, .y = 12, .width = 15.5, .height = 11.25 }, .filter = .linear, .opacity = 217 });
+}
+
+test "real GLES exact retained textures and independent published DMA-BUF pixels" {
+    if (!@import("gles_selection").hardware_tests) return error.SkipZigTest;
+    const t = std.testing;
+    const linux = std.os.linux;
+    const node = t.environ.getPosix("WATTLE_GLES_RENDER_NODE") orelse return error.DeviceUnavailable;
+    const modifier_text = t.environ.getPosix("WATTLE_GLES_MODIFIER") orelse return error.AllocationRefused;
+    const read_text = t.environ.getPosix("WATTLE_GLES_READ") orelse return error.ExtensionUnavailable;
+    const modifier = try std.fmt.parseInt(u64, modifier_text, 0);
+    const read = std.meta.stringToEnum(DestinationRead, read_text) orelse return error.ExtensionUnavailable;
+    const direct = linux.openat(linux.AT.FDCWD, node.ptr, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+    if (linux.errno(direct) != .SUCCESS) return error.DeviceUnavailable;
+    const fd: i32 = @intCast(direct);
+    defer device.close(fd);
+    const gpu = try Renderer.init(t.allocator, testOptions(fd, read));
+    defer gpu.deinit() catch |err| std.debug.panic("GLES test retirement: {t}", .{err});
+    const size: render.Extent = .{ .width = 96, .height = 64 };
+    const id = try gpu.createTarget(size, modifier);
+    const sibling = try gpu.createTarget(.{ .width = 32, .height = 24 }, modifier);
+    try t.expectEqual(@as(u32, 2), gpu.info().targets);
+    try t.expectError(error.TargetLimit, gpu.createTarget(size, modifier));
+    try t.expectError(error.ImageUnavailable, gpu.completedWrite(id));
+
+    const cpu = try render.Renderer.init(t.allocator, .{ .limits = testOptions(fd, read).limits });
+    defer cpu.deinit();
+    const rgba = try render.PixelView.init(&.{ 255, 0, 5, 255, 16, 128, 31, 97, 0xcc, 51, 25, 233, 3, 220, 88, 33, 172, 0xdd }, .{
+        .extent = .{ .width = 2, .height = 2 },
+        .stride_bytes = 9,
+        .max_bytes = 18,
+        .format = .rgba8,
+    });
+    const alpha = try render.PixelView.init(&.{ 0, 255, 127, 211 }, .{
+        .extent = .{ .width = 2, .height = 2 },
+        .stride_bytes = 2,
+        .max_bytes = 4,
+        .format = .alpha8,
+    });
+    const words = [_]u32{ 0x80ff4020, 0xff11d030, 0x00010203, 0x10203040 };
+    const packed_source = try render.PixelView.init(std.mem.sliceAsBytes(&words), .{
+        .extent = .{ .width = 2, .height = 2 },
+        .stride_bytes = 8,
+        .max_bytes = 16,
+        .format = .argb8888_premultiplied,
+    });
+    const a = try gpu.createTexture(rgba);
+    const b = try gpu.createTexture(alpha);
+    const c = try gpu.createTexture(packed_source);
+    const ca = try cpu.createTexture(rgba);
+    const cb = try cpu.createTexture(alpha);
+    const cc = try cpu.createTexture(packed_source);
+    var expected: [96 * 64 * 4]u8 = undefined;
+    var actual: [96 * 64 * 4]u8 = undefined;
+    const cpu_target = try render.Target.init(&expected, .{ .width_px = 96, .height_px = 64, .stride_bytes = 384, .max_bytes = expected.len });
+    const gpu_target = try render.Target.init(&actual, .{ .width_px = 96, .height_px = 64, .stride_bytes = 384, .max_bytes = actual.len });
+    const viewport = try render.Viewport.fitExtent(size, .{ .width = 48, .height = 36 });
+    const color: render.Rgb = .{ .red = 70, .green = 100, .blue = 18 };
+    const cpu_frame = try cpu.begin(cpu_target, viewport);
+    try cpu_frame.clear(color);
+    try paintProof(try cpu_frame.canvas(), ca, cb, cc);
+    try cpu_frame.end();
+    const frame = try gpu.begin(id, viewport);
+    try t.expectError(error.FrameActive, gpu.begin(sibling, null));
+    try t.expectError(error.FrameActive, gpu.updateTexture(a, .{ .x = 0, .y = 0 }, rgba));
+    try frame.clear(color);
+    try paintProof(try frame.canvas(), a, b, c);
+    try gpu.destroyTexture(c);
+    try t.expectError(error.StaleTexture, (try frame.canvas()).drawTexture(c, .{ .destination = .{ .x = 0, .y = 0, .width = 4, .height = 4 }, .filter = .nearest }));
+    try frame.end();
+    try t.expectError(error.StaleFrame, frame.clear(color));
+    try t.expectEqual(@as(u32, 2), gpu.usage().textures);
+    try gpu.capture(id, gpu_target);
+    try t.expectEqualSlices(u8, &expected, &actual);
+    try provePublished(gpu, id, expected[0..]);
+    try proveTargetLifetimes(gpu, id, sibling, modifier, gpu_target, expected[0..]);
+    try gpu.destroyTarget(sibling);
+    try gpu.destroyTarget(id);
+    try t.expectEqual(@as(u64, 0), gpu.info().target_bytes);
+    try t.expectError(error.StaleExport, gpu.targetInfo(id));
+}
+
+fn provePublished(gpu: *Renderer, id: TargetId, expected: []const u8) !void {
+    const t = std.testing;
+    const write = try gpu.completedWrite(id);
+    const published = try gpu.publish(write);
+    defer device.close(published.memory.fd);
+    defer device.close(published.acquire_fd);
+    try t.expect(try render.dmabuf.syncFileReady(published.acquire_fd));
+    try t.expectError(error.ExportBusy, gpu.begin(id, null));
+    try t.expectError(error.ExportBusy, gpu.destroyTarget(id));
+    try t.expectError(error.ExportBusy, gpu.deinit());
+    try t.expectError(error.StaleExport, gpu.release(.{ .write = .{ .image = id, .serial = write.serial + 1 }, .fd = -1 }));
+    const impl = gpu.state();
+    const peer = try impl.device.createContext();
+    defer result.egl(gl.eglDestroyContext(impl.device.display, peer)) catch |err| std.debug.panic("peer context retirement: {t}", .{err});
+    try result.egl(gl.eglMakeCurrent(impl.device.display, null, null, peer));
+    defer impl.device.activate() catch |err| std.debug.panic("producer context restore: {t}", .{err});
+    var view = try target.View.init(&impl.device, published.memory.info, published.memory.fd);
+    defer view.deinit(&impl.device);
+    var actual: [96 * 64 * 4]u8 = undefined;
+    gl.glPixelStorei(gl.GL_PACK_ALIGNMENT, 1);
+    gl.glReadPixels(0, 0, 96, 64, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, &actual);
+    try result.check();
+    for (0..96 * 64) |index| {
+        const rgba = actual[index * 4 ..][0..4];
+        const ink: render.Rgb = .{ .red = rgba[0], .green = rgba[1], .blue = rgba[2] };
+        try t.expectEqualSlices(u8, expected[index * 4 ..][0..4], &std.mem.toBytes(ink.word()));
+    }
+    const release = try impl.device.completion();
+    defer device.close(release);
+    try device.wait(release);
+    try gpu.release(.{ .write = write, .fd = release });
+    try t.expectError(error.StaleExport, gpu.release(.{ .write = write, .fd = release }));
+}
+
+fn proveTargetLifetimes(gpu: *Renderer, first: TargetId, sibling: TargetId, modifier: u64, destination: render.Target, expected: []const u8) !void {
+    const t = std.testing;
+    const color: render.Rgb = .{ .red = 3, .green = 7, .blue = 13 };
+    const other = try gpu.begin(sibling, null);
+    try t.expectError(error.ImageUnavailable, other.preserve());
+    try other.clear(color);
+    const canvas = try other.canvas();
+    try canvas.fillRect(.{ .x = 1, .y = 1, .width = 5, .height = 5 }, .{ .red = 123, .green = 17, .blue = 0 });
+    try other.end();
+    const preserve = try gpu.begin(sibling, null);
+    try preserve.preserve();
+    try (try preserve.canvas()).fillRect(.{ .x = 0, .y = 0, .width = 1, .height = 1 }, color);
+    try preserve.end();
+    try gpu.capture(first, destination);
+    try t.expectEqualSlices(u8, expected, destination.pixels);
+    try gpu.resizeTarget(sibling, .{ .width = 48, .height = 32 });
+    try t.expectError(error.ImageUnavailable, gpu.completedWrite(sibling));
+    try t.expectEqual(modifier, (try gpu.targetInfo(sibling)).modifier);
+    const abandoned = try gpu.begin(first, null);
+    try abandoned.clear(color);
+    try abandoned.abort();
+    try gpu.capture(first, destination);
+    try t.expectEqualSlices(u8, expected, destination.pixels);
+}

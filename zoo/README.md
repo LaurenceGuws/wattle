@@ -148,6 +148,18 @@ synthetic test data. Tracker totals exclude foreign-library and kernel
 allocations. A successful hash computation does not by itself certify
 the received bytes; the live controller compares its independent oracle.
 
+## Headless GLES
+
+Build the same headless Zoo scene and exact CPU reference with
+`zig build zoo-build -Drenderer-backends=gles -Doptimize=ReleaseFast`.
+Select the caller's render node, an admitted modifier and the explicit
+destination-read mechanism through `WATTLE_GLES_RENDER_NODE`,
+`WATTLE_GLES_MODIFIER` and `WATTLE_GLES_READ` (see the Render contract).
+Run the existing `wattle-zoo-measure` with `--binary` pointing to the
+GLES executable and `--reference` to the CPU executable. The controller
+requires byte-identical captures and records the same memory, idle and
+timing phases for both.
+
 ## Private live WSI
 
 Build the actual private WSI raster/compute canaries and matched

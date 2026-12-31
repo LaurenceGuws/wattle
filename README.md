@@ -74,7 +74,9 @@ Vulkan modules with `vulkan_raster` or `all`. Hardware proofs are separately
 selected by `-Dvulkan-tests=true`. The renderer's private WSI and export
 features (`-Dvulkan-wsi`, `-Dvulkan-dmabuf`) are distinct from the
 window's transport capabilities (`-Dwindow-dmabuf`). See the owning
-package contracts for admission. CPU-only Render fetches no external
+package contracts for admission. Select the independent Linux
+EGL/GLES renderer with `-Drenderer-backends=gles`; its explicit hardware
+proofs use `-Dgles-tests=true`. CPU-only Render fetches no external
 packages. Unicode is independent through `-Dpackages=unicode` or its
 standalone child archive, with no font or foreign-library dependency.
 Its bidi and script modules are independently selectable with
