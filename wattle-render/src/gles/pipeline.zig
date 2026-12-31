@@ -7,17 +7,8 @@ const device = @import("device.zig");
 const target = @import("target.zig");
 const Error = result.Error;
 
-/// One admitted physical operation and source binding.
-pub const Instance = extern struct {
-    visible: [4]i32,
-    crop: [4]i32,
-    metadata: [4]u32,
-    texture: gl.GLuint,
-
-    fn coverage(self: Instance) render.Rect {
-        return .{ .x = self.visible[0], .y = self.visible[1], .width = @intCast(self.visible[2]), .height = @intCast(self.visible[3]) };
-    }
-};
+const command = @import("commands.zig");
+const Instance = command.Instance;
 
 /// Exact existing target load semantics.
 pub const Load = union(enum) {
@@ -34,11 +25,15 @@ pub const Pipeline = struct {
     target_size: gl.GLint = -1,
     instance_bytes: usize = 0,
     coordinate_rows: usize = 0,
+    schedule: ?command.Schedule = null,
 
     /// Build the exact shader for the admitted destination-read capability.
-    pub fn init(owner: *const device.Device) Error!Pipeline {
+    pub fn init(owner: *const device.Device, allocator: std.mem.Allocator, extent: render.Extent, max_commands: u32) Error!Pipeline {
         var self: Pipeline = .{};
-        errdefer self.deinit();
+        errdefer self.deinit(allocator);
+        if (owner.destination_read == .texture_barrier) {
+            self.schedule = try command.Schedule.init(allocator, extent, max_commands);
+        }
         self.program = try link(owner.destination_read);
         gl.glUseProgram(self.program);
         try bindUniform(self.program, "source_texture", 0);
@@ -70,7 +65,8 @@ pub const Pipeline = struct {
     }
 
     /// Retire owned GL objects in their exact current context.
-    pub fn deinit(self: *Pipeline) void {
+    pub fn deinit(self: *Pipeline, allocator: std.mem.Allocator) void {
+        if (self.schedule) |schedule| schedule.deinit(allocator);
         if (self.instances != 0) gl.glDeleteBuffers(1, &self.instances);
         if (self.coordinates != 0) gl.glDeleteTextures(1, &self.coordinates);
         if (self.vao != 0) gl.glDeleteVertexArrays(1, &self.vao);
@@ -79,7 +75,7 @@ pub const Pipeline = struct {
 
     /// Record one admitted ordered frame directly into its DMA-BUF view.
     /// The caller owns completion of the resulting command stream.
-    pub fn draw(self: *Pipeline, owner: *const device.Device, image: *const target.Image, load: Load, instances: []const Instance, coordinates: []const u32) Error!void {
+    pub fn draw(self: *Pipeline, owner: *const device.Device, image: *const target.Image, load: Load, instances: []Instance, coordinates: []const u32) Error!void {
         const size = image.info.extent;
         gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, image.view.framebuffer);
         gl.glViewport(0, 0, @intCast(size.width), @intCast(size.height));
@@ -89,6 +85,7 @@ pub const Pipeline = struct {
             gl.glClear(gl.GL_COLOR_BUFFER_BIT);
         }
         if (instances.len == 0) return result.check();
+        const orders = if (self.schedule) |*schedule| schedule.arrange(instances, size) else &.{};
         try self.upload(instances, coordinates);
         gl.glUseProgram(self.program);
         gl.glUniform2f(self.target_size, @floatFromInt(size.width), @floatFromInt(size.height));
@@ -100,11 +97,9 @@ pub const Pipeline = struct {
             gl.glActiveTexture(gl.GL_TEXTURE0);
             var first: usize = 0;
             while (first < instances.len) {
-                var group: render.CoverageGroup = .{};
-                var last = first;
-                while (last < instances.len) : (last += 1) {
-                    if (group.include(instances[last].coverage())) break;
-                }
+                std.debug.assert(orders.len == instances.len);
+                var last = first + 1;
+                while (last < instances.len and orders[last].layer == orders[first].layer) : (last += 1) {}
                 std.debug.assert(last > first);
                 owner.barrier.?();
                 record(instances, first, last);

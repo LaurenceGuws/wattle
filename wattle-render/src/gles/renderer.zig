@@ -7,6 +7,7 @@ const device = @import("device.zig");
 const target = @import("target.zig");
 const texture = @import("texture.zig");
 const pipeline = @import("pipeline.zig");
+const command = @import("commands.zig");
 const result = @import("result.zig");
 
 /// Explicit renderer operation failures.
@@ -51,6 +52,7 @@ pub const Info = struct {
     textures: render.Usage,
     command_bytes: usize,
     coordinate_bytes: usize,
+    schedule_bytes: usize,
 };
 
 const Registry = render.texture_registry.Table(texture.Resource);
@@ -84,7 +86,7 @@ const State = struct {
     pipeline: pipeline.Pipeline,
     resources: Registry,
     targets: []?Target,
-    commands: []pipeline.Instance,
+    commands: []command.Instance,
     coordinates: []u32,
     centres: []f64,
     centre_keys: [2]?CentreKey = @splat(null),
@@ -195,7 +197,7 @@ pub const Renderer = opaque {
         const targets = try allocator.alloc(?Target, options.max_targets);
         errdefer allocator.free(targets);
         @memset(targets, null);
-        const commands = try allocator.alloc(pipeline.Instance, options.max_commands);
+        const commands = try allocator.alloc(command.Instance, options.max_commands);
         errdefer allocator.free(commands);
         const coordinates = try allocator.alloc(u32, std.mem.alignForward(usize, options.max_coordinates, 1024));
         errdefer allocator.free(coordinates);
@@ -204,7 +206,7 @@ pub const Renderer = opaque {
         var gpu = try device.Device.init(options.device);
         errdefer gpu.deinit();
         if (options.max_extent.width > gpu.max_texture_side or options.max_extent.height > gpu.max_texture_side or coordinates.len / 1024 > gpu.max_texture_side) return error.InvalidExtent;
-        const drawing = try pipeline.Pipeline.init(&gpu);
+        const drawing = try pipeline.Pipeline.init(&gpu, allocator, options.max_extent, options.max_commands);
         impl.* = .{
             .allocator = allocator,
             .options = options,
@@ -236,7 +238,7 @@ pub const Renderer = opaque {
             entry.clearWrite();
             entry.image.deinit(&impl.device);
         };
-        impl.pipeline.deinit();
+        impl.pipeline.deinit(impl.allocator);
         impl.device.deinit();
         const allocator = impl.allocator;
         impl.resources.deinit(allocator);
@@ -344,6 +346,7 @@ pub const Renderer = opaque {
             .textures = impl.usage,
             .command_bytes = impl.pipeline.instance_bytes,
             .coordinate_bytes = impl.pipeline.coordinate_rows * 1024 * 4,
+            .schedule_bytes = if (impl.pipeline.schedule) |schedule| schedule.bytes() else 0,
         };
     }
 

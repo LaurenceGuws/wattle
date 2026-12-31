@@ -166,7 +166,7 @@ const MeasuredScene = struct {
         }
         if (use_gles) {
             const info = self.scene.renderer.info();
-            std.debug.print("gles allocation bytes: target={d} texture_payload={d} commands={d} coordinates={d}\n", .{ info.target_bytes, info.textures.texture_bytes, info.command_bytes, info.coordinate_bytes });
+            std.debug.print("gles allocation bytes: target={d} texture_payload={d} commands={d} coordinates={d} schedule={d}\n", .{ info.target_bytes, info.textures.texture_bytes, info.command_bytes, info.coordinate_bytes, info.schedule_bytes });
         }
         try self.scene.capture(self.target);
     }
