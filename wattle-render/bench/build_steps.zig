@@ -9,6 +9,7 @@ pub const Options = struct {
     out: ?[]const u8,
     repeats: u32,
     hardware_counters: bool,
+    frame_trace: bool,
     cpu: ?u32,
     controller_cpu: ?u32,
     baseline: ?[]const u8,
@@ -20,6 +21,7 @@ pub const Options = struct {
         return .{
             .workloads = b.option(Workloads, "drawing-bench-workloads", "Benchmark workload subset (default: synthetic)") orelse .synthetic,
             .out = b.option([]const u8, "drawing-bench-out", "Fresh evidence directory (default: unique zig-out/bench/render run)"),
+            .frame_trace = b.option(bool, "drawing-bench-frame-trace", "Capture a separate native draw-call timeline") orelse false,
             .hardware_counters = b.option(bool, "drawing-bench-hardware-counters", "Observe user-mode main-thread hardware counters") orelse false,
             .repeats = b.option(u32, "drawing-bench-repeats", "Timing repetitions per workload/backend (1..20, default 5)") orelse 5,
             .cpu = b.option(u32, "drawing-bench-cpu", "Logical CPU for benchmark processes"),
@@ -73,6 +75,7 @@ pub fn addSteps(
     compile.dependOn(&exe.step);
     runner.addArtifactArg2(exe, .{});
     if (options.hardware_counters) runner.addArg("--hardware-counters");
+    if (options.frame_trace) runner.addArg("--frame-trace");
     if (options.out) |out| runner.addArgs(&.{ "--out", out });
     runner.addArgs(&.{ "--workloads", @tagName(workloads), "--repeats", b.fmt("{d}", .{options.repeats}) });
     if (options.cpu) |cpu| runner.addArgs(&.{ "--cpu", b.fmt("{d}", .{cpu}) });

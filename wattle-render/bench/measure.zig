@@ -55,6 +55,7 @@ const grammar: G.Command = .{
     .arguments = &.{.{ .name = "NATIVE", .description = "Native workload executable" }},
     .options = &.{
         .{ .name = "reference", .description = "Independent reference executable", .kind = .text },
+        .{ .name = "frame-trace", .description = "Capture a separate native draw-call timeline after benchmark trials", .kind = .flag },
         .{ .name = "hardware-counters", .description = "Observe user-mode main-thread hardware counters for timing trials", .kind = .flag },
         .{ .name = "require-reference-match", .description = "Require exact reference pixels", .kind = .flag },
         .{ .name = "baseline-native", .description = "Frozen Wattle executable", .kind = .text },
@@ -117,6 +118,8 @@ const Identity = struct {
     repeats: u32,
     require_reference_match: bool,
     hardware_counter_scope: ?[]const u8 = null,
+    frame_trace_requested: bool = false,
+    frame_trace_runs: usize = 0,
     workloads: std.json.ArrayHashMap(u32) = .{},
     target_extents: std.json.ArrayHashMap(measure.Extent) = .{},
     wallpaper_inputs: std.json.ArrayHashMap(WallpaperIdentity) = .{},
@@ -211,6 +214,7 @@ fn run(init: std.process.Init, call: G.Invocation) !void {
         .page_size_bytes = try std.fmt.parseInt(u64, try measure.command(init, &.{ "getconf", "PAGESIZE" }), 10),
         .repeats = @intCast(repeats),
         .require_reference_match = call.option("require-reference-match") != null,
+        .frame_trace_requested = call.option("frame-trace") != null,
         .hardware_counter_scope = if (call.option("hardware-counters") != null) "main-thread-user-mode: run command through timing receipt" else null,
         .host_cpu_pressure_before = measure.sampling.readPath(io, a, "/proc/pressure/cpu") catch null,
     };
@@ -245,7 +249,7 @@ fn run(init: std.process.Init, call: G.Invocation) !void {
         for (workloads[0..workload_count]) |workload| {
             for (0..count) |index| {
                 const lane = binaries[(rep + index) % count];
-                const trial = try measure.run(io, a, output, stderr, lane.path, lane.name, workload, cpu, false, identity.hardware_counter_scope != null, @intCast(rep), &.{}, null);
+                const trial = try measure.run(io, a, output, stderr, lane.path, lane.name, workload, cpu, if (identity.hardware_counter_scope != null) .hardware else .timing, @intCast(rep), &.{}, null);
                 try trials.append(a, trial);
                 try evidence.dump(io, output, "raw.json", trials.items);
                 std.debug.print("{d} {s} {s} CPU {d:.6} ms/frame\n", .{ rep, workload.name, lane.name, trial.cpu_ns_per_frame / 1e6 });
@@ -255,11 +259,12 @@ fn run(init: std.process.Init, call: G.Invocation) !void {
     for (workloads[0..workload_count]) |workload| {
         for (0..count) |index| {
             const lane = binaries[count - 1 - index];
-            try trials.append(a, try measure.run(io, a, output, stderr, lane.path, lane.name, workload, cpu, true, false, null, &.{}, null));
+            try trials.append(a, try measure.run(io, a, output, stderr, lane.path, lane.name, workload, cpu, .memory, null, &.{}, null));
             try evidence.dump(io, output, "raw.json", trials.items);
         }
     }
     var summary: std.json.ArrayHashMap(Result) = .{};
+    var trace_trials: std.ArrayList(measure.Trial) = .empty;
     var match = true;
     for (workloads[0..workload_count]) |workload| {
         var row: Result = .{ .native = try measure.summarize(a, trials.items, "native", workload.name, repeats) };
@@ -278,8 +283,19 @@ fn run(init: std.process.Init, call: G.Invocation) !void {
     }
     try evidence.dump(io, output, "summary.json", summary);
     if (!match) return error.PixelMismatch;
+    if (identity.frame_trace_requested) {
+        for (workloads[0..workload_count]) |workload| {
+            const name = try std.fmt.allocPrint(a, "frame-trace-{s}.json", .{workload.name});
+            const trial = try measure.run(io, a, output, stderr, binaries[0].path, "native", workload, cpu, .{ .frame_trace = name }, null, &.{}, null);
+            const expected = summary.map.get(workload.name) orelse return error.MissingTrial;
+            if (!std.mem.eql(u8, &trial.frame_sha256, &expected.native.frame_sha256)) return error.TracePixelMismatch;
+            try trace_trials.append(a, trial);
+            try evidence.dump(io, output, "frame-trace-trials.json", trace_trials.items);
+        }
+    }
     identity.complete = true;
     identity.completed_runs = trials.items.len;
+    identity.frame_trace_runs = trace_trials.items.len;
     try evidence.dump(io, output, "identity.json", identity);
     std.debug.print("COMPLETE {d} runs: {s}\n", .{ trials.items.len, output_path });
 }

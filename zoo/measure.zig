@@ -136,7 +136,7 @@ fn execute(init: std.process.Init, output: Io.Dir, log: Io.File, identity: *cons
         count += 1;
     }
     const start = (try log.stat(io)).size;
-    const result = try measure.run(io, a, output, log, binary.frozen.path, @tagName(binary.lane), workload, identity.benchmark_cpu, memory, false, rep, args[0..count], env);
+    const result = try measure.run(io, a, output, log, binary.frozen.path, @tagName(binary.lane), workload, identity.benchmark_cpu, if (memory) .memory else .timing, rep, args[0..count], env);
     const end = (try log.stat(io)).size;
     if (isSdl(binary.lane)) {
         if (end < start or end - start > 1024 * 1024) return error.SdlLogExtent;

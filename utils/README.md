@@ -55,7 +55,15 @@ PMU observations with `-Ddrawing-bench-hardware-counters=true`. Raw timing
 trials include per-event counts and enabled/running times across the run
 command through timing receipt; scaled counts are available when scheduled.
 Unavailable hardware events retain the kernel reason. Memory trials use
-the ordinary sampling protocol. The Linux scheduler main-task runtime, where available, is sampled at
+the ordinary sampling protocol. For a separate native draw-call timeline,
+enable `-Ddrawing-bench-frame-trace=true` on the drawing benchmark. The
+controller requests one additional trace trial per workload after ordinary
+timing and memory results. Each retains up to 4096 pairs of monotonic
+timestamps in an exact-sized buffer. The controller exports Perfetto
+trace-event JSON after retiring the child and checks its final pixel identity
+against the ordinary result. The timeline covers each draw call; final
+completion and capture remain measured by the existing workload protocol.
+ The Linux scheduler main-task runtime, where available, is sampled at
 lifecycle boundaries as an independent cross-check, not whole-process CPU
 time. No per-frame latency percentile or actual presentation latency is
 implied by average frame time.

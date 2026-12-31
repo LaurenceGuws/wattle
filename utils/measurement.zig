@@ -5,6 +5,8 @@ const Allocator = std.mem.Allocator;
 const receipts = @import("child_receipts.zig");
 const proc = @import("debug").proc;
 const hardware = @import("debug").hardware_counters;
+const trace = @import("debug").trace;
+const frame_timing = @import("frame_timing.zig");
 const process = @import("process");
 /// Owning child receipt transport.
 pub const child = receipts;
@@ -65,6 +67,7 @@ pub const Trial = struct {
     active_samples: []const proc.Sample,
     idle_delta: ?Idle,
     hardware_counters: ?hardware.Measurement = null,
+    trace_file: ?[]const u8 = null,
     frame_sha256: evidence.Hash,
     rep: ?u32 = null,
 };
@@ -95,9 +98,30 @@ fn stage(io: Io, a: Allocator, pipe: *receipts.Pipe, name: []const u8) !Stage {
     return .{ .allocator = try readAllocation(io, pipe, name), .memory = try proc.sample(io, a, pipe.child.pid) };
 }
 
+/// One observation policy for a finite workload execution.
+pub const RunKind = union(enum) { timing, memory, hardware, frame_trace: []const u8 };
+
+const FrameEvent = enum { draw_frame };
+
+fn writeTrace(io: Io, a: Allocator, output: Io.Dir, path: []const u8, pid: u32, wall_ns: u64, records: []const frame_timing.Timing) !void {
+    if (records.len == 0 or records.len > frame_timing.max_frames) return error.FrameTraceLimit;
+    const spans = try a.alloc(trace.Span(FrameEvent), records.len);
+    defer a.free(spans);
+    var previous_end: u64 = records[0].start_ns;
+    for (records, spans, 0..) |record, *span, i| {
+        if (record.start_ns < previous_end or record.end_ns < record.start_ns) return error.InvalidFrameTrace;
+        span.* = .{ .tag = .draw_frame, .sequence = @intCast(i), .start_ns = record.start_ns, .end_ns = record.end_ns };
+        previous_end = record.end_ns;
+    }
+    if (previous_end - records[0].start_ns > wall_ns) return error.InvalidFrameTrace;
+    try trace.writeFile(FrameEvent, io, output, path, pid, pid, spans);
+}
+
 /// Drive one workload through every protocol checkpoint.
-pub fn run(io: Io, a: Allocator, output: Io.Dir, stderr: Io.File, binary: []const u8, backend: []const u8, workload: Workload, cpu: u32, memory: bool, measure_hardware: bool, rep: ?u32, args: []const []const u8, env: ?*const std.process.Environ.Map) !Trial {
-    std.debug.assert(!memory or !measure_hardware);
+pub fn run(io: Io, a: Allocator, output: Io.Dir, stderr: Io.File, binary: []const u8, backend: []const u8, workload: Workload, cpu: u32, kind: RunKind, rep: ?u32, args: []const []const u8, env: ?*const std.process.Environ.Map) !Trial {
+    const memory = kind == .memory;
+    const trace_path = if (kind == .frame_trace) kind.frame_trace else null;
+    if (trace_path != null and (workload.rounds == 0 or workload.rounds > frame_timing.max_frames)) return error.FrameTraceLimit;
     var cpu_buffer: [16]u8 = undefined;
     const cpu_arg = try std.fmt.bufPrint(&cpu_buffer, "{d}", .{cpu});
     var argv: [64][]const u8 = undefined;
@@ -127,9 +151,9 @@ pub fn run(io: Io, a: Allocator, output: Io.Dir, stderr: Io.File, binary: []cons
             .major_faults = after.major_faults - before.major_faults,
         };
     } else null;
-    var counters = if (measure_hardware) try hardware.Counters.begin(pipe.child.pid) else null;
+    var counters = if (kind == .hardware) try hardware.Counters.begin(pipe.child.pid) else null;
     defer if (counters) |*value| value.deinit();
-    try pipe.send(io, "r");
+    try pipe.send(io, if (trace_path != null) "t" else "r");
     var active: std.ArrayList(proc.Sample) = .empty;
     if (memory) {
         const until = receipts.deadline(io, 60);
@@ -155,11 +179,16 @@ pub fn run(io: Io, a: Allocator, output: Io.Dir, stderr: Io.File, binary: []cons
     const frame = try std.heap.page_allocator.alloc(u8, size);
     defer std.heap.page_allocator.free(frame);
     try pipe.exact(io, frame);
+    const trace_records = if (trace_path != null) try a.alloc(frame_timing.Timing, rounds) else null;
+    defer if (trace_records) |records| a.free(records);
+    if (trace_records) |records| try pipe.exact(io, std.mem.sliceAsBytes(records));
+    const trace_pid = pipe.child.pid;
     try pipe.send(io, "d");
     const released = try stage(io, a, &pipe, "released");
     try pipe.send(io, "q");
     try pipe.finish(io);
     if (released.allocator.live_bytes != 0 or released.allocator.allocations != released.allocator.frees) return error.AllocationLeak;
+    if (trace_records) |records| try writeTrace(io, a, output, trace_path.?, @intCast(trace_pid), wall_ns, records);
     if (memory) {
         var name: [128]u8 = undefined;
         try output.writeFile(io, .{ .sub_path = try captureName(&name, backend, workload.name), .data = frame });
@@ -177,6 +206,7 @@ pub fn run(io: Io, a: Allocator, output: Io.Dir, stderr: Io.File, binary: []cons
         .active_samples = active.items,
         .idle_delta = idle,
         .hardware_counters = hardware_result,
+        .trace_file = trace_path,
         .frame_sha256 = evidence.hash(frame),
         .rep = rep,
     };
@@ -318,4 +348,20 @@ pub fn summarize(a: Allocator, trials: []const Trial, backend: []const u8, scena
 
 test {
     std.testing.refAllDecls(proc);
+}
+
+test "frame trace rejects incomplete ordering and spans outside the measured interval" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const records = [_]frame_timing.Timing{
+        .{ .start_ns = 1000, .end_ns = 1100 },
+        .{ .start_ns = 1200, .end_ns = 1400 },
+    };
+    try writeTrace(io, a, temp.dir, "valid.json", 12, 400, &records);
+    try std.testing.expectError(error.InvalidFrameTrace, writeTrace(io, a, temp.dir, "short.json", 12, 399, &records));
+    var bad = records;
+    bad[1].start_ns = 1050;
+    try std.testing.expectError(error.InvalidFrameTrace, writeTrace(io, a, temp.dir, "overlap.json", 12, 400, &bad));
 }

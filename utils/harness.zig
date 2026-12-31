@@ -1,6 +1,7 @@
 //! Shared bounded benchmark transport, lifecycle accounting and clocks.
 const std = @import("std");
 const linux = std.os.linux;
+const frame_timing = @import("frame_timing.zig");
 
 /// Requested Zig allocation accounting.
 pub const Tracker = @import("debug").allocation.Tracker;
@@ -49,10 +50,22 @@ pub fn measure(comptime Drawing: type, tracker: *Tracker, bytes: []const u8, rou
     for (0..10) |i| try drawing.draw(i);
     if (@hasDecl(Drawing, "finish")) try drawing.finish();
     try stage("warm", tracker, drawing.payload());
-    if (try readByte() != 'r') return error.Protocol;
+    const command = try readByte();
+    if (command != 'r' and command != 't') return error.Protocol;
+    if (command == 't' and (rounds == 0 or rounds > frame_timing.max_frames)) return error.FrameTraceLimit;
+    const trace = if (command == 't') try std.heap.page_allocator.alloc(frame_timing.Timing, rounds) else null;
+    defer if (trace) |records| std.heap.page_allocator.free(records);
     const wall = try clock(.MONOTONIC);
     const cpu = try clock(.PROCESS_CPUTIME_ID);
-    for (0..rounds) |i| try drawing.draw(i);
+    if (trace) |records| {
+        for (records, 0..) |*entry, i| {
+            const start = try clock(.MONOTONIC);
+            try drawing.draw(i);
+            entry.* = .{ .start_ns = start, .end_ns = try clock(.MONOTONIC) };
+        }
+    } else {
+        for (0..rounds) |i| try drawing.draw(i);
+    }
     // The last GPU completion belongs inside the measured interval.
     if (@hasDecl(Drawing, "finish")) try drawing.finish();
     const cpu_ns = try clock(.PROCESS_CPUTIME_ID) - cpu;
@@ -64,6 +77,7 @@ pub fn measure(comptime Drawing: type, tracker: *Tracker, bytes: []const u8, rou
     // GPU diagnostics capture only after timed work has retired.
     if (@hasDecl(Drawing, "capture")) try drawing.capture();
     try writeAll(bytes);
+    if (trace) |records| try writeAll(std.mem.sliceAsBytes(records));
     if (try readByte() != 'd') return error.Protocol;
 }
 
