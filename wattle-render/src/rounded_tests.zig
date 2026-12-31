@@ -56,7 +56,7 @@ fn checkPaint(projection: rounded.Projection, opacity: u8) !void {
         const x = visible.x + @as(i32, @intCast(col));
         const y = visible.y + @as(i32, @intCast(row));
         const n = oracle(projection.shape, x, y);
-        try std.testing.expectEqual(n, rounded.coverage(projection.shape, x, y));
+        try std.testing.expectEqual(n, projection.shape.coverage(x, y));
         const a = n * opacity;
         if (a == 0) continue;
         const offset = @as(usize, @intCast(y)) * stride + @as(usize, @intCast(x)) * 4;
@@ -147,7 +147,7 @@ test "rounded sampled pixels match independent coverage and scalar sampling" {
     const stride = extent.width * 4 + 3;
     const target_options: render.Target.Options = .{ .width_px = extent.width, .height_px = extent.height, .stride_bytes = stride, .max_bytes = stride * extent.height };
     inline for ([_]render.Filter{ .nearest, .linear }) |filter| {
-        for ([_]u32{ 0, 3, 40 }) |radius| {
+        for ([_]render.CornerStyle{ .circular, .continuous }) |style| for ([_]u32{ 0, 3, 40 }) |radius| {
             for ([_]u8{ 1, 173, 255 }) |opacity| {
                 var actual: [stride * extent.height + 5]u8 = @splat(0x5a);
                 var expected = actual;
@@ -155,19 +155,23 @@ test "rounded sampled pixels match independent coverage and scalar sampling" {
                 const reference = try render.Target.init(&expected, target_options);
                 const canvas = try render.Canvas.rootMapped(target, viewport);
                 const admitted_radius = @min(radius, bounds.width / 2, bounds.height / 2);
-                const shape: rounded.Shape = .{ .bounds = bounds, .rx = admitted_radius, .ry = admitted_radius, .inset_x = 0, .inset_y = 0 };
-                try canvas.drawImage(source, .{ .destination = destination, .filter = filter, .opacity = opacity, .rounded_clip = .{ .bounds = bounds, .radius = radius } });
+                const shape: rounded.Shape = .{ .bounds = bounds, .rx = admitted_radius, .ry = admitted_radius, .inset_x = 0, .inset_y = 0, .corner_style = style };
+                try canvas.drawImage(source, .{ .destination = destination, .filter = filter, .opacity = opacity, .rounded_clip = .{ .bounds = bounds, .radius = radius, .corner_style = style } });
                 const visible = projection.visible;
                 for (0..visible.height) |row| for (0..visible.width) |column| {
                     const x = visible.x + @as(i32, @intCast(column));
                     const y = visible.y + @as(i32, @intCast(row));
-                    const amount: u8 = @intCast((@as(u32, opacity) * oracle(shape, x, y) + 32) / 64);
+                    const count = oracle(shape, x, y);
+                    const spans = shape.rowBounds(y);
+                    try std.testing.expectEqual(count != 0, x >= spans.first and x < spans.after);
+                    try std.testing.expectEqual(count == 64, x >= spans.full_first and x < spans.full_after);
+                    const amount: u8 = @intCast((@as(u32, opacity) * count + 32) / 64);
                     if (amount == 0) continue;
                     @import("sampling_reference.zig").paint(reference, viewport, source, source.extent.bounds(), projection.absolute, .{ .x = x, .y = y, .width = 1, .height = 1 }, amount, .{ .red = 255, .green = 255, .blue = 255 }, .rgba8, filter);
                 };
                 try std.testing.expectEqualSlices(u8, &expected, &actual);
             }
-        }
+        };
     }
 }
 
@@ -229,10 +233,10 @@ test "continuous corners change corner coverage without changing straight edges"
     const circular: rounded.Shape = .{ .bounds = bounds, .rx = 20, .ry = 20, .inset_x = 0, .inset_y = 0 };
     var continuous = circular;
     continuous.corner_style = .continuous;
-    try std.testing.expectEqual(rounded.coverage(circular, 30, 0), rounded.coverage(continuous, 30, 0));
-    try std.testing.expect(rounded.coverage(continuous, 4, 4) > rounded.coverage(circular, 4, 4));
-    try std.testing.expectEqual(@as(u32, 0), rounded.coverage(continuous, 0, 0));
-    try std.testing.expectEqual(rounded.coverage(continuous, 4, 4), rounded.coverage(continuous, 75, 75));
+    try std.testing.expectEqual(circular.coverage(30, 0), continuous.coverage(30, 0));
+    try std.testing.expect(continuous.coverage(4, 4) > circular.coverage(4, 4));
+    try std.testing.expectEqual(@as(u32, 0), continuous.coverage(0, 0));
+    try std.testing.expectEqual(continuous.coverage(4, 4), continuous.coverage(75, 75));
 }
 
 test "finished rounded frames contain exact premultiplied alpha without touching stride padding" {

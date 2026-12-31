@@ -519,7 +519,7 @@ pub fn paintRounded(target: render.Target, viewport: render.Viewport, source: re
             y = after;
             continue;
         }
-        const row = rounded_coverage.rowBounds(shape, y);
+        const row = shape.rowBounds(y);
         var x = visible.x;
         while (x < end_x) {
             const run = row.run(x, end_x);
@@ -528,7 +528,7 @@ pub fn paintRounded(target: render.Target, viewport: render.Viewport, source: re
                 paint(target, viewport, source, crop, destination, .{ .x = x, .y = y, .width = @intCast(run.after - x), .height = 1 }, opacity, tint, format, filter);
             } else if (run.count == null) {
                 while (x < run.after) : (x += 1) {
-                    const amount: u8 = @intCast((@as(u32, opacity) * rounded_coverage.coverage(shape, x, y) + rounded_coverage.samples / 2) / rounded_coverage.samples);
+                    const amount: u8 = @intCast((@as(u32, opacity) * shape.coverage(x, y) + rounded_coverage.samples / 2) / rounded_coverage.samples);
                     if (amount != 0) paint(target, viewport, source, crop, destination, .{ .x = x, .y = y, .width = 1, .height = 1 }, amount, tint, format, filter);
                 }
             }

@@ -16,7 +16,7 @@ pub const denominator = 255 * samples;
 
 // The shared projection admits these fields before either executor uses
 // them. Outer bounds retain the unclipped physical shape.
-/// Internal admitted physical shape, not a drawing authority.
+/// Admitted physical shape. Use RoundedClip.shape or a geometry projection.
 pub const Shape = struct {
     bounds: render.Rect,
     rx: u32,
@@ -24,6 +24,25 @@ pub const Shape = struct {
     inset_x: u32,
     inset_y: u32,
     corner_style: render.CornerStyle = .circular,
+
+    /// Exact count of covered samples (0..64) at the original physical pixel.
+    pub fn coverage(self: Shape, x: i32, y: i32) u32 {
+        const outer = fillCoverage(self, x, y);
+        const cut = if (self.inner()) |inside| fillCoverage(inside, x, y) else 0;
+        std.debug.assert(cut <= outer);
+        return outer - cut;
+    }
+
+    /// Half-open outer spans in original coordinates, before stroke subtraction.
+    pub fn rowBounds(self: Shape, y: i32) Row {
+        return outerRow(self, y);
+    }
+
+    /// Encode a sample clip for roundOpacity without widening GPU records.
+    pub fn clipCurve(self: Shape) u32 {
+        std.debug.assert(self.rx == self.ry and self.rx <= max_radius);
+        return if (self.rx == 0) 0 else self.rx | (@as(u32, @backingInt(self.corner_style)) << 16);
+    }
 
     fn inner(self: Shape) ?Shape {
         if (self.inset_x == 0 and self.inset_y == 0) return null;
@@ -114,14 +133,6 @@ fn fillCoverage(shape: Shape, x: i32, y: i32) u32 {
     return count;
 }
 
-/// Exact subpixel count for an admitted shape. Used by the proof oracle.
-pub fn coverage(shape: Shape, x: i32, y: i32) u32 {
-    const outer = fillCoverage(shape, x, y);
-    const cut = if (shape.inner()) |inner| fillCoverage(inner, x, y) else 0;
-    std.debug.assert(cut <= outer);
-    return outer - cut;
-}
-
 /// Exact full, partial and empty coverage spans for one physical row.
 pub const Row = struct {
     first: i32,
@@ -158,7 +169,7 @@ fn edge(shape: Shape, dy: u32, comptime full: bool) u32 {
 }
 
 /// Find the original shape's full and partial spans on one row.
-pub fn rowBounds(shape: ?Shape, y: i32) Row {
+fn outerRow(shape: ?Shape, y: i32) Row {
     const empty: Row = .{ .first = 0, .full_first = 0, .full_after = 0, .after = 0 };
     const s = shape orelse return empty;
     const local = @as(i64, y) - s.bounds.y;
@@ -200,8 +211,8 @@ pub fn paint(target: render.Target, p: Projection, ink: render.Rgb, opacity: u8)
     const end_y = p.visible.y + @as(i32, @intCast(p.visible.height));
     var y = p.visible.y;
     while (y < end_y) : (y += 1) {
-        const outer_row = rowBounds(shape, y);
-        const inner_row = rowBounds(inner, y);
+        const outer_row = outerRow(shape, y);
+        const inner_row = outerRow(inner, y);
         const row = target.pixels[@as(usize, @intCast(y)) * target.stride_bytes ..];
         var x = p.visible.x;
         while (x < end) {
@@ -243,7 +254,7 @@ pub fn finishOpaque(target: render.Target, shape: Shape) void {
     const right = left + shape.bounds.width;
     const top: usize = @intCast(shape.bounds.y);
     for (top..top + shape.bounds.height) |y| {
-        const spans = rowBounds(shape, @intCast(y));
+        const spans = outerRow(shape, @intCast(y));
         const row = target.pixels[y * target.stride_bytes ..][0 .. right * 4];
         const center_start: usize = @intCast(spans.full_first);
         const center_end: usize = @intCast(spans.full_after);
@@ -274,8 +285,8 @@ pub fn finishBorder(target: render.Target, shape: Shape, ink: render.Rgb) void {
     const solid = std.mem.toBytes(@as(u32, 255) << 24 | @as(u32, ink.red) << 16 | @as(u32, ink.green) << 8 | ink.blue);
     for (top..top + shape.bounds.height) |row_index| {
         const y: i32 = @intCast(row_index);
-        const outer_row = rowBounds(shape, y);
-        const inner_row = rowBounds(inner, y);
+        const outer_row = outerRow(shape, y);
+        const inner_row = outerRow(inner, y);
         const row = target.pixels[row_index * target.stride_bytes ..][0 .. @as(usize, @intCast(end)) * 4];
         var x = shape.bounds.x;
         while (x < end) {

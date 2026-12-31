@@ -371,27 +371,35 @@ pub const CornerStyle = enum(u1) {
     continuous,
 };
 
-/// A circular sample clip in original target-relative physical pixels.
+/// A rounded sample clip in original target-relative physical pixels.
 pub const RoundedClip = struct {
     bounds: Rect,
     radius: u32,
+    corner_style: CornerStyle = .circular,
 
-    /// Admit the original shape before intersecting the target.
-    pub fn project(self: RoundedClip, extent: Extent) Error!?rounded.Projection {
+    /// Validate and clamp the original curve independently of target visibility.
+    pub fn shape(self: RoundedClip) Error!rounded.Shape {
         try self.bounds.validate();
-        try extent.validate();
         if (self.bounds.width > rounded.max_side or self.bounds.height > rounded.max_side or
             self.radius > std.math.maxInt(i32)) return error.InvalidGeometry;
         const radius = @min(self.radius, self.bounds.width / 2, self.bounds.height / 2);
         if (radius > rounded.max_radius) return error.InvalidGeometry;
-        const visible = self.bounds.intersect(extent.bounds()) orelse return null;
-        return .{ .shape = .{
+        return .{
             .bounds = self.bounds,
             .rx = radius,
             .ry = radius,
             .inset_x = 0,
             .inset_y = 0,
-        }, .visible = visible };
+            .corner_style = self.corner_style,
+        };
+    }
+
+    /// Intersect the target without changing the original shape.
+    pub fn project(self: RoundedClip, extent: Extent) Error!?rounded.Projection {
+        const original = try self.shape();
+        try extent.validate();
+        const visible = self.bounds.intersect(extent.bounds()) orelse return null;
+        return .{ .shape = original, .visible = visible };
     }
 };
 

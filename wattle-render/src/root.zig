@@ -81,7 +81,7 @@ pub const CoverageGroup = geometry.CoverageGroup;
 pub const CornerStyle = geometry.CornerStyle;
 /// Rounded fill or inset border.
 pub const RoundedPaint = geometry.RoundedPaint;
-/// Original target-relative circular sample clip.
+/// Original target-relative rounded sample clip.
 pub const RoundedClip = geometry.RoundedClip;
 /// Exact visible and unclipped sample geometry.
 pub const SamplingProjection = geometry.SamplingProjection;

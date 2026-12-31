@@ -256,12 +256,12 @@ pub const Tiles = struct {
             },
             .sample => |sample| {
                 const m = sample.mapping;
-                record[4..8].* = .{ sample.slot, m.linear_filter | (m.source_format << 2) | (m.opacity << 8), m.tint, m.clip_radius };
+                record[4..8].* = .{ sample.slot, m.linear_filter | (m.source_format << 2) | (m.opacity << 8), m.tint, m.clip_curve };
                 record[8..12].* = @bitCast(m.source);
                 record[12..16].* = @bitCast(m.destination);
                 if (self.record_words == rounded_words) {
                     record[16..20].* = @bitCast(m.clip_bounds);
-                } else std.debug.assert(m.clip_radius == 0);
+                } else std.debug.assert(m.clip_curve == 0);
             },
             // zig-audit: acknowledge unreachable
             // reason: Group admission is restricted to the raster executor.

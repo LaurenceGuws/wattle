@@ -12,7 +12,7 @@ pub const Mapping = extern struct {
     opacity: u32,
     tint: u32,
     clip_bounds: [4]i32 = @splat(0),
-    clip_radius: u32 = 0,
+    clip_curve: u32 = 0,
 };
 /// Mapping prefix used by the opaque raster pipeline.
 pub const opaque_mapping_bytes = @offsetOf(Mapping, "source_format");
@@ -26,7 +26,7 @@ comptime {
     std.debug.assert(@offsetOf(Mapping, "opacity") == 40);
     std.debug.assert(@offsetOf(Mapping, "tint") == 44);
     std.debug.assert(@offsetOf(Mapping, "clip_bounds") == 48);
-    std.debug.assert(@offsetOf(Mapping, "clip_radius") == 64);
+    std.debug.assert(@offsetOf(Mapping, "clip_curve") == 64);
     std.debug.assert(@sizeOf(Mapping) == 68);
 }
 

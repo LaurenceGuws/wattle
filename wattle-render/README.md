@@ -127,8 +127,12 @@ operations. Ordinary lists retain the existing compute shader.
 Clear/preserve reset list admission; rounded commands use the same
 frame lease, clipping, submission and retained-target ownership.
 CPU, GLES and Vulkan composite samples accept an optional `rounded_clip`
-with original target-relative physical bounds and a circular radius. The
-radius clamps to half the shorter side; the admitted side and radius limits
+with original target-relative physical bounds and the same `corner_style`
+as rounded paint (circular by default, or continuous). For visibility,
+`try clip.shape()` returns the admitted shape; `shape.rowBounds(y)` gives
+half-open nonzero and full spans in original coordinates, and
+`shape.coverage(x, y)` counts 0..64 covered samples. The radius clamps
+to half the shorter side; the admitted side and radius limits
 are 8192 and 2048 pixels. Canvas and physical scissors intersect the bounds
 without remapping the source. The 8×8 coverage grid scales byte opacity
 (nearest, ties up) before source-over. Each clip covers one sampled image.

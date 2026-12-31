@@ -857,7 +857,7 @@ pub const Canvas = struct {
                 if (5 > impl.options.max_coordinates - start) return error.MappingBudget;
                 std.debug.assert(start + 1 < 1 << 24);
                 impl.coordinates[start..][0..4].* = @bitCast(rectangle(clip.shape.bounds));
-                impl.coordinates[start + 4] = clip.shape.rx;
+                impl.coordinates[start + 4] = clip.shape.clipCurve();
                 active.coordinates += 5;
                 // The byte opacity stays in the low eight bits. The rest
                 // directly addresses the five original physical clip words.
@@ -1004,7 +1004,7 @@ test "owner host allocation failures unwind every acquired allocation" {
 fn paintProof(canvas: anytype, image: render.Texture, mask: render.Texture, packed_source: render.Texture) !void {
     const child = try canvas.child(.{ .x = -3, .y = 2, .width = 39, .height = 29 });
     try child.fillFractionalRect(.{ .x = 1.25, .y = 0.5, .width = 31.5, .height = 22.75 }, .{ .red = 16, .green = 40, .blue = 191 });
-    try child.drawTexture(image, .{ .destination = .{ .x = 1.5, .y = 0.25, .width = 24.5, .height = 19 }, .filter = .linear, .opacity = 171, .rounded_clip = .{ .bounds = .{ .x = -2, .y = 6, .width = 45, .height = 35 }, .radius = 8 } });
+    try child.drawTexture(image, .{ .destination = .{ .x = 1.5, .y = 0.25, .width = 24.5, .height = 19 }, .filter = .linear, .opacity = 171, .rounded_clip = .{ .bounds = .{ .x = -2, .y = 6, .width = 45, .height = 35 }, .radius = 8, .corner_style = .continuous } });
     try canvas.drawTextureMask(mask, .{ .destination = .{ .x = 6.2, .y = 10, .width = 12, .height = 7 }, .filter = .nearest, .rounded_clip = .{ .bounds = .{ .x = 9, .y = 15, .width = 25, .height = 20 }, .radius = 7 } }, .{ .red = 231, .green = 41, .blue = 7 });
     try canvas.drawTexture(packed_source, .{ .destination = .{ .x = 9, .y = 12, .width = 15.5, .height = 11.25 }, .filter = .linear, .opacity = 217, .rounded_clip = .{ .bounds = .{ .x = 16, .y = 21, .width = 28, .height = 21 }, .radius = 6 } });
 }

@@ -171,7 +171,7 @@ test "physical operations mix with logical views and preserve their exact clippe
     }
     try owner.destroyTexture(solid);
 
-    for ([_]u32{ 0, 4, 20 }) |radius| {
+    for ([_]render.CornerStyle{ .circular, .continuous }) |style| for ([_]u32{ 0, 4, 20 }) |radius| {
         // A narrower clip must preserve inverse mapping into a nonuniform
         // fractional sample. Radius zero has exactly rectangular coverage.
         const bounds: render.Rect = .{ .x = 5, .y = 3, .width = 9, .height = 10 };
@@ -181,7 +181,7 @@ test "physical operations mix with logical views and preserve their exact clippe
             .texture = image,
             .destination = .{ .physical_fractional = .{ .x = -0.25, .y = 0, .width = 20, .height = 17 } },
             .clip = scissor,
-            .rounded_clip = .{ .bounds = bounds, .radius = radius },
+            .rounded_clip = .{ .bounds = bounds, .radius = radius, .corner_style = style },
             .filter = .linear,
             .opacity = 173,
         } };
@@ -196,11 +196,11 @@ test "physical operations mix with logical views and preserve their exact clippe
             .destination = .{ .x = -5.25, .y = -3, .width = 20, .height = 17 },
             .filter = .linear,
             .opacity = 173,
-            .rounded_clip = .{ .bounds = bounds, .radius = radius },
+            .rounded_clip = .{ .bounds = bounds, .radius = radius, .corner_style = style },
         });
         try owner.capture(target);
         try std.testing.expectEqualSlices(u8, &expected, &actual);
-    }
+    };
 
     try proveRoundedGroups(owner, image, rgba, cpu, target);
 
@@ -300,7 +300,7 @@ fn proveRoundedGroups(owner: *gpu.Renderer, texture: render.Texture, rgba: rende
     // The second group resides on a different atlas row. Neither group may
     // sample the other's texels, including through the final curve.
     const second: render.Rect = .{ .x = 12, .y = 10, .width = 5, .height = 5 };
-    const second_clip: render.RoundedClip = .{ .bounds = .{ .x = 10, .y = 8, .width = 9, .height = 9 }, .radius = 4 };
+    const second_clip: render.RoundedClip = .{ .bounds = .{ .x = 10, .y = 8, .width = 9, .height = 9 }, .radius = 4, .corner_style = .continuous };
     const second_fill: gpu.Frame.PhysicalCommand = .{ .fill = .{ .rect = second, .color = .{ .red = 5, .green = 233, .blue = 10 } } };
     const pair = try owner.begin(null);
     try pair.clear(background);

@@ -1608,7 +1608,7 @@ const State = struct {
             entry.rect = entry.rect.intersect(rounded.visible) orelse return;
             const box = rounded.shape.bounds;
             entry.mapping.clip_bounds = .{ box.x, box.y, @intCast(box.width), @intCast(box.height) };
-            entry.mapping.clip_radius = rounded.shape.rx;
+            entry.mapping.clip_curve = rounded.shape.clipCurve();
         }
         if (sample.opacity == 0) return;
         const command = try self.reserveCommand();
@@ -1641,7 +1641,7 @@ const State = struct {
             }
         }
         self.putCommand(command, .{ .sample = entry });
-        if (entry.mapping.clip_radius != 0) self.list.?.has_rounding = true;
+        if (entry.mapping.clip_curve != 0) self.list.?.has_rounding = true;
         if (kind == .target) self.list.?.sampled_targets |= @as(u64, 1) << @as(u6, @intCast(resource.slot));
         if (comptime dmabuf_enabled and kind == .texture) {
             if (resource.foreign != null) {
@@ -3386,7 +3386,7 @@ pub const Recording = struct {
                 .opacity = 255,
                 .tint = 0xffffff,
                 .clip_bounds = .{ shape.bounds.x, shape.bounds.y, @intCast(shape.bounds.width), @intCast(shape.bounds.height) },
-                .clip_radius = shape.rx,
+                .clip_curve = shape.clipCurve(),
             },
         } };
     }

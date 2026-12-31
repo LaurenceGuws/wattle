@@ -31,7 +31,7 @@ layout(push_constant) uniform Frame {
 } frame;
 
 // Record: 0..3 clipped rectangle, 4 texture slot (UINT_MAX fill),
-// 5 packed format/filter/opacity, 6 tint, 7 circular clip radius,
+// 5 packed format/filter/opacity, 6 tint, 7 packed clip radius/style,
 // 8..11 source crop, 12..15 destination or Q16 table address.
 // Rounded-capable records append 16..19 original clip bounds.
 uvec3 unpackColor(uint rgb) {
@@ -165,11 +165,11 @@ void main() {
         uint flags=work.words[c+5u];
         uvec2 opacity=uvec2((flags>>8u)&255u);
 #ifdef WATTLE_ROUNDED
-        uint radius=work.words[c+7u];
-        if(radius!=0u) {
+        uint curve=work.words[c+7u];
+        if(curve!=0u) {
             ivec4 bounds=ivec4(work.words[c+16u],work.words[c+17u],work.words[c+18u],work.words[c+19u]);
-            if(left) opacity.x=roundOpacity(ivec2(p),bounds,radius,opacity.x);
-            if(right) opacity.y=roundOpacity(ivec2(next),bounds,radius,opacity.y);
+            if(left) opacity.x=roundOpacity(ivec2(p),bounds,curve,opacity.x);
+            if(right) opacity.y=roundOpacity(ivec2(next),bounds,curve,opacity.y);
         }
 #endif
         ivec4 crop=ivec4(work.words[c+8u],work.words[c+9u],work.words[c+10u],work.words[c+11u]);

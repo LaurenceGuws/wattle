@@ -23,7 +23,7 @@ layout(push_constant) uniform Mapping {
     uint opacity;
     uint tint;
     ivec4 clip_bounds;
-    uint clip_radius;
+    uint clip_curve;
 #endif
 } mapping;
 layout(location = 0) out vec4 pixel;
@@ -75,8 +75,8 @@ uvec4 priorBytes() {
 void main() {
 #ifdef WATTLE_COMPOSITE
     uint opacity = mapping.opacity;
-    if (mapping.clip_radius != 0u) {
-        opacity = roundOpacity(ivec2(gl_FragCoord.xy), mapping.clip_bounds, mapping.clip_radius, opacity);
+    if (mapping.clip_curve != 0u) {
+        opacity = roundOpacity(ivec2(gl_FragCoord.xy), mapping.clip_bounds, mapping.clip_curve, opacity);
     }
 #endif
 #ifdef WATTLE_MAPPED
