@@ -2743,6 +2743,8 @@ const State = struct {
             var image = binding.take();
             image.deinit(self.device.logical);
         }
+        std.debug.assert(self.idle_import_count == 0);
+        std.debug.assert(self.idle_import_bytes == 0);
     }
 
     fn targetBudget(self: *const State) u64 {
@@ -2756,8 +2758,8 @@ const State = struct {
         if (required > self.transfer_limit) return error.MemoryBudget;
         std.debug.assert(self.pending == .none);
         std.debug.assert(!self.wsiBusy());
-        const count = self.textureAllocationCount() + self.idle_import_count +
-            self.target_count + self.export_count + 2;
+        self.discardIdleImports();
+        const count = self.textureAllocationCount() + self.target_count + self.export_count + 2;
         if (count > self.device.properties.limits.maxMemoryAllocationCount) return error.MemoryBudget;
         const budget = self.targetBudget();
         if (required > budget) return error.MemoryBudget;
@@ -5719,6 +5721,7 @@ fn proveForeignGrant(compute: bool) !void {
     try std.testing.expectEqual(@as(u64, 0), consumer.info().import_bytes);
     try std.testing.expectError(error.StaleTexture, consumer.releaseImportedTexture(texture));
     try std.testing.expectEqual(@as(u32, 0), consumer.info().idle_import_count);
+    const transfer_growth = proveIdleTransferGrowth(alias, config);
     const final = try producer.beginExportList(id);
     try final.clear(black);
     try std.testing.expectError(error.StaleExport, final.submitExport(id, .{ .write = write, .fd = -1 }));
@@ -5726,6 +5729,84 @@ fn proveForeignGrant(compute: bool) !void {
     try producer.cancelExport(cancelled);
     try producer.destroyExport(id, null);
     try std.testing.expectEqualDeep(internal_extent, producer.targetExtent());
+    try transfer_growth;
+}
+
+fn proveIdleTransferGrowth(source: DmaBufSource, config: DmaBufOptions) !void {
+    const allocator = std.testing.allocator;
+    const extent: render.Extent = .{ .width = 256, .height = 256 };
+    var options: Options = .{
+        .extent = extent,
+        .max_allocation_bytes = 16 * 1024 * 1024,
+        .max_commands = 4,
+        .max_textures = 2,
+        .max_texture_bytes = @as(usize, source.extent.width) * source.extent.height * 4,
+        .reserve_transfer_bytes = 1024,
+        .dmabuf = config,
+    };
+    const pixels = try allocator.alloc(u8, @as(usize, extent.width) * extent.height * 4);
+    defer allocator.free(pixels);
+    const target = try render.Target.init(pixels, .{
+        .width_px = extent.width,
+        .height_px = extent.height,
+        .stride_bytes = extent.width * 4,
+        .max_bytes = pixels.len,
+    });
+    const ink: render.Rgb = .{ .red = 19, .green = 47, .blue = 93 };
+    // Obtain exact allocation requirements from the real driver rather
+    // than assuming its buffer or image alignment.
+    const grown = blk: {
+        const probe = try Offscreen.init(allocator, options);
+        defer probe.deinit() catch |err| std.debug.panic("transfer probe retirement: {t}", .{err});
+        const initial = probe.info();
+        try probe.draw(ink, &.{});
+        try probe.readback(target);
+        const bytes = probe.info().transfer_bytes;
+        try std.testing.expect(bytes > initial.transfer_bytes);
+        options.max_allocation_bytes = initial.image_bytes + initial.transfer_bytes + bytes;
+        break :blk bytes;
+    };
+
+    const owner = try Offscreen.init(allocator, options);
+    defer owner.deinit() catch |err| std.debug.panic("tight transfer retirement: {t}", .{err});
+    var binding: DmaBufBinding = .{};
+    defer binding.deinit() catch |err| std.debug.panic("binding retirement: {t}", .{err});
+    var bound = source;
+    bound.binding = &binding;
+    const texture = try owner.importDmaBuf(bound);
+    var active = true;
+    defer if (active) owner.releaseImportedTexture(texture) catch |err| std.debug.panic("grant retirement: {t}", .{err});
+    try owner.draw(ink, &.{});
+    const admitted = owner.info();
+    try std.testing.expect(admitted.import_bytes > 0);
+    try std.testing.expect(admitted.import_bytes <= grown);
+    @memset(pixels, 0x5a);
+    // Active grants are never evictable. The replacement must fit
+    // alongside the old transfer and every live allocation.
+    try std.testing.expectError(error.MemoryBudget, owner.readback(target));
+    try std.testing.expectEqual(admitted, owner.info());
+    for (pixels) |byte| try std.testing.expectEqual(@as(u8, 0x5a), byte);
+    try std.testing.expectError(error.ImportBusy, binding.deinit());
+
+    try owner.releaseImportedTexture(texture);
+    active = false;
+    const cached = owner.info();
+    try std.testing.expectEqual(@as(u32, 1), cached.idle_import_count);
+    try std.testing.expectEqual(admitted.import_bytes, cached.idle_import_bytes);
+    // The same bounded request now fits by retiring the optional image
+    // binding, without reallocating or mutating the external backing.
+    try owner.readback(target);
+    const retired = owner.info();
+    try std.testing.expectEqual(grown, retired.transfer_bytes);
+    try std.testing.expectEqual(@as(u32, 0), retired.idle_import_count);
+    try std.testing.expectEqual(@as(u64, 0), retired.idle_import_bytes);
+    try std.testing.expect(binding.owner == null);
+    std.debug.print("idle import transfer growth: reclaimed={d} old_transfer={d} new_transfer={d} budget={d}\n", .{
+        cached.idle_import_bytes, cached.transfer_bytes, retired.transfer_bytes, options.max_allocation_bytes,
+    });
+    for (0..@as(usize, extent.width) * extent.height) |index| {
+        try std.testing.expectEqualSlices(u8, &.{ ink.blue, ink.green, ink.red, 0 }, pixels[index * 4 ..][0..4]);
+    }
 }
 
 // Test consumers must observe the actual external receipt, independently

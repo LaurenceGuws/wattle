@@ -838,7 +838,7 @@ but cannot consume the caller's grant.
 `Info.idle_import_bytes` and `idle_import_count` report this separate
 charge. Active and idle images share the allocation, texture and import
 limits. New imports evict idle images for aliases and capacity. Target,
-export and owned texture allocations reclaim idle bindings before reserving
+export, owned texture allocations and transfer-buffer growth reclaim idle bindings before reserving
 memory. Renderer teardown clears remaining idle bindings. No idle image
 keeps a protocol read active or grants permission to sample its contents.
 
