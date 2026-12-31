@@ -6,13 +6,22 @@ const vk = @import("vulkan_abi");
 const compute_enabled = @import("executor_selection").compute_enabled;
 const wsi_enabled = @import("executor_selection").wsi_enabled;
 const dmabuf_enabled = @import("executor_selection").dmabuf_enabled;
-const export_image = @import("vulkan_export.zig");
+const export_image = @import("export_image.zig");
+const Device = @import("device.zig").Device;
+const gpu_allocations = @import("allocation.zig");
+const Image = gpu_allocations.Image;
+const TextureMemory = gpu_allocations.TextureMemory;
+const Transfer = gpu_allocations.Transfer;
+const draw_records = @import("commands.zig");
+const Prepared = draw_records.Prepared;
+const PreparedSample = draw_records.PreparedSample;
+const MappedAxes = draw_records.MappedAxes;
+const Load = draw_records.Load;
+const raster_executor = @import("raster.zig");
+const Raster = raster_executor.Raster;
+const Tiles = @import("compute.zig").Tiles;
 
-const format = vk.VK_FORMAT_B8G8R8A8_UNORM;
-const image_usage: vk.VkImageUsageFlags = vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 const timeout_ns = 5 * std.time.ns_per_s;
-const max_devices = 16;
-const max_queues = 64;
 const max_commands = 64 * 1024;
 const max_sample_side = 8192;
 const max_textures = 4096;
@@ -129,42 +138,12 @@ pub const WaylandSurface = if (wsi_enabled) struct {
     limits: SwapchainLimits,
 } else struct {};
 
-/// Explicit Linux render-device identity and bounded exported-image count.
-pub const DmaBufOptions = struct {
-    render_major: u32,
-    render_minor: u32,
-    max_images: u32,
-    /// Upper bound on active grants plus reclaimable image bindings.
-    max_imports: u32 = 0,
-};
-
-/// Explicit native-endian packed external source semantics.
-pub const DmaBufFormat = enum {
-    xrgb8888,
-    /// 0xAARRGGBB, colour channels already weighted by alpha.
-    argb8888_premultiplied,
-    /// 0xAABBGGRR, colour channels already weighted by alpha.
-    abgr8888_premultiplied,
-
-    fn imageFormat(self: DmaBufFormat) vk.VkFormat {
-        return switch (self) {
-            .xrgb8888, .argb8888_premultiplied => vk.VK_FORMAT_B8G8R8A8_UNORM,
-            .abgr8888_premultiplied => vk.VK_FORMAT_R8G8B8A8_UNORM,
-        };
-    }
-};
-
-/// Borrowed layout for one explicit packed DMA-BUF allocation. This
-/// carries no acquire fence, sampling authority or immutable grant.
-pub const DmaBufLayout = struct {
-    format: DmaBufFormat,
-    render_device: u64,
-    extent: render.Extent,
-    modifier: u64,
-    stride: u32,
-    offset: u32,
-    memory_fd: i32,
-};
+/// Explicit Linux device and external allocation limits.
+pub const DmaBufOptions = render.dmabuf.DmaBufOptions;
+/// Packed external image pixel semantics.
+pub const DmaBufFormat = render.dmabuf.DmaBufFormat;
+/// Borrowed external allocation layout.
+pub const DmaBufLayout = render.dmabuf.DmaBufLayout;
 
 /// One explicit single-plane DMA-BUF source occurrence.
 /// Both descriptors are borrowed. The caller grants an immutable image
@@ -205,7 +184,7 @@ pub const DmaBufBinding = struct {
     link: std.DoublyLinkedList.Node = .{},
 
     const Layout = struct {
-        storage: export_image.StorageIdentity,
+        storage: render.dmabuf.StorageIdentity,
         format: DmaBufFormat,
         extent: render.Extent,
         modifier: u64,
@@ -237,65 +216,20 @@ pub const DmaBufBinding = struct {
     }
 };
 
-/// A packed writable external allocation supplied by its owner.
-/// importRenderExport requires fresh uninitialized XR24 storage; a
-/// one-shot importCaptureDestination retains existing XR24/AR24 pixels.
-/// For capture, exclusive writable admission and the exact implicit
-/// reservation are independent of allocation import. The memory
-/// descriptor is borrowed; Vulkan consumes only a duplicate.
-pub const DmaBufDestination = struct {
-    /// Direct raster imports retain the default opaque XR24 contract;
-    /// capture destinations explicitly name XR24 or premultiplied AR24.
-    format: DmaBufFormat = .xrgb8888,
-    render_device: u64,
-    extent: render.Extent,
-    modifier: u64,
-    stride: u32,
-    offset: u32,
-    memory_fd: i32,
-};
-
-/// Exact allocation occurrence; independent of target selection and resizing.
-pub const ExportId = struct {
-    owner_identity: u64,
-    slot: u32,
-    generation: u64,
-};
-
-/// Exact producer write occurrence. A release belongs to this write only.
-pub const ExportWrite = struct {
-    image: ExportId,
-    serial: u64,
-};
-
-/// Borrowed sync-file fd proving the caller's exact external release.
-pub const ExportRelease = struct {
-    write: ExportWrite,
-    fd: i32,
-};
-
-/// Device identity from the selected Vulkan physical device's DRM properties.
-pub const DmaBufDevice = struct {
-    render: u64,
-    primary: ?u64,
-};
-
-/// One packed BGRA8 storage image; no CPU mapping or implicit modifier.
-pub const ExportInfo = struct {
-    format: DmaBufFormat = .xrgb8888,
-    extent: render.Extent,
-    modifier: u64,
-    stride: u32,
-    offset: u32,
-    allocation_bytes: u64,
-    fd_bytes: u64,
-};
-
-/// Memory export returns a new owned fd; the image owner remains live.
-pub const ExportMemory = struct {
-    info: ExportInfo,
-    fd: i32,
-};
+/// Borrowed writable external allocation metadata.
+pub const DmaBufDestination = render.dmabuf.DmaBufDestination;
+/// Exact external image identity.
+pub const ExportId = render.dmabuf.ExportId;
+/// Exact producer write identity.
+pub const ExportWrite = render.dmabuf.ExportWrite;
+/// Borrowed exact external release.
+pub const ExportRelease = render.dmabuf.ExportRelease;
+/// Physical DRM device identity.
+pub const DmaBufDevice = render.dmabuf.DmaBufDevice;
+/// Actual external image plane and allocation metadata.
+pub const ExportInfo = render.dmabuf.ExportInfo;
+/// Owned descriptor returned by an export.
+pub const ExportMemory = render.dmabuf.ExportMemory;
 
 /// Initial image extent, actual allocation budget and bounded command list.
 /// Allocation budget covers all targets, resident textures and reusable
@@ -377,25 +311,8 @@ pub const LogicalDestination = struct {
     rect: render.FractionalRect,
 };
 
-/// Orientation of a raw source crop as viewed in the destination.
-/// The 90-degree rotation is clockwise in downward-positive image axes.
-pub const SourceTransform = enum(u3) {
-    normal = 0,
-    rotate_cw = 1,
-    rotate_180 = 2,
-    rotate_ccw = 3,
-    mirror_x = 4,
-    transpose = 5,
-    mirror_y = 6,
-    anti_transpose = 7,
-
-    fn oriented(self: SourceTransform, crop: render.Rect) render.Rect {
-        return if (@backingInt(self) & 1 != 0)
-            .{ .x = 0, .y = 0, .width = crop.height, .height = crop.width }
-        else
-            .{ .x = 0, .y = 0, .width = crop.width, .height = crop.height };
-    }
-};
+/// Orthogonal source crop orientation.
+pub const SourceTransform = render.sampling_mapping.SourceTransform;
 
 // Normalize fractional raw edges to their enclosing texel support.
 // Q16 is the shared sampling precision; never silently quantize input.
@@ -557,186 +474,6 @@ pub fn checked(result: vk.VkResult) Error!void {
         },
     }
 }
-
-const Device = struct {
-    instance: vk.VkInstance = null,
-    // Constructor rollback owns this until the initial Wsi adopts it.
-    seed_surface: if (wsi_enabled) vk.VkSurfaceKHR else void = if (wsi_enabled) null else {},
-    presentation_capable: bool = false,
-    export_device: if (dmabuf_enabled) ?DmaBufDevice else void = if (dmabuf_enabled) null else {},
-    physical: vk.VkPhysicalDevice = null,
-    logical: vk.VkDevice = null,
-    queue: vk.VkQueue = null,
-    family: u32 = 0,
-    properties: vk.VkPhysicalDeviceProperties = undefined,
-    memory: vk.VkPhysicalDeviceMemoryProperties = undefined,
-
-    fn init(index: u32, compute: bool, wayland: ?WaylandSurface, dmabuf: ?DmaBufOptions) Error!Device {
-        var self: Device = .{};
-        if (!wsi_enabled and wayland != null) return error.PresentationUnavailable;
-        if (dmabuf != null and (!dmabuf_enabled or wayland != null)) return error.PresentationUnavailable;
-        errdefer self.deinit();
-        const app: vk.VkApplicationInfo = .{
-            .sType = vk.VK_STRUCTURE_TYPE_APPLICATION_INFO,
-            .pApplicationName = "wattle",
-            .apiVersion = if (compute or dmabuf != null) vk.VK_API_VERSION_1_2 else vk.VK_API_VERSION_1_1,
-        };
-        const instance_extensions = if (wsi_enabled) [_][*c]const u8{
-            vk.VK_KHR_SURFACE_EXTENSION_NAME,
-            vk.VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME,
-            vk.VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME,
-            vk.VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME,
-        } else [_][*c]const u8{};
-        const instance_info: vk.VkInstanceCreateInfo = .{
-            .sType = vk.VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
-            .pApplicationInfo = &app,
-            .enabledExtensionCount = if (wayland != null) instance_extensions.len else 0,
-            .ppEnabledExtensionNames = if (wayland != null) &instance_extensions else null,
-        };
-        var instance: vk.VkInstance = null;
-        try checked(vk.vkCreateInstance(&instance_info, null, &instance));
-        self.instance = instance;
-        if (wsi_enabled) if (wayland) |handles| {
-            self.seed_surface = try self.createSurface(handles);
-        };
-        var devices: [max_devices]vk.VkPhysicalDevice = undefined;
-        var count: u32 = devices.len;
-        const result = vk.vkEnumeratePhysicalDevices(self.instance, &count, &devices);
-        if (result == vk.VK_INCOMPLETE) return error.DeviceUnavailable;
-        try checked(result);
-        if (dmabuf_enabled and dmabuf != null) {
-            const requested = dmabuf.?;
-            for (devices[0..count]) |candidate| {
-                const identity = try export_image.deviceIdentity(candidate) orelse continue;
-                if (identity.render != export_image.deviceNumber(requested.render_major, requested.render_minor)) continue;
-                if (self.physical != null) return error.DeviceUnavailable;
-                self.physical = candidate;
-                self.export_device = identity;
-            }
-            if (self.physical == null) return error.DeviceUnavailable;
-            try export_image.admitDevice(self.physical);
-        } else {
-            if (index >= count) return error.DeviceUnavailable;
-            self.physical = devices[index];
-        }
-        vk.vkGetPhysicalDeviceProperties(self.physical, &self.properties);
-        if (self.properties.apiVersion < (if (compute or dmabuf != null) vk.VK_API_VERSION_1_2 else vk.VK_API_VERSION_1_1)) return error.DeviceUnavailable;
-        vk.vkGetPhysicalDeviceMemoryProperties(self.physical, &self.memory);
-
-        var queue_count: u32 = 0;
-        vk.vkGetPhysicalDeviceQueueFamilyProperties(self.physical, &queue_count, null);
-        if (queue_count == 0 or queue_count > max_queues) return error.QueueUnavailable;
-        var queues: [max_queues]vk.VkQueueFamilyProperties = undefined;
-        vk.vkGetPhysicalDeviceQueueFamilyProperties(self.physical, &queue_count, &queues);
-        self.family = for (queues[0..queue_count], 0..) |queue, family| {
-            if (queue.queueCount == 0 or queue.queueFlags & vk.VK_QUEUE_GRAPHICS_BIT == 0 or (compute and queue.queueFlags & vk.VK_QUEUE_COMPUTE_BIT == 0)) continue;
-            if (wsi_enabled) if (wayland) |handles| {
-                const index_: u32 = @intCast(family);
-                var support: vk.VkBool32 = vk.VK_FALSE;
-                try checked(vk.vkGetPhysicalDeviceSurfaceSupportKHR(self.physical, index_, self.seed_surface, &support));
-                if (support != vk.VK_TRUE or vk.vkGetPhysicalDeviceWaylandPresentationSupportKHR(self.physical, index_, handles.display) != vk.VK_TRUE) continue;
-            };
-            break @intCast(family);
-        } else return error.QueueUnavailable;
-        const priority: f32 = 1;
-        const queue_info: vk.VkDeviceQueueCreateInfo = .{
-            .sType = vk.VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-            .queueFamilyIndex = self.family,
-            .queueCount = 1,
-            .pQueuePriorities = &priority,
-        };
-        var maintenance: vk.VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR = .{
-            .sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_KHR,
-        };
-        if (wayland != null) {
-            // zig-audit: acknowledge ptr_cast
-            // reason: Query the exact standardized present-fence feature.
-            var query: vk.VkPhysicalDeviceFeatures2 = .{ .sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = @ptrCast(&maintenance) };
-            vk.vkGetPhysicalDeviceFeatures2(self.physical, &query);
-            if (maintenance.swapchainMaintenance1 != vk.VK_TRUE) return error.PresentationUnavailable;
-        }
-        var enabled12: vk.VkPhysicalDeviceVulkan12Features = .{
-            .sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
-            .shaderSampledImageArrayNonUniformIndexing = vk.VK_TRUE,
-            .descriptorBindingPartiallyBound = vk.VK_TRUE,
-            // zig-audit: acknowledge ptr_cast
-            // reason: Preserve the exact compute feature chain plus explicit WSI.
-            .pNext = if (wayland != null) @ptrCast(&maintenance) else null,
-        };
-        const enabled: vk.VkPhysicalDeviceFeatures = .{ .shaderInt64 = vk.VK_TRUE };
-        if (compute) {
-            var supported12: vk.VkPhysicalDeviceVulkan12Features = .{ .sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
-            // zig-audit: acknowledge ptr_cast
-            // reason: Exact Vulkan feature query chain.
-            var supported: vk.VkPhysicalDeviceFeatures2 = .{ .sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = @ptrCast(&supported12) };
-            vk.vkGetPhysicalDeviceFeatures2(self.physical, &supported);
-            if (supported.features.shaderInt64 != vk.VK_TRUE or
-                supported12.shaderSampledImageArrayNonUniformIndexing != vk.VK_TRUE or
-                supported12.descriptorBindingPartiallyBound != vk.VK_TRUE) return error.DeviceUnavailable;
-        }
-        const device_extensions = [_][*c]const u8{ vk.VK_KHR_SWAPCHAIN_EXTENSION_NAME, vk.VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME };
-        const export_extensions = export_image.extensions;
-        var info: vk.VkDeviceCreateInfo = .{
-            .sType = vk.VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-            .queueCreateInfoCount = 1,
-            .pQueueCreateInfos = &queue_info,
-            .pEnabledFeatures = if (compute) &enabled else null,
-            .enabledExtensionCount = if (wayland != null) device_extensions.len else if (dmabuf != null) export_extensions.len else 0,
-            .ppEnabledExtensionNames = if (wayland != null) &device_extensions else if (dmabuf != null) &export_extensions else null,
-        };
-        if (compute) {
-            // zig-audit: acknowledge ptr_cast
-            // reason: Exact Vulkan compute feature enable chain.
-            info.pNext = @ptrCast(&enabled12);
-        } else if (wayland != null) {
-            // zig-audit: acknowledge ptr_cast
-            // reason: Exact Vulkan swapchain-maintenance feature enable chain.
-            info.pNext = @ptrCast(&maintenance);
-        }
-        var logical: vk.VkDevice = null;
-        try checked(vk.vkCreateDevice(self.physical, &info, null, &logical));
-        self.logical = logical;
-        vk.vkGetDeviceQueue(self.logical, self.family, 0, &self.queue);
-        if (self.queue == null) return error.QueueUnavailable;
-        self.presentation_capable = wayland != null;
-        return self;
-    }
-
-    fn createSurface(self: *const Device, handles: WaylandSurface) Error!vk.VkSurfaceKHR {
-        if (comptime !wsi_enabled) return error.PresentationUnavailable;
-        const info: vk.VkWaylandSurfaceCreateInfoKHR = .{
-            .sType = vk.VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR,
-            .display = handles.display,
-            .surface = handles.surface,
-        };
-        var surface: vk.VkSurfaceKHR = null;
-        try checked(vk.vkCreateWaylandSurfaceKHR(self.instance, &info, null, &surface));
-        return surface;
-    }
-
-    fn admitSurface(self: *const Device, handles: WaylandSurface, surface: vk.VkSurfaceKHR) Error!void {
-        if (comptime !wsi_enabled) return error.PresentationUnavailable;
-        var support: vk.VkBool32 = vk.VK_FALSE;
-        try checked(vk.vkGetPhysicalDeviceSurfaceSupportKHR(self.physical, self.family, surface, &support));
-        if (support != vk.VK_TRUE or vk.vkGetPhysicalDeviceWaylandPresentationSupportKHR(self.physical, self.family, handles.display) != vk.VK_TRUE)
-            return error.QueueUnavailable;
-    }
-
-    fn deinit(self: *Device) void {
-        if (self.logical != null) vk.vkDestroyDevice(self.logical, null);
-        if (wsi_enabled) if (self.seed_surface != null) vk.vkDestroySurfaceKHR(self.instance, self.seed_surface, null);
-        if (self.instance != null) vk.vkDestroyInstance(self.instance, null);
-    }
-
-    fn memoryType(self: *const Device, allowed: u32, required: vk.VkMemoryPropertyFlags) Error!u32 {
-        for (self.memory.memoryTypes[0..self.memory.memoryTypeCount], 0..) |memory, index| {
-            const bit = @as(u32, 1) << @as(u5, @intCast(index));
-            if (allowed & bit != 0 and memory.propertyFlags & required == required)
-                return @intCast(index);
-        }
-        return error.MemoryTypeUnavailable;
-    }
-};
 
 /// Diagnostic WSI receipt. Fences prove resource retirement, not scanout.
 pub const PresentInfo = struct {
@@ -1132,503 +869,19 @@ const Wsi = struct {
     }
 };
 
-const ImageKind = union(enum) {
-    target: struct { composite: bool, sampled: bool },
-    texture: render.PixelFormat,
-};
-
-const composite_stages: vk.VkPipelineStageFlags = vk.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | vk.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-const composite_access: vk.VkAccessFlags = vk.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | vk.VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
-
-// Shared allocation: sorted, disjoint live spans. Metadata is
-// bounded by the exact texture registry capacity. Only idle image retirement
-// returns a span; the shared Vulkan memory is owned by the stable State.
-const TextureMemory = struct {
-    const Span = struct { offset: u64, bytes: u64 };
-    memory: vk.VkDeviceMemory = null,
-    memory_type: u32 = 0,
-    capacity: u64 = 0,
-    spans: []Span = &.{},
-    count: usize = 0,
-
-    fn init(allocator: std.mem.Allocator, capacity: u64, textures: u32) std.mem.Allocator.Error!TextureMemory {
-        if (capacity == 0) return .{};
-        return .{ .capacity = capacity, .spans = try allocator.alloc(Span, textures) };
-    }
-
-    fn selectType(device: *const Device, allowed: u32) Error!u32 {
-        // Normal sampled images cannot use protected or lazy allocations.
-        var eligible = allowed;
-        for (device.memory.memoryTypes[0..device.memory.memoryTypeCount], 0..) |memory, index| {
-            if (memory.propertyFlags & (vk.VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT | vk.VK_MEMORY_PROPERTY_PROTECTED_BIT) != 0)
-                eligible &= ~(@as(u32, 1) << @as(u5, @intCast(index)));
-        }
-        return device.memoryType(eligible, vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    }
-
-    fn commit(self: *TextureMemory, device: *const Device, allowed: u32) Error!void {
-        if (self.memory != null) return;
-        std.debug.assert(self.count == 0 and self.capacity != 0);
-        const memory_type = try selectType(device, allowed);
-        const allocation: vk.VkMemoryAllocateInfo = .{
-            .sType = vk.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            .allocationSize = self.capacity,
-            .memoryTypeIndex = memory_type,
-        };
-        var memory: vk.VkDeviceMemory = null;
-        try checked(vk.vkAllocateMemory(device.logical, &allocation, null, &memory));
-        self.memory = memory;
-        self.memory_type = memory_type;
-    }
-
-    fn uncommit(self: *TextureMemory, device: vk.VkDevice) void {
-        std.debug.assert(self.count == 0);
-        if (self.memory != null) vk.vkFreeMemory(device, self.memory, null);
-        self.memory = null;
-        self.memory_type = 0;
-    }
-
-    fn deinit(self: *TextureMemory, allocator: std.mem.Allocator, device: vk.VkDevice) void {
-        self.uncommit(device);
-        allocator.free(self.spans);
-    }
-
-    fn reserve(self: *TextureMemory, requirements: vk.VkMemoryRequirements) Error!u64 {
-        if (requirements.memoryTypeBits & (@as(u32, 1) << @as(u5, @intCast(self.memory_type))) == 0)
-            return error.MemoryTypeUnavailable;
-        if (self.count == self.spans.len or requirements.size == 0 or requirements.size > self.capacity)
-            return error.MemoryBudget;
-        const alignment = requirements.alignment;
-        if (alignment == 0 or !std.math.isPowerOfTwo(alignment)) return error.VulkanFailure;
-        var cursor: u64 = 0;
-        for (0..self.count + 1) |i| {
-            const end = if (i == self.count) self.capacity else self.spans[i].offset;
-            const offset = (std.math.add(u64, cursor, alignment - 1) catch return error.MemoryBudget) & ~(alignment - 1);
-            if (offset <= end and requirements.size <= end - offset) {
-                std.mem.copyBackwards(Span, self.spans[i + 1 .. self.count + 1], self.spans[i..self.count]);
-                self.spans[i] = .{ .offset = offset, .bytes = requirements.size };
-                self.count += 1;
-                return offset;
-            }
-            if (i < self.count) cursor = self.spans[i].offset + self.spans[i].bytes;
-        }
-        return error.MemoryBudget;
-    }
-
-    fn release(self: *TextureMemory, offset: u64, bytes: u64) void {
-        for (self.spans[0..self.count], 0..) |span, i| {
-            if (span.offset != offset or span.bytes != bytes) continue;
-            std.mem.copyForwards(Span, self.spans[i .. self.count - 1], self.spans[i + 1 .. self.count]);
-            self.count -= 1;
-            return;
-        }
-        // zig-audit: acknowledge unreachable
-        // reason: Every pooled image owns one exact live span.
-        unreachable;
-    }
-};
-
-const Image = struct {
-    handle: vk.VkImage = null,
-    memory: vk.VkDeviceMemory = null,
-    view: vk.VkImageView = null,
-    sampled_view: vk.VkImageView = null,
-    framebuffer: vk.VkFramebuffer = null,
-    bytes: u64 = 0,
-    shared: ?*TextureMemory = null,
-    offset: u64 = 0,
-
-    fn init(device: *const Device, extent: render.Extent, budget: u64, kind: ImageKind, compute: bool, shared: ?*TextureMemory) Error!Image {
-        const target = kind == .target;
-        const usage: vk.VkImageUsageFlags = switch (kind) {
-            .target => |options| if (compute)
-                @as(vk.VkImageUsageFlags, vk.VK_IMAGE_USAGE_STORAGE_BIT | vk.VK_IMAGE_USAGE_TRANSFER_SRC_BIT) | (if (options.sampled) @as(vk.VkImageUsageFlags, vk.VK_IMAGE_USAGE_SAMPLED_BIT) else 0)
-            else
-                image_usage | (if (options.composite) @as(vk.VkImageUsageFlags, vk.VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) else 0),
-            .texture => vk.VK_IMAGE_USAGE_SAMPLED_BIT | vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-        };
-        const image_format: vk.VkFormat = switch (kind) {
-            .target => if (compute) vk.VK_FORMAT_R8G8B8A8_UINT else format,
-            .texture => |pixel_format| switch (pixel_format) {
-                .xrgb8888, .rgba8, .argb8888_premultiplied => vk.VK_FORMAT_R8G8B8A8_UINT,
-                .alpha8 => vk.VK_FORMAT_R8_UINT,
-            },
-        };
-        var self: Image = .{};
-        errdefer self.deinit(device.logical);
-        var properties: vk.VkImageFormatProperties = undefined;
-        const support = vk.vkGetPhysicalDeviceImageFormatProperties(
-            device.physical,
-            image_format,
-            vk.VK_IMAGE_TYPE_2D,
-            vk.VK_IMAGE_TILING_OPTIMAL,
-            usage,
-            0,
-            &properties,
-        );
-        if (support == vk.VK_ERROR_FORMAT_NOT_SUPPORTED) return error.FormatUnavailable;
-        try checked(support);
-        if (extent.width > properties.maxExtent.width or extent.height > properties.maxExtent.height or
-            (target and (extent.width > device.properties.limits.maxFramebufferWidth or extent.height > device.properties.limits.maxFramebufferHeight)))
-            return error.InvalidExtent;
-        const info: vk.VkImageCreateInfo = .{
-            .sType = vk.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-            .imageType = vk.VK_IMAGE_TYPE_2D,
-            .format = image_format,
-            .extent = .{ .width = extent.width, .height = extent.height, .depth = 1 },
-            .mipLevels = 1,
-            .arrayLayers = 1,
-            .samples = vk.VK_SAMPLE_COUNT_1_BIT,
-            .tiling = vk.VK_IMAGE_TILING_OPTIMAL,
-            .usage = usage,
-            .sharingMode = vk.VK_SHARING_MODE_EXCLUSIVE,
-            .initialLayout = vk.VK_IMAGE_LAYOUT_UNDEFINED,
-        };
-        var image: vk.VkImage = null;
-        try checked(vk.vkCreateImage(device.logical, &info, null, &image));
-        self.handle = image;
-        var requirements: vk.VkMemoryRequirements = undefined;
-        var dedicated_requirements: vk.VkMemoryDedicatedRequirements = .{ .sType = vk.VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
-        if (shared != null) {
-            const query: vk.VkImageMemoryRequirementsInfo2 = .{ .sType = vk.VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, .image = self.handle };
-            // zig-audit: acknowledge ptr_cast
-            // reason: Exact Vulkan dedicated-requirements query chain.
-            var result: vk.VkMemoryRequirements2 = .{ .sType = vk.VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, .pNext = @ptrCast(&dedicated_requirements) };
-            vk.vkGetImageMemoryRequirements2(device.logical, &query, &result);
-            requirements = result.memoryRequirements;
-        } else vk.vkGetImageMemoryRequirements(device.logical, self.handle, &requirements);
-        if (requirements.size > budget or requirements.size > properties.maxResourceSize) return error.MemoryBudget;
-        self.bytes = requirements.size;
-        if (shared) |arena| {
-            if (dedicated_requirements.requiresDedicatedAllocation == vk.VK_TRUE) return error.DedicatedAllocationRequired;
-            try arena.commit(device, requirements.memoryTypeBits);
-            self.offset = try arena.reserve(requirements);
-            self.shared = arena;
-            self.memory = arena.memory;
-        } else {
-            const dedicated: vk.VkMemoryDedicatedAllocateInfo = .{
-                .sType = vk.VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
-                .image = self.handle,
-            };
-            const allocation: vk.VkMemoryAllocateInfo = .{
-                .sType = vk.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-                // zig-audit: acknowledge ptr_cast
-                // reason: Vulkan consumes the exact typed dedicated-allocation chain.
-                .pNext = @ptrCast(&dedicated),
-                .allocationSize = requirements.size,
-                .memoryTypeIndex = try device.memoryType(requirements.memoryTypeBits, vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
-            };
-            var memory: vk.VkDeviceMemory = null;
-            try checked(vk.vkAllocateMemory(device.logical, &allocation, null, &memory));
-            self.memory = memory;
-        }
-        try checked(vk.vkBindImageMemory(device.logical, self.handle, self.memory, self.offset));
-
-        const view_info: vk.VkImageViewCreateInfo = .{
-            .sType = vk.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-            .image = self.handle,
-            .viewType = vk.VK_IMAGE_VIEW_TYPE_2D,
-            .format = image_format,
-            // Little-endian XRGB is stored as B,G,R,X. Use the
-            // standard RGBA integer format with an exact component swizzle.
-            .components = if (kind == .texture and (kind.texture == .xrgb8888 or kind.texture == .argb8888_premultiplied))
-                .{ .r = vk.VK_COMPONENT_SWIZZLE_B, .g = vk.VK_COMPONENT_SWIZZLE_G, .b = vk.VK_COMPONENT_SWIZZLE_R, .a = if (kind.texture == .xrgb8888) vk.VK_COMPONENT_SWIZZLE_ONE else vk.VK_COMPONENT_SWIZZLE_IDENTITY }
-            else
-                .{},
-            .subresourceRange = .{ .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1 },
-        };
-        var view: vk.VkImageView = null;
-        try checked(vk.vkCreateImageView(device.logical, &view_info, null, &view));
-        self.view = view;
-        if (kind == .target and kind.target.sampled) {
-            const sampled_usage: vk.VkImageViewUsageCreateInfo = .{
-                .sType = vk.VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
-                .usage = vk.VK_IMAGE_USAGE_SAMPLED_BIT,
-            };
-            var sampled = view_info;
-            // zig-audit: acknowledge ptr_cast
-            // reason: Restrict the swizzled read view to sampled usage; the original storage view remains identity-mapped.
-            sampled.pNext = @ptrCast(&sampled_usage);
-            sampled.components = .{ .r = vk.VK_COMPONENT_SWIZZLE_B, .g = vk.VK_COMPONENT_SWIZZLE_G, .b = vk.VK_COMPONENT_SWIZZLE_R, .a = vk.VK_COMPONENT_SWIZZLE_ONE };
-            var sampled_view: vk.VkImageView = null;
-            try checked(vk.vkCreateImageView(device.logical, &sampled, null, &sampled_view));
-            self.sampled_view = sampled_view;
-        }
-        return self;
-    }
-
-    fn importDmaBuf(device: *const Device, source: DmaBufLayout, bytes: u64) Error!Image {
-        const linux = std.os.linux;
-        const external = vk.VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
-        const plane: vk.VkSubresourceLayout = .{ .offset = source.offset, .rowPitch = source.stride };
-        const modifier: vk.VkImageDrmFormatModifierExplicitCreateInfoEXT = .{
-            .sType = vk.VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
-            .drmFormatModifier = source.modifier,
-            .drmFormatModifierPlaneCount = 1,
-            .pPlaneLayouts = &plane,
-        };
-        const external_info: vk.VkExternalMemoryImageCreateInfo = .{
-            .sType = vk.VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
-            .pNext = &modifier,
-            .handleTypes = external,
-        };
-        const info: vk.VkImageCreateInfo = .{
-            .sType = vk.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-            .pNext = &external_info,
-            .imageType = vk.VK_IMAGE_TYPE_2D,
-            .format = source.format.imageFormat(),
-            .extent = .{ .width = source.extent.width, .height = source.extent.height, .depth = 1 },
-            .mipLevels = 1,
-            .arrayLayers = 1,
-            .samples = vk.VK_SAMPLE_COUNT_1_BIT,
-            .tiling = vk.VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
-            .usage = vk.VK_IMAGE_USAGE_SAMPLED_BIT,
-            .sharingMode = vk.VK_SHARING_MODE_EXCLUSIVE,
-            .initialLayout = vk.VK_IMAGE_LAYOUT_UNDEFINED,
-        };
-        var self: Image = .{};
-        errdefer self.deinit(device.logical);
-        try checked(vk.vkCreateImage(device.logical, &info, null, &self.handle));
-        var req: vk.VkMemoryRequirements = undefined;
-        vk.vkGetImageMemoryRequirements(device.logical, self.handle, &req);
-        if (req.size == 0 or req.size > bytes) return error.InvalidStorage;
-        // zig-audit: acknowledge ptr_cast
-        // reason: Resolve the exact enabled external-memory FD entrypoint.
-        const get: vk.PFN_vkGetMemoryFdPropertiesKHR = @ptrCast(vk.vkGetDeviceProcAddr(device.logical, "vkGetMemoryFdPropertiesKHR"));
-        var properties: vk.VkMemoryFdPropertiesKHR = .{ .sType = vk.VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR };
-        const rc = (get orelse return error.PresentationUnavailable)(device.logical, external, source.memory_fd, &properties);
-        if (rc == vk.VK_ERROR_INVALID_EXTERNAL_HANDLE) return error.DescriptorFailure;
-        try checked(rc);
-        const memory_type: u32 = for (device.memory.memoryTypes[0..device.memory.memoryTypeCount], 0..) |m, index| {
-            if (req.memoryTypeBits & properties.memoryTypeBits & (@as(u32, 1) << @as(u5, @intCast(index))) != 0 and
-                m.propertyFlags & (vk.VK_MEMORY_PROPERTY_PROTECTED_BIT | vk.VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) == 0) break @intCast(index);
-        } else return error.MemoryTypeUnavailable;
-        const duplicated = linux.fcntl(source.memory_fd, linux.F.DUPFD_CLOEXEC, 0);
-        if (linux.errno(duplicated) != .SUCCESS) return error.DescriptorFailure;
-        const fd: i32 = @intCast(duplicated);
-        var transferred = false;
-        defer if (!transferred) {
-            // zig-audit: acknowledge discard
-            // reason: Import failure leaves the duplicate locally owned.
-            _ = linux.close(fd);
-        };
-        const dedicated: vk.VkMemoryDedicatedAllocateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, .image = self.handle };
-        const import_info: vk.VkImportMemoryFdInfoKHR = .{
-            .sType = vk.VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
-            .pNext = &dedicated,
-            .handleType = external,
-            .fd = fd,
-        };
-        const allocation: vk.VkMemoryAllocateInfo = .{
-            .sType = vk.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            .pNext = &import_info,
-            .allocationSize = bytes,
-            .memoryTypeIndex = memory_type,
-        };
-        try checked(vk.vkAllocateMemory(device.logical, &allocation, null, &self.memory));
-        transferred = true;
-        self.bytes = bytes;
-        try checked(vk.vkBindImageMemory(device.logical, self.handle, self.memory, 0));
-        const view: vk.VkImageViewCreateInfo = .{
-            .sType = vk.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-            .image = self.handle,
-            .viewType = vk.VK_IMAGE_VIEW_TYPE_2D,
-            .format = source.format.imageFormat(),
-            .components = .{ .a = if (source.format == .xrgb8888) vk.VK_COMPONENT_SWIZZLE_ONE else vk.VK_COMPONENT_SWIZZLE_IDENTITY },
-            .subresourceRange = .{ .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1 },
-        };
-        try checked(vk.vkCreateImageView(device.logical, &view, null, &self.view));
-        return self;
-    }
-
-    fn createPass(device: vk.VkDevice, composite: bool, preserve: bool) Error!vk.VkRenderPass {
-        const attachment: vk.VkAttachmentDescription = .{
-            .format = format,
-            .samples = vk.VK_SAMPLE_COUNT_1_BIT,
-            .loadOp = if (preserve) vk.VK_ATTACHMENT_LOAD_OP_LOAD else vk.VK_ATTACHMENT_LOAD_OP_CLEAR,
-            .storeOp = vk.VK_ATTACHMENT_STORE_OP_STORE,
-            .stencilLoadOp = vk.VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-            .stencilStoreOp = vk.VK_ATTACHMENT_STORE_OP_DONT_CARE,
-            .initialLayout = if (preserve) vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL else vk.VK_IMAGE_LAYOUT_UNDEFINED,
-            .finalLayout = vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-        };
-        const reference: vk.VkAttachmentReference = .{ .attachment = 0, .layout = if (composite) vk.VK_IMAGE_LAYOUT_GENERAL else vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
-        const subpass: vk.VkSubpassDescription = .{
-            .pipelineBindPoint = vk.VK_PIPELINE_BIND_POINT_GRAPHICS,
-            .inputAttachmentCount = if (composite) 1 else 0,
-            .pInputAttachments = if (composite) &reference else null,
-            .colorAttachmentCount = 1,
-            .pColorAttachments = &reference,
-        };
-        const dependencies = [_]vk.VkSubpassDependency{
-            .{
-                .srcSubpass = vk.VK_SUBPASS_EXTERNAL,
-                .dstSubpass = 0,
-                // The compatible clear and load passes share dependencies.
-                // LOAD requires availability of the previous completed image.
-                .srcStageMask = vk.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                .srcAccessMask = vk.VK_ACCESS_MEMORY_READ_BIT | vk.VK_ACCESS_MEMORY_WRITE_BIT,
-                .dstStageMask = if (composite) composite_stages else vk.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                .dstAccessMask = (if (composite) composite_access else @as(vk.VkAccessFlags, vk.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT)) | vk.VK_ACCESS_COLOR_ATTACHMENT_READ_BIT,
-            },
-            .{
-                .srcSubpass = 0,
-                .dstSubpass = vk.VK_SUBPASS_EXTERNAL,
-                .srcStageMask = if (composite) composite_stages else vk.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                .dstStageMask = vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
-                .srcAccessMask = if (composite) composite_access else vk.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                .dstAccessMask = vk.VK_ACCESS_TRANSFER_READ_BIT,
-            },
-            .{
-                .srcSubpass = 0,
-                .dstSubpass = 0,
-                .srcStageMask = composite_stages,
-                .dstStageMask = composite_stages,
-                .srcAccessMask = composite_access,
-                .dstAccessMask = composite_access,
-                .dependencyFlags = vk.VK_DEPENDENCY_BY_REGION_BIT,
-            },
-        };
-        const info: vk.VkRenderPassCreateInfo = .{
-            .sType = vk.VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
-            .attachmentCount = 1,
-            .pAttachments = &attachment,
-            .subpassCount = 1,
-            .pSubpasses = &subpass,
-            .dependencyCount = if (composite) dependencies.len else dependencies.len - 1,
-            .pDependencies = &dependencies,
-        };
-        var pass: vk.VkRenderPass = null;
-        try checked(vk.vkCreateRenderPass(device, &info, null, &pass));
-        return pass;
-    }
-
-    fn createFramebuffer(self: *Image, device: vk.VkDevice, extent: render.Extent, pass: vk.VkRenderPass) Error!void {
-        const framebuffer_info: vk.VkFramebufferCreateInfo = .{
-            .sType = vk.VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
-            .renderPass = pass,
-            .attachmentCount = 1,
-            .pAttachments = &self.view,
-            .width = extent.width,
-            .height = extent.height,
-            .layers = 1,
-        };
-        var framebuffer: vk.VkFramebuffer = null;
-        try checked(vk.vkCreateFramebuffer(device, &framebuffer_info, null, &framebuffer));
-        self.framebuffer = framebuffer;
-    }
-
-    fn deinit(self: *Image, device: vk.VkDevice) void {
-        if (self.framebuffer != null) vk.vkDestroyFramebuffer(device, self.framebuffer, null);
-        if (self.sampled_view != null) vk.vkDestroyImageView(device, self.sampled_view, null);
-        if (self.view != null) vk.vkDestroyImageView(device, self.view, null);
-        if (self.handle != null) vk.vkDestroyImage(device, self.handle, null);
-        if (self.shared) |arena| {
-            arena.release(self.offset, self.bytes);
-        } else if (self.memory != null) vk.vkFreeMemory(device, self.memory, null);
-    }
-};
-
-const Transfer = struct {
-    capacity: u64 = 0,
-    buffer: vk.VkBuffer = null,
-    memory: vk.VkDeviceMemory = null,
-    bytes: u64 = 0,
-    memory_type_index: u32 = 0,
-
-    // The shared coherent transfer is both CPU-written and CPU-read. Prefer
-    // an eligible cached host mapping so readback does not crawl through
-    // uncached/write-combined memory. Never relax host coherence or the
-    // exact buffer requirements, and retain the original valid fallback.
-    fn selectType(device: *const Device, allowed: u32) Error!u32 {
-        const coherent: vk.VkMemoryPropertyFlags = vk.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        return device.memoryType(allowed, coherent | vk.VK_MEMORY_PROPERTY_HOST_CACHED_BIT) catch |err| switch (err) {
-            error.MemoryTypeUnavailable => device.memoryType(allowed, coherent),
-            else => err,
-        };
-    }
-
-    fn requiredCapacity(options: Options, extent: render.Extent, pixel_bytes: usize) usize {
-        const mapping_bytes = @as(usize, options.mapping_coordinates) * 4;
-        const work = if (options.compute_tiles)
-            Tiles.workBytes(options, extent) + options.overlap_upload_bytes
-        else
-            mapping_bytes;
-        return @max(pixel_bytes, options.max_texture_bytes, options.reserve_transfer_bytes, work + options.cold_upload_bytes);
-    }
-
-    fn initialCapacity(options: Options, limit: usize) usize {
-        return if (options.reserve_transfer_bytes != 0) options.reserve_transfer_bytes else @min(limit, 1024 * 1024);
-    }
-
-    fn init(device: *const Device, payload_bytes: u64, budget: u64, mapped: bool) Error!Transfer {
-        var self: Transfer = .{ .capacity = payload_bytes };
-        errdefer self.deinit(device.logical);
-        const info: vk.VkBufferCreateInfo = .{
-            .sType = vk.VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-            .size = payload_bytes,
-            .usage = @as(vk.VkBufferUsageFlags, vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT | vk.VK_BUFFER_USAGE_TRANSFER_SRC_BIT) | (if (mapped) @as(vk.VkBufferUsageFlags, vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) else 0),
-            .sharingMode = vk.VK_SHARING_MODE_EXCLUSIVE,
-        };
-        var buffer: vk.VkBuffer = null;
-        try checked(vk.vkCreateBuffer(device.logical, &info, null, &buffer));
-        self.buffer = buffer;
-        var requirements: vk.VkMemoryRequirements = undefined;
-        vk.vkGetBufferMemoryRequirements(device.logical, self.buffer, &requirements);
-        if (requirements.size > budget) return error.MemoryBudget;
-        self.bytes = requirements.size;
-        self.memory_type_index = try selectType(device, requirements.memoryTypeBits);
-        const dedicated: vk.VkMemoryDedicatedAllocateInfo = .{
-            .sType = vk.VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
-            .buffer = self.buffer,
-        };
-        const allocation: vk.VkMemoryAllocateInfo = .{
-            .sType = vk.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            // zig-audit: acknowledge ptr_cast
-            // reason: Vulkan consumes the exact typed dedicated-allocation chain.
-            .pNext = @ptrCast(&dedicated),
-            .allocationSize = requirements.size,
-            .memoryTypeIndex = self.memory_type_index,
-        };
-        var memory: vk.VkDeviceMemory = null;
-        try checked(vk.vkAllocateMemory(device.logical, &allocation, null, &memory));
-        self.memory = memory;
-        try checked(vk.vkBindBufferMemory(device.logical, self.buffer, self.memory, 0));
-        return self;
-    }
-
-    fn deinit(self: *Transfer, device: vk.VkDevice) void {
-        if (self.buffer != null) vk.vkDestroyBuffer(device, self.buffer, null);
-        if (self.memory != null) vk.vkFreeMemory(device, self.memory, null);
-    }
-};
-
-// These records never leave the owning State. Admission resolves identity,
-// crop, exact clipped coverage and all shader inputs once.
-const Prepared = union(enum) {
-    fill: Fill,
-    sample: PreparedSample,
-    rounded: PreparedRounded,
-};
-const PreparedRounded = struct {
-    rect: render.Rect,
-    mapping: Sampling.Mapping,
-};
-const PreparedSample = struct {
-    rect: render.Rect,
-    slot: u32,
-    mapping: Sampling.Mapping,
-};
-comptime {
-    std.debug.assert(@sizeOf(Prepared) == 72);
+fn transferRequiredCapacity(options: Options, extent: render.Extent, pixel_bytes: usize) usize {
+    const mapping_bytes = @as(usize, options.mapping_coordinates) * 4;
+    const work = if (options.compute_tiles)
+        Tiles.workBytes(options, extent) + options.overlap_upload_bytes
+    else
+        mapping_bytes;
+    return @max(pixel_bytes, options.max_texture_bytes, options.reserve_transfer_bytes, work + options.cold_upload_bytes);
 }
-const MappedAxes = struct {
-    mapping: render.sampling_mapping.Mapping,
-    x: u32,
-    y: u32,
-};
-// A recording chooses how the existing target contents enter its operation.
-const Load = union(enum) { clear: render.Rgb, preserve };
+
+fn transferInitialCapacity(options: Options, limit: usize) usize {
+    return if (options.reserve_transfer_bytes != 0) options.reserve_transfer_bytes else @min(limit, 1024 * 1024);
+}
+
 const ActiveList = struct {
     serial: u64,
     extent: render.Extent,
@@ -1649,801 +902,9 @@ const ActiveList = struct {
     imported_reads: u32 = 0,
 };
 
-// Bounded exact coverage of the current dependency group. An intersecting
-// rectangle needs a dependency; capacity also closes a group, never reorders
-// a command. Small groups avoid the false overlaps of a bounding box.
-const Overlap = struct {
-    rectangles: [64]render.Rect = undefined,
-    count: usize = 0,
-
-    fn include(self: *Overlap, rect: render.Rect) bool {
-        const overlap = self.count == self.rectangles.len or for (self.rectangles[0..self.count]) |prior| {
-            if (prior.intersect(rect) != null) break true;
-        } else false;
-        if (overlap) self.count = 0;
-        self.rectangles[self.count] = rect;
-        self.count += 1;
-        return overlap;
-    }
-};
-
-const Sampling = struct {
-    sampler: vk.VkSampler = null,
-    set_layout: vk.VkDescriptorSetLayout = null,
-    frame_layout: vk.VkDescriptorSetLayout = null,
-    frame_set: vk.VkDescriptorSet = null,
-    pool: vk.VkDescriptorPool = null,
-    layout: vk.VkPipelineLayout = null,
-    pipelines: PipelineSet = .{},
-    alpha_pipelines: ?PipelineSet = null,
-
-    const PipelineSet = struct {
-        sample: vk.VkPipeline = null,
-        foreign: vk.VkPipeline = null,
-        rounded: vk.VkPipeline = null,
-
-        fn deinit(self: PipelineSet, device: vk.VkDevice) void {
-            if (self.sample != null) vk.vkDestroyPipeline(device, self.sample, null);
-            if (self.foreign != null) vk.vkDestroyPipeline(device, self.foreign, null);
-            if (self.rounded != null) vk.vkDestroyPipeline(device, self.rounded, null);
-        }
-    };
-
-    fn init(device: vk.VkDevice, pass: vk.VkRenderPass, count: u32, composite: bool, mapped: bool, rounded_geometry: bool, imports: bool) Error!Sampling {
-        var self: Sampling = .{};
-        errdefer self.deinit(device);
-        const sampler_info: vk.VkSamplerCreateInfo = .{
-            .sType = vk.VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-            .magFilter = vk.VK_FILTER_NEAREST,
-            .minFilter = vk.VK_FILTER_NEAREST,
-            .mipmapMode = vk.VK_SAMPLER_MIPMAP_MODE_NEAREST,
-            .addressModeU = vk.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-            .addressModeV = vk.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-            .addressModeW = vk.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-            .borderColor = vk.VK_BORDER_COLOR_INT_TRANSPARENT_BLACK,
-        };
-        var sampler: vk.VkSampler = null;
-        try checked(vk.vkCreateSampler(device, &sampler_info, null, &sampler));
-        self.sampler = sampler;
-        const source_binding: vk.VkDescriptorSetLayoutBinding = .{
-            .binding = 0,
-            .descriptorType = vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            .descriptorCount = 1,
-            .stageFlags = vk.VK_SHADER_STAGE_FRAGMENT_BIT,
-        };
-        const source_info: vk.VkDescriptorSetLayoutCreateInfo = .{
-            .sType = vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-            .bindingCount = 1,
-            .pBindings = &source_binding,
-        };
-        var set_layout: vk.VkDescriptorSetLayout = null;
-        try checked(vk.vkCreateDescriptorSetLayout(device, &source_info, null, &set_layout));
-        self.set_layout = set_layout;
-        const shared = composite or mapped;
-        if (shared) {
-            var frame_bindings = [_]vk.VkDescriptorSetLayoutBinding{
-                .{ .binding = 1, .descriptorType = vk.VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, .descriptorCount = 1, .stageFlags = vk.VK_SHADER_STAGE_FRAGMENT_BIT },
-                .{ .binding = 2, .descriptorType = vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = vk.VK_SHADER_STAGE_FRAGMENT_BIT },
-            };
-            if (!composite) frame_bindings[0] = frame_bindings[1];
-            const frame_info: vk.VkDescriptorSetLayoutCreateInfo = .{
-                .sType = vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-                .bindingCount = @as(u32, @intFromBool(composite)) + @as(u32, @intFromBool(mapped)),
-                .pBindings = &frame_bindings,
-            };
-            var frame_layout: vk.VkDescriptorSetLayout = null;
-            try checked(vk.vkCreateDescriptorSetLayout(device, &frame_info, null, &frame_layout));
-            self.frame_layout = frame_layout;
-        }
-        var sizes = [_]vk.VkDescriptorPoolSize{
-            .{ .type = vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = count },
-            .{ .type = vk.VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, .descriptorCount = 1 },
-            .{ .type = vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1 },
-        };
-        if (mapped and !composite) sizes[1] = sizes[2];
-        const pool_info: vk.VkDescriptorPoolCreateInfo = .{
-            .sType = vk.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-            .flags = vk.VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
-            .maxSets = count + @as(u32, @intFromBool(shared)),
-            .poolSizeCount = @as(u32, @intFromBool(count != 0)) + @as(u32, @intFromBool(composite)) + @as(u32, @intFromBool(mapped)),
-            .pPoolSizes = if (count != 0) &sizes else &sizes[1],
-        };
-        var pool: vk.VkDescriptorPool = null;
-        try checked(vk.vkCreateDescriptorPool(device, &pool_info, null, &pool));
-        self.pool = pool;
-        if (shared) {
-            const allocation: vk.VkDescriptorSetAllocateInfo = .{
-                .sType = vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-                .descriptorPool = pool,
-                .descriptorSetCount = 1,
-                .pSetLayouts = &self.frame_layout,
-            };
-            var set: vk.VkDescriptorSet = null;
-            try checked(vk.vkAllocateDescriptorSets(device, &allocation, &set));
-            self.frame_set = set;
-        }
-        const range: vk.VkPushConstantRange = .{
-            .stageFlags = vk.VK_SHADER_STAGE_FRAGMENT_BIT,
-            .offset = 0,
-            .size = if (composite) @sizeOf(Mapping) else opaque_mapping_bytes,
-        };
-        const layouts = [_]vk.VkDescriptorSetLayout{ self.set_layout, self.frame_layout };
-        const layout_info: vk.VkPipelineLayoutCreateInfo = .{
-            .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-            .setLayoutCount = 1 + @as(u32, @intFromBool(shared)),
-            .pSetLayouts = &layouts,
-            .pushConstantRangeCount = 1,
-            .pPushConstantRanges = &range,
-        };
-        var layout: vk.VkPipelineLayout = null;
-        try checked(vk.vkCreatePipelineLayout(device, &layout_info, null, &layout));
-        self.layout = layout;
-        if (count != 0) self.pipelines.sample = try createPipeline(device, pass, layout, composite, mapped, false, false, false);
-        if (imports) self.pipelines.foreign = try createPipeline(device, pass, layout, composite, mapped, false, true, false);
-        if (rounded_geometry) self.pipelines.rounded = try createPipeline(device, pass, layout, true, false, true, false, false);
-        return self;
-    }
-
-    fn allocateSet(self: *const Sampling, device: vk.VkDevice, view: vk.VkImageView) Error!vk.VkDescriptorSet {
-        const allocation: vk.VkDescriptorSetAllocateInfo = .{
-            .sType = vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-            .descriptorPool = self.pool,
-            .descriptorSetCount = 1,
-            .pSetLayouts = &self.set_layout,
-        };
-        var set: vk.VkDescriptorSet = null;
-        try checked(vk.vkAllocateDescriptorSets(device, &allocation, &set));
-        const image_info: vk.VkDescriptorImageInfo = .{
-            .sampler = self.sampler,
-            .imageView = view,
-            .imageLayout = vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-        };
-        const write: vk.VkWriteDescriptorSet = .{
-            .sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstSet = set,
-            .dstBinding = 0,
-            .descriptorCount = 1,
-            .descriptorType = vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            .pImageInfo = &image_info,
-        };
-        vk.vkUpdateDescriptorSets(device, 1, &write, 0, null);
-        return set;
-    }
-
-    // One destination/coordinate set belongs to the serialized command
-    // lane, not to each independently retained sampled texture.
-    fn bindFrame(self: *const Sampling, device: vk.VkDevice, prior: ?vk.VkImageView, coordinates: ?vk.VkDescriptorBufferInfo) void {
-        if (self.frame_set == null) return;
-        const prior_info: vk.VkDescriptorImageInfo = .{ .imageView = prior orelse null, .imageLayout = vk.VK_IMAGE_LAYOUT_GENERAL };
-        var writes = [_]vk.VkWriteDescriptorSet{
-            .{ .sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = self.frame_set, .dstBinding = 1, .descriptorCount = 1, .descriptorType = vk.VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, .pImageInfo = &prior_info },
-            .{ .sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = self.frame_set, .dstBinding = 2, .descriptorCount = 1, .descriptorType = vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = if (coordinates) |*info| info else null },
-        };
-        if (prior == null) writes[0] = writes[1];
-        const count = @as(u32, @intFromBool(prior != null)) + @as(u32, @intFromBool(coordinates != null));
-        std.debug.assert(count != 0);
-        vk.vkUpdateDescriptorSets(device, count, &writes, 0, null);
-    }
-
-    const Mapping = extern struct {
-        source: [4]i32,
-        destination: [4]i32,
-        linear_filter: u32,
-        source_format: u32,
-        opacity: u32,
-        tint: u32,
-    };
-    const opaque_mapping_bytes = @offsetOf(Mapping, "source_format");
-
-    comptime {
-        // Matches the GLSL push-constant block's two ivec4 members and uint.
-        std.debug.assert(@offsetOf(Mapping, "source") == 0);
-        std.debug.assert(@offsetOf(Mapping, "destination") == 16);
-        std.debug.assert(@offsetOf(Mapping, "linear_filter") == 32);
-        std.debug.assert(opaque_mapping_bytes == 36);
-        std.debug.assert(@offsetOf(Mapping, "opacity") == 40);
-        std.debug.assert(@offsetOf(Mapping, "tint") == 44);
-        std.debug.assert(@sizeOf(Mapping) == 48);
-    }
-
-    fn createShader(device: vk.VkDevice, comptime bytes: []const u8) Error!vk.VkShaderModule {
-        comptime std.debug.assert(bytes.len % 4 == 0);
-        const words = comptime blk: {
-            // Bound compile-time decoding work by the actual embedded module.
-            @setEvalBranchQuota(1000 + bytes.len * 2);
-            var result: [bytes.len / 4]u32 = undefined;
-            for (&result, 0..) |*word, index| {
-                word.* = std.mem.readInt(u32, bytes[index * 4 ..][0..4], .little);
-            }
-            break :blk result;
-        };
-        const code: vk.VkShaderModuleCreateInfo = .{
-            .sType = vk.VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-            .codeSize = bytes.len,
-            .pCode = &words,
-        };
-        var module: vk.VkShaderModule = null;
-        try checked(vk.vkCreateShaderModule(device, &code, null, &module));
-        return module;
-    }
-
-    // Lazily specialize the same shader programs, layout and descriptor
-    // owner for an explicitly requested alpha destination. Ordinary owners
-    // never allocate these pipelines or execute an alpha-format branch.
-    fn admitAlpha(self: *Sampling, device: vk.VkDevice, pass: vk.VkRenderPass, mapped: bool) Error!void {
-        if (self.alpha_pipelines != null) return;
-        var set: PipelineSet = .{};
-        errdefer set.deinit(device);
-        if (self.pipelines.sample != null) set.sample = try createPipeline(device, pass, self.layout, true, mapped, false, false, true);
-        if (self.pipelines.foreign != null) set.foreign = try createPipeline(device, pass, self.layout, true, mapped, false, true, true);
-        if (self.pipelines.rounded != null) set.rounded = try createPipeline(device, pass, self.layout, true, false, true, false, true);
-        self.alpha_pipelines = set;
-    }
-
-    fn createPipeline(device: vk.VkDevice, pass: vk.VkRenderPass, layout: vk.VkPipelineLayout, composite: bool, mapped: bool, rounding: bool, foreign: bool, alpha: bool) Error!vk.VkPipeline {
-        const vertex = try createShader(device, @embedFile("sampled.vert.spv"));
-        defer vk.vkDestroyShaderModule(device, vertex, null);
-        const fragment = if (rounding) try createShader(device, @embedFile("rounded.frag.spv")) else if (foreign) blk: {
-            if (comptime !dmabuf_enabled) return error.PresentationUnavailable;
-            break :blk if (mapped)
-                (if (composite) try createShader(device, @embedFile("unorm-mapped-composite.frag.spv")) else try createShader(device, @embedFile("unorm-mapped-opaque.frag.spv")))
-            else
-                (if (composite) try createShader(device, @embedFile("unorm-composite.frag.spv")) else try createShader(device, @embedFile("unorm-opaque.frag.spv")));
-        } else if (mapped)
-            (if (composite) try createShader(device, @embedFile("mapped-composite.frag.spv")) else try createShader(device, @embedFile("mapped-opaque.frag.spv")))
-        else
-            (if (composite) try createShader(device, @embedFile("composite.frag.spv")) else try createShader(device, @embedFile("opaque.frag.spv")));
-        defer vk.vkDestroyShaderModule(device, fragment, null);
-        const alpha_value: u32 = 1;
-        const alpha_entry: vk.VkSpecializationMapEntry = .{ .constantID = 0, .offset = 0, .size = @sizeOf(u32) };
-        const specialization: vk.VkSpecializationInfo = .{ .mapEntryCount = 1, .pMapEntries = &alpha_entry, .dataSize = @sizeOf(u32), .pData = &alpha_value };
-        const stages = [_]vk.VkPipelineShaderStageCreateInfo{
-            .{ .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = vk.VK_SHADER_STAGE_VERTEX_BIT, .module = vertex, .pName = "main" },
-            .{ .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = vk.VK_SHADER_STAGE_FRAGMENT_BIT, .module = fragment, .pName = "main", .pSpecializationInfo = if (alpha) &specialization else null },
-        };
-        const vertex_input: vk.VkPipelineVertexInputStateCreateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
-        const assembly: vk.VkPipelineInputAssemblyStateCreateInfo = .{
-            .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
-            .topology = vk.VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
-        };
-        const viewport: vk.VkPipelineViewportStateCreateInfo = .{
-            .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
-            .viewportCount = 1,
-            .scissorCount = 1,
-        };
-        const raster: vk.VkPipelineRasterizationStateCreateInfo = .{
-            .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
-            .polygonMode = vk.VK_POLYGON_MODE_FILL,
-            .cullMode = vk.VK_CULL_MODE_NONE,
-            .frontFace = vk.VK_FRONT_FACE_COUNTER_CLOCKWISE,
-            .lineWidth = 1,
-        };
-        const multisample: vk.VkPipelineMultisampleStateCreateInfo = .{
-            .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
-            .rasterizationSamples = vk.VK_SAMPLE_COUNT_1_BIT,
-        };
-        const color: vk.VkPipelineColorBlendAttachmentState = .{
-            .colorWriteMask = vk.VK_COLOR_COMPONENT_R_BIT | vk.VK_COLOR_COMPONENT_G_BIT | vk.VK_COLOR_COMPONENT_B_BIT | vk.VK_COLOR_COMPONENT_A_BIT,
-        };
-        const blend: vk.VkPipelineColorBlendStateCreateInfo = .{
-            .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-            .attachmentCount = 1,
-            .pAttachments = &color,
-        };
-        const states = [_]vk.VkDynamicState{ vk.VK_DYNAMIC_STATE_VIEWPORT, vk.VK_DYNAMIC_STATE_SCISSOR };
-        const dynamic: vk.VkPipelineDynamicStateCreateInfo = .{
-            .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
-            .dynamicStateCount = states.len,
-            .pDynamicStates = &states,
-        };
-        const info: vk.VkGraphicsPipelineCreateInfo = .{
-            .sType = vk.VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
-            .stageCount = stages.len,
-            .pStages = &stages,
-            .pVertexInputState = &vertex_input,
-            .pInputAssemblyState = &assembly,
-            .pViewportState = &viewport,
-            .pRasterizationState = &raster,
-            .pMultisampleState = &multisample,
-            .pColorBlendState = &blend,
-            .pDynamicState = &dynamic,
-            .layout = layout,
-            .renderPass = pass,
-            .subpass = 0,
-            .basePipelineIndex = -1,
-        };
-        var pipeline: vk.VkPipeline = null;
-        checked(vk.vkCreateGraphicsPipelines(device, null, 1, &info, null, &pipeline)) catch |err| {
-            if (pipeline != null) vk.vkDestroyPipeline(device, pipeline, null);
-            return err;
-        };
-        return pipeline;
-    }
-
-    fn deinit(self: *Sampling, device: vk.VkDevice) void {
-        self.pipelines.deinit(device);
-        if (self.alpha_pipelines) |set| set.deinit(device);
-        if (self.layout != null) vk.vkDestroyPipelineLayout(device, self.layout, null);
-        if (self.pool != null) vk.vkDestroyDescriptorPool(device, self.pool, null);
-        if (self.frame_layout != null) vk.vkDestroyDescriptorSetLayout(device, self.frame_layout, null);
-        if (self.set_layout != null) vk.vkDestroyDescriptorSetLayout(device, self.set_layout, null);
-        if (self.sampler != null) vk.vkDestroySampler(device, self.sampler, null);
-    }
-
-    fn record(self: *const Sampling, command: vk.VkCommandBuffer, options: Options, extent: render.Extent, resources: []const ?Resource, commands: []const Prepared, alpha: bool) void {
-        const pipelines = if (alpha) self.alpha_pipelines.? else self.pipelines;
-        var overlap: Overlap = .{};
-        var bound_slot: ?u32 = null;
-        var bound: enum { none, sample, foreign, rounded } = .none;
-        for (commands) |*operation| {
-            const rect = switch (operation.*) {
-                .fill => |fill| fill.rect,
-                .sample => |sample| sample.rect,
-                .rounded => |shape| shape.rect,
-            };
-            // Leading clears/fills need only rasterization order. The first
-            // sample must see all those writes. After that, track every
-            // attachment access, including fills, across dependency groups.
-            if (options.composite and (operation.* != .fill or bound != .none)) {
-                const overlaps = overlap.include(rect);
-                if (bound == .none or overlaps) {
-                    const barrier: vk.VkMemoryBarrier = .{
-                        .sType = vk.VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-                        .srcAccessMask = composite_access,
-                        .dstAccessMask = composite_access,
-                    };
-                    vk.vkCmdPipelineBarrier(command, composite_stages, composite_stages, vk.VK_DEPENDENCY_BY_REGION_BIT, 1, &barrier, 0, null, 0, null);
-                }
-            }
-            if (operation.* == .fill) {
-                const attachment: vk.VkClearAttachment = .{
-                    .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT,
-                    .colorAttachment = 0,
-                    .clearValue = clearColor(operation.fill.color, alpha),
-                };
-                const area: vk.VkClearRect = .{
-                    .rect = .{ .offset = .{ .x = rect.x, .y = rect.y }, .extent = .{ .width = rect.width, .height = rect.height } },
-                    .layerCount = 1,
-                };
-                vk.vkCmdClearAttachments(command, 1, &attachment, 1, &area);
-                continue;
-            }
-            if (bound == .none) {
-                const viewport: vk.VkViewport = .{ .width = @floatFromInt(extent.width), .height = @floatFromInt(extent.height), .maxDepth = 1 };
-                vk.vkCmdSetViewport(command, 0, 1, &viewport);
-            }
-            const scissor: vk.VkRect2D = .{ .offset = .{ .x = rect.x, .y = rect.y }, .extent = .{ .width = rect.width, .height = rect.height } };
-            vk.vkCmdSetScissor(command, 0, 1, &scissor);
-            if (operation.* == .rounded) {
-                if (bound != .rounded) {
-                    vk.vkCmdBindPipeline(command, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines.rounded);
-                    vk.vkCmdBindDescriptorSets(command, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, self.layout, 1, 1, &self.frame_set, 0, null);
-                    bound = .rounded;
-                    bound_slot = null;
-                }
-                vk.vkCmdPushConstants(command, self.layout, vk.VK_SHADER_STAGE_FRAGMENT_BIT, 0, @sizeOf(Mapping), &operation.rounded.mapping);
-                vk.vkCmdDraw(command, 3, 1, 0, 0);
-                continue;
-            }
-            const sample = &operation.sample;
-            // Admission resolved the same live slot before recording.
-            const resource = &resources[sample.slot].?;
-            const pipeline = if (dmabuf_enabled and resource.foreign != null) pipelines.foreign else pipelines.sample;
-            const binding: @TypeOf(bound) = if (dmabuf_enabled and resource.foreign != null) .foreign else .sample;
-            if (bound != binding) {
-                vk.vkCmdBindPipeline(command, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-                bound = binding;
-            }
-            if (bound_slot != sample.slot) {
-                const sets = [_]vk.VkDescriptorSet{ resource.set, self.frame_set };
-                const count: u32 = if (bound_slot == null and self.frame_set != null) 2 else 1;
-                vk.vkCmdBindDescriptorSets(command, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, self.layout, 0, count, &sets, 0, null);
-                bound_slot = sample.slot;
-            }
-            vk.vkCmdPushConstants(command, self.layout, vk.VK_SHADER_STAGE_FRAGMENT_BIT, 0, if (options.composite) @sizeOf(Mapping) else opaque_mapping_bytes, &sample.mapping);
-            vk.vkCmdDraw(command, 3, 1, 0, 0);
-        }
-    }
-};
-
-// Private compute executor. One device-local storage image; all
-// work, coordinates and CSR tile links share the coherent transfer buffer.
-const Tiles = struct {
-    const side = 16;
-    const local_width = side / 2;
-    const image_slots = 512;
-    const max_links = 1024 * 1024;
-    const record_words = 16;
-    const CentreKey = struct { logical: f64, physical: f64 };
-    work: []u32 = &.{},
-    upload: []u8 = &.{},
-    centres: []f64 = &.{},
-    centre_keys: [2]?CentreKey = @splat(null),
-    sampled_images: u32 = 0,
-    sampler: vk.VkSampler = null,
-    set_layout: vk.VkDescriptorSetLayout = null,
-    pool: vk.VkDescriptorPool = null,
-    set: vk.VkDescriptorSet = null,
-    layout: vk.VkPipelineLayout = null,
-    pipeline: vk.VkPipeline = null,
-    rounded_pipeline: vk.VkPipeline = null,
-    export_pipeline: vk.VkPipeline = null,
-
-    const Push = extern struct {
-        width: u32,
-        height: u32,
-        columns: u32,
-        coordinates: u32,
-        headers: u32,
-        links: u32,
-        background: u32,
-        preserve: u32,
-        active_tiles: u32,
-        active_count: u32,
-    };
-
-    const Work = struct { push: Push, used_words: usize };
-
-    fn grid(size: render.Extent) render.Extent {
-        return .{ .width = (size.width + side - 1) / side, .height = (size.height + side - 1) / side };
-    }
-
-    fn validateExtent(device: *const Device, size: render.Extent) Error!void {
-        const cells = grid(size);
-        const limits = device.properties.limits;
-        if (cells.width > limits.maxComputeWorkGroupCount[0] or cells.height > limits.maxComputeWorkGroupCount[1]) return error.InvalidExtent;
-    }
-
-    fn workBytes(options: Options, size: render.Extent) usize {
-        const cells = grid(size);
-        const reserved = grid(options.reserve_tile_extent orelse size);
-        const count = @max(@as(usize, cells.width) * cells.height, @as(usize, reserved.width) * reserved.height);
-        return 4 * (@as(usize, options.mapping_coordinates) + options.max_commands * record_words +
-            count * 3 + @min(max_links, count *| options.max_commands));
-    }
-
-    fn init(allocator: std.mem.Allocator, device: *const Device, image: vk.VkImageView, transfer: Transfer, words: usize, upload_bytes: usize, sampled_images: u32, rounded_geometry: bool) Error!Tiles {
-        std.debug.assert(sampled_images > 0);
-        std.debug.assert(sampled_images <= image_slots);
-        const limits = device.properties.limits;
-        if (limits.maxPerStageDescriptorSamplers < sampled_images or limits.maxPerStageDescriptorSampledImages < sampled_images or
-            limits.maxDescriptorSetSamplers < sampled_images or limits.maxDescriptorSetSampledImages < sampled_images or
-            limits.maxPerStageResources < sampled_images + 2 or limits.maxComputeWorkGroupInvocations < local_width * side or
-            limits.maxComputeWorkGroupSize[0] < local_width or limits.maxComputeWorkGroupSize[1] < side or
-            transfer.capacity > limits.maxStorageBufferRange) return error.DeviceUnavailable;
-        const logical = device.logical;
-        var self: Tiles = .{ .sampled_images = sampled_images };
-        errdefer self.deinit(allocator, logical);
-        self.work = try allocator.alloc(u32, words);
-        if (upload_bytes != 0) self.upload = try allocator.alloc(u8, upload_bytes);
-        const sampler_info: vk.VkSamplerCreateInfo = .{
-            .sType = vk.VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-            .magFilter = vk.VK_FILTER_NEAREST,
-            .minFilter = vk.VK_FILTER_NEAREST,
-            .mipmapMode = vk.VK_SAMPLER_MIPMAP_MODE_NEAREST,
-            .addressModeU = vk.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-            .addressModeV = vk.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-            .addressModeW = vk.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-            .borderColor = vk.VK_BORDER_COLOR_INT_TRANSPARENT_BLACK,
-        };
-        try checked(vk.vkCreateSampler(logical, &sampler_info, null, &self.sampler));
-        const bindings = [_]vk.VkDescriptorSetLayoutBinding{
-            .{ .binding = 0, .descriptorType = vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = sampled_images, .stageFlags = vk.VK_SHADER_STAGE_COMPUTE_BIT },
-            .{ .binding = 1, .descriptorType = vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 1, .stageFlags = vk.VK_SHADER_STAGE_COMPUTE_BIT },
-            .{ .binding = 2, .descriptorType = vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = vk.VK_SHADER_STAGE_COMPUTE_BIT },
-        };
-        const flags = [_]vk.VkDescriptorBindingFlags{ vk.VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, 0, 0 };
-        const binding_info: vk.VkDescriptorSetLayoutBindingFlagsCreateInfo = .{
-            .sType = vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
-            .bindingCount = flags.len,
-            .pBindingFlags = &flags,
-        };
-        const set_info: vk.VkDescriptorSetLayoutCreateInfo = .{
-            .sType = vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-            // zig-audit: acknowledge ptr_cast
-            // reason: Vulkan consumes the exact binding flags chain.
-            .pNext = @ptrCast(&binding_info),
-            .bindingCount = bindings.len,
-            .pBindings = &bindings,
-        };
-        try checked(vk.vkCreateDescriptorSetLayout(logical, &set_info, null, &self.set_layout));
-        const sizes = [_]vk.VkDescriptorPoolSize{
-            .{ .type = vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = sampled_images },
-            .{ .type = vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 1 },
-            .{ .type = vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1 },
-        };
-        const pool_info: vk.VkDescriptorPoolCreateInfo = .{
-            .sType = vk.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-            .maxSets = 1,
-            .poolSizeCount = sizes.len,
-            .pPoolSizes = &sizes,
-        };
-        try checked(vk.vkCreateDescriptorPool(logical, &pool_info, null, &self.pool));
-        const allocation: vk.VkDescriptorSetAllocateInfo = .{
-            .sType = vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-            .descriptorPool = self.pool,
-            .descriptorSetCount = 1,
-            .pSetLayouts = &self.set_layout,
-        };
-        try checked(vk.vkAllocateDescriptorSets(logical, &allocation, &self.set));
-        const range: vk.VkPushConstantRange = .{ .stageFlags = vk.VK_SHADER_STAGE_COMPUTE_BIT, .size = @sizeOf(Push) };
-        const layout_info: vk.VkPipelineLayoutCreateInfo = .{
-            .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-            .setLayoutCount = 1,
-            .pSetLayouts = &self.set_layout,
-            .pushConstantRangeCount = 1,
-            .pPushConstantRanges = &range,
-        };
-        try checked(vk.vkCreatePipelineLayout(logical, &layout_info, null, &self.layout));
-        self.pipeline = try createPipeline(logical, self.layout, sampled_images, @embedFile("tile.comp.spv"));
-        if (rounded_geometry) self.rounded_pipeline = try createPipeline(logical, self.layout, sampled_images, @embedFile("tile-rounded.comp.spv"));
-        self.bindTarget(logical, image, transfer);
-        return self;
-    }
-
-    fn createPipeline(device: vk.VkDevice, layout: vk.VkPipelineLayout, sampled_images: u32, comptime bytes: []const u8) Error!vk.VkPipeline {
-        const shader = try Sampling.createShader(device, bytes);
-        defer vk.vkDestroyShaderModule(device, shader, null);
-        const entry: vk.VkSpecializationMapEntry = .{ .constantID = 0, .offset = 0, .size = @sizeOf(u32) };
-        const specialization: vk.VkSpecializationInfo = .{ .mapEntryCount = 1, .pMapEntries = &entry, .dataSize = @sizeOf(u32), .pData = &sampled_images };
-        const info: vk.VkComputePipelineCreateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .stage = .{ .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = vk.VK_SHADER_STAGE_COMPUTE_BIT, .module = shader, .pName = "main", .pSpecializationInfo = &specialization }, .layout = layout, .basePipelineIndex = -1 };
-        var pipeline: vk.VkPipeline = null;
-        checked(vk.vkCreateComputePipelines(device, null, 1, &info, null, &pipeline)) catch |err| {
-            if (pipeline != null) vk.vkDestroyPipeline(device, pipeline, null);
-            return err;
-        };
-        return pipeline;
-    }
-
-    fn bindTarget(self: *const Tiles, device: vk.VkDevice, image: vk.VkImageView, transfer: Transfer) void {
-        const target: vk.VkDescriptorImageInfo = .{ .imageView = image, .imageLayout = vk.VK_IMAGE_LAYOUT_GENERAL };
-        const buffer: vk.VkDescriptorBufferInfo = .{ .buffer = transfer.buffer, .range = transfer.capacity };
-        const writes = [_]vk.VkWriteDescriptorSet{
-            .{ .sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = self.set, .dstBinding = 1, .descriptorCount = 1, .descriptorType = vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &target },
-            .{ .sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = self.set, .dstBinding = 2, .descriptorCount = 1, .descriptorType = vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &buffer },
-        };
-        vk.vkUpdateDescriptorSets(device, writes.len, &writes, 0, null);
-    }
-
-    fn bindTexture(self: *const Tiles, device: vk.VkDevice, slot: u32, view: vk.VkImageView) void {
-        std.debug.assert(slot < self.sampled_images);
-        const source: vk.VkDescriptorImageInfo = .{ .sampler = self.sampler, .imageView = view, .imageLayout = vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-        const write: vk.VkWriteDescriptorSet = .{
-            .sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstSet = self.set,
-            .dstBinding = 0,
-            .dstArrayElement = slot,
-            .descriptorCount = 1,
-            .descriptorType = vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            .pImageInfo = &source,
-        };
-        vk.vkUpdateDescriptorSets(device, 1, &write, 0, null);
-    }
-
-    fn deinit(self: *Tiles, allocator: std.mem.Allocator, device: vk.VkDevice) void {
-        allocator.free(self.upload);
-        allocator.free(self.centres);
-        allocator.free(self.work);
-        if (self.pipeline != null) vk.vkDestroyPipeline(device, self.pipeline, null);
-        if (self.export_pipeline != null) vk.vkDestroyPipeline(device, self.export_pipeline, null);
-        if (self.rounded_pipeline != null) vk.vkDestroyPipeline(device, self.rounded_pipeline, null);
-        if (self.layout != null) vk.vkDestroyPipelineLayout(device, self.layout, null);
-        if (self.pool != null) vk.vkDestroyDescriptorPool(device, self.pool, null);
-        if (self.set_layout != null) vk.vkDestroyDescriptorSetLayout(device, self.set_layout, null);
-        if (self.sampler != null) vk.vkDestroySampler(device, self.sampler, null);
-    }
-
-    fn packColor(color: render.Rgb) u32 {
-        return @as(u32, color.red) << 16 | @as(u32, color.green) << 8 | color.blue;
-    }
-
-    fn writeAxis(self: *Tiles, lane: usize, axis: render.sampling_mapping.Axis, start: u32, output: []u32) void {
-        const count: usize = @intFromFloat(axis.physical_extent);
-        std.debug.assert(lane < 2 and count <= 4096 and start + output.len <= count);
-        const key: CentreKey = .{ .logical = axis.logical_extent, .physical = axis.physical_extent };
-        const centres = self.centres[lane * 4096 ..][0..count];
-        if (self.centre_keys[lane] == null or !std.meta.eql(self.centre_keys[lane].?, key)) {
-            axis.writeCentres(0, centres);
-            self.centre_keys[lane] = key;
-        }
-        axis.writeCoordinatesFromCentres(centres[start..][0..output.len], output);
-    }
-
-    // Encode into cached storage at admission. The command prefix is
-    // followed by the exact coordinate table, tile headers and links.
-    inline fn encode(self: *Tiles, index: usize, op: Prepared) void {
-        const record = self.work[index * record_words ..][0..record_words];
-        const rect = switch (op) {
-            inline else => |value| value.rect,
-        };
-        record[0..4].* = .{ @intCast(rect.x), @intCast(rect.y), rect.width, rect.height };
-        switch (op) {
-            .fill => |fill| {
-                @memset(record[4..], 0);
-                record[4] = std.math.maxInt(u32);
-                record[6] = packColor(fill.color);
-            },
-            .rounded => |shape| {
-                record[4..8].* = .{ std.math.maxInt(u32) - 1, shape.mapping.opacity, shape.mapping.tint, shape.mapping.linear_filter };
-                record[8..12].* = @bitCast(shape.mapping.source);
-                record[12..16].* = @bitCast(shape.mapping.destination);
-            },
-            .sample => |sample| {
-                const m = sample.mapping;
-                record[4..8].* = .{ sample.slot, m.linear_filter | (m.source_format << 2) | (m.opacity << 8), m.tint, 0 };
-                record[8..12].* = @bitCast(m.source);
-                record[12..16].* = @bitCast(m.destination);
-            },
-        }
-    }
-
-    fn prepare(impl: *State, command_count: usize, coordinate_count: u32, load: Load) Error!Work {
-        const size = impl.list.?.extent;
-        const cells = grid(size);
-        const count: usize = @as(usize, cells.width) * cells.height;
-        const coordinate_start = command_count * record_words;
-        const header_start = coordinate_start + coordinate_count;
-        const link_start = header_start + count * 2;
-        const capacity: usize = @intCast(workBytes(impl.options, size) / 4);
-        std.debug.assert(capacity * 4 <= impl.transfer_limit and link_start <= capacity);
-        const words = impl.tiles.work;
-        std.debug.assert(words.len >= capacity);
-        {
-            const headers = words[header_start..link_start];
-            @memset(headers, 0);
-            var total: usize = 0;
-            var axis_index: usize = 0;
-            for (0..command_count) |index| {
-                const record = words[index * record_words ..][0..record_words];
-                const x, const y, const width, const height = record[0..4].*;
-                const left = x / side;
-                const right = (x + width - 1) / side;
-                const top = y / side;
-                const bottom = (y + height - 1) / side;
-                const entries = @as(usize, right - left + 1) * (bottom - top + 1);
-                if (entries > max_links - total or entries > capacity - link_start - count - total) return error.CommandBudget;
-                total += entries;
-                for (top..bottom + 1) |row| {
-                    for (left..right + 1) |col| headers[(row * cells.width + col) * 2 + 1] += 1;
-                }
-                if (record[4] < image_slots and record[5] & 2 != 0) {
-                    const axes = impl.axes[axis_index];
-                    axis_index += 1;
-                    const start = coordinate_start + record[15];
-                    impl.tiles.writeAxis(0, axes.mapping.horizontal, axes.x, words[start..][0..width]);
-                    impl.tiles.writeAxis(1, axes.mapping.vertical, axes.y, words[start + width ..][0..height]);
-                }
-            }
-            std.debug.assert(axis_index == impl.list.?.axis_count);
-            // In preserve mode the CSR headers also identify exactly the
-            // tiles needing execution. Build a compact ordered dispatch
-            // list in the same bounded host/GPU work allocation.
-            const tile_start = link_start + total;
-            var tile_count: u32 = 0;
-            var offset: u32 = 0;
-            for (0..count) |tile| {
-                if (load == .preserve and headers[tile * 2 + 1] != 0) {
-                    words[tile_start + tile_count] = @intCast(tile);
-                    tile_count += 1;
-                }
-                headers[tile * 2] = offset;
-                offset += headers[tile * 2 + 1];
-                headers[tile * 2 + 1] = 0;
-            }
-            std.debug.assert(offset == total);
-            const links = words[link_start..][0..total];
-            for (0..command_count) |index| {
-                const x, const y, const width, const height = words[index * record_words ..][0..4].*;
-                for (y / side..(y + height - 1) / side + 1) |row| {
-                    for (x / side..(x + width - 1) / side + 1) |col| {
-                        const tile = (row * cells.width + col) * 2;
-                        links[headers[tile] + headers[tile + 1]] = @intCast(index);
-                        headers[tile + 1] += 1;
-                    }
-                }
-            }
-            return .{
-                .push = .{
-                    .width = size.width,
-                    .height = size.height,
-                    .columns = cells.width,
-                    .coordinates = @intCast(coordinate_start),
-                    .headers = @intCast(header_start),
-                    .links = @intCast(link_start),
-                    .background = switch (load) {
-                        .clear => |background| packColor(background),
-                        .preserve => 0,
-                    },
-                    .preserve = @intFromBool(load == .preserve),
-                    .active_tiles = @intCast(tile_start),
-                    .active_count = tile_count,
-                },
-                .used_words = tile_start + tile_count,
-            };
-        }
-    }
-
-    fn recordDispatch(impl: *State, prepared: Work, destination: ?*export_image.Image) Error!void {
-        // Only cached RAM is prepared while the previous dispatch is live.
-        // The exact fence protects the shared GPU-visible allocation.
-        const used_bytes = prepared.used_words * 4;
-        const upload = impl.list.?.upload;
-        const upload_bytes = if (upload) |u| u.bytes else 0;
-        const cold_end = used_bytes + impl.cold.used;
-        try impl.ensureTransfer(cold_end + upload_bytes);
-        if (destination) |entry| impl.bindTarget(entry.render_view, impl.transfer, false);
-        {
-            // zig-audit: acknowledge anyopaque
-            // reason: Vulkan maps the coherent transfer allocation through void**.
-            var mapped: ?*anyopaque = null;
-            checked(vk.vkMapMemory(impl.device.logical, impl.transfer.memory, 0, cold_end + upload_bytes, 0, &mapped)) catch |err| {
-                if (err == error.DeviceLost) impl.failed = true;
-                return err;
-            };
-            defer vk.vkUnmapMemory(impl.device.logical, impl.transfer.memory);
-            // zig-audit: acknowledge ptr_cast
-            // reason: The mapped span is exactly the admitted combined payload.
-            const ptr: [*]u8 = @ptrCast(mapped orelse return error.VulkanFailure);
-            @memcpy(ptr[0..used_bytes], std.mem.sliceAsBytes(impl.tiles.work[0..prepared.used_words]));
-            @memcpy(ptr[used_bytes..cold_end], impl.cold.bytes[0..impl.cold.used]);
-            @memcpy(ptr[cold_end..][0..upload_bytes], impl.tiles.upload[0..upload_bytes]);
-        }
-        try impl.begin();
-        if (destination == null) impl.target().ready = false;
-        impl.recordCold(used_bytes);
-        if (upload) |u| {
-            const resource = &impl.resources.slots[u.slot].?;
-            impl.recordUpload(resource, .{ .x = 0, .y = 0 }, resource.extent, cold_end);
-        }
-        impl.transitionSampledTargets(true);
-        const preserving = prepared.push.preserve != 0;
-        const reuse = destination != null and destination.?.serial != null;
-        std.debug.assert(!preserving or destination == null);
-        const before: vk.VkImageMemoryBarrier = .{
-            .sType = vk.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-            .srcAccessMask = if (preserving) vk.VK_ACCESS_MEMORY_READ_BIT | vk.VK_ACCESS_MEMORY_WRITE_BIT else 0,
-            .dstAccessMask = @as(vk.VkAccessFlags, vk.VK_ACCESS_SHADER_WRITE_BIT) | (if (preserving) @as(vk.VkAccessFlags, vk.VK_ACCESS_SHADER_READ_BIT) else 0),
-            .oldLayout = if (preserving) vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL else if (reuse) vk.VK_IMAGE_LAYOUT_GENERAL else vk.VK_IMAGE_LAYOUT_UNDEFINED,
-            .newLayout = vk.VK_IMAGE_LAYOUT_GENERAL,
-            .srcQueueFamilyIndex = if (reuse) vk.VK_QUEUE_FAMILY_FOREIGN_EXT else vk.VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = if (reuse) impl.device.family else vk.VK_QUEUE_FAMILY_IGNORED,
-            .image = if (destination) |entry| entry.image else impl.target().image.handle,
-            .subresourceRange = .{ .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1 },
-        };
-        vk.vkCmdPipelineBarrier(impl.command, if (preserving) vk.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT else vk.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, null, 0, null, 1, &before);
-        const push = prepared.push;
-        const cells = grid(.{ .width = push.width, .height = push.height });
-        vk.vkCmdBindPipeline(impl.command, vk.VK_PIPELINE_BIND_POINT_COMPUTE, if (destination != null) impl.tiles.export_pipeline else if (impl.list.?.has_rounding) impl.tiles.rounded_pipeline else impl.tiles.pipeline);
-        vk.vkCmdBindDescriptorSets(impl.command, vk.VK_PIPELINE_BIND_POINT_COMPUTE, impl.tiles.layout, 0, 1, &impl.tiles.set, 0, null);
-        vk.vkCmdPushConstants(impl.command, impl.tiles.layout, vk.VK_SHADER_STAGE_COMPUTE_BIT, 0, @sizeOf(Push), &push);
-        if (!preserving) {
-            vk.vkCmdDispatch(impl.command, cells.width, cells.height, 1);
-        } else if (push.active_count != 0) {
-            // Even the maximum 4096-square target fits the already
-            // admitted two-dimensional workgroup limits.
-            const columns = @min(cells.width, push.active_count);
-            vk.vkCmdDispatch(impl.command, columns, (push.active_count + columns - 1) / columns, 1);
-        }
-        var after = before;
-        after.srcAccessMask = @as(vk.VkAccessFlags, vk.VK_ACCESS_SHADER_WRITE_BIT) | (if (preserving) @as(vk.VkAccessFlags, vk.VK_ACCESS_SHADER_READ_BIT) else 0);
-        after.oldLayout = vk.VK_IMAGE_LAYOUT_GENERAL;
-        if (destination != null) {
-            after.srcQueueFamilyIndex = impl.device.family;
-            after.dstQueueFamilyIndex = vk.VK_QUEUE_FAMILY_FOREIGN_EXT;
-            after.dstAccessMask = 0;
-            vk.vkCmdPipelineBarrier(impl.command, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, null, 0, null, 1, &after);
-        } else {
-            after.dstAccessMask = vk.VK_ACCESS_TRANSFER_READ_BIT;
-            after.newLayout = vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-            vk.vkCmdPipelineBarrier(impl.command, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, null, 0, null, 1, &after);
-        }
-        impl.transitionSampledTargets(false);
-    }
-};
-
 const ForeignRead = struct {
     binding: ?*DmaBufBinding,
-    storage: export_image.StorageIdentity,
+    storage: render.dmabuf.StorageIdentity,
     acquire: vk.VkSemaphore,
     wait_pending: bool = true,
 };
@@ -2477,7 +938,8 @@ pub const TextureFormat = union(enum) {
     }
 };
 
-const Resource = struct {
+/// Retained image slot consumed by admitted raster recordings.
+pub const Resource = struct {
     generation: u64,
     extent: render.Extent,
     format: TextureFormat,
@@ -2596,7 +1058,7 @@ const State = struct {
     texture_commitment: u64 = 0,
     texture_memory: TextureMemory = .{},
     usage: render.Usage = .{ .textures = 0, .texture_bytes = 0 },
-    sampling: Sampling = .{},
+    sampling: Raster = .{},
     tiles: Tiles = .{},
     cold: ColdUploads = .{},
     pool: vk.VkCommandPool = null,
@@ -2617,6 +1079,90 @@ const State = struct {
     next_wsi_serial: u64 = 1,
     wsi_budget: u64 = 0,
     failed: bool = false,
+
+    fn prepareTiles(impl: *State, command_count: usize, coordinate_count: u32, load: Load) Error!Tiles.Work {
+        const active = impl.list.?;
+        const capacity = Tiles.workBytes(impl.options, active.extent) / 4;
+        std.debug.assert(capacity * 4 <= impl.transfer_limit);
+        return impl.tiles.prepare(active.extent, capacity, command_count, coordinate_count, impl.axes[0..active.axis_count], load);
+    }
+
+    fn recordDispatch(impl: *State, prepared: Tiles.Work, destination: ?*export_image.Image) Error!void {
+        // Only cached RAM is prepared while the previous dispatch is live.
+        // The exact fence protects the shared GPU-visible allocation.
+        const used_bytes = prepared.used_words * 4;
+        const upload = impl.list.?.upload;
+        const upload_bytes = if (upload) |u| u.bytes else 0;
+        const cold_end = used_bytes + impl.cold.used;
+        try impl.ensureTransfer(cold_end + upload_bytes);
+        if (destination) |entry| impl.bindTarget(entry.render_view, impl.transfer, false);
+        {
+            // zig-audit: acknowledge anyopaque
+            // reason: Vulkan maps the coherent transfer allocation through void**.
+            var mapped: ?*anyopaque = null;
+            checked(vk.vkMapMemory(impl.device.logical, impl.transfer.memory, 0, cold_end + upload_bytes, 0, &mapped)) catch |err| {
+                if (err == error.DeviceLost) impl.failed = true;
+                return err;
+            };
+            defer vk.vkUnmapMemory(impl.device.logical, impl.transfer.memory);
+            // zig-audit: acknowledge ptr_cast
+            // reason: The mapped span is exactly the admitted combined payload.
+            const ptr: [*]u8 = @ptrCast(mapped orelse return error.VulkanFailure);
+            @memcpy(ptr[0..used_bytes], std.mem.sliceAsBytes(impl.tiles.work[0..prepared.used_words]));
+            @memcpy(ptr[used_bytes..cold_end], impl.cold.bytes[0..impl.cold.used]);
+            @memcpy(ptr[cold_end..][0..upload_bytes], impl.tiles.upload[0..upload_bytes]);
+        }
+        try impl.begin();
+        if (destination == null) impl.target().ready = false;
+        impl.recordCold(used_bytes);
+        if (upload) |u| {
+            const resource = &impl.resources.slots[u.slot].?;
+            impl.recordUpload(resource, .{ .x = 0, .y = 0 }, resource.extent, cold_end);
+        }
+        impl.transitionSampledTargets(true);
+        const preserving = prepared.push.preserve != 0;
+        const reuse = destination != null and destination.?.serial != null;
+        std.debug.assert(!preserving or destination == null);
+        const before: vk.VkImageMemoryBarrier = .{
+            .sType = vk.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = if (preserving) vk.VK_ACCESS_MEMORY_READ_BIT | vk.VK_ACCESS_MEMORY_WRITE_BIT else 0,
+            .dstAccessMask = @as(vk.VkAccessFlags, vk.VK_ACCESS_SHADER_WRITE_BIT) | (if (preserving) @as(vk.VkAccessFlags, vk.VK_ACCESS_SHADER_READ_BIT) else 0),
+            .oldLayout = if (preserving) vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL else if (reuse) vk.VK_IMAGE_LAYOUT_GENERAL else vk.VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout = vk.VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = if (reuse) vk.VK_QUEUE_FAMILY_FOREIGN_EXT else vk.VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = if (reuse) impl.device.family else vk.VK_QUEUE_FAMILY_IGNORED,
+            .image = if (destination) |entry| entry.image else impl.target().image.handle,
+            .subresourceRange = .{ .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1 },
+        };
+        vk.vkCmdPipelineBarrier(impl.command, if (preserving) vk.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT else vk.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, null, 0, null, 1, &before);
+        const push = prepared.push;
+        const cells = Tiles.grid(.{ .width = push.width, .height = push.height });
+        vk.vkCmdBindPipeline(impl.command, vk.VK_PIPELINE_BIND_POINT_COMPUTE, if (destination != null) impl.tiles.export_pipeline else if (impl.list.?.has_rounding) impl.tiles.rounded_pipeline else impl.tiles.pipeline);
+        vk.vkCmdBindDescriptorSets(impl.command, vk.VK_PIPELINE_BIND_POINT_COMPUTE, impl.tiles.layout, 0, 1, &impl.tiles.set, 0, null);
+        vk.vkCmdPushConstants(impl.command, impl.tiles.layout, vk.VK_SHADER_STAGE_COMPUTE_BIT, 0, @sizeOf(Tiles.Push), &push);
+        if (!preserving) {
+            vk.vkCmdDispatch(impl.command, cells.width, cells.height, 1);
+        } else if (push.active_count != 0) {
+            // Even the maximum 4096-square target fits the already
+            // admitted two-dimensional workgroup limits.
+            const columns = @min(cells.width, push.active_count);
+            vk.vkCmdDispatch(impl.command, columns, (push.active_count + columns - 1) / columns, 1);
+        }
+        var after = before;
+        after.srcAccessMask = @as(vk.VkAccessFlags, vk.VK_ACCESS_SHADER_WRITE_BIT) | (if (preserving) @as(vk.VkAccessFlags, vk.VK_ACCESS_SHADER_READ_BIT) else 0);
+        after.oldLayout = vk.VK_IMAGE_LAYOUT_GENERAL;
+        if (destination != null) {
+            after.srcQueueFamilyIndex = impl.device.family;
+            after.dstQueueFamilyIndex = vk.VK_QUEUE_FAMILY_FOREIGN_EXT;
+            after.dstAccessMask = 0;
+            vk.vkCmdPipelineBarrier(impl.command, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, null, 0, null, 1, &after);
+        } else {
+            after.dstAccessMask = vk.VK_ACCESS_TRANSFER_READ_BIT;
+            after.newLayout = vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            vk.vkCmdPipelineBarrier(impl.command, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, null, 0, null, 1, &after);
+        }
+        impl.transitionSampledTargets(false);
+    }
 
     fn targetSlot(self: *State, index: u32) *?TargetImage {
         std.debug.assert(index < self.options.max_targets);
@@ -2786,7 +1332,7 @@ const State = struct {
     }
 
     fn checkTargetCapacity(self: *const State, size: render.Extent, bytes: usize) Error!void {
-        if (Transfer.requiredCapacity(self.options, size, bytes) > self.transfer_limit) return error.MemoryBudget;
+        if (transferRequiredCapacity(self.options, size, bytes) > self.transfer_limit) return error.MemoryBudget;
         if (self.options.compute_tiles and Tiles.workBytes(self.options, size) / 4 > self.tiles.work.len) return error.MappingBudget;
     }
 
@@ -2946,7 +1492,7 @@ const State = struct {
                 .linear_filter = @as(u32, @intFromBool(sample.filter == .linear)) | (@as(u32, @backingInt(transform)) << 16),
                 .source_format = if (kind == .target) 0 else resource.format.sampleCode(),
                 .opacity = sample.opacity,
-                .tint = Tiles.packColor(sample.tint),
+                .tint = sample.tint.word(),
             },
         };
         // Normalize representable integral physical destinations without
@@ -3239,15 +1785,6 @@ const State = struct {
     }
 };
 
-fn clearColor(color: render.Rgb, alpha: bool) vk.VkClearValue {
-    return .{ .color = .{ .float32 = .{
-        @as(f32, @floatFromInt(color.red)) / 255,
-        @as(f32, @floatFromInt(color.green)) / 255,
-        @as(f32, @floatFromInt(color.blue)) / 255,
-        if (alpha) 1 else 0,
-    } } };
-}
-
 /// Own an offscreen image, bounded retained textures and explicit transfer buffer. Caller serializes
 /// operations. A timeout retains ownership until the fence can be retired.
 // zig-audit: acknowledge opaque_type
@@ -3313,8 +1850,8 @@ pub const Offscreen = opaque {
             (options.cold_upload_bytes != 0 and options.max_textures == 0)) return error.TextureBudget;
         if (options.overlap_upload_bytes > options.max_texture_bytes or
             (options.overlap_upload_bytes != 0 and !options.compute_tiles)) return error.TextureBudget;
-        const transfer_limit = Transfer.requiredCapacity(options, extent, bytes);
-        const transfer_bytes = Transfer.initialCapacity(options, transfer_limit);
+        const transfer_limit = transferRequiredCapacity(options, extent, bytes);
+        const transfer_bytes = transferInitialCapacity(options, transfer_limit);
         if (options.texture_pool_bytes != 0 and options.max_textures == 0) return error.TextureBudget;
         if (options.texture_pool_bytes > options.max_allocation_bytes) return error.MemoryBudget;
         const initial_budget = options.max_allocation_bytes - options.texture_pool_bytes;
@@ -3373,7 +1910,7 @@ pub const Offscreen = opaque {
             impl.tiles = try Tiles.init(allocator, &impl.device, impl.target().image.view, impl.transfer, tile_bytes / 4, options.overlap_upload_bytes, sampled_images, options.rounded_geometry);
             if (axis_capacity != 0) impl.tiles.centres = try allocator.alloc(f64, 2 * 4096);
         } else if (options.max_textures != 0 or options.rounded_geometry) {
-            impl.sampling = try Sampling.init(impl.device.logical, impl.pass, options.max_textures, options.composite, mapping_bytes != 0, options.rounded_geometry, if (options.dmabuf) |config| config.max_imports != 0 else false);
+            impl.sampling = try Raster.init(impl.device.logical, impl.pass, options.max_textures, options.composite, mapping_bytes != 0, options.rounded_geometry, if (options.dmabuf) |config| config.max_imports != 0 else false);
             impl.bindTarget(impl.target().image.view, impl.transfer, true);
         }
         const pool_info: vk.VkCommandPoolCreateInfo = .{
@@ -3569,8 +2106,8 @@ pub const Offscreen = opaque {
         if (fixed) try impl.checkTargetCapacity(size, bytes);
         const mapping_bytes = @as(u64, impl.options.mapping_coordinates) * 4;
         const tile_bytes = if (compute) Tiles.workBytes(impl.options, size) else 0;
-        const limit = Transfer.requiredCapacity(impl.options, size, bytes);
-        const capacity = @min(limit, @max(impl.transfer.capacity, Transfer.initialCapacity(impl.options, limit)));
+        const limit = transferRequiredCapacity(impl.options, size, bytes);
+        const capacity = @min(limit, @max(impl.transfer.capacity, transferInitialCapacity(impl.options, limit)));
         if (compute and limit > impl.device.properties.limits.maxStorageBufferRange) return error.MappingBudget;
         const replace_transfer = !fixed and capacity != impl.transfer.capacity;
         const allocation_count = impl.textureAllocationCount() + impl.target_count + impl.export_count + 2 + @intFromBool(replace_transfer);
@@ -3666,7 +2203,7 @@ pub const Offscreen = opaque {
         const config = impl.options.dmabuf orelse return false;
         if (config.max_imports == 0 or (pixel_format != .xrgb8888 and !impl.options.composite)) return false;
         try extent.validate();
-        return export_image.supportsImport(impl.device.physical, pixel_format.imageFormat(), extent, modifier);
+        return export_image.supportsImport(impl.device.physical, gpu_allocations.imageFormat(pixel_format), extent, modifier);
     }
 
     /// Report exact one-plane external sampling modifiers into caller
@@ -3677,7 +2214,7 @@ pub const Offscreen = opaque {
         const config = impl.options.dmabuf orelse return destination[0..0];
         if (config.max_imports == 0 or (pixel_format != .xrgb8888 and !impl.options.composite)) return destination[0..0];
         try extent.validate();
-        return export_image.importModifiers(impl.device.physical, pixel_format.imageFormat(), extent, destination);
+        return export_image.importModifiers(impl.device.physical, gpu_allocations.imageFormat(pixel_format), extent, destination);
     }
 
     fn checkImportLayout(self: *Offscreen, layout: DmaBufLayout) Error!u64 {
@@ -3708,7 +2245,7 @@ pub const Offscreen = opaque {
         const bytes = try self.checkImportLayout(layout);
         // zig-audit: acknowledge discard
         // reason: Verify the borrowed descriptor has a kernel backing identity.
-        _ = try export_image.storageIdentity(layout.memory_fd);
+        _ = try render.dmabuf.storageIdentity(layout.memory_fd);
         if (!try self.supportsImport(layout.format, layout.extent, layout.modifier)) return error.FormatUnavailable;
         // Charge the temporary memory object against the same actual
         // aggregate budget, including idle bindings and the transfer
@@ -3735,8 +2272,8 @@ pub const Offscreen = opaque {
         const bytes = try self.checkImportLayout(source.layout());
         const payload = @as(usize, source.extent.width) * source.extent.height * 4;
         if (payload > std.math.maxInt(usize) - impl.usage.texture_bytes) return error.TextureBudget;
-        if (!try export_image.syncFileReady(source.acquire_fd)) return error.SourceNotReady;
-        const storage = try export_image.storageIdentity(source.memory_fd);
+        if (!try render.dmabuf.syncFileReady(source.acquire_fd)) return error.SourceNotReady;
+        const storage = try render.dmabuf.storageIdentity(source.memory_fd);
         for (impl.resources.slots) |slot| {
             if (slot) |resource| if (resource.foreign) |foreign| {
                 if (std.meta.eql(foreign.storage, storage)) return error.AliasedStorage;
@@ -4218,7 +2755,7 @@ pub const Offscreen = opaque {
 
     fn checkDestinationStorage(self: *Offscreen, memory_fd: i32) Error!void {
         const impl = self.state();
-        const storage = try export_image.storageIdentity(memory_fd);
+        const storage = try render.dmabuf.storageIdentity(memory_fd);
         for (impl.resources.slots) |slot| {
             if (slot) |resource| if (resource.foreign) |foreign| {
                 if (std.meta.eql(foreign.storage, storage)) return error.AliasedStorage;
@@ -4298,7 +2835,7 @@ pub const Offscreen = opaque {
         if (release) |receipt| {
             // zig-audit: acknowledge discard
             // reason: Both pending and completed valid release fences may be imported.
-            _ = try export_image.syncFileReady(receipt.fd);
+            _ = try render.dmabuf.syncFileReady(receipt.fd);
         }
         if (impl.next_export_serial == std.math.maxInt(u64)) return error.IdentityExhausted;
         const serial = impl.next_export_serial;
@@ -4358,7 +2895,7 @@ pub const Offscreen = opaque {
         try captureFormat(input.info.format, entry.info.format);
         try captureRegions(input.info.extent, regions);
         if (acquire_fd < 0) return error.DescriptorFailure;
-        try export_image.requireSignaled(acquire_fd);
+        try render.dmabuf.requireSignaled(acquire_fd);
         if (impl.next_export_serial == std.math.maxInt(u64)) return error.IdentityExhausted;
         const serial = impl.next_export_serial;
         entry.ensureSemaphores(impl.device.logical, true) catch |err| {
@@ -4481,7 +3018,7 @@ pub const Offscreen = opaque {
         if (impl.failed) return error.BackendFailed;
         const entry = try impl.lookupExport(receipt.write.image);
         try entry.checkRelease(receipt.write.image, receipt);
-        return export_image.syncFileReady(receipt.fd);
+        return render.dmabuf.syncFileReady(receipt.fd);
     }
 
     /// Retire unused storage or storage whose exact external release is
@@ -4494,7 +3031,7 @@ pub const Offscreen = opaque {
         if (impl.list != null) return error.FrameActive;
         const entry = try impl.lookupExport(id);
         try entry.checkRelease(id, release);
-        if (release) |receipt| try export_image.requireSignaled(receipt.fd);
+        if (release) |receipt| try render.dmabuf.requireSignaled(receipt.fd);
         impl.export_bytes -= entry.info.allocation_bytes;
         impl.export_count -= 1;
         entry.deinit(impl.device.logical, impl.pool);
@@ -4738,7 +3275,7 @@ pub const Recording = struct {
             impl.putCommand(try impl.reserveCommand(), .{ .fill = .{ .rect = p.visible, .color = style.color } });
             return;
         }
-        const m: Sampling.Mapping = .{ .source = .{ shape.bounds.x, shape.bounds.y, @intCast(shape.bounds.width), @intCast(shape.bounds.height) }, .destination = .{ @intCast(shape.rx), @intCast(shape.ry), @intCast(shape.inset_x), @intCast(shape.inset_y) }, .linear_filter = @backingInt(shape.corner_style), .source_format = 0, .opacity = style.opacity, .tint = Tiles.packColor(style.color) };
+        const m: draw_records.Mapping = .{ .source = .{ shape.bounds.x, shape.bounds.y, @intCast(shape.bounds.width), @intCast(shape.bounds.height) }, .destination = .{ @intCast(shape.rx), @intCast(shape.ry), @intCast(shape.inset_x), @intCast(shape.inset_y) }, .linear_filter = @backingInt(shape.corner_style), .source_format = 0, .opacity = style.opacity, .tint = style.color.word() };
         impl.putCommand(try impl.reserveCommand(), .{ .rounded = .{ .rect = p.visible, .mapping = m } });
         impl.list.?.has_rounding = true;
     }
@@ -4794,7 +3331,7 @@ pub const Recording = struct {
                     .linear_filter = 0,
                     .source_format = resource.format.sampleCode(),
                     .opacity = item.opacity,
-                    .tint = Tiles.packColor(item.tint),
+                    .tint = item.tint.word(),
                 },
             } });
         }
@@ -4858,7 +3395,7 @@ pub const Recording = struct {
         const active = impl.list.?;
         const load = active.load orelse return error.ImageUnavailable;
         if (active.coordinates > impl.options.mapping_coordinates) return error.MappingBudget;
-        impl.list.?.work = try Tiles.prepare(impl, active.used, active.coordinates, load);
+        impl.list.?.work = try impl.prepareTiles(active.used, active.coordinates, load);
     }
 
     /// Abandon the list even after a failed or pending cold upload.
@@ -4881,8 +3418,8 @@ pub const Recording = struct {
         const coordinate_count = active.coordinates;
         if (coordinate_count > impl.options.mapping_coordinates) return error.MappingBudget;
         if (compute_enabled and impl.options.compute_tiles) {
-            const work = active.work orelse try Tiles.prepare(impl, active.used, coordinate_count, load);
-            try Tiles.recordDispatch(impl, work, null);
+            const work = active.work orelse try impl.prepareTiles(active.used, coordinate_count, load);
+            try impl.recordDispatch(work, null);
         } else try recordRaster(impl, null);
         try impl.queue(.draw);
         impl.list = null;
@@ -4916,7 +3453,7 @@ pub const Recording = struct {
         if (!std.meta.eql(selected, id)) return error.StaleExport;
         if (!std.meta.eql(entry.info.extent, active.extent)) return error.InvalidExtent;
         try entry.checkRelease(id, release);
-        if (release) |receipt| try export_image.requireSignaled(receipt.fd);
+        if (release) |receipt| try render.dmabuf.requireSignaled(receipt.fd);
         if (impl.next_export_serial == std.math.maxInt(u64)) return error.IdentityExhausted;
         const serial = impl.next_export_serial;
         entry.ensureSemaphores(impl.device.logical, release != null) catch |err| {
@@ -4927,8 +3464,8 @@ pub const Recording = struct {
         // with known no enqueue restore it; unknown work stays owned.
         errdefer if (!impl.failed) impl.bindTarget(impl.target().image.view, impl.transfer, false);
         if (compute_enabled and impl.options.compute_tiles) {
-            const work = try Tiles.prepare(impl, active.used, active.coordinates, active.load.?);
-            try Tiles.recordDispatch(impl, work, entry);
+            const work = try impl.prepareTiles(active.used, active.coordinates, active.load.?);
+            try impl.recordDispatch(work, entry);
         } else try recordRaster(impl, entry);
         try impl.checkExportResult(vk.vkEndCommandBuffer(impl.command));
         const write = try self.owner.queueExportWrite(id, entry, if (release) |receipt| receipt.fd else null, impl.command, serial);
@@ -4989,7 +3526,7 @@ pub const Recording = struct {
         impl.transitionImportedReads(true);
         const extent = active.extent;
         const alpha = if (destination) |entry| entry.info.format == .argb8888_premultiplied else false;
-        const clear_value = if (load == .clear) clearColor(load.clear, alpha and !active.transparent) else std.mem.zeroes(vk.VkClearValue);
+        const clear_value = if (load == .clear) raster_executor.clearColor(load.clear, alpha and !active.transparent) else std.mem.zeroes(vk.VkClearValue);
         const begin: vk.VkRenderPassBeginInfo = .{
             .sType = vk.VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
             .renderPass = if (load == .preserve) impl.preserve_pass else impl.pass,
@@ -5041,101 +3578,6 @@ test "compute descriptor admission uses exact admitted image capacity" {
     defer exact.deinit(allocator, narrow.logical);
     try std.testing.expectEqual(@as(u32, 5), exact.sampled_images);
     try std.testing.expectError(error.DeviceUnavailable, Tiles.init(allocator, &narrow, impl.target().image.view, impl.transfer, impl.tiles.work.len, 0, 6, false));
-}
-
-test "shared texture memory exact first fit against byte occupancy" {
-    const capacity = 97;
-    var spans: [8]TextureMemory.Span = undefined;
-    var arena: TextureMemory = .{ .capacity = capacity, .spans = &spans, .memory_type = 1 };
-    var occupied: [capacity]bool = @splat(false);
-    var random = std.Random.DefaultPrng.init(0x73bc0e11);
-    const rng = random.random();
-    for (0..4096) |_| {
-        if (arena.count != 0 and rng.boolean()) {
-            const index = rng.uintLessThan(usize, arena.count);
-            const span = arena.spans[index];
-            arena.release(span.offset, span.bytes);
-            @memset(occupied[@intCast(span.offset)..@intCast(span.offset + span.bytes)], false);
-        } else {
-            const bytes = rng.intRangeAtMost(usize, 1, 23);
-            const alignment = @as(usize, 1) << rng.uintLessThan(u3, 5);
-            var expected: ?usize = null;
-            if (arena.count < spans.len) {
-                for (0..capacity - bytes + 1) |offset| {
-                    if (offset % alignment != 0) continue;
-                    if (std.mem.indexOfScalar(bool, occupied[offset..][0..bytes], true) == null) {
-                        expected = offset;
-                        break;
-                    }
-                }
-            }
-            const requirement: vk.VkMemoryRequirements = .{ .size = bytes, .alignment = alignment, .memoryTypeBits = 2 };
-            if (expected) |offset| {
-                try std.testing.expectEqual(@as(u64, offset), try arena.reserve(requirement));
-                @memset(occupied[offset..][0..bytes], true);
-            } else {
-                const before_count = arena.count;
-                var before: [8]TextureMemory.Span = undefined;
-                @memcpy(before[0..before_count], arena.spans[0..before_count]);
-                try std.testing.expectError(error.MemoryBudget, arena.reserve(requirement));
-                try std.testing.expectEqual(before_count, arena.count);
-                try std.testing.expectEqualSlices(TextureMemory.Span, before[0..before_count], arena.spans[0..arena.count]);
-            }
-        }
-        var reconstructed: [capacity]bool = @splat(false);
-        var end: u64 = 0;
-        for (arena.spans[0..arena.count]) |span| {
-            try std.testing.expect(span.offset >= end);
-            end = span.offset + span.bytes;
-            try std.testing.expect(end <= capacity);
-            @memset(reconstructed[@intCast(span.offset)..@intCast(end)], true);
-        }
-        try std.testing.expectEqualSlices(bool, &occupied, &reconstructed);
-    }
-    try std.testing.expectError(error.MemoryTypeUnavailable, arena.reserve(.{ .size = 1, .alignment = 1, .memoryTypeBits = 1 }));
-    while (arena.count != 0) {
-        const span = arena.spans[0];
-        arena.release(span.offset, span.bytes);
-    }
-    try std.testing.expectEqual(@as(u64, 0), try arena.reserve(.{ .size = capacity, .alignment = 1, .memoryTypeBits = 2 }));
-    arena.release(0, capacity);
-    try std.testing.expectEqual(@as(usize, 0), arena.count);
-}
-
-test "arena memory type is constrained by actual image requirements" {
-    var device: Device = .{};
-    device.memory = std.mem.zeroes(vk.VkPhysicalDeviceMemoryProperties);
-    device.memory.memoryTypeCount = 5;
-    device.memory.memoryTypes[0].propertyFlags = vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-    device.memory.memoryTypes[1].propertyFlags = vk.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
-    device.memory.memoryTypes[2].propertyFlags = vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | vk.VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT;
-    device.memory.memoryTypes[3].propertyFlags = vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | vk.VK_MEMORY_PROPERTY_PROTECTED_BIT;
-    device.memory.memoryTypes[4].propertyFlags = vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-    try std.testing.expectEqual(@as(u32, 4), try TextureMemory.selectType(&device, 0b11110));
-    try std.testing.expectEqual(@as(u32, 0), try TextureMemory.selectType(&device, 0b11111));
-    try std.testing.expectError(error.MemoryTypeUnavailable, TextureMemory.selectType(&device, 0b01110));
-    try std.testing.expectError(error.MemoryTypeUnavailable, TextureMemory.selectType(&device, 0));
-}
-
-test "shared transfer prefers eligible coherent cached host mappings with coherent fallback" {
-    var device: Device = .{};
-    device.memory = std.mem.zeroes(vk.VkPhysicalDeviceMemoryProperties);
-    device.memory.memoryTypeCount = 6;
-    const coherent: vk.VkMemoryPropertyFlags = vk.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    const cached = vk.VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-    device.memory.memoryTypes[0].propertyFlags = coherent;
-    device.memory.memoryTypes[1].propertyFlags = vk.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | cached;
-    device.memory.memoryTypes[2].propertyFlags = vk.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | cached;
-    device.memory.memoryTypes[3].propertyFlags = coherent | cached;
-    device.memory.memoryTypes[4].propertyFlags = vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-    device.memory.memoryTypes[5].propertyFlags = coherent | cached | vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-    try std.testing.expectEqual(@as(u32, 3), try Transfer.selectType(&device, 0b111111));
-    try std.testing.expectEqual(@as(u32, 5), try Transfer.selectType(&device, 0b110111));
-    try std.testing.expectEqual(@as(u32, 0), try Transfer.selectType(&device, 0b010111));
-    try std.testing.expectError(error.MemoryTypeUnavailable, Transfer.selectType(&device, 0b010110));
-    try std.testing.expectError(error.MemoryTypeUnavailable, Transfer.selectType(&device, 0));
-    // General device-local/host selection remains unchanged.
-    try std.testing.expectEqual(@as(u32, 0), try device.memoryType(0b111111, coherent));
 }
 
 test "WSI present results preserve exact enqueue obligations" {
@@ -5196,15 +3638,15 @@ fn directExportProofAdmission(extent: render.Extent, imports: bool) !struct { co
         // zig-audit: acknowledge ptr_cast
         // reason: Query the actual physical device's explicit modifier table.
         var query: vk.VkFormatProperties2 = .{ .sType = vk.VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, .pNext = @ptrCast(&properties) };
-        vk.vkGetPhysicalDeviceFormatProperties2(device.physical, format, &query);
+        vk.vkGetPhysicalDeviceFormatProperties2(device.physical, gpu_allocations.format, &query);
         var available: [256]vk.VkDrmFormatModifierPropertiesEXT = undefined;
         if (properties.drmFormatModifierCount > available.len) break :blk null;
         properties.pDrmFormatModifierProperties = &available;
-        vk.vkGetPhysicalDeviceFormatProperties2(device.physical, format, &query);
+        vk.vkGetPhysicalDeviceFormatProperties2(device.physical, gpu_allocations.format, &query);
         if (properties.drmFormatModifierCount > available.len) break :blk null;
         for (available[0..properties.drmFormatModifierCount]) |entry| {
             if (try export_image.supportsRender(device.physical, extent, entry.drmFormatModifier, true) and
-                (!imports or try export_image.supportsImport(device.physical, DmaBufFormat.xrgb8888.imageFormat(), extent, entry.drmFormatModifier)))
+                (!imports or try export_image.supportsImport(device.physical, gpu_allocations.imageFormat(.xrgb8888), extent, entry.drmFormatModifier)))
                 break :blk entry.drmFormatModifier;
         }
         break :blk null;
@@ -5446,7 +3888,7 @@ test "fresh writable external destination retains one backing and exact release 
     // zig-audit: acknowledge discard
     // reason: Close consumes the exact owner-issued duplicate.
     defer _ = linux.close(duplicate.fd);
-    try std.testing.expectEqualDeep(try export_image.storageIdentity(memory.fd), try export_image.storageIdentity(duplicate.fd));
+    try std.testing.expectEqualDeep(try render.dmabuf.storageIdentity(memory.fd), try render.dmabuf.storageIdentity(duplicate.fd));
     try std.testing.expectEqual(memory.info.stride, duplicate.info.stride);
     try std.testing.expectEqual(memory.info.offset, duplicate.info.offset);
     const reader = try Offscreen.init(std.testing.allocator, options);
@@ -5497,7 +3939,7 @@ test "fresh writable external destination retains one backing and exact release 
     }
     try owner.destroyExport(id, previous);
     try std.testing.expectEqual(@as(u64, 0), owner.info().export_bytes);
-    try std.testing.expectEqualDeep(try export_image.storageIdentity(memory.fd), try export_image.storageIdentity(duplicate.fd));
+    try std.testing.expectEqualDeep(try render.dmabuf.storageIdentity(memory.fd), try render.dmabuf.storageIdentity(duplicate.fd));
 }
 
 test "foreign raster grant retains original backing until exact read retirement" {
@@ -5564,7 +4006,7 @@ fn proveForeignGrant(compute: bool) !void {
     // zig-audit: acknowledge discard
     // reason: Close consumes the owned descriptor even on error.
     defer _ = linux.close(duplicate.fd);
-    try std.testing.expectEqualDeep(try export_image.storageIdentity(memory.fd), try export_image.storageIdentity(duplicate.fd));
+    try std.testing.expectEqualDeep(try render.dmabuf.storageIdentity(memory.fd), try render.dmabuf.storageIdentity(duplicate.fd));
     // Enumeration is a capability, not a claim that every backing
     // is valid. It shares exact capability queries and cannot truncate
     // silently when the caller's bounded storage is too small.
@@ -5608,7 +4050,7 @@ fn proveForeignGrant(compute: bool) !void {
     invalid_layout = layout;
     invalid_layout.modifier = 0x00ff_ffff_ffff_ffff;
     try std.testing.expectError(error.FormatUnavailable, consumer.validateImport(invalid_layout));
-    try std.testing.expectEqualDeep(try export_image.storageIdentity(memory.fd), try export_image.storageIdentity(duplicate.fd));
+    try std.testing.expectEqualDeep(try render.dmabuf.storageIdentity(memory.fd), try render.dmabuf.storageIdentity(duplicate.fd));
     const fringe_texture = try producer.allocateTexture(.{ .width = 1, .height = 1 }, .rgba8);
     defer producer.destroyTexture(fringe_texture) catch |err|
         std.debug.panic("fringe retirement: {t}", .{err});
@@ -5703,7 +4145,7 @@ fn proveForeignGrant(compute: bool) !void {
             try std.testing.expectEqualSlices(u8, expected, pixels[i * 4 ..][0..4]);
         }
     }
-    try std.testing.expectEqualDeep(try export_image.storageIdentity(memory.fd), try export_image.storageIdentity(duplicate.fd));
+    try std.testing.expectEqualDeep(try render.dmabuf.storageIdentity(memory.fd), try render.dmabuf.storageIdentity(duplicate.fd));
     try consumer.releaseImportedTexture(texture);
     try std.testing.expectError(error.StaleTexture, consumer.textureInfo(texture));
     try std.testing.expectEqual(@as(u32, 0), consumer.info().texture_count);
@@ -5868,12 +4310,12 @@ fn proveIdleTransferGrowth(source: DmaBufSource, config: DmaBufOptions) !void {
 // Test consumers must observe the actual external receipt, independently
 // of the producer's local Vulkan fence.
 fn waitSyncFileForTest(fd: i32) Error!void {
-    if (try export_image.syncFileReady(fd)) return;
+    if (try render.dmabuf.syncFileReady(fd)) return;
     const linux = std.os.linux;
     var polls = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
     const rc = linux.poll(&polls, polls.len, 5000);
     if (linux.errno(rc) != .SUCCESS) return error.DescriptorFailure;
-    if (rc == 0 or !try export_image.syncFileReady(fd)) return error.GpuTimeout;
+    if (rc == 0 or !try render.dmabuf.syncFileReady(fd)) return error.GpuTimeout;
 }
 
 // An independent device waits on a host-signalled timeline point. Some
@@ -5942,7 +4384,7 @@ const GatedCaptureFence = struct {
             std.debug.print("pending capture witness unavailable: export did not return before gate release\n", .{});
             return error.SkipZigTest;
         }
-        if (self.fd < 0 or try export_image.syncFileReady(self.fd)) return error.SourceNotReady;
+        if (self.fd < 0 or try render.dmabuf.syncFileReady(self.fd)) return error.SourceNotReady;
     }
 
     fn submitAndExport(self: *GatedCaptureFence, export_fd: vk.PFN_vkGetFenceFdKHR) void {
@@ -6082,7 +4524,7 @@ test "paired capture refuses a pending reservation and retries after its produce
         // reason: Retire the borrowed reservation after rejection and retry.
         _ = linux.close(pending);
     }
-    try std.testing.expect(!try export_image.syncFileReady(pending));
+    try std.testing.expect(!try render.dmabuf.syncFileReady(pending));
     const before = capture.info();
     const regions = [_]render.Rect{.{ .x = 11, .y = 7, .width = 23, .height = 13 }};
     try std.testing.expectError(error.ExportBusy, capture.queueCaptureCopy(source, destination, pending, &regions));
@@ -6409,11 +4851,11 @@ test "typed ARGB export preserves premultiplication across actual external reads
     // zig-audit: acknowledge ptr_cast
     // reason: The hardware witness independently queries the complete raw driver modifier table.
     var query: vk.VkFormatProperties2 = .{ .sType = vk.VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, .pNext = @ptrCast(&properties) };
-    vk.vkGetPhysicalDeviceFormatProperties2(physical, format, &query);
+    vk.vkGetPhysicalDeviceFormatProperties2(physical, gpu_allocations.format, &query);
     var available: [256]vk.VkDrmFormatModifierPropertiesEXT = undefined;
     try std.testing.expect(properties.drmFormatModifierCount <= available.len);
     properties.pDrmFormatModifierProperties = &available;
-    vk.vkGetPhysicalDeviceFormatProperties2(physical, format, &query);
+    vk.vkGetPhysicalDeviceFormatProperties2(physical, gpu_allocations.format, &query);
     try std.testing.expect(properties.drmFormatModifierCount <= available.len);
     const sentinel: u64 = 0x123456789abcdef;
     for ([_]DmaBufFormat{ .xrgb8888, .argb8888_premultiplied }) |pixel_format| {

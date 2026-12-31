@@ -148,3 +148,24 @@ pub const Mapping = struct {
         };
     }
 };
+
+/// Orientation of a raw source crop as viewed in the destination.
+/// The 90-degree rotation is clockwise in downward-positive image axes.
+pub const SourceTransform = enum(u3) {
+    normal = 0,
+    rotate_cw = 1,
+    rotate_180 = 2,
+    rotate_ccw = 3,
+    mirror_x = 4,
+    transpose = 5,
+    mirror_y = 6,
+    anti_transpose = 7,
+
+    /// Return the origin-relative extent after the selected orientation.
+    pub fn oriented(self: SourceTransform, crop: render.Rect) render.Rect {
+        return if (@backingInt(self) & 1 != 0)
+            .{ .x = 0, .y = 0, .width = crop.height, .height = crop.width }
+        else
+            .{ .x = 0, .y = 0, .width = crop.width, .height = crop.height };
+    }
+};

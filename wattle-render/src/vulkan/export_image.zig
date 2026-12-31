@@ -4,8 +4,9 @@ const std = @import("std");
 const linux = std.os.linux;
 const vk = @import("vulkan_abi");
 const render = @import("wattle_render");
-const owner = @import("vulkan.zig");
+const owner = @import("offscreen.zig");
 const Error = owner.Error;
+const dmabuf = render.dmabuf;
 const checked = owner.checked;
 const format = vk.VK_FORMAT_B8G8R8A8_UNORM;
 const external = vk.VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
@@ -30,12 +31,6 @@ fn hasExtension(physical: vk.VkPhysicalDevice, name: []const u8) Error!bool {
     return false;
 }
 
-/// Linux dev_t wire representation; primary and render nodes may both
-/// identify the selected physical device, but never a different GPU.
-pub fn deviceNumber(major: u64, minor: u64) u64 {
-    return (minor & 0xff) | (major & 0xfff) << 8 | (minor & ~@as(u64, 0xff)) << 12 | (major & ~@as(u64, 0xfff)) << 32;
-}
-
 /// Exact physical-device node identity, only if DRM properties are supported.
 pub fn deviceIdentity(physical: vk.VkPhysicalDevice) Error!?owner.DmaBufDevice {
     if (!try hasExtension(physical, vk.VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME)) return null;
@@ -45,7 +40,7 @@ pub fn deviceIdentity(physical: vk.VkPhysicalDevice) Error!?owner.DmaBufDevice {
     var query: vk.VkPhysicalDeviceProperties2 = .{ .sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = @ptrCast(&props) };
     vk.vkGetPhysicalDeviceProperties2(physical, &query);
     if (props.hasRender != vk.VK_TRUE or props.renderMajor < 0 or props.renderMinor < 0) return null;
-    return .{ .render = deviceNumber(@intCast(props.renderMajor), @intCast(props.renderMinor)), .primary = if (props.hasPrimary == vk.VK_TRUE and props.primaryMajor >= 0 and props.primaryMinor >= 0) deviceNumber(@intCast(props.primaryMajor), @intCast(props.primaryMinor)) else null };
+    return .{ .render = dmabuf.deviceNumber(@intCast(props.renderMajor), @intCast(props.renderMinor)), .primary = if (props.hasPrimary == vk.VK_TRUE and props.primaryMajor >= 0 and props.primaryMinor >= 0) dmabuf.deviceNumber(@intCast(props.primaryMajor), @intCast(props.primaryMinor)) else null };
 }
 
 /// Require both directions of the binary SYNC_FD bridge.
@@ -172,21 +167,6 @@ fn supportsExternalUsage(physical: vk.VkPhysicalDevice, image_format: vk.VkForma
 
 /// Kernel backing identity, independent of duplicated descriptor numbers.
 /// This detects exact DMA-BUF object aliasing, not arbitrary driver aliases.
-pub const StorageIdentity = struct {
-    major: u32,
-    minor: u32,
-    inode: u64,
-};
-
-/// Read the backing identity without mapping or taking ownership.
-pub fn storageIdentity(fd: i32) Error!StorageIdentity {
-    if (fd < 0) return error.DescriptorFailure;
-    var info: linux.Statx = undefined;
-    const rc = linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .INO = true }, &info);
-    if (linux.errno(rc) != .SUCCESS or !info.mask.INO or info.ino == 0) return error.DescriptorFailure;
-    return .{ .major = info.dev_major, .minor = info.dev_minor, .inode = info.ino };
-}
-
 /// Each export image carries its own completion and temporary-import semaphore.
 pub const Image = struct {
     /// Fixed allocation authority; local captures never enter FOREIGN,
@@ -196,7 +176,7 @@ pub const Image = struct {
     generation: u64,
     role: Role = .external,
     info: owner.ExportInfo,
-    storage: StorageIdentity = undefined,
+    storage: dmabuf.StorageIdentity = undefined,
     // Export once. Some drivers mint distinct DMA-BUF objects on repeated
     // memory export calls. All owner-issued handles duplicate this object.
     memory_fd: i32 = -1,
@@ -246,7 +226,7 @@ pub const Image = struct {
         var bytes = req.size;
         if (imported) |source| {
             std.debug.assert(writer == .raster or role == .capture_destination);
-            self.storage = try storageIdentity(source.memory_fd);
+            self.storage = try dmabuf.storageIdentity(source.memory_fd);
             const end = linux.lseek(source.memory_fd, 0, linux.SEEK.END);
             if (linux.errno(end) != .SUCCESS or end == 0) return error.DescriptorFailure;
             if (req.size > end or source.offset >= end or @as(u64, source.stride) * size.height > end - source.offset) return error.InvalidStorage;
@@ -294,7 +274,7 @@ pub const Image = struct {
         if (actual.drmFormatModifier != modifier) return error.FormatUnavailable;
         if (imported == null) {
             self.memory_fd = try self.newMemoryFd(device);
-            self.storage = try storageIdentity(self.memory_fd);
+            self.storage = try dmabuf.storageIdentity(self.memory_fd);
         }
         const end = linux.lseek(self.memory_fd, 0, linux.SEEK.END);
         if (linux.errno(end) != .SUCCESS or end == 0) return error.DescriptorFailure;
@@ -417,7 +397,7 @@ pub const Image = struct {
         // zig-audit: acknowledge discard
         // reason: Linux close consumes this owned fd; retry could close a reused number.
         errdefer _ = linux.close(fd);
-        try normalizeCloexec(fd);
+        try dmabuf.normalizeCloexec(fd);
         return fd;
     }
 
@@ -448,7 +428,7 @@ pub const Image = struct {
                 // reason: Linux close consumes this owned fd; retry could close a reused number.
                 _ = linux.close(fd);
             }
-            try normalizeCloexec(fd);
+            try dmabuf.normalizeCloexec(fd);
         }
         self.phase = .ready;
         return fd;
@@ -622,50 +602,4 @@ pub fn importSyncFile(device: vk.VkDevice, semaphore: vk.VkSemaphore, fd: i32) E
     };
     const info: vk.VkImportSemaphoreFdInfoKHR = .{ .sType = vk.VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR, .semaphore = semaphore, .flags = vk.VK_SEMAPHORE_IMPORT_TEMPORARY_BIT, .handleType = sync_fd, .fd = copy };
     try checked(call(device, &info));
-}
-
-fn normalizeCloexec(fd: i32) Error!void {
-    const flags = linux.fcntl(fd, linux.F.GETFD, 0);
-    if (linux.errno(flags) != .SUCCESS) return error.DescriptorFailure;
-    if (flags & linux.FD_CLOEXEC == 0) {
-        if (linux.errno(linux.fcntl(fd, linux.F.SETFD, flags | linux.FD_CLOEXEC)) != .SUCCESS) return error.DescriptorFailure;
-        const actual = linux.fcntl(fd, linux.F.GETFD, 0);
-        if (linux.errno(actual) != .SUCCESS or actual & linux.FD_CLOEXEC == 0) return error.DescriptorFailure;
-    }
-}
-
-// Linux sync_file UAPI: query only the aggregate status, not a borrowed
-// fence-array pointer. POLLIN alone also accepts ordinary readable files.
-const SyncFileInfo = extern struct {
-    name: [32]u8 = @splat(0),
-    status: i32 = 0,
-    flags: u32 = 0,
-    num_fences: u32 = 0,
-    pad: u32 = 0,
-    fence_info: u64 = 0,
-};
-
-/// Verify the kernel sync-file descriptor and its non-error fence status.
-pub fn syncFileReady(fd: i32) Error!bool {
-    if (fd == -1) return true;
-    if (fd < 0) return error.DescriptorFailure;
-    var info: SyncFileInfo = .{};
-    const rc = linux.ioctl(fd, linux.IOCTL.IOWR('>', 4, SyncFileInfo), @intFromPtr(&info));
-    if (linux.errno(rc) != .SUCCESS or info.num_fences == 0) return error.DescriptorFailure;
-    return switch (info.status) {
-        0 => false,
-        1 => true,
-        else => error.DescriptorFailure,
-    };
-}
-
-/// Verify a borrowed release sync-file without blocking.
-pub fn requireSignaled(fd: i32) Error!void {
-    if (!try syncFileReady(fd)) return error.ExportBusy;
-}
-
-test "sync file query has the Linux UAPI layout" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
-    try std.testing.expectEqual(@as(usize, 56), @sizeOf(SyncFileInfo));
-    try std.testing.expectEqual(@as(usize, 48), @offsetOf(SyncFileInfo, "fence_info"));
 }

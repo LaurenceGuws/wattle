@@ -5,6 +5,16 @@ provides opaque clear/fill and clipped local canvases. It requires only Zig's
 standard library, not SDL, fonts, a display, or a GPU. The caller owns the
 storage, admitted byte budget, exclusive access and presentation lifetime.
 
+The public root exports the common drawing vocabulary and the CPU renderer.
+`geometry.zig`, `pixels.zig`, `sampling_mapping.zig` and
+`texture_registry.zig` own the shared geometry, formats, inverse sampling
+and resource identity. `dmabuf.zig` owns Linux external image metadata and
+descriptor checks. Each GPU implementation owns its own image bindings and
+submission state. Under `vulkan/`, the offscreen owner coordinates the
+shared device and allocations, raster pipelines, compute tile preparation,
+and external image transfers. Window and UI modules consume the selected
+renderer at build time.
+
 A root canvas defaults to physical pixel coordinates. An explicit Viewport
 maps a positive logical extent to a contained physical rectangle; fit
 preserves aspect by flooring the unconstrained dimension and centering

@@ -1,7 +1,7 @@
 const std = @import("std");
 const render = @import("wattle_render");
 const vulkan = @import("vulkan");
-const support = @import("vulkan_test_support.zig");
+const support = @import("test_support.zig");
 
 test "cold uploads copy exact rows preserve abort and compact cancellation across resize" {
     const cases = [_]struct { pool_bytes: u64, reserve_bytes: usize }{

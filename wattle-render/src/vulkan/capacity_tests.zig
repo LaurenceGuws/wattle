@@ -2,7 +2,7 @@
 const std = @import("std");
 const render = @import("wattle_render");
 const vulkan = @import("vulkan");
-const support = @import("vulkan_test_support.zig");
+const support = @import("test_support.zig");
 const retire = support.retire;
 
 test "aligned logical samples preserve clipped crop and offset viewport without axis capacity" {
