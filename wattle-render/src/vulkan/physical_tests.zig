@@ -164,6 +164,9 @@ test "physical operations mix with logical views and preserve their exact clippe
         } };
         if (compute) {
             try std.testing.expectError(error.BackendUnavailable, frame.drawPhysical(rounded));
+            var invisible = rounded;
+            invisible.sample.destination = .{ .physical = .{ .x = 50, .y = 50, .width = 2, .height = 2 } };
+            try std.testing.expectError(error.BackendUnavailable, frame.drawPhysical(invisible));
             try frame.abort();
             break;
         }
@@ -173,6 +176,36 @@ test "physical operations mix with logical views and preserve their exact clippe
         try std.testing.expectEqualSlices(u8, &expected, &actual);
     }
     try owner.destroyTexture(solid);
+
+    if (!compute) {
+        // A narrower clip must preserve inverse mapping into a nonuniform
+        // fractional sample. Radius zero has exactly rectangular coverage.
+        const bounds: render.Rect = .{ .x = 5, .y = 3, .width = 9, .height = 10 };
+        const frame = try owner.begin(null);
+        try frame.clear(background);
+        const clipped: gpu.Frame.PhysicalCommand = .{ .sample = .{
+            .texture = image,
+            .destination = .{ .physical_fractional = .{ .x = -0.25, .y = 0, .width = 20, .height = 17 } },
+            .clip = scissor,
+            .rounded_clip = .{ .bounds = bounds, .radius = 0 },
+            .filter = .linear,
+            .opacity = 173,
+        } };
+        var malformed = clipped;
+        malformed.sample.destination = .{ .physical = .{ .x = 50, .y = 50, .width = 2, .height = 2 } };
+        malformed.sample.rounded_clip.?.bounds.x = std.math.maxInt(i32);
+        try std.testing.expectError(error.InvalidGeometry, frame.drawPhysical(malformed));
+        try frame.drawPhysical(clipped);
+        try frame.end();
+        try cpu.clear(background);
+        try (try root.child(bounds)).drawImage(rgba, .{
+            .destination = .{ .x = -5.25, .y = -3, .width = 20, .height = 17 },
+            .filter = .linear,
+            .opacity = 173,
+        });
+        try owner.capture(target);
+        try std.testing.expectEqualSlices(u8, &expected, &actual);
+    }
 
     // A replacement target cannot inherit completed-content readiness.
     // Retained textures keep their identity across the idle replacement.

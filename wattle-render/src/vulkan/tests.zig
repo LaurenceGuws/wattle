@@ -343,6 +343,9 @@ test "retained opaque texture upload and clipped mixed-filter sampling match CPU
     invalid = samples;
     invalid[4].destination.physical.width = 8193;
     try std.testing.expectError(error.InvalidGeometry, support.drawSamples(owner, background, &fills, &invalid));
+    invalid = samples;
+    invalid[4].rounded_clip = .{ .bounds = extent.bounds(), .radius = 5 };
+    try std.testing.expectError(error.CompositeUnavailable, support.drawSamples(owner, background, &fills, &invalid));
     try std.testing.expectError(error.InvalidSourceRegion, owner.updateTexture(gpu_texture, .{ .x = 19, .y = 0 }, patch_view));
     var wrong = patch_view;
     wrong.format = .rgba8;

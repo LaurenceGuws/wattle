@@ -1476,6 +1476,12 @@ const State = struct {
         }
         if (!self.options.composite and sample.opacity != 255) return error.CompositeUnavailable;
         if (sample.clip) |clip| try clip.validate();
+        const rounded_clip = if (kind == .texture) sample.rounded_clip else null;
+        if (rounded_clip) |clip| {
+            if (!self.options.composite) return error.CompositeUnavailable;
+            if (self.options.compute_tiles) return error.BackendUnavailable;
+            try clip.bounds.validate();
+        }
         const transform: SourceTransform = if (kind == .texture) sample.transform else .normal;
         const fractional_source = if (kind == .texture) sample.fractional_source else null;
         const normalized: ?FractionalCrop = if (fractional_source) |region| blk: {
@@ -1561,22 +1567,17 @@ const State = struct {
                 }
             },
         }
-        if (kind == .texture) {
-            if (sample.rounded_clip) |clip| {
-                if (!self.options.composite) return error.CompositeUnavailable;
-                if (self.options.compute_tiles) return error.BackendUnavailable;
-                try clip.bounds.validate();
-                const extent = self.list.?.extent;
-                const root = try render.Geometry.root(extent, null);
-                const rounded = (try root.roundedProjection(extent, render.FractionalRect.fromRect(clip.bounds), .{
-                    .radius = @floatFromInt(clip.radius),
-                    .color = .{ .red = 0, .green = 0, .blue = 0 },
-                })) orelse return;
-                entry.rect = entry.rect.intersect(rounded.visible) orelse return;
-                const box = rounded.shape.bounds;
-                entry.mapping.clip_bounds = .{ box.x, box.y, @intCast(box.width), @intCast(box.height) };
-                entry.mapping.clip_radius = @min(rounded.shape.rx, rounded.shape.ry);
-            }
+        if (rounded_clip) |clip| {
+            const extent = self.list.?.extent;
+            const root = try render.Geometry.root(extent, null);
+            const rounded = (try root.roundedProjection(extent, render.FractionalRect.fromRect(clip.bounds), .{
+                .radius = @floatFromInt(clip.radius),
+                .color = .{ .red = 0, .green = 0, .blue = 0 },
+            })) orelse return;
+            entry.rect = entry.rect.intersect(rounded.visible) orelse return;
+            const box = rounded.shape.bounds;
+            entry.mapping.clip_bounds = .{ box.x, box.y, @intCast(box.width), @intCast(box.height) };
+            entry.mapping.clip_radius = @min(rounded.shape.rx, rounded.shape.ry);
         }
         if (sample.opacity == 0) return;
         const command = try self.reserveCommand();
