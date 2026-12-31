@@ -186,9 +186,22 @@ be mixed into the ordinary timing cohorts.
 
 The WSI canaries also support the finite no-argument private lifecycle
 proof (12 frames, actual initial resize, terminal callback abandon,
-controlled stdin holds). They refuse inherited or unmarked Wayland
-authority. These are qualification executables, not a general public
-GPU surface API.
+controlled stdin holds). These are qualification executables, not a
+general public GPU surface API.
+
+### Scoped placement for pixel checks
+
+CPU `--live --hold` and the single-window WSI clients accept a private
+Snowman workspace launch in addition to the marked named display.
+Use the verified attachment's runtime for both `XDG_RUNTIME_DIR` and
+`WATTLE_SIM_RUNTIME`. Request workspace control with `--no-outline` for
+pixel comparisons: a visible control border changes the composed pixels.
+After acceptance, use `snowman --session "$runtime/attachment.json" launch
+workspace "$workspace" --agent "$agent" -- "$binary" ...`. The launcher
+disables display fallback. The inherited stream must match the attachment
+PID and the live private command socket's peer. This checks routing, not
+identity against a hostile same-user process. Other fixtures still reject
+inherited descriptors.
 
 ### Independent live surfaces
 

@@ -214,7 +214,7 @@ fn pump(display: *Window.Display, deadline: u64) !void {
 }
 
 fn live(init: std.process.Init, options: Options, scene: *Scene) !void {
-    if (options.hold) try @import("private_fixture").requirePrivate(init.environ_map);
+    if (options.hold) try @import("private_fixture").requireCapture(init.environ_map, init.io, init.arena.allocator());
     var domain = api.Domain.init(1);
     defer domain.deinit() catch |err| std.debug.panic("zoo domain retirement: {t}", .{err});
     const display = try Window.Display.open(init.gpa, &domain, init.environ_map, .{
@@ -382,5 +382,26 @@ test {
         // zig-audit: acknowledge discard
         // reason: Include the actual GPU painter retirement proof only in the GPU graph.
         _ = @import("gpu_tests.zig");
+    }
+}
+
+test "held capture refuses unmarked and ambiguous inherited displays" {
+    if (!live_enabled) return;
+    const fixture = @import("private_fixture");
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("XDG_RUNTIME_DIR", "/private");
+    try env.put("WATTLE_SIM_RUNTIME", "/private");
+    try env.put("WAYLAND_DISPLAY", "wayland-0");
+    try fixture.requireCapture(&env, std.testing.io, std.testing.allocator);
+    try env.put("WAYLAND_SOCKET", "3");
+    try std.testing.expectError(error.PrivateFixtureRequired, fixture.requireCapture(&env, std.testing.io, std.testing.allocator));
+    try env.put("WAYLAND_DISPLAY", "/dev/null");
+    try env.put("WATTLE_SIM_RUNTIME", "/different");
+    try std.testing.expectError(error.PrivateFixtureRequired, fixture.requireCapture(&env, std.testing.io, std.testing.allocator));
+    try env.put("WATTLE_SIM_RUNTIME", "/private");
+    for ([_][]const u8{ "0", "2", "03", "-1", "bad" }) |value| {
+        try env.put("WAYLAND_SOCKET", value);
+        try std.testing.expectError(error.InheritedSocketRefused, fixture.requireCapture(&env, std.testing.io, std.testing.allocator));
     }
 }

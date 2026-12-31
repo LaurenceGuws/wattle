@@ -292,7 +292,7 @@ fn execute(init: std.process.Init, display: *Window.Display, surface: *Window.Su
 /// Refuse unmarked/physical connections. Window and GPU lifetimes retire in
 /// strict reverse order, with no CPU attachment on this WSI role.
 pub fn main(init: std.process.Init) !void {
-    try @import("private_fixture").requirePrivate(init.environ_map);
+    try @import("private_fixture").requireCapture(init.environ_map, init.io, init.arena.allocator());
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const profile_dose: ?u32 = if (args.len == 3 and std.mem.eql(u8, args[1], "--profile"))
         try std.fmt.parseInt(u32, args[2], 10)
