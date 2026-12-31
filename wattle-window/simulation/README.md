@@ -28,9 +28,36 @@ for two independent connections in one domain. Scenarios: `topology`,
 `immutable`, `input` (optional `compose`), `cursor` (`prefer_shape` or
 `shm`), `ime`, `activation`, and opt-in `popup`.
 
+## Popup replay on current Snowman
+
+Use Linux with Python 3.11+, bubblewrap, a writable user runtime directory
+and an explicit render node. Set `STAGE` to a private absolute staging
+prefix. In Snowman run `zig build -Dxwayland=true --prefix "$STAGE" test:cli-stage`;
+in snowman-fixtures run `zig build wayland -Doptimize=ReleaseSafe` and set
+`ACTOR` to the absolute path of its `zig-out/bin/snowman-fixture-wayland`.
+From `wattle-window/`:
+
+```sh
+zig build sim -Dbackends=all -Doptimize=ReleaseFast
+for backend in native libwayland; do
+  python3 -B simulation/controller/popup_live.py \
+    --binary zig-out/bin/wattle-sim --backend "$backend" \
+    --snowman-stage "$STAGE" --actor "$ACTOR" --render-node "$RENDER_NODE" \
+    --out "$STAGE/popup-$backend" || exit 1
+done
+```
+
+Use fresh output paths. The test-only server supplies two heads and virtual
+input on seat0. Both clicks land inside the popup: the first repositions it
+from 96×48 to 120×64, the second tells the client to destroy it. The 160×32
+parent must survive. This is not click-away dismissal. The controller checks
+actual captured pixels and client events, not compositor decision signals.
+It records executable identities before launch and writes `popup.json` only
+after a clean exit. A failed current run never falls back to the frozen host.
+
 ## Frozen simulator fixture
 
-The live simulator scenarios retain the exact historical fixture below.
+The historical suite and the independent popup reference retain the frozen fixture below.
 Their actual virtual input, output-replug and decision receipts require
 that compositor contract. The current foreground native Snowman session
 qualifies the independent transport benchmark and does not admit those
