@@ -943,8 +943,11 @@ test "real GLES exact retained textures and independent published DMA-BUF pixels
     if (linux.errno(direct) != .SUCCESS) return error.DeviceUnavailable;
     const fd: i32 = @intCast(direct);
     defer device.close(fd);
-    const gpu = try Renderer.init(t.allocator, testOptions(fd, read));
+    const options = testOptions(fd, read);
+    const gpu = try Renderer.init(t.allocator, options);
     defer gpu.deinit() catch |err| std.debug.panic("GLES test retirement: {t}", .{err});
+    const command_bytes = @as(usize, options.max_commands) * @sizeOf(command.Instance);
+    try t.expectEqual(command_bytes, gpu.info().command_bytes);
     const size: render.Extent = .{ .width = 96, .height = 64 };
     const id = try gpu.createTarget(size, modifier);
     const sibling = try gpu.createTarget(.{ .width = 32, .height = 24 }, modifier);
@@ -1008,6 +1011,7 @@ test "real GLES exact retained textures and independent published DMA-BUF pixels
     try gpu.destroyTarget(sibling);
     try gpu.destroyTarget(id);
     try t.expectEqual(@as(u64, 0), gpu.info().target_bytes);
+    try t.expectEqual(command_bytes, gpu.info().command_bytes);
     try t.expectError(error.StaleExport, gpu.targetInfo(id));
 }
 

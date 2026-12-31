@@ -46,6 +46,9 @@ pub const Pipeline = struct {
         gl.glBindVertexArray(self.vao);
         gl.glGenBuffers(1, &self.instances);
         gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.instances);
+        // One bounded upload allocation per renderer avoids per-frame driver storage growth.
+        self.instance_bytes = @as(usize, max_commands) * @sizeOf(Instance);
+        gl.glBufferData(gl.GL_ARRAY_BUFFER, @intCast(self.instance_bytes), null, gl.GL_STREAM_DRAW);
         for (0..3) |index| {
             gl.glEnableVertexAttribArray(@intCast(index));
             gl.glVertexAttribDivisor(@intCast(index), 1);
@@ -127,11 +130,7 @@ pub const Pipeline = struct {
         gl.glActiveTexture(gl.GL_TEXTURE0);
         gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.instances);
         const bytes = instances.len * @sizeOf(Instance);
-        if (bytes > self.instance_bytes) {
-            gl.glBufferData(gl.GL_ARRAY_BUFFER, @intCast(bytes), null, gl.GL_STREAM_DRAW);
-            try result.check();
-            self.instance_bytes = bytes;
-        }
+        std.debug.assert(bytes <= self.instance_bytes);
         gl.glBufferSubData(gl.GL_ARRAY_BUFFER, 0, @intCast(bytes), instances.ptr);
         try result.check();
     }
