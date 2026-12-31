@@ -55,6 +55,7 @@ const grammar: G.Command = .{
     .arguments = &.{.{ .name = "NATIVE", .description = "Native workload executable" }},
     .options = &.{
         .{ .name = "reference", .description = "Independent reference executable", .kind = .text },
+        .{ .name = "hardware-counters", .description = "Observe user-mode main-thread hardware counters for timing trials", .kind = .flag },
         .{ .name = "require-reference-match", .description = "Require exact reference pixels", .kind = .flag },
         .{ .name = "baseline-native", .description = "Frozen Wattle executable", .kind = .text },
         .{ .name = "zig", .description = "Exact compiler executable", .kind = .text, .required = true },
@@ -115,6 +116,7 @@ const Identity = struct {
     page_size_bytes: u64,
     repeats: u32,
     require_reference_match: bool,
+    hardware_counter_scope: ?[]const u8 = null,
     workloads: std.json.ArrayHashMap(u32) = .{},
     target_extents: std.json.ArrayHashMap(measure.Extent) = .{},
     wallpaper_inputs: std.json.ArrayHashMap(WallpaperIdentity) = .{},
@@ -209,6 +211,7 @@ fn run(init: std.process.Init, call: G.Invocation) !void {
         .page_size_bytes = try std.fmt.parseInt(u64, try measure.command(init, &.{ "getconf", "PAGESIZE" }), 10),
         .repeats = @intCast(repeats),
         .require_reference_match = call.option("require-reference-match") != null,
+        .hardware_counter_scope = if (call.option("hardware-counters") != null) "main-thread-user-mode: run command through timing receipt" else null,
         .host_cpu_pressure_before = measure.sampling.readPath(io, a, "/proc/pressure/cpu") catch null,
     };
     var binaries: [3]Binary = undefined;
@@ -242,7 +245,7 @@ fn run(init: std.process.Init, call: G.Invocation) !void {
         for (workloads[0..workload_count]) |workload| {
             for (0..count) |index| {
                 const lane = binaries[(rep + index) % count];
-                const trial = try measure.run(io, a, output, stderr, lane.path, lane.name, workload, cpu, false, @intCast(rep), &.{}, null);
+                const trial = try measure.run(io, a, output, stderr, lane.path, lane.name, workload, cpu, false, identity.hardware_counter_scope != null, @intCast(rep), &.{}, null);
                 try trials.append(a, trial);
                 try evidence.dump(io, output, "raw.json", trials.items);
                 std.debug.print("{d} {s} {s} CPU {d:.6} ms/frame\n", .{ rep, workload.name, lane.name, trial.cpu_ns_per_frame / 1e6 });
@@ -252,7 +255,7 @@ fn run(init: std.process.Init, call: G.Invocation) !void {
     for (workloads[0..workload_count]) |workload| {
         for (0..count) |index| {
             const lane = binaries[count - 1 - index];
-            try trials.append(a, try measure.run(io, a, output, stderr, lane.path, lane.name, workload, cpu, true, null, &.{}, null));
+            try trials.append(a, try measure.run(io, a, output, stderr, lane.path, lane.name, workload, cpu, true, false, null, &.{}, null));
             try evidence.dump(io, output, "raw.json", trials.items);
         }
     }

@@ -4,7 +4,7 @@
     .fingerprint = 0x1802655286f407fb, // Changing this has security and trust implications.
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
-        .debug_mod = .{ .url = "git+https://github.com/LaurenceGuws/debug-mod.git#ad6f1691177717bab9c34840e329ad00d10c317f", .hash = "debug_mod-0.1.0-KU3RclGwAACICIOZ2zk6CYrwOpxdxIG-uQTjQy5d6A2x" },
+        .debug_mod = .{ .url = "git+https://github.com/LaurenceGuws/debug-mod.git#36ea2787931d4bc1b290d15f363c680760beecdf", .hash = "debug_mod-0.3.0-KU3RcnngAACUImdkGUkcVq2Vfyh6RDDkQxGGM59OFIFZ" },
         .process_mod = .{ .url = "git+https://github.com/LaurenceGuws/process-mod.git#2bd3bf184fc83c66903f3b673d619ce03abe6c85", .hash = "process_mod-0.9.2-krF2X0r4AAD8k3WF_Jam1pzk2086B-DZJGGqPYvCWZZX", .lazy = true },
         .cli_mod = .{ .url = "git+https://github.com/LaurenceGuws/cli-mod.git#aa465aa8f46e57d63370ed067b3a753a7a3994e0", .hash = "cli_mod-0.1.0-dev-Bw2t-iAPCABtRcOVe2XQsBiXSIS6vq0uOsvvsKJfmQH6", .lazy = true },
         .vulkan_headers = .{

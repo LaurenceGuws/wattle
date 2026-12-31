@@ -4,6 +4,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const receipts = @import("child_receipts.zig");
 const proc = @import("debug").proc;
+const hardware = @import("debug").hardware_counters;
 const process = @import("process");
 /// Owning child receipt transport.
 pub const child = receipts;
@@ -63,6 +64,7 @@ pub const Trial = struct {
     stages: Stages,
     active_samples: []const proc.Sample,
     idle_delta: ?Idle,
+    hardware_counters: ?hardware.Measurement = null,
     frame_sha256: evidence.Hash,
     rep: ?u32 = null,
 };
@@ -94,7 +96,8 @@ fn stage(io: Io, a: Allocator, pipe: *receipts.Pipe, name: []const u8) !Stage {
 }
 
 /// Drive one workload through every protocol checkpoint.
-pub fn run(io: Io, a: Allocator, output: Io.Dir, stderr: Io.File, binary: []const u8, backend: []const u8, workload: Workload, cpu: u32, memory: bool, rep: ?u32, args: []const []const u8, env: ?*const std.process.Environ.Map) !Trial {
+pub fn run(io: Io, a: Allocator, output: Io.Dir, stderr: Io.File, binary: []const u8, backend: []const u8, workload: Workload, cpu: u32, memory: bool, measure_hardware: bool, rep: ?u32, args: []const []const u8, env: ?*const std.process.Environ.Map) !Trial {
+    std.debug.assert(!memory or !measure_hardware);
     var cpu_buffer: [16]u8 = undefined;
     const cpu_arg = try std.fmt.bufPrint(&cpu_buffer, "{d}", .{cpu});
     var argv: [64][]const u8 = undefined;
@@ -124,6 +127,8 @@ pub fn run(io: Io, a: Allocator, output: Io.Dir, stderr: Io.File, binary: []cons
             .major_faults = after.major_faults - before.major_faults,
         };
     } else null;
+    var counters = if (measure_hardware) try hardware.Counters.begin(pipe.child.pid) else null;
+    defer if (counters) |*value| value.deinit();
     try pipe.send(io, "r");
     var active: std.ArrayList(proc.Sample) = .empty;
     if (memory) {
@@ -134,7 +139,9 @@ pub fn run(io: Io, a: Allocator, output: Io.Dir, stderr: Io.File, binary: []cons
         }
     }
     var buffer: [512]u8 = undefined;
-    var timing = std.mem.tokenizeScalar(u8, try pipe.line(io, &buffer), ' ');
+    const receipt = try pipe.line(io, &buffer);
+    const hardware_result = if (counters) |*value| try value.finish() else null;
+    var timing = std.mem.tokenizeScalar(u8, receipt, ' ');
     if (!std.mem.eql(u8, timing.next() orelse return error.InvalidTiming, "timing")) return error.InvalidTiming;
     const rounds = try std.fmt.parseInt(u32, timing.next() orelse return error.InvalidTiming, 10);
     const cpu_ns = try std.fmt.parseInt(u64, timing.next() orelse return error.InvalidTiming, 10);
@@ -169,6 +176,7 @@ pub fn run(io: Io, a: Allocator, output: Io.Dir, stderr: Io.File, binary: []cons
         .stages = .{ .cold = cold, .ready = ready, .warm = warm, .post = post, .released = released },
         .active_samples = active.items,
         .idle_delta = idle,
+        .hardware_counters = hardware_result,
         .frame_sha256 = evidence.hash(frame),
         .rep = rep,
     };

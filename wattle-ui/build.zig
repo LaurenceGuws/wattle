@@ -51,7 +51,7 @@ pub fn build(b: *std.Build) void {
     const selection = render_build.Selection.read(b, "backends");
     selection.validate(target, true);
     const bench_options = render_build.benchmark.Options.read(b);
-    const render = b.dependency("wattle_render", .{ .target = target, .optimize = optimize, .backends = selection.backends, .@"vulkan-tests" = selection.vulkan_tests, .@"vulkan-wsi" = selection.wsi, .@"vulkan-dmabuf" = selection.dmabuf, .@"drawing-bench-workloads" = bench_options.workloads, .@"drawing-bench-out" = bench_options.out, .@"drawing-bench-repeats" = bench_options.repeats, .@"drawing-bench-cpu" = bench_options.cpu, .@"drawing-bench-controller-cpu" = bench_options.controller_cpu, .@"drawing-bench-baseline" = bench_options.baseline, .@"drawing-bench-reference" = bench_options.reference, .@"drawing-bench-cwd" = bench_options.cwd });
+    const render = b.dependency("wattle_render", .{ .target = target, .optimize = optimize, .backends = selection.backends, .@"vulkan-tests" = selection.vulkan_tests, .@"vulkan-wsi" = selection.wsi, .@"vulkan-dmabuf" = selection.dmabuf, .@"drawing-bench-workloads" = bench_options.workloads, .@"drawing-bench-out" = bench_options.out, .@"drawing-bench-repeats" = bench_options.repeats, .@"drawing-bench-hardware-counters" = bench_options.hardware_counters, .@"drawing-bench-cpu" = bench_options.cpu, .@"drawing-bench-controller-cpu" = bench_options.controller_cpu, .@"drawing-bench-baseline" = bench_options.baseline, .@"drawing-bench-reference" = bench_options.reference, .@"drawing-bench-cwd" = bench_options.cwd });
     for ([_][]const u8{ "drawing-bench-build", "drawing-bench" }) |name| {
         if (render.builder.top_level_steps.get(name)) |step|
             b.step(name, step.description).dependOn(&step.step);
