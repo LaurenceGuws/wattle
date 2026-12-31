@@ -25,19 +25,17 @@ inform the following rules:
 
 ## Measurement
 
-`harness.zig` supplies explicit caller-selected allocator tracking,
-monotonic/process CPU clocks and bounded-work receipt I/O. Its counters
-track requested Zig allocations, not driver heaps or mapped storage.
-The Zig renderer controller uses `child_receipts.zig` for deadline-bounded
-process-mod child streams, `proc_sample.zig` for Linux /proc observations
-and `evidence.zig` for typed evidence, file identities and executable
-snapshots. `measurement.zig` owns the drawing workload lifecycle and pixel
-comparison. The native Window transport benchmark also uses the shared process and
-evidence helpers and `snowman_session.zig`, which owns the foreground private
-session and verified attachment. The native Zoo dose-curve benchmark reuses the same lifecycle and measures
-SDL reference lanes independently. The native live Zoo WSI benchmark uses
-the same private Snowman session owner and `ppm.zig` for independent capture
-verification. The remaining frozen Window simulation and live Zoo callers
+The harness uses the pinned debug-mod for requested allocation tracking,
+Linux process accounting, clocks, statistical summaries, file identity,
+executable snapshots, typed JSON and RGB capture checks. Its allocation
+counters track requested Zig bytes; driver heaps and mapped storage have
+separate observations. `child_receipts.zig` drives deadline-bounded
+process-mod child streams. `affinity.zig` owns benchmark CPU placement.
+`measurement.zig` owns the drawing workload lifecycle and comparison
+policy. The Window transport and live Zoo controllers use
+`snowman_session.zig` for foreground private sessions and verified attachments.
+The Zoo dose curve measures SDL reference lanes independently.
+The remaining frozen Window simulation and live Zoo callers
 use `controller.py` until their native lifecycle migration.
 Controllers may add domain-specific checkers.
 

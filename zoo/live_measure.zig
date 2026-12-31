@@ -4,7 +4,7 @@ const cli = @import("cli");
 const process = @import("process");
 const measure = @import("measurement");
 const private = @import("snowman_session");
-const ppm = @import("ppm");
+const ppm = @import("debug").pixels;
 const profile = @import("live_profile.zig");
 const evidence = measure.evidence;
 const Io = std.Io;
@@ -303,10 +303,10 @@ fn run(init: std.process.Init, call: G.Invocation) !void {
     const doses = if (dose_count == 0) &default_doses else dose_storage[0..dose_count];
     const cpus: Cpus = .{ .client = try numberOption(call, "client-cpu"), .controller = try numberOption(call, "controller-cpu"), .server = try numberOption(call, "server-cpu") };
     if (cpus.client == cpus.controller or cpus.client == cpus.server or cpus.controller == cpus.server) return error.CpuConflict;
-    const allowed = try measure.sampling.allowedCpus();
+    const allowed = try measure.affinity.allowedCpus();
     for ([_]u32{ cpus.client, cpus.controller, cpus.server }) |cpu| if (std.mem.indexOfScalar(u32, allowed.slice(), cpu) == null) return error.InvalidCpu;
-    try measure.sampling.pin(cpus.controller);
-    const path = try evidence.freshDirectory(init, "zig-out/bench/zoo-live", call.option("out").?.text);
+    try measure.affinity.pin(cpus.controller);
+    const path = try evidence.freshDirectory(init.io, init.arena.allocator(), "zig-out/bench/zoo-live", call.option("out").?.text);
     var dir = try Io.Dir.openDirAbsolute(io, path, .{});
     defer dir.close(io);
     try dir.createDir(io, "bin", .fromMode(0o700));
@@ -314,11 +314,11 @@ fn run(init: std.process.Init, call: G.Invocation) !void {
     var identities: std.json.ArrayHashMap(evidence.BinaryIdentity) = .{};
     for (std.enums.values(Lane), 0..) |lane, index| {
         const original = try std.fs.path.join(a, &.{ call.option("binary-dir").?.text, lane_names[index] });
-        binaries[index] = try evidence.freezeBinary(init, dir, path, original, @tagName(lane));
+        binaries[index] = try measure.freezeBinary(init, dir, path, original, @tagName(lane));
         try identities.map.put(a, @tagName(lane), binaries[index].identity);
     }
     const snowman = try Io.Dir.cwd().realPathFileAlloc(io, call.option("snowman").?.text, a);
-    var identity: Identity = .{ .binaries = identities, .snowman = snowman, .snowman_sha256 = try evidence.digest(io, Io.Dir.cwd(), snowman), .render_node = try Io.Dir.cwd().realPathFileAlloc(io, call.option("render-node").?.text, a), .doses = doses, .repeats = repeats, .extent = extent, .cpus = cpus, .clock_ticks_per_second = try std.fmt.parseInt(u64, try evidence.command(init, &.{ "getconf", "CLK_TCK" }), 10) };
+    var identity: Identity = .{ .binaries = identities, .snowman = snowman, .snowman_sha256 = try evidence.digest(io, Io.Dir.cwd(), snowman), .render_node = try Io.Dir.cwd().realPathFileAlloc(io, call.option("render-node").?.text, a), .doses = doses, .repeats = repeats, .extent = extent, .cpus = cpus, .clock_ticks_per_second = try std.fmt.parseInt(u64, try measure.command(init, &.{ "getconf", "CLK_TCK" }), 10) };
     try evidence.dump(io, dir, "identity.json", identity);
     cohort(init, dir, path, &identity, binaries) catch |err| {
         identity.failure = @errorName(err);

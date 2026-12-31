@@ -2,7 +2,7 @@
 const std = @import("std");
 const cli = @import("cli");
 const process = @import("process");
-const evidence = @import("evidence");
+const evidence = @import("debug").evidence;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Package = enum { wattle, @"wattle-render", @"wattle-image", @"wattle-unicode", @"wattle-text", @"wattle-ui", @"wattle-window", @"wattle-platform" };

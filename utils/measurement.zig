@@ -3,14 +3,33 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const receipts = @import("child_receipts.zig");
-const proc = @import("proc_sample.zig");
+const proc = @import("debug").proc;
+const process = @import("process");
 /// Owning child receipt transport.
 pub const child = receipts;
 /// Linux process accounting helpers.
 pub const sampling = proc;
 
 /// Shared generic evidence and executable snapshots.
-pub const evidence = @import("evidence.zig");
+pub const evidence = @import("debug").evidence;
+/// Benchmark CPU placement.
+pub const affinity = @import("affinity.zig");
+
+/// Execute one finite local metadata command with bounded stdout and stderr.
+pub fn command(init: std.process.Init, argv: []const []const u8) ![]const u8 {
+    const a = init.arena.allocator();
+    var result = try process.runBounded(a, init.io, argv, "/", null, .fromSeconds(10), null, .{});
+    defer result.deinit(a);
+    if (result.timed_out or result.truncated or result.term == null or !result.term.?.success()) return error.CommandFailed;
+    return a.dupe(u8, std.mem.trim(u8, result.stdout, " \r\n\t"));
+}
+
+/// Freeze the executable under the benchmark's lane-specific name.
+pub fn freezeBinary(init: std.process.Init, output: Io.Dir, output_path: []const u8, original: []const u8, name: []const u8) !evidence.FrozenBinary {
+    var dest: [128]u8 = undefined;
+    return evidence.freezeBinary(init.io, init.arena.allocator(), output, output_path, original, try std.fmt.bufPrint(&dest, "bin/{s}-bench", .{name}));
+}
+
 /// Physical pixel width and height.
 pub const Extent = [2]u32;
 /// Maximum capture or prepared input extent.
@@ -159,40 +178,8 @@ fn captureName(buffer: []u8, backend: []const u8, scenario: []const u8) ![]const
     return std.fmt.bufPrint(buffer, "{s}-{s}.xrgb", .{ backend, scenario });
 }
 
-/// Exact XRGB equality and independent channel-difference statistics.
-pub const Pixels = struct {
-    identical: bool,
-    rgb_different: usize,
-    pixels: usize,
-    max_channel_difference: u8,
-    mean_channel_difference: f64,
-    unused_byte_only_difference: usize,
-};
-
-fn compare(first: []const u8, second: []const u8) !Pixels {
-    if (first.len == 0 or first.len != second.len or first.len % 4 != 0) return error.CaptureExtent;
-    const pixels = first.len / 4;
-    var result: Pixels = .{ .identical = true, .rgb_different = 0, .pixels = pixels, .max_channel_difference = 0, .mean_channel_difference = 0, .unused_byte_only_difference = 0 };
-    var total: u64 = 0;
-    for (0..pixels) |index| {
-        const a = std.mem.readInt(u32, first[index * 4 ..][0..4], @import("builtin").cpu.arch.endian());
-        const b = std.mem.readInt(u32, second[index * 4 ..][0..4], @import("builtin").cpu.arch.endian());
-        if (a == b) continue;
-        result.identical = false;
-        var delta: u16 = 0;
-        inline for (.{ 0, 8, 16 }) |shift| {
-            const av: u8 = @truncate(a >> shift);
-            const bv: u8 = @truncate(b >> shift);
-            const distance = @max(av, bv) - @min(av, bv);
-            delta += distance;
-            result.max_channel_difference = @max(result.max_channel_difference, distance);
-        }
-        total += delta;
-        if (delta == 0) result.unused_byte_only_difference += 1 else result.rgb_different += 1;
-    }
-    result.mean_channel_difference = @as(f64, @floatFromInt(total)) / @as(f64, @floatFromInt(pixels * 3));
-    return result;
-}
+/// Exact XRGB difference statistics.
+pub const Pixels = @import("debug").pixels.Pixels;
 
 /// Compare two committed captures using the declared extent.
 pub fn pixelDifference(io: Io, output: Io.Dir, workload: Workload, first: []const u8, second: []const u8) !Pixels {
@@ -203,17 +190,13 @@ pub fn pixelDifference(io: Io, output: Io.Dir, workload: Workload, first: []cons
     const right = try output.readFileAlloc(io, try captureName(&name, second, workload.name), a, .limited(max_frame_bytes + 1));
     defer a.free(right);
     if (left.len != @as(usize, workload.extent[0]) * workload.extent[1] * 4) return error.CaptureExtent;
-    return compare(left, right);
+    return @import("debug").pixels.compare(left, right);
 }
 
-/// Min, median and max of observed finite samples.
-pub const Distribution = struct { median: f64, min: f64, max: f64 };
-/// Sort and summarize a nonempty caller-owned measurement slice.
-pub fn distribution(values: []f64) Distribution {
-    std.mem.sort(f64, values, {}, std.sort.asc(f64));
-    const middle = values.len / 2;
-    return .{ .median = if (values.len % 2 == 0) (values[middle - 1] + values[middle]) / 2 else values[middle], .min = values[0], .max = values[values.len - 1] };
-}
+/// Min, median and max of finite observations.
+pub const Distribution = @import("debug").statistics.Distribution;
+/// Sort and summarize a nonempty measurement slice.
+pub const distribution = @import("debug").statistics.distribution;
 fn number(value: u64) f64 {
     return @floatFromInt(value);
 }
@@ -323,20 +306,6 @@ pub fn summarize(a: Allocator, trials: []const Trial, backend: []const u8, scena
         active_pss = @max(active_pss orelse 0, try proc.get(sample.smaps, "Pss_kib"));
     }
     return .{ .cpu_us = distribution(cpu[0..count]), .wall_us = distribution(wall[0..count]), .phases = phases, .observed_rss_hwm_kib_median = distribution(rss[0..count]).median, .memory_run_observed_rss_hwm_kib = memory_peak, .active_sample_count = measured.active_samples.len, .active_pss_kib_max = active_pss, .idle_delta = measured.idle_delta, .frame_sha256 = measured.frame_sha256, .main_task_boundary_us = if (sched_count == count) distribution(scheduler[0..count]) else null };
-}
-
-test "pixel differences distinguish RGB and padding" {
-    const a = [_]u32{ 0x00112233, 0x00112233 };
-    const b = [_]u32{ 0xff112233, 0x00112532 };
-    const result = try compare(std.mem.asBytes(&a), std.mem.asBytes(&b));
-    try std.testing.expectEqual(@as(usize, 1), result.rgb_different);
-    try std.testing.expectEqual(@as(usize, 1), result.unused_byte_only_difference);
-    try std.testing.expectEqual(@as(u8, 3), result.max_channel_difference);
-}
-
-test "even repetitions report the actual median" {
-    var values = [_]f64{ 9, 1, 3, 5 };
-    try std.testing.expectEqual(Distribution{ .median = 4, .min = 1, .max = 9 }, distribution(&values));
 }
 
 test {

@@ -2,44 +2,8 @@
 const std = @import("std");
 const linux = std.os.linux;
 
-/// Track requested Zig allocation bytes, excluding external-library heaps.
-pub const Tracker = struct {
-    backing: std.mem.Allocator,
-    live: usize = 0,
-    peak: usize = 0,
-    allocations: usize = 0,
-    frees: usize = 0,
-    /// Borrow the tracker-wrapped Zig allocator.
-    pub fn allocator(self: *Tracker) std.mem.Allocator {
-        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .free = free, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap } };
-    }
-    // zig-audit: acknowledge anyopaque
-    // reason: Zig allocator callbacks recover the exact live Tracker context.
-    fn alloc(ctx: *anyopaque, n: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
-        // zig-audit: acknowledge ptr_cast
-        // reason: This allocator vtable is used only with its owning Tracker.
-        // zig-audit: acknowledge align_cast
-        // reason: The original Tracker pointer provides the required alignment.
-        const self: *Tracker = @ptrCast(@alignCast(ctx));
-        const result = self.backing.rawAlloc(n, alignment, ra) orelse return null;
-        self.live += n;
-        self.peak = @max(self.peak, self.live);
-        self.allocations += 1;
-        return result;
-    }
-    // zig-audit: acknowledge anyopaque
-    // reason: Zig allocator callbacks recover the exact live Tracker context.
-    fn free(ctx: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, ra: usize) void {
-        // zig-audit: acknowledge ptr_cast
-        // reason: This allocator vtable is used only with its owning Tracker.
-        // zig-audit: acknowledge align_cast
-        // reason: The original Tracker pointer provides the required alignment.
-        const self: *Tracker = @ptrCast(@alignCast(ctx));
-        self.live -= bytes.len;
-        self.frees += 1;
-        self.backing.rawFree(bytes, alignment, ra);
-    }
-};
+/// Requested Zig allocation accounting.
+pub const Tracker = @import("debug").allocation.Tracker;
 /// Write an exact finite protocol payload.
 pub fn writeAll(bytes: []const u8) !void {
     var left = bytes;
@@ -66,12 +30,8 @@ pub fn readByte() !u8 {
     try readAll(&byte);
     return byte[0];
 }
-/// Sample the requested monotonic or process CPU clock in nanoseconds.
-pub fn clock(id: linux.clockid_t) !u64 {
-    var ts: linux.timespec = undefined;
-    if (linux.errno(linux.clock_gettime(id, &ts)) != .SUCCESS) return error.Clock;
-    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
-}
+/// Nanosecond clock observation.
+pub const clock = @import("debug").clock.now;
 /// Report a blocked lifecycle checkpoint.
 pub fn stage(name: []const u8, tracker: *const Tracker, payload: ?usize) !void {
     var line: [512]u8 = undefined;
@@ -116,18 +76,4 @@ pub fn record(
 ) !void {
     var bytes: [1024]u8 = undefined;
     try writeAll(try std.fmt.bufPrint(&bytes, fmt, args));
-}
-
-test "tracking counts requested bytes and exact retirement with chosen allocator" {
-    var tracker: Tracker = .{ .backing = std.testing.allocator };
-    const allocator_ = tracker.allocator();
-    const first = try allocator_.alloc(u8, 31);
-    const second = try allocator_.alloc(u32, 7);
-    try std.testing.expectEqual(@as(usize, 59), tracker.live);
-    try std.testing.expectEqual(@as(usize, 59), tracker.peak);
-    allocator_.free(first);
-    allocator_.free(second);
-    try std.testing.expectEqual(@as(usize, 0), tracker.live);
-    try std.testing.expectEqual(@as(usize, 2), tracker.allocations);
-    try std.testing.expectEqual(tracker.allocations, tracker.frees);
 }

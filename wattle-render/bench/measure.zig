@@ -73,7 +73,7 @@ const grammar: G.Command = .{
 
 const Binary = struct { name: []const u8, path: []const u8 };
 const BinaryIdentity = evidence.BinaryIdentity;
-const CpuTopology = measure.sampling.CpuTopology;
+const CpuTopology = measure.affinity.CpuTopology;
 const Wallpaper = struct { fixture: []const u8, sha256: []const u8, source_extent: measure.Extent, target_extent: measure.Extent, crop: [4]u32 };
 const wallpapers = [_]Wallpaper{
     .{ .fixture = "lake-mountain.jpg", .sha256 = "851d845b2be14f006dae46799dd28be86c923f885292a5feb950c3f66b8bb1d8", .source_extent = .{ 3840, 2560 }, .target_extent = .{ 1920, 1080 }, .crop = .{ 0, 200, 3840, 2160 } },
@@ -147,7 +147,7 @@ const Result = struct {
 
 fn prepareWallpapers(init: std.process.Init, output: Io.Dir, stderr: Io.File, fixture_dir: []const u8, identity: *Identity) !void {
     const a = init.arena.allocator();
-    const version = try evidence.command(init, &.{ "magick", "-version" });
+    const version = try measure.command(init, &.{ "magick", "-version" });
     try output.createDir(init.io, "inputs", .fromMode(0o700));
     for (wallpapers, [_][]const u8{ "wallpaper_down", "wallpaper_up" }) |entry, name| {
         const fixture = try std.fs.path.join(a, &.{ fixture_dir, entry.fixture });
@@ -179,21 +179,21 @@ fn run(init: std.process.Init, call: G.Invocation) !void {
     if (repeats == 0 or repeats > measure.max_repeats) return error.RepeatLimit;
     const selection = call.effectiveOption("workloads").?.asEnum(Selection).?;
     if (call.option("require-reference-match") != null and call.option("reference") == null) return error.ReferenceRequired;
-    const placement = try measure.sampling.chooseAffinity(init, if (call.option("cpu")) |value| std.math.cast(u32, value.unsigned) orelse return error.InvalidCpu else null, if (call.option("controller-cpu")) |value| std.math.cast(u32, value.unsigned) orelse return error.InvalidCpu else null);
+    const placement = try measure.affinity.chooseAffinity(init, if (call.option("cpu")) |value| std.math.cast(u32, value.unsigned) orelse return error.InvalidCpu else null, if (call.option("controller-cpu")) |value| std.math.cast(u32, value.unsigned) orelse return error.InvalidCpu else null);
     const cpu = placement.benchmark;
     const controller = placement.controller;
-    const output_path = try evidence.freshDirectory(init, "zig-out/bench/render", if (call.option("out")) |value| value.text else null);
+    const output_path = try evidence.freshDirectory(init.io, init.arena.allocator(), "zig-out/bench/render", if (call.option("out")) |value| value.text else null);
     std.debug.print("Evidence: {s}\n", .{output_path});
     var output = try Io.Dir.openDirAbsolute(io, output_path, .{});
     defer output.close(io);
     try output.createDir(io, "bin", .fromMode(0o700));
     const stderr = try output.createFile(io, "stderr.log", .{ .exclusive = true });
     defer stderr.close(io);
-    try measure.sampling.pin(controller);
+    try measure.affinity.pin(controller);
     const zig = try Io.Dir.cwd().realPathFileAlloc(io, call.option("zig").?.text, a);
     var identity: Identity = .{
-        .platform = try evidence.command(init, &.{ "uname", "-a" }),
-        .zig_version = try evidence.command(init, &.{ zig, "version" }),
+        .platform = try measure.command(init, &.{ "uname", "-a" }),
+        .zig_version = try measure.command(init, &.{ zig, "version" }),
         .zig_sha256 = try evidence.digest(io, Io.Dir.cwd(), zig),
         .codegen = if (std.mem.eql(u8, call.option("optimize").?.text, "debug")) "zig" else "llvm",
         .optimization = call.option("optimize").?.text,
@@ -205,8 +205,8 @@ fn run(init: std.process.Init, call: G.Invocation) !void {
         .controller_cpu = controller,
         .cpu_core = placement.benchmark_topology,
         .controller_core = placement.controller_topology,
-        .clock_ticks_per_second = try std.fmt.parseInt(u64, try evidence.command(init, &.{ "getconf", "CLK_TCK" }), 10),
-        .page_size_bytes = try std.fmt.parseInt(u64, try evidence.command(init, &.{ "getconf", "PAGESIZE" }), 10),
+        .clock_ticks_per_second = try std.fmt.parseInt(u64, try measure.command(init, &.{ "getconf", "CLK_TCK" }), 10),
+        .page_size_bytes = try std.fmt.parseInt(u64, try measure.command(init, &.{ "getconf", "PAGESIZE" }), 10),
         .repeats = @intCast(repeats),
         .require_reference_match = call.option("require-reference-match") != null,
         .host_cpu_pressure_before = measure.sampling.readPath(io, a, "/proc/pressure/cpu") catch null,
@@ -221,7 +221,7 @@ fn run(init: std.process.Init, call: G.Invocation) !void {
         }
     }
     for (binaries[0..count]) |*binary| {
-        const frozen = try evidence.freezeBinary(init, output, output_path, binary.path, binary.name);
+        const frozen = try measure.freezeBinary(init, output, output_path, binary.path, binary.name);
         try identity.binaries.map.put(a, binary.name, frozen.identity);
         binary.path = frozen.path;
     }

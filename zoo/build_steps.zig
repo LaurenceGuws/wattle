@@ -27,7 +27,7 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
                 lab.addImport("wattle_ui", ui.?);
                 lab.addImport("wattle_platform", b.modules.get("wattle_platform").?);
                 lab.addImport("window", selected_window);
-                lab.addImport("harness", b.createModule(.{ .root_source_file = b.path("utils/harness.zig"), .target = target, .optimize = optimize }));
+                lab.addImport("harness", b.createModule(.{ .root_source_file = b.path("utils/harness.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "debug", .module = b.dependency("debug_mod", .{ .target = target, .optimize = optimize }).module("debug") }} }));
                 lab.addImport("private_fixture", b.createModule(.{ .root_source_file = b.path("wattle-window/simulation/private.zig"), .target = target, .optimize = optimize }));
                 const options = b.addOptions();
                 options.addOption(bool, "primary", primary);
@@ -60,7 +60,7 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
         .target = target,
         .optimize = optimize,
     });
-    root.addImport("harness", b.createModule(.{ .root_source_file = b.path("utils/harness.zig"), .target = target, .optimize = optimize }));
+    root.addImport("harness", b.createModule(.{ .root_source_file = b.path("utils/harness.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "debug", .module = b.dependency("debug_mod", .{ .target = target, .optimize = optimize }).module("debug") }} }));
     root.addImport("wattle_render", render.?);
     root.addImport("wattle_image", image.?);
     root.addImport("wattle_ui", ui.?);
@@ -84,6 +84,7 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     if (process == null or cli == null) return;
     const measurement = b.createModule(.{ .root_source_file = b.path("utils/measurement.zig"), .target = b.graph.host, .optimize = .debug });
     measurement.addImport("process", process.?.module("process"));
+    measurement.addImport("debug", b.dependency("debug_mod", .{ .target = b.graph.host, .optimize = .debug }).module("debug"));
     const controller = b.createModule(.{ .root_source_file = b.path("zoo/measure.zig"), .target = b.graph.host, .optimize = .debug });
     controller.addImport("measurement", measurement);
     controller.addImport("cli", cli.?.module("cli"));
@@ -94,16 +95,14 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     const session = b.createModule(.{ .root_source_file = b.path("utils/snowman_session.zig"), .target = b.graph.host, .optimize = .debug });
     session.addImport("process", process.?.module("process"));
     session.addImport("measurement", measurement);
-    const ppm = b.createModule(.{ .root_source_file = b.path("utils/ppm.zig"), .target = b.graph.host, .optimize = .debug });
     const live_measure = b.createModule(.{ .root_source_file = b.path("zoo/live_measure.zig"), .target = b.graph.host, .optimize = .debug });
     live_measure.addImport("measurement", measurement);
     live_measure.addImport("process", process.?.module("process"));
     live_measure.addImport("cli", cli.?.module("cli"));
     live_measure.addImport("snowman_session", session);
-    live_measure.addImport("ppm", ppm);
+    live_measure.addImport("debug", b.dependency("debug_mod", .{ .target = b.graph.host, .optimize = .debug }).module("debug"));
     const live_measure_exe = b.addExecutable(.{ .name = "wattle-zoo-live-measure", .root_module = live_measure, .use_llvm = false, .use_lld = false });
     test_step.dependOn(&live_measure_exe.step);
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = ppm, .use_llvm = false, .use_lld = false })).step);
     build_step.dependOn(&b.addInstallArtifact(live_measure_exe, .{}).step);
     wsi_build.dependOn(&b.addInstallArtifact(live_measure_exe, .{}).step);
     const runner = b.addRunArtifact(measure_exe);

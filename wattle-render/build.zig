@@ -71,6 +71,10 @@ pub fn build(b: *std.Build) void {
     benchmark.addSteps(b, target, optimize, b.path("bench"), utils_dir, null, measurement);
     const tests = b.addTest(.{ .root_module = module, .use_llvm = false, .use_lld = false });
     const test_step = b.step("test", "Execute physical-pixel proofs");
+    if (target.result.os.tag == .linux) {
+        const debug_dep = b.dependency("debug_mod", .{ .target = target, .optimize = optimize });
+        test_step.dependOn(&debug_dep.builder.top_level_steps.get("test").?.step);
+    }
     test_step.dependOn(&b.addRunArtifact(tests).step);
     if (b.graph.host.result.os.tag == .linux and target.result.os.tag == .linux) {
         if (benchmark.measurementModule(b, b.path("bench"), utils_dir)) |runner_module| {
@@ -191,7 +195,7 @@ pub fn build(b: *std.Build) void {
             bench_selection.addOption(bool, "compute", backend == .compute);
             root.addOptions("selection", bench_selection);
             root.addImport("wattle_render", module);
-            root.addImport("harness", b.createModule(.{ .root_source_file = utils_dir.path(b, "harness.zig"), .target = target, .optimize = optimize }));
+            root.addImport("harness", b.createModule(.{ .root_source_file = utils_dir.path(b, "harness.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "debug", .module = b.dependency("debug_mod", .{ .target = target, .optimize = optimize }).module("debug") }} }));
             if (use_gpu) root.addImport("vulkan", gpu);
             const executable = b.addExecutable(.{
                 .name = switch (backend) {

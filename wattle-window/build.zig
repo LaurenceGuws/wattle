@@ -31,6 +31,10 @@ pub fn build(b: *std.Build) void {
     b.addNamedLazyPath("xdg-shell.xml", dep.namedLazyPath("wayland-protocols").path(b, "stable/xdg-shell/xdg-shell.xml"));
     const input_enabled = b.option(bool, "input", "Include input/XKB modules and tests") orelse true;
     const test_step = b.step("test", "Run the selected window/transport qualification graph");
+    if (target.result.os.tag == .linux) {
+        const debug_dep = b.dependency("debug_mod", .{ .target = target, .optimize = optimize });
+        test_step.dependOn(&debug_dep.builder.top_level_steps.get("test").?.step);
+    }
     addTest(b, test_step, bindings);
     if (target.result.os.tag == .linux) {
         const data_control = b.addModule("wattle_data_control", .{
@@ -144,7 +148,7 @@ pub fn build(b: *std.Build) void {
         error.FileNotFound => b.path("../utils"),
         else => std.debug.panic("utility source admission: {t}", .{err}),
     };
-    const harness = b.createModule(.{ .root_source_file = utils_dir.path(b, "harness.zig"), .target = target, .optimize = optimize, .link_libc = true });
+    const harness = b.createModule(.{ .root_source_file = utils_dir.path(b, "harness.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "debug", .module = b.dependency("debug_mod", .{ .target = target, .optimize = optimize }).module("debug") }}, .link_libc = true });
     const sim = b.step("sim", "Build the private Window simulator");
     const sim_module = b.createModule(.{ .root_source_file = b.path("simulation/main.zig"), .target = target, .optimize = optimize, .link_libc = true });
     const sim_options = b.addOptions();
@@ -197,6 +201,7 @@ pub fn build(b: *std.Build) void {
             const process_module = process.?.module("process");
             const measure = b.createModule(.{ .root_source_file = utils_dir.path(b, "measurement.zig"), .target = b.graph.host, .optimize = .debug });
             measure.addImport("process", process_module);
+            measure.addImport("debug", b.dependency("debug_mod", .{ .target = b.graph.host, .optimize = .debug }).module("debug"));
             const session = b.createModule(.{ .root_source_file = utils_dir.path(b, "snowman_session.zig"), .target = b.graph.host, .optimize = .debug });
             session.addImport("process", process_module);
             session.addImport("measurement", measure);

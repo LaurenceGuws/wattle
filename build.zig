@@ -67,10 +67,8 @@ pub fn build(b: *std.Build) void {
         const process = b.lazyDependency("process_mod", .{ .target = b.graph.host, .optimize = .debug });
         const cli = b.lazyDependency("cli_mod", .{ .target = b.graph.host, .optimize = .debug });
         if (process != null and cli != null) {
-            const evidence = b.createModule(.{ .root_source_file = b.path("utils/evidence.zig"), .target = b.graph.host, .optimize = .debug });
-            evidence.addImport("process", process.?.module("process"));
             const release = b.createModule(.{ .root_source_file = b.path("tools/package_release.zig"), .target = b.graph.host, .optimize = .debug });
-            release.addImport("evidence", evidence);
+            release.addImport("debug", b.dependency("debug_mod", .{ .target = b.graph.host, .optimize = .debug }).module("debug"));
             release.addImport("process", process.?.module("process"));
             release.addImport("cli", cli.?.module("cli"));
             const executable = b.addExecutable(.{ .name = "wattle-package-release", .root_module = release, .use_llvm = false, .use_lld = false });
@@ -156,12 +154,8 @@ pub fn build(b: *std.Build) void {
     if (b.modules.get("wattle_platform") == null or (b.modules.get("wattle_window") == null and b.modules.get("wattle_window_libwayland") == null))
         clipboard_step.dependOn(&b.addFail("Clipboard tests require Platform and input-enabled Window").step);
     if (target.result.os.tag == .linux) {
-        const utility_tests = b.addTest(.{ .root_module = b.createModule(.{
-            .root_source_file = b.path("utils/harness.zig"),
-            .target = target,
-            .optimize = optimize,
-        }), .use_llvm = false, .use_lld = false });
-        test_step.dependOn(&b.addRunArtifact(utility_tests).step);
+        const debug_dep = b.dependency("debug_mod", .{ .target = target, .optimize = optimize });
+        test_step.dependOn(&debug_dep.builder.top_level_steps.get("test").?.step);
     }
 }
 

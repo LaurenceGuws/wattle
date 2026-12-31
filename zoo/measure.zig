@@ -108,7 +108,7 @@ fn isSdl(lane: Lane) bool {
 }
 fn sdlLibrary(init: std.process.Init, binary: []const u8) !Library {
     const a = init.arena.allocator();
-    const bytes = try evidence.command(init, &.{ "ldd", binary });
+    const bytes = try measure.command(init, &.{ "ldd", binary });
     var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
     var path: ?[]const u8 = null;
     while (lines.next()) |line| {
@@ -224,21 +224,21 @@ fn run(init: std.process.Init, call: G.Invocation) !void {
         dose_storage[i] = @intCast(dose);
     }
     const doses = if (dose_count == 0) &default_doses else dose_storage[0..dose_count];
-    const placement = try measure.sampling.chooseAffinity(init, if (call.option("cpu") != null) try optionU32(call, "cpu") else null, if (call.option("controller-cpu") != null) try optionU32(call, "controller-cpu") else null);
-    try measure.sampling.pin(placement.controller);
-    const output_path = try evidence.freshDirectory(init, "zig-out/bench/zoo", if (call.option("out")) |value| value.text else null);
+    const placement = try measure.affinity.chooseAffinity(init, if (call.option("cpu") != null) try optionU32(call, "cpu") else null, if (call.option("controller-cpu") != null) try optionU32(call, "controller-cpu") else null);
+    try measure.affinity.pin(placement.controller);
+    const output_path = try evidence.freshDirectory(init.io, init.arena.allocator(), "zig-out/bench/zoo", if (call.option("out")) |value| value.text else null);
     std.debug.print("Evidence: {s}\n", .{output_path});
     var output = try Io.Dir.openDirAbsolute(io, output_path, .{});
     defer output.close(io);
     try output.createDir(io, "bin", .fromMode(0o700));
     const log = try output.createFile(io, "stderr.log", .{ .read = true, .exclusive = true });
     defer log.close(io);
-    var identity: Identity = .{ .seed = seed, .frames = frames, .extent = extent, .doses = doses, .repeats = repeats, .affinity_allowed = placement.allowed.slice(), .benchmark_cpu = placement.benchmark, .controller_cpu = placement.controller, .platform = try evidence.command(init, &.{ "uname", "-a" }), .resize = resize, .native_async = call.option("native-async") != null, .baseline_async = call.option("baseline-async") != null, .reference_async = call.option("reference-async") != null, .clock_ticks_per_second = try std.fmt.parseInt(u64, try evidence.command(init, &.{ "getconf", "CLK_TCK" }), 10) };
+    var identity: Identity = .{ .seed = seed, .frames = frames, .extent = extent, .doses = doses, .repeats = repeats, .affinity_allowed = placement.allowed.slice(), .benchmark_cpu = placement.benchmark, .controller_cpu = placement.controller, .platform = try measure.command(init, &.{ "uname", "-a" }), .resize = resize, .native_async = call.option("native-async") != null, .baseline_async = call.option("baseline-async") != null, .reference_async = call.option("reference-async") != null, .clock_ticks_per_second = try std.fmt.parseInt(u64, try measure.command(init, &.{ "getconf", "CLK_TCK" }), 10) };
     var binaries: [5]Binary = undefined;
     var count: usize = 0;
     for (std.enums.values(Lane)) |lane| {
         const option = call.option(if (lane == .native) "binary" else @tagName(lane)) orelse continue;
-        const frozen = try evidence.freezeBinary(init, output, output_path, option.text, @tagName(lane));
+        const frozen = try measure.freezeBinary(init, output, output_path, option.text, @tagName(lane));
         binaries[count] = .{ .lane = lane, .frozen = frozen, .asynchronous = switch (lane) {
             .native => identity.native_async,
             .baseline => identity.baseline_async,

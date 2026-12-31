@@ -215,9 +215,9 @@ fn run(init: std.process.Init, call: G.Invocation) !void {
     const idle = call.option("idle") != null;
     if (instrument != null and idle) return error.InstrumentIdleConflict;
     const affinity: Affinity = .{ .client = std.math.cast(u32, call.effectiveOption("cpu").?.unsigned) orelse return error.InvalidCpu, .controller = std.math.cast(u32, call.effectiveOption("controller-cpu").?.unsigned) orelse return error.InvalidCpu, .compositor = std.math.cast(u32, call.effectiveOption("compositor-cpu").?.unsigned) orelse return error.InvalidCpu };
-    const allowed = try sampling.allowedCpus();
+    const allowed = try measure.affinity.allowedCpus();
     for ([_]u32{ affinity.client, affinity.controller, affinity.compositor }) |cpu| if (std.mem.indexOfScalar(u32, allowed.slice(), cpu) == null) return error.InvalidCpu;
-    const output_path = try evidence.freshDirectory(init, "zig-out/bench/window", if (call.option("out")) |option| option.text else null);
+    const output_path = try evidence.freshDirectory(init.io, init.arena.allocator(), "zig-out/bench/window", if (call.option("out")) |option| option.text else null);
     std.debug.print("Evidence: {s}\n", .{output_path});
     var output = try Io.Dir.openDirAbsolute(io, output_path, .{});
     defer output.close(io);
@@ -227,7 +227,7 @@ fn run(init: std.process.Init, call: G.Invocation) !void {
     var identities: std.json.ArrayHashMap(evidence.BinaryIdentity) = .{};
     for (std.enums.values(Lane), 0..) |lane, i| {
         const source = try std.fmt.allocPrint(a, "{s}/wattle-window-bench-{t}", .{ bin_dir, lane });
-        binaries[i] = try evidence.freezeBinary(init, output, output_path, source, @tagName(lane));
+        binaries[i] = try measure.freezeBinary(init, output, output_path, source, @tagName(lane));
         try identities.map.put(a, @tagName(lane), binaries[i].identity);
     }
     const snowy = try Io.Dir.cwd().realPathFileAlloc(io, call.option("snowman").?.text, a);
@@ -240,7 +240,7 @@ fn run(init: std.process.Init, call: G.Invocation) !void {
         identity.result = "failed";
         evidence.dump(io, output, "identity.json", identity) catch |write_err| std.log.err("receipt: {t}", .{write_err});
     }
-    try sampling.pin(affinity.controller);
+    try measure.affinity.pin(affinity.controller);
     const log = try output.createFile(io, "compositor.log", .{ .exclusive = true });
     defer log.close(io);
     var session = try private.Session.open(init, snowy, try std.fs.path.join(a, &.{ output_path, "snowman.json" }), log, affinity.compositor);

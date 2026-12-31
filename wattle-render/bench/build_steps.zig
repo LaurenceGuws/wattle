@@ -60,7 +60,7 @@ pub fn addSteps(
         .strip = true,
     });
     root.addImport("wattle_render", render_module);
-    root.addImport("harness", b.createModule(.{ .root_source_file = utils_dir.path(b, "harness.zig"), .target = target, .optimize = optimize }));
+    root.addImport("harness", b.createModule(.{ .root_source_file = utils_dir.path(b, "harness.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "debug", .module = b.dependency("debug_mod", .{ .target = target, .optimize = optimize }).module("debug") }} }));
     if (workloads == .ui) root.addImport("wattle_ui", ui_module.?);
     const exe = b.addExecutable(.{
         .name = "native-bench",
@@ -90,6 +90,7 @@ pub fn measurementModule(b: *std.Build, bench_dir: std.Build.LazyPath, utils_dir
     const cli_module = (cli orelse return null).module("cli");
     const shared = b.createModule(.{ .root_source_file = utils_dir.path(b, "measurement.zig"), .target = b.graph.host, .optimize = .debug });
     shared.addImport("process", process_module);
+    shared.addImport("debug", b.dependency("debug_mod", .{ .target = b.graph.host, .optimize = .debug }).module("debug"));
     const root = b.createModule(.{ .root_source_file = bench_dir.path(b, "measure.zig"), .target = b.graph.host, .optimize = .debug });
     root.addImport("measurement", shared);
     root.addImport("process", process_module);
