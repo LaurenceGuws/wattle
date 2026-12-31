@@ -106,6 +106,7 @@ pub fn build(b: *std.Build) void {
         gles.addImport("wattle_render", module);
         gles.addImport("gles_abi", abi.createModule());
         gles.addAnonymousImport("composite.glsl", .{ .root_source_file = b.path("src/shaders/composite.glsl") });
+        gles.addAnonymousImport("rounded.glsl", .{ .root_source_file = b.path("src/shaders/rounded.glsl") });
         const proof_selection = b.addOptions();
         proof_selection.addOption(bool, "hardware_tests", selection.gles_tests);
         gles.addOptions("gles_selection", proof_selection);
@@ -166,7 +167,7 @@ pub fn build(b: *std.Build) void {
             }
             compile.addFileArg(b.path(b.fmt("src/vulkan/shaders/{s}", .{if (std.mem.eql(u8, name, "sampled.vert") or std.mem.eql(u8, name, "rounded.frag")) name else "sampled.frag"})));
             if (std.mem.eql(u8, name, "rounded.frag"))
-                compile.addFileInput(b.path("src/vulkan/shaders/rounded.glsl"))
+                compile.addFileInput(b.path("src/shaders/rounded.glsl"))
             else if (!std.mem.eql(u8, name, "sampled.vert"))
                 compile.addFileInput(b.path("src/vulkan/shaders/orthogonal.glsl"));
             compile.addArg("-o");
@@ -186,7 +187,7 @@ pub fn build(b: *std.Build) void {
                 if (external) tile_compile.addArg("-DWATTLE_EXPORT=1");
                 if (external or std.mem.eql(u8, name, "tile-rounded.comp")) {
                     tile_compile.addArg("-DWATTLE_ROUNDED=1");
-                    tile_compile.addFileInput(b.path("src/vulkan/shaders/rounded.glsl"));
+                    tile_compile.addFileInput(b.path("src/shaders/rounded.glsl"));
                 }
                 tile_compile.addFileInput(b.path("src/vulkan/shaders/orthogonal.glsl"));
                 tile_compile.addFileArg(b.path("src/vulkan/shaders/tile.comp"));

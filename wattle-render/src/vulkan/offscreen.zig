@@ -3280,14 +3280,8 @@ pub const Recording = struct {
         impl.list.?.has_rounding = true;
     }
 
-    /// One nearest, unscaled alpha crop. Destination size is the crop size.
-    pub const Mask = struct {
-        source: render.Rect,
-        x: i32,
-        y: i32,
-        tint: render.Rgb,
-        opacity: u8 = 255,
-    };
+    /// One nearest one-to-one retained coverage sample.
+    pub const Mask = render.Mask;
 
     /// Append an ordered atlas run. No borrowed storage survives the call.
     /// Restore all list counters on failure, including mapped fallback axes.

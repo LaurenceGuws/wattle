@@ -94,6 +94,8 @@ pub const PixelView = pixels.PixelView;
 pub const Filter = pixels.Filter;
 /// Logical sampled draw parameters.
 pub const Sample = pixels.Sample;
+/// One nearest one-to-one retained coverage sample.
+pub const Mask = pixels.Mask;
 /// Allocation-free exact straight RGBA resize.
 pub const resizeRgba = pixels.resizeRgba;
 /// Checked virtual storage span overlap.

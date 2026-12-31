@@ -4,7 +4,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "orthogonal.glsl"
 #ifdef WATTLE_ROUNDED
-#include "rounded.glsl"
+#include "../../shaders/rounded.glsl"
 #endif
 layout(local_size_x=8, local_size_y=16) in;
 layout(constant_id=0) const uint sampled_images=512u;

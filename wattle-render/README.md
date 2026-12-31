@@ -252,16 +252,20 @@ modifier for each target.
 The renderer admits exact extent, target count/bytes, texture payload,
 command and coordinate budgets. Create, select through an exact frame
 lease, resize and destroy targets independently. Clear or preserve the
-completed local pixels, draw fractional rectangular fills, and sample
-retained XRGB, straight RGBA, alpha8 and premultiplied ARGB with the exact
-nearest/linear mapping. Retired texture identities become stale immediately;
+completed local pixels, draw fractional rectangular and rounded fills or
+inset borders, and sample retained XRGB, straight RGBA, alpha8 and
+premultiplied ARGB with exact nearest/linear mapping. Completed sibling
+targets can be sampled while the frame owns the renderer. One-to-one
+nearest samples and bounded atlas mask batches use direct texel coordinates. Retired texture identities become stale immediately;
 their admitted recorded uses remain pinned through completion. A completed
 frame carries a native fence. Timeout retains its exact pending write until
 explicit recovery.
 
-Publishing an exact completed write returns owned DMA-BUF and acquire-fence
-descriptors. The caller returns its exact signaled release before the
-published target can be written, replaced or retired. Capture reads a
+The caller exports allocation metadata and an owned DMA-BUF descriptor
+independently of rendering. It obtains an owned acquire-fence descriptor
+for an exact completed write and records publication after external commit.
+The caller returns its exact signaled release before the published target
+can be written, replaced or retired. Capture reads a
 completed local target into caller-owned XRGB rows. The bounds and
 allocation receipts distinguish actual DMA-BUF fd bytes, logical texture
 payload, requested GL command/coordinate storage and driver process memory.
@@ -289,10 +293,10 @@ The installed executable is `wattle-gles-arm-llvm-proof`. Both steps require
 the AArch64 target, GLES hardware proofs and ReleaseSafe. The ordinary test
 graph uses Zig codegen.
 
-The first admitted capability covers synchronous offscreen
-drawing, exact local capture and direct export ownership. Rounded geometry,
-sampled targets, foreign input grants, asynchronous overlap and live consumer
-integration require their own qualification.
+Hardware proofs cover synchronous offscreen drawing, shared rounded
+geometry, sampled sibling targets, exact local capture and direct export
+ownership. Foreign input grants and asynchronous overlap require their
+own qualification.
 
 ## Vulkan qualification
 

@@ -172,12 +172,12 @@ fn bindUniform(program: gl.GLuint, name: [:0]const u8, unit: gl.GLint) Error!voi
 }
 
 fn compile(kind: gl.GLenum, sources: []const []const u8) Error!gl.GLuint {
-    std.debug.assert(sources.len > 0 and sources.len <= 4);
+    std.debug.assert(sources.len > 0 and sources.len <= 5);
     const shader = gl.glCreateShader(kind);
     if (shader == 0) return error.ShaderFailure;
     errdefer gl.glDeleteShader(shader);
-    var pointers: [4][*c]const gl.GLchar = undefined;
-    var lengths: [4]gl.GLint = undefined;
+    var pointers: [5][*c]const gl.GLchar = undefined;
+    var lengths: [5]gl.GLint = undefined;
     for (sources, 0..) |source, index| {
         pointers[index] = source.ptr;
         lengths[index] = @intCast(source.len);
@@ -204,7 +204,7 @@ fn link(read: device.DestinationRead) Error!gl.GLuint {
         .framebuffer_fetch => "#version 310 es\n#extension GL_EXT_shader_framebuffer_fetch : require\n#define WATTLE_FETCH 1\n",
     };
     const precision = "precision highp float;\nprecision highp int;\nprecision highp sampler2D;\nprecision highp usampler2D;\n";
-    const fragment = try compile(gl.GL_FRAGMENT_SHADER, &.{ header, precision, @embedFile("composite.glsl"), @embedFile("draw.frag") });
+    const fragment = try compile(gl.GL_FRAGMENT_SHADER, &.{ header, precision, @embedFile("composite.glsl"), @embedFile("rounded.glsl"), @embedFile("draw.frag") });
     defer gl.glDeleteShader(fragment);
     const program = gl.glCreateProgram();
     if (program == 0) return error.ShaderFailure;

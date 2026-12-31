@@ -34,12 +34,13 @@ pub const Options = struct {
     max_coordinates: u32,
 };
 
-/// A published buffer and its owned acquire fence. The consumer returns
-/// a signaled exact release before the image can be written or retired.
-pub const Export = struct {
-    write: ExportWrite,
-    memory: render.dmabuf.ExportMemory,
-    acquire_fd: i32,
+/// Exact status and physical extent of a retained image.
+pub const TargetInfo = struct {
+    extent: render.Extent,
+    image_bytes: u64,
+    ready: bool,
+    published: bool,
+    modifier: u64,
 };
 
 /// Caller-visible budget and usage snapshot.
@@ -297,17 +298,47 @@ pub const Renderer = opaque {
     }
 
     /// Report the selected target's actual admitted allocation metadata.
-    pub fn targetInfo(self: *Renderer, id: TargetId) Error!render.dmabuf.ExportInfo {
+    pub fn targetInfo(self: *Renderer, id: TargetId) Error!TargetInfo {
         const impl = self.state();
         try impl.device.requireThread();
-        return (try impl.lookup(id)).image.info;
+        const entry = try impl.lookup(id);
+        return .{
+            .extent = entry.image.info.extent,
+            .image_bytes = entry.image.info.allocation_bytes,
+            .ready = entry.write != null and (impl.pending == null or !std.meta.eql(impl.pending.?.image, id)),
+            .published = entry.published,
+            .modifier = entry.image.info.modifier,
+        };
+    }
+
+    /// Report the actual selected render node and EGL-proven primary node.
+    pub fn dmabufDevice(self: *Renderer) Error!render.dmabuf.DmaBufDevice {
+        const impl = self.state();
+        try impl.device.requireThread();
+        return impl.device.identity;
+    }
+
+    /// Query the exact renderable modifier on this selected device.
+    pub fn supportsTargetModifier(self: *Renderer, extent: render.Extent, modifier: u64) Error!bool {
+        const impl = self.state();
+        try impl.requireIdle();
+        try validateExtent(impl.options.max_extent, extent);
+        return impl.device.supportsModifier(modifier);
+    }
+
+    /// Export allocation metadata and an owned fd, without granting access.
+    pub fn exportMemory(self: *Renderer, id: TargetId) Error!render.dmabuf.ExportMemory {
+        const impl = self.state();
+        try impl.requireIdle();
+        const entry = try impl.lookup(id);
+        return .{ .info = entry.image.info, .fd = try device.duplicate(entry.image.fd) };
     }
 
     /// Observe committed payloads and actual explicit target bytes.
     pub fn info(self: *Renderer) Info {
         const impl = self.state();
         return .{
-            .render_device = impl.device.identity,
+            .render_device = impl.device.identity.render,
             .targets = impl.target_count,
             .target_bytes = impl.target_bytes,
             .textures = impl.usage,
@@ -401,19 +432,24 @@ pub const Renderer = opaque {
         return .{ .image = id, .serial = entry.write orelse return error.ImageUnavailable };
     }
 
-    /// Publish one exact completed image and its acquire fence.
-    /// Both new descriptors belong to the caller after success.
-    pub fn publish(self: *Renderer, write: ExportWrite) Error!Export {
+    /// Borrow the exact completed write's acquire fence as a new owned fd.
+    pub fn exportCompletion(self: *Renderer, write: ExportWrite) Error!i32 {
         const impl = self.state();
         try impl.requireIdle();
         const entry = try impl.lookup(write.image);
         if (entry.write != write.serial) return error.StaleExport;
         if (entry.published) return error.ExportBusy;
-        const fd = try device.duplicate(entry.image.fd);
-        errdefer device.close(fd);
-        const acquire = try device.duplicate(entry.completion_fd);
+        return device.duplicate(entry.completion_fd);
+    }
+
+    /// Record the caller's committed external read occurrence.
+    pub fn publishExport(self: *Renderer, write: ExportWrite) Error!void {
+        const impl = self.state();
+        try impl.requireIdle();
+        const entry = try impl.lookup(write.image);
+        if (entry.write != write.serial) return error.StaleExport;
+        if (entry.published) return error.ExportBusy;
         entry.published = true;
-        return .{ .write = write, .memory = .{ .info = entry.image.info, .fd = fd }, .acquire_fd = acquire };
     }
 
     /// Reclaim a published image using only its matching signaled release.
@@ -610,6 +646,42 @@ pub const Canvas = struct {
         active.used += 1;
     }
 
+    /// Draw the exact analytic rounded fill or inset border.
+    pub fn roundedRect(self: Canvas, local: render.FractionalRect, style: render.RoundedPaint) Error!void {
+        const impl = try self.live();
+        const active = &impl.active.?;
+        const entry = try impl.lookup(active.target);
+        const projection = (try self.geometry().roundedProjection(entry.image.info.extent, local, style)) orelse return;
+        if (style.opacity == 0) return;
+        if (active.used == impl.commands.len) return error.CommandBudget;
+        const shape = projection.shape;
+        // Geometry admission bounds radii at 2048 and shape sides at 8192.
+        // Two packed pairs keep the existing 52-byte instance representation.
+        std.debug.assert(shape.rx <= 2048 and shape.ry <= 2048);
+        std.debug.assert(shape.inset_x <= 8192 and shape.inset_y <= 8192);
+        const radii = shape.rx | (shape.ry << 16);
+        const insets = shape.inset_x | (shape.inset_y << 16);
+        const mode = (@as(u32, 1) << 31) | (@as(u32, @backingInt(shape.corner_style)) << 30);
+        impl.commands[active.used] = .{
+            .visible = rectangle(projection.visible),
+            .crop = rectangle(shape.bounds),
+            .metadata = .{ radii, mode | insets, style.opacity, style.color.word() },
+            .texture = 0,
+        };
+        active.used += 1;
+    }
+
+    /// Borrow the completed local pixels of a distinct sibling target.
+    /// Target mutation is excluded while the frame or its fence is owned.
+    pub fn drawTarget(self: Canvas, id: TargetId, options: render.Sample) Error!void {
+        const impl = try self.live();
+        const source = try impl.lookup(id);
+        if (std.meta.eql(impl.active.?.target, id)) return error.TargetActive;
+        if (source.published) return error.ExportBusy;
+        if (source.write == null) return error.ImageUnavailable;
+        try self.appendSample(impl, .{ .name = source.image.view.texture, .extent = source.image.info.extent, .format = .xrgb8888 }, options, .{ .red = 255, .green = 255, .blue = 255 });
+    }
+
     /// Sample a retained colour image.
     pub fn drawTexture(self: Canvas, handle: render.Texture, options: render.Sample) Error!void {
         try self.sample(handle, options, .{ .red = 255, .green = 255, .blue = 255 }, false);
@@ -622,15 +694,68 @@ pub const Canvas = struct {
 
     fn sample(self: Canvas, handle: render.Texture, options: render.Sample, tint: render.Rgb, mask: bool) Error!void {
         const impl = try self.live();
-        const active = &impl.active.?;
-        const entry = try impl.lookup(active.target);
         const resource = try impl.textureLookup(handle);
         if ((resource.format == .alpha8) != mask) return error.FormatMismatch;
-        const crop = try resource.extent.crop(options.source);
+        try self.appendSample(impl, .{ .name = resource.name, .extent = resource.extent, .format = resource.format }, options, tint);
+    }
+
+    /// Nearest one-to-one coverage crop in canvas-local coordinates.
+    pub const Mask = render.Mask;
+
+    /// Record an ordered mask run with atomic list-counter admission.
+    pub fn drawTextureMasks(self: Canvas, handle: render.Texture, items: []const Mask) Error!void {
+        const impl = try self.live();
+        const resource = try impl.textureLookup(handle);
+        if (resource.format != .alpha8) return error.FormatMismatch;
+        if (items.len > impl.commands.len) return error.CommandBudget;
+        const active = &impl.active.?;
+        const used = active.used;
+        const coordinates = active.coordinates;
+        errdefer {
+            active.used = used;
+            active.coordinates = coordinates;
+        }
+        const source: SampleSource = .{ .name = resource.name, .extent = resource.extent, .format = resource.format };
+        for (items) |item| {
+            try self.appendSample(impl, source, .{
+                .source = item.source,
+                .destination = .{ .x = @floatFromInt(item.x), .y = @floatFromInt(item.y), .width = @floatFromInt(item.source.width), .height = @floatFromInt(item.source.height) },
+                .opacity = item.opacity,
+                .filter = .nearest,
+            }, item.tint);
+        }
+    }
+
+    const SampleSource = struct { name: gl.GLuint, extent: render.Extent, format: render.PixelFormat };
+
+    fn appendSample(self: Canvas, impl: *State, source: SampleSource, options: render.Sample, tint: render.Rgb) Error!void {
+        const active = &impl.active.?;
+        const entry = try impl.lookup(active.target);
+        const crop = try source.extent.crop(options.source);
         const projection = (try self.geometry().samplingProjection(entry.image.info.extent, options.destination)) orelse return;
         if (options.opacity == 0) return;
         if (active.used == impl.commands.len) return error.CommandBudget;
         const visible = projection.visible;
+        if (options.filter == .nearest) if (projection.integral) |physical| {
+            if (physical.width == crop.width and physical.height == crop.height) {
+                // A unit-scale nearest sample is a direct clipped texel read.
+                const clipped: render.Rect = .{
+                    .x = @intCast(@as(i64, crop.x) + visible.x - physical.x),
+                    .y = @intCast(@as(i64, crop.y) + visible.y - physical.y),
+                    .width = visible.width,
+                    .height = visible.height,
+                };
+                std.debug.assert(crop.containsRect(clipped));
+                impl.commands[active.used] = .{
+                    .visible = rectangle(visible),
+                    .crop = rectangle(clipped),
+                    .metadata = .{ 0, texture.sampleCode(source.format) | 16, options.opacity, tint.word() },
+                    .texture = source.name,
+                };
+                active.used += 1;
+                return;
+            }
+        };
         const count = @as(usize, visible.width) + visible.height;
         const start = active.coordinates;
         if (count > impl.options.max_coordinates - start) return error.MappingBudget;
@@ -642,8 +767,8 @@ pub const Canvas = struct {
         impl.commands[active.used] = .{
             .visible = rectangle(visible),
             .crop = rectangle(crop),
-            .metadata = .{ @intCast(start), texture.sampleCode(resource.format) | (@as(u32, @intFromBool(options.filter == .linear)) << 2), options.opacity, tint.word() },
-            .texture = resource.name,
+            .metadata = .{ @intCast(start), texture.sampleCode(source.format) | (@as(u32, @intFromBool(options.filter == .linear)) << 2), options.opacity, tint.word() },
+            .texture = source.name,
         };
         active.coordinates += count;
         active.used += 1;
@@ -778,6 +903,8 @@ test "real GLES exact retained textures and independent published DMA-BUF pixels
     try t.expectEqualSlices(u8, &expected, &actual);
     try provePublished(gpu, id, expected[0..]);
     try proveTargetLifetimes(gpu, id, sibling, modifier, gpu_target, expected[0..]);
+    try proveRetainedTargets(gpu, id, sibling, gpu_target);
+    try proveDirectSamples(gpu, id, sibling, gpu_target);
     try gpu.destroyTarget(sibling);
     try gpu.destroyTarget(id);
     try t.expectEqual(@as(u64, 0), gpu.info().target_bytes);
@@ -787,10 +914,12 @@ test "real GLES exact retained textures and independent published DMA-BUF pixels
 fn provePublished(gpu: *Renderer, id: TargetId, expected: []const u8) !void {
     const t = std.testing;
     const write = try gpu.completedWrite(id);
-    const published = try gpu.publish(write);
-    defer device.close(published.memory.fd);
-    defer device.close(published.acquire_fd);
-    try t.expect(try render.dmabuf.syncFileReady(published.acquire_fd));
+    const memory = try gpu.exportMemory(id);
+    defer device.close(memory.fd);
+    const acquire = try gpu.exportCompletion(write);
+    defer device.close(acquire);
+    try t.expect(try render.dmabuf.syncFileReady(acquire));
+    try gpu.publishExport(write);
     try t.expectError(error.ExportBusy, gpu.begin(id, null));
     try t.expectError(error.ExportBusy, gpu.destroyTarget(id));
     try t.expectError(error.ExportBusy, gpu.deinit());
@@ -800,7 +929,7 @@ fn provePublished(gpu: *Renderer, id: TargetId, expected: []const u8) !void {
     defer result.egl(gl.eglDestroyContext(impl.device.display, peer)) catch |err| std.debug.panic("peer context retirement: {t}", .{err});
     try result.egl(gl.eglMakeCurrent(impl.device.display, null, null, peer));
     defer impl.device.activate() catch |err| std.debug.panic("producer context restore: {t}", .{err});
-    var view = try target.View.init(&impl.device, published.memory.info, published.memory.fd);
+    var view = try target.View.init(&impl.device, memory.info, memory.fd);
     defer view.deinit(&impl.device);
     var actual: [96 * 64 * 4]u8 = undefined;
     gl.glPixelStorei(gl.GL_PACK_ALIGNMENT, 1);
@@ -841,4 +970,127 @@ fn proveTargetLifetimes(gpu: *Renderer, first: TargetId, sibling: TargetId, modi
     try abandoned.abort();
     try gpu.capture(first, destination);
     try t.expectEqualSlices(u8, expected, destination.pixels);
+}
+
+// zig-audit: acknowledge anytype
+// reason: Both actual CPU and GLES canvases must execute the same rounded geometry.
+fn paintRounded(canvas: anytype) !void {
+    const clipped = try canvas.child(.{ .x = -4, .y = 3, .width = 43, .height = 25 });
+    try clipped.roundedRect(.{ .x = 0.5, .y = -1.5, .width = 38.25, .height = 24 }, .{
+        .color = .{ .red = 241, .green = 78, .blue = 19 },
+        .radius = 10.25,
+        .corner_style = .continuous,
+        .opacity = 191,
+        .stroke = 3.25,
+    });
+    try canvas.roundedRect(.{ .x = 7.75, .y = 8, .width = 27.5, .height = 21.25 }, .{
+        .color = .{ .red = 18, .green = 231, .blue = 118 },
+        .radius = 8,
+        .opacity = 203,
+    });
+}
+
+fn proveRetainedTargets(gpu: *Renderer, first: TargetId, sibling: TargetId, destination: render.Target) !void {
+    const t = std.testing;
+    const background: render.Rgb = .{ .red = 33, .green = 7, .blue = 93 };
+    const pending = try gpu.begin(first, null);
+    const before = try pending.canvas();
+    const sample: render.Sample = .{ .destination = .{ .x = 7.5, .y = 6.25, .width = 34.5, .height = 29.75 }, .source = .{ .x = 1, .y = 2, .width = 46, .height = 29 }, .filter = .linear, .opacity = 191 };
+    try t.expectError(error.TargetActive, before.drawTarget(first, sample));
+    try t.expectError(error.ImageUnavailable, before.drawTarget(sibling, sample));
+    try pending.abort();
+
+    var source_bytes: [48 * 32 * 4]u8 = undefined;
+    var sibling_bytes: [48 * 32 * 4]u8 = undefined;
+    const source = try render.Target.init(&source_bytes, .{ .width_px = 48, .height_px = 32, .stride_bytes = 48 * 4, .max_bytes = source_bytes.len });
+    const captured = try render.Target.init(&sibling_bytes, .{ .width_px = 48, .height_px = 32, .stride_bytes = 48 * 4, .max_bytes = sibling_bytes.len });
+    try source.clear(background);
+    try paintRounded(try render.Canvas.root(source));
+    const recording = try gpu.begin(sibling, null);
+    try recording.clear(background);
+    try paintRounded(try recording.canvas());
+    try recording.end();
+    try gpu.capture(sibling, captured);
+    try t.expectEqualSlices(u8, &source_bytes, &sibling_bytes);
+
+    const write = try gpu.completedWrite(sibling);
+    const external = try gpu.exportMemory(sibling);
+    defer device.close(external.fd);
+    const acquire = try gpu.exportCompletion(write);
+    defer device.close(acquire);
+    try gpu.publishExport(write);
+    const blocked = try gpu.begin(first, null);
+    try t.expectError(error.ExportBusy, (try blocked.canvas()).drawTarget(sibling, sample));
+    try blocked.abort();
+    try gpu.release(.{ .write = write, .fd = -1 });
+
+    var expected: [96 * 64 * 4]u8 = undefined;
+    const cpu = try render.Target.init(&expected, .{ .width_px = 96, .height_px = 64, .stride_bytes = 96 * 4, .max_bytes = expected.len });
+    const view = try render.PixelView.init(&source_bytes, .{ .extent = .{ .width = 48, .height = 32 }, .stride_bytes = 48 * 4, .max_bytes = source_bytes.len, .format = .xrgb8888 });
+    const second: render.Sample = .{ .destination = .{ .x = 15.75, .y = 17.5, .width = 52.5, .height = 24.5 }, .filter = .nearest, .opacity = 165 };
+    const viewport = try render.Viewport.fitExtent(.{ .width = 96, .height = 64 }, .{ .width = 68, .height = 48 });
+    try cpu.clear(background);
+    const cpu_canvas = try render.Canvas.rootMapped(cpu, viewport);
+    try cpu_canvas.drawImage(view, sample);
+    try cpu_canvas.drawImage(view, second);
+    try paintRounded(cpu_canvas);
+
+    const frame = try gpu.begin(first, viewport);
+    try frame.clear(background);
+    const canvas = try frame.canvas();
+    try canvas.drawTarget(sibling, sample);
+    try t.expectError(error.FrameActive, gpu.resizeTarget(sibling, .{ .width = 16, .height = 16 }));
+    try t.expectError(error.FrameActive, gpu.destroyTarget(sibling));
+    try canvas.drawTarget(sibling, second);
+    try paintRounded(canvas);
+    try frame.end();
+    try gpu.capture(first, destination);
+    try t.expectEqualSlices(u8, &expected, destination.pixels);
+}
+
+fn proveDirectSamples(gpu: *Renderer, first: TargetId, sibling: TargetId, destination: render.Target) !void {
+    const t = std.testing;
+    const background: render.Rgb = .{ .red = 7, .green = 15, .blue = 61 };
+    var source_bytes: [48 * 32 * 4]u8 = undefined;
+    const source = try render.Target.init(&source_bytes, .{ .width_px = 48, .height_px = 32, .stride_bytes = 48 * 4, .max_bytes = source_bytes.len });
+    try gpu.capture(sibling, source);
+    const view = try render.PixelView.init(&source_bytes, .{ .extent = .{ .width = 48, .height = 32 }, .stride_bytes = 48 * 4, .max_bytes = source_bytes.len, .format = .xrgb8888 });
+    const alpha = try render.PixelView.init(&.{ 0, 210, 250, 128, 33, 255 }, .{
+        .extent = .{ .width = 3, .height = 2 },
+        .stride_bytes = 3,
+        .max_bytes = 6,
+        .format = .alpha8,
+    });
+    const mask = try gpu.createTexture(alpha);
+    defer gpu.destroyTexture(mask) catch |err| std.debug.panic("direct mask retirement: {t}", .{err});
+    const items = [_]render.Mask{
+        .{ .source = .{ .x = 0, .y = 0, .width = 3, .height = 2 }, .x = -1, .y = 3, .tint = .{ .red = 255, .green = 80, .blue = 40 }, .opacity = 121 },
+        .{ .source = .{ .x = 1, .y = 0, .width = 2, .height = 2 }, .x = 1, .y = 3, .tint = .{ .red = 15, .green = 220, .blue = 70 } },
+    };
+    const invalid = [_]render.Mask{ items[0], .{ .source = .{ .x = 3, .y = 0, .width = 1, .height = 1 }, .x = 1, .y = 3, .tint = background } };
+    const sample: render.Sample = .{ .destination = .{ .x = -3, .y = -1, .width = 12, .height = 8 }, .source = .{ .x = 1, .y = 2, .width = 12, .height = 8 }, .filter = .nearest, .opacity = 177 };
+    var expected: [96 * 64 * 4]u8 = undefined;
+    const cpu = try render.Target.init(&expected, .{ .width_px = 96, .height_px = 64, .stride_bytes = 96 * 4, .max_bytes = expected.len });
+    try cpu.clear(background);
+    const cpu_canvas = try render.Canvas.root(cpu);
+    try cpu_canvas.drawImage(view, sample);
+    for (items) |item| {
+        try cpu_canvas.drawMask(alpha, .{
+            .source = item.source,
+            .destination = .{ .x = @floatFromInt(item.x), .y = @floatFromInt(item.y), .width = @floatFromInt(item.source.width), .height = @floatFromInt(item.source.height) },
+            .filter = .nearest,
+            .opacity = item.opacity,
+        }, item.tint);
+    }
+    const frame = try gpu.begin(first, null);
+    try frame.clear(background);
+    const canvas = try frame.canvas();
+    try canvas.drawTarget(sibling, sample);
+    try t.expectError(error.InvalidSourceRegion, canvas.drawTextureMasks(mask, &invalid));
+    try canvas.drawTextureMasks(mask, &items);
+    try t.expectEqual(@as(usize, 3), gpu.state().active.?.used);
+    try t.expectEqual(@as(usize, 0), gpu.state().active.?.coordinates);
+    try frame.end();
+    try gpu.capture(first, destination);
+    try t.expectEqualSlices(u8, &expected, destination.pixels);
 }

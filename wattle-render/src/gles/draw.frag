@@ -27,6 +27,21 @@ uvec4 bytesAt(ivec2 position, uint format) {
 }
 
 void main() {
+    // Rounded commands retain the original physical shape separately from
+    // its visible rectangle. The admitted radii and inset sides fit u16.
+    if ((parameters.y & 0x80000000u) != 0u) {
+        uvec4 params = uvec4(parameters.x & 65535u, parameters.x >> 16u,
+                            parameters.y & 65535u, (parameters.y >> 16u) & 16383u);
+        uint style = (parameters.y >> 30u) & 1u;
+        uint coverage = roundCoverage(ivec2(gl_FragCoord.xy), source_rect, params, style);
+        if (coverage == 0u || parameters.z == 0u) discard;
+        uint ink = parameters.w;
+        uvec3 rgb = uvec3(ink >> 16u, (ink >> 8u) & 255u, ink & 255u);
+        if (coverage != 64u || parameters.z != 255u)
+            rgb = roundBlend(priorBytes().rgb, rgb, coverage, parameters.z);
+        color = vec4(vec3(rgb) / 255.0, 1.0);
+        return;
+    }
     // The fourth flag marks a fill. Texture formats share Wattle's existing
     // XRGB, straight RGBA, coverage, premultiplied ARGB byte semantics.
     if ((parameters.y & 8u) != 0u) {
@@ -36,6 +51,10 @@ void main() {
     }
     uint format = parameters.y & 3u;
     uvec2 at = uvec2(ivec2(gl_FragCoord.xy) - rectangle.xy);
+    if ((parameters.y & 16u) != 0u) {
+        color = vec4(sourceOverNearest(bytesAt(ivec2(at), format), parameters.z, 0u)) / 255.0;
+        return;
+    }
     uvec2 value = uvec2(edge(parameters.x + at.x), edge(parameters.x + uint(rectangle.z) + at.y));
     uvec2 side = uvec2(source_rect.zw);
     if ((parameters.y & 4u) == 0u) {

@@ -115,6 +115,15 @@ pub const Sample = struct {
     opacity: u8 = 255,
 };
 
+/// One nearest, unscaled alpha crop. Destination size is the crop size.
+pub const Mask = struct {
+    source: Rect,
+    x: i32,
+    y: i32,
+    tint: Rgb,
+    opacity: u8 = 255,
+};
+
 /// Test whether two virtual address spans overlap; callers exclude distinct
 /// mappings of the same storage separately.
 pub fn spansOverlap(first: []const u8, second: []const u8) bool {

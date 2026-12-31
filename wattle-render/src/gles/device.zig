@@ -21,7 +21,7 @@ pub const Options = struct {
 /// One owned DRM/GBM/EGL context, serialized by its originating thread.
 pub const Device = struct {
     fd: i32 = -1,
-    identity: u64 = 0,
+    identity: render.dmabuf.DmaBufDevice = .{ .render = 0, .primary = null },
     thread: std.Thread.Id = 0,
     gbm: ?*gl.struct_gbm_device = null,
     display: gl.EGLDisplay = null,
@@ -42,7 +42,7 @@ pub const Device = struct {
         var self: Device = .{ .thread = std.Thread.getCurrentId(), .destination_read = options.destination_read };
         errdefer self.deinit();
         self.fd = try duplicate(options.render_fd);
-        self.identity = try deviceIdentity(self.fd);
+        self.identity.render = try deviceIdentity(self.fd);
         self.gbm = gl.gbm_create_device(self.fd) orelse return error.DeviceUnavailable;
         self.display = gl.eglGetPlatformDisplay(gl.EGL_PLATFORM_GBM_KHR, self.gbm, null) orelse return error.DeviceUnavailable;
         var major: gl.EGLint = 0;
@@ -51,6 +51,7 @@ pub const Device = struct {
         self.initialized = true;
         if (major < 1 or (major == 1 and minor < 5)) return error.ExtensionUnavailable;
         try self.admitDisplay();
+        try self.admitIdentity();
         try result.egl(gl.eglBindAPI(gl.EGL_OPENGL_ES_API));
         const attributes = [_]gl.EGLint{
             gl.EGL_RENDERABLE_TYPE, gl.EGL_OPENGL_ES3_BIT,
@@ -82,6 +83,28 @@ pub const Device = struct {
         self.create_sync = try result.extension(gl.PFNEGLCREATESYNCKHRPROC, "eglCreateSyncKHR");
         self.destroy_sync = try result.extension(gl.PFNEGLDESTROYSYNCKHRPROC, "eglDestroySyncKHR");
         self.duplicate_fence = try result.extension(gl.PFNEGLDUPNATIVEFENCEFDANDROIDPROC, "eglDupNativeFenceFDANDROID");
+    }
+
+    fn admitIdentity(self: *Device) Error!void {
+        const clients = std.mem.span(gl.eglQueryString(null, gl.EGL_EXTENSIONS) orelse return error.ExtensionUnavailable);
+        if (!result.hasExtension(clients, "EGL_EXT_device_query") and !result.hasExtension(clients, "EGL_EXT_device_base")) return;
+        const display_device = try result.extension(gl.PFNEGLQUERYDISPLAYATTRIBEXTPROC, "eglQueryDisplayAttribEXT");
+        const device_string = try result.extension(gl.PFNEGLQUERYDEVICESTRINGEXTPROC, "eglQueryDeviceStringEXT");
+        var attribute: gl.EGLAttrib = 0;
+        try result.egl(display_device.?(self.display, gl.EGL_DEVICE_EXT, &attribute));
+        if (attribute == 0) return error.DeviceUnavailable;
+        // zig-audit: acknowledge ptr_from_int
+        // reason: EGL returns this exact opaque EGLDeviceEXT through EGLAttrib.
+        const selected: gl.EGLDeviceEXT = @ptrFromInt(@as(usize, @bitCast(attribute)));
+        const extensions = std.mem.span(device_string.?(selected, gl.EGL_EXTENSIONS) orelse return error.ExtensionUnavailable);
+        if (result.hasExtension(extensions, "EGL_EXT_device_drm_render_node")) {
+            const path = device_string.?(selected, gl.EGL_DRM_RENDER_NODE_FILE_EXT) orelse return error.DeviceUnavailable;
+            if (try nodeIdentity(path, true) != self.identity.render) return error.DeviceUnavailable;
+        }
+        if (result.hasExtension(extensions, "EGL_EXT_device_drm")) {
+            const path = device_string.?(selected, gl.EGL_DRM_DEVICE_FILE_EXT) orelse return error.DeviceUnavailable;
+            self.identity.primary = try nodeIdentity(path, false);
+        }
     }
 
     fn admitContext(self: *Device) Error!void {
@@ -188,6 +211,14 @@ fn deviceIdentity(fd: i32) Error!u64 {
     const rc = linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true }, &info);
     if (linux.errno(rc) != .SUCCESS or !info.mask.TYPE or !linux.S.ISCHR(info.mode)) return error.DeviceUnavailable;
     if (info.rdev_major != 226 or info.rdev_minor < 128) return error.DeviceUnavailable;
+    return render.dmabuf.deviceNumber(info.rdev_major, info.rdev_minor);
+}
+
+fn nodeIdentity(path: [*:0]const u8, render_node: bool) Error!u64 {
+    var info: linux.Statx = undefined;
+    const rc = linux.statx(linux.AT.FDCWD, path, 0, .{ .TYPE = true }, &info);
+    if (linux.errno(rc) != .SUCCESS or !info.mask.TYPE or !linux.S.ISCHR(info.mode)) return error.DeviceUnavailable;
+    if (info.rdev_major != 226 or (info.rdev_minor >= 128) != render_node) return error.DeviceUnavailable;
     return render.dmabuf.deviceNumber(info.rdev_major, info.rdev_minor);
 }
 

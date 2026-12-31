@@ -1,6 +1,6 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-#include "rounded.glsl"
+#include "../../shaders/rounded.glsl"
 layout(input_attachment_index=0,set=1,binding=1) uniform subpassInput prior_image;
 layout(push_constant) uniform Mapping {
     ivec4 bounds;

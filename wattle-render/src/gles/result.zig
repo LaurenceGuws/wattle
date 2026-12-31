@@ -21,6 +21,7 @@ pub const Error = render.Error || std.mem.Allocator.Error || error{
     GpuTimeout,
     GpuBusy,
     TargetLimit,
+    TargetActive,
     StaleExport,
     ExportBusy,
     ImageUnavailable,
