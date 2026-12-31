@@ -257,6 +257,12 @@ inset borders, and sample retained XRGB, straight RGBA, alpha8 and
 premultiplied ARGB with exact nearest/linear mapping. Completed sibling
 targets can be sampled while the frame owns the renderer. One-to-one
 nearest samples and bounded atlas mask batches use direct texel coordinates.
+At unit viewport scale, integral nearest destinations up to 4096 pixels
+per side use the exact integer pixel-centre quotient for scaled samples.
+Original destination spans and clipped offsets stay in the instance;
+fractional geometry, larger destinations and linear filtering retain the
+shared Q16 coordinate table. Atlas runs validate the unit viewport once
+and clip each contained source crop in integer geometry.
 For texture-barrier feedback, eight-pixel tiles track the highest prior
 dependency layer. Overlapping operations retain their per-pixel order;
 disjoint operations in each layer group by source texture before submission.

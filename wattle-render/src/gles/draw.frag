@@ -55,6 +55,15 @@ void main() {
         color = vec4(sourceOverNearest(bytesAt(ivec2(at), format), parameters.z, 0u)) / 255.0;
         return;
     }
+    // Bounded integral nearest sampling uses the original destination,
+    // not the clipped rectangle, and the same Q16 nearest texel result.
+    if ((parameters.y & 32u) != 0u) {
+        uvec2 span = uvec2(parameters.x & 65535u, parameters.x >> 16u);
+        uvec2 offset = uvec2((parameters.y >> 6u) & 4095u, (parameters.y >> 18u) & 4095u);
+        uvec2 nearest = ((2u * (at + offset) + 1u) * uvec2(source_rect.zw)) / (2u * span);
+        color = vec4(sourceOverNearest(bytesAt(ivec2(nearest), format), parameters.z, 0u)) / 255.0;
+        return;
+    }
     uvec2 value = uvec2(edge(parameters.x + at.x), edge(parameters.x + uint(rectangle.z) + at.y));
     uvec2 side = uvec2(source_rect.zw);
     if ((parameters.y & 4u) == 0u) {

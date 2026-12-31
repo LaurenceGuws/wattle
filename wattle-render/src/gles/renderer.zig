@@ -10,6 +10,8 @@ const pipeline = @import("pipeline.zig");
 const command = @import("commands.zig");
 const result = @import("result.zig");
 
+const scaled_nearest_side_limit: u32 = 4096;
+
 /// Explicit renderer operation failures.
 pub const Error = result.Error;
 /// Borrowed render-node admission and exact destination read selection.
@@ -719,6 +721,24 @@ pub const Canvas = struct {
             active.coordinates = coordinates;
         }
         const source: SampleSource = .{ .name = resource.name, .extent = resource.extent, .format = resource.format };
+        const mapping = self.geometry();
+        const vp = mapping.viewport;
+        if (vp.logical.width == vp.physical.width and vp.logical.height == vp.physical.height) {
+            if (items.len == 0) return;
+            const entry = try impl.lookup(active.target);
+            try mapping.validate(entry.image.info.extent);
+            for (items) |item| {
+                const crop = try source.extent.crop(item.source);
+                const local: render.Rect = .{ .x = item.x, .y = item.y, .width = crop.width, .height = crop.height };
+                const absolute = try local.translated(mapping.bounds);
+                const clipped = absolute.intersect(mapping.clip orelse continue) orelse continue;
+                if (item.opacity == 0) continue;
+                if (active.used == impl.commands.len) return error.CommandBudget;
+                const visible = try clipped.translated(vp.physical);
+                appendDirect(impl, source, visible, directCrop(crop, absolute, clipped), item.opacity, item.tint);
+            }
+            return;
+        }
         for (items) |item| {
             try self.appendSample(impl, source, .{
                 .source = item.source,
@@ -731,6 +751,32 @@ pub const Canvas = struct {
 
     const SampleSource = struct { name: gl.GLuint, extent: render.Extent, format: render.PixelFormat };
 
+    fn directCrop(crop: render.Rect, original: render.Rect, visible: render.Rect) render.Rect {
+        std.debug.assert(crop.width == original.width and crop.height == original.height);
+        std.debug.assert(original.containsRect(visible));
+        const clipped: render.Rect = .{
+            .x = @intCast(@as(i64, crop.x) + visible.x - original.x),
+            .y = @intCast(@as(i64, crop.y) + visible.y - original.y),
+            .width = visible.width,
+            .height = visible.height,
+        };
+        std.debug.assert(crop.containsRect(clipped));
+        return clipped;
+    }
+
+    fn appendDirect(impl: *State, source: SampleSource, visible: render.Rect, crop: render.Rect, opacity: u8, tint: render.Rgb) void {
+        const active = &impl.active.?;
+        std.debug.assert(active.used < impl.commands.len and opacity != 0);
+        std.debug.assert(visible.width == crop.width and visible.height == crop.height);
+        impl.commands[active.used] = .{
+            .visible = rectangle(visible),
+            .crop = rectangle(crop),
+            .metadata = .{ 0, texture.sampleCode(source.format) | 16, opacity, tint.word() },
+            .texture = source.name,
+        };
+        active.used += 1;
+    }
+
     fn appendSample(self: Canvas, impl: *State, source: SampleSource, options: render.Sample, tint: render.Rgb) Error!void {
         const active = &impl.active.?;
         const entry = try impl.lookup(active.target);
@@ -741,18 +787,29 @@ pub const Canvas = struct {
         const visible = projection.visible;
         if (options.filter == .nearest) if (projection.integral) |physical| {
             if (physical.width == crop.width and physical.height == crop.height) {
-                // A unit-scale nearest sample is a direct clipped texel read.
-                const clipped: render.Rect = .{
-                    .x = @intCast(@as(i64, crop.x) + visible.x - physical.x),
-                    .y = @intCast(@as(i64, crop.y) + visible.y - physical.y),
-                    .width = visible.width,
-                    .height = visible.height,
-                };
-                std.debug.assert(crop.containsRect(clipped));
+                appendDirect(impl, source, visible, directCrop(crop, physical, visible), options.opacity, tint);
+                return;
+            }
+            if (physical.width <= scaled_nearest_side_limit and physical.height <= scaled_nearest_side_limit) {
+                // Integral unit-scale spans <=4096 cannot cross a nearest
+                // texel boundary during Q16 rounding. The shader divides
+                // the exact integer centre numerator by twice the span.
+                std.debug.assert(crop.width <= scaled_nearest_side_limit and crop.height <= scaled_nearest_side_limit);
+                std.debug.assert(physical.containsRect(visible));
+                const offset_x: u32 = @intCast(@as(i64, visible.x) - physical.x);
+                const offset_y: u32 = @intCast(@as(i64, visible.y) - physical.y);
+                std.debug.assert(offset_x < scaled_nearest_side_limit and offset_y < scaled_nearest_side_limit);
+                // The two 12-bit clipped offsets occupy bits 6..29 of
+                // the sampling flags. The original spans occupy two u16s.
                 impl.commands[active.used] = .{
                     .visible = rectangle(visible),
-                    .crop = rectangle(clipped),
-                    .metadata = .{ 0, texture.sampleCode(source.format) | 16, options.opacity, tint.word() },
+                    .crop = rectangle(crop),
+                    .metadata = .{
+                        physical.width | (physical.height << 16),
+                        texture.sampleCode(source.format) | 32 | (offset_x << 6) | (offset_y << 18),
+                        options.opacity,
+                        tint.word(),
+                    },
                     .texture = source.name,
                 };
                 active.used += 1;
@@ -789,6 +846,46 @@ test {
     // zig-audit: acknowledge discard
     // reason: Include the exact extension matching proof.
     _ = result;
+}
+
+test "bounded integer nearest selects the shared Q16 texel" {
+    const t = std.testing;
+    // For a span of at most 4096 the next integer texel is at least
+    // 1/8192 away unless the centre lies exactly on the boundary.
+    // Q16 rounds by at most 1/131072, with binary64 error far smaller.
+    for (1..129) |span| {
+        for (1..129) |source| {
+            const axis: render.sampling_mapping.Axis = .{
+                .logical_extent = 4096,
+                .physical_extent = 4096,
+                .destination_origin = 17,
+                .destination_span = @floatFromInt(span),
+                .source_extent = @intCast(source),
+            };
+            for (0..span) |offset| {
+                const nearest = ((2 * offset + 1) * source) / (2 * span);
+                try t.expectEqual(@as(u64, nearest), axis.coordinate(@intCast(17 + offset)) >> 16);
+            }
+        }
+    }
+    var prng = std.Random.DefaultPrng.init(0xa77e128);
+    const random = prng.random();
+    for (0..65536) |_| {
+        const span = random.intRangeAtMost(u32, 1, scaled_nearest_side_limit);
+        const source = random.intRangeAtMost(u32, 1, scaled_nearest_side_limit);
+        const offset = random.uintLessThan(u32, span);
+        const pixel = random.uintLessThan(u32, scaled_nearest_side_limit);
+        const origin = @as(i64, pixel) - offset;
+        const axis: render.sampling_mapping.Axis = .{
+            .logical_extent = 4096,
+            .physical_extent = 4096,
+            .destination_origin = @floatFromInt(origin),
+            .destination_span = @floatFromInt(span),
+            .source_extent = source,
+        };
+        const nearest = ((2 * offset + 1) * source) / (2 * span);
+        try t.expectEqual(@as(u64, nearest), axis.coordinate(pixel) >> 16);
+    }
 }
 
 fn testOptions(fd: i32, read: DestinationRead) Options {
@@ -1066,12 +1163,23 @@ fn proveDirectSamples(gpu: *Renderer, first: TargetId, sibling: TargetId, destin
     });
     const mask = try gpu.createTexture(alpha);
     defer gpu.destroyTexture(mask) catch |err| std.debug.panic("direct mask retirement: {t}", .{err});
+    const rgba = try render.PixelView.init(&.{
+        14,  70,  180, 255, 251, 30,  5,  91,  122, 9,  211, 0,
+        218, 120, 33,  177, 3,   242, 83, 255, 98,  12, 153, 63,
+    }, .{ .extent = .{ .width = 3, .height = 2 }, .stride_bytes = 12, .max_bytes = 24, .format = .rgba8 });
+    const color_texture = try gpu.createTexture(rgba);
+    defer gpu.destroyTexture(color_texture) catch |err| std.debug.panic("direct color retirement: {t}", .{err});
     const items = [_]render.Mask{
         .{ .source = .{ .x = 0, .y = 0, .width = 3, .height = 2 }, .x = -1, .y = 3, .tint = .{ .red = 255, .green = 80, .blue = 40 }, .opacity = 121 },
         .{ .source = .{ .x = 1, .y = 0, .width = 2, .height = 2 }, .x = 1, .y = 3, .tint = .{ .red = 15, .green = 220, .blue = 70 } },
     };
-    const invalid = [_]render.Mask{ items[0], .{ .source = .{ .x = 3, .y = 0, .width = 1, .height = 1 }, .x = 1, .y = 3, .tint = background } };
+    const invalid = [_]render.Mask{ items[0], .{ .source = .{ .x = 3, .y = 0, .width = 1, .height = 1 }, .x = 999, .y = 3, .tint = background, .opacity = 0 } };
     const sample: render.Sample = .{ .destination = .{ .x = -3, .y = -1, .width = 12, .height = 8 }, .source = .{ .x = 1, .y = 2, .width = 12, .height = 8 }, .filter = .nearest, .opacity = 177 };
+    const enlarged: render.Sample = .{ .destination = .{ .x = -5, .y = 12, .width = 17, .height = 9 }, .source = .{ .x = 1, .y = 0, .width = 2, .height = 2 }, .filter = .nearest, .opacity = 193 };
+    const reduced: render.Sample = .{ .destination = .{ .x = 89, .y = 57, .width = 13, .height = 9 }, .source = .{ .x = 2, .y = 3, .width = 31, .height = 25 }, .filter = .nearest };
+    const far: render.Sample = .{ .destination = .{ .x = -4094, .y = -4094, .width = 4096, .height = 4096 }, .filter = .nearest };
+    const scaled_mask: render.Sample = .{ .destination = .{ .x = 7, .y = 5, .width = 11, .height = 5 }, .filter = .nearest, .opacity = 163 };
+    const wide: render.Sample = .{ .destination = .{ .x = -4095, .y = 1, .width = 4097, .height = 5 }, .filter = .nearest };
     var expected: [96 * 64 * 4]u8 = undefined;
     const cpu = try render.Target.init(&expected, .{ .width_px = 96, .height_px = 64, .stride_bytes = 96 * 4, .max_bytes = expected.len });
     try cpu.clear(background);
@@ -1085,6 +1193,11 @@ fn proveDirectSamples(gpu: *Renderer, first: TargetId, sibling: TargetId, destin
             .opacity = item.opacity,
         }, item.tint);
     }
+    try cpu_canvas.drawImage(rgba, enlarged);
+    try cpu_canvas.drawImage(view, reduced);
+    try cpu_canvas.drawImage(view, far);
+    try cpu_canvas.drawMask(alpha, scaled_mask, background);
+    try cpu_canvas.drawImage(view, wide);
     const frame = try gpu.begin(first, null);
     try frame.clear(background);
     const canvas = try frame.canvas();
@@ -1093,7 +1206,45 @@ fn proveDirectSamples(gpu: *Renderer, first: TargetId, sibling: TargetId, destin
     try canvas.drawTextureMasks(mask, &items);
     try t.expectEqual(@as(usize, 3), gpu.state().active.?.used);
     try t.expectEqual(@as(usize, 0), gpu.state().active.?.coordinates);
+    try canvas.drawTexture(color_texture, enlarged);
+    try canvas.drawTarget(sibling, reduced);
+    try canvas.drawTarget(sibling, far);
+    try canvas.drawTextureMask(mask, scaled_mask, background);
+    try t.expectEqual(@as(usize, 7), gpu.state().active.?.used);
+    try t.expectEqual(@as(usize, 0), gpu.state().active.?.coordinates);
+    // The first mask fits; the second must roll the entire run back.
+    try t.expectError(error.CommandBudget, canvas.drawTextureMasks(mask, &items));
+    try t.expectEqual(@as(usize, 7), gpu.state().active.?.used);
+    try t.expectEqual(@as(usize, 0), gpu.state().active.?.coordinates);
+    try canvas.drawTarget(sibling, wide);
+    try t.expectEqual(@as(usize, 8), gpu.state().active.?.used);
+    try t.expectEqual(@as(usize, 7), gpu.state().active.?.coordinates);
     try frame.end();
+    try gpu.capture(first, destination);
+    try t.expectEqualSlices(u8, &expected, destination.pixels);
+
+    // Non-unit viewports continue to use the common mapped geometry.
+    const viewport = try render.Viewport.fitExtent(.{ .width = 96, .height = 64 }, .{ .width = 48, .height = 36 });
+    try cpu.clear(background);
+    const mapped_cpu = try render.Canvas.rootMapped(cpu, viewport);
+    for (items) |item| {
+        try mapped_cpu.drawMask(alpha, .{
+            .source = item.source,
+            .destination = .{ .x = @floatFromInt(item.x), .y = @floatFromInt(item.y), .width = @floatFromInt(item.source.width), .height = @floatFromInt(item.source.height) },
+            .filter = .nearest,
+            .opacity = item.opacity,
+        }, item.tint);
+    }
+    const mapped_frame = try gpu.begin(first, viewport);
+    try mapped_frame.clear(background);
+    const mapped = try mapped_frame.canvas();
+    try t.expectError(error.InvalidSourceRegion, mapped.drawTextureMasks(mask, &invalid));
+    try t.expectEqual(@as(usize, 0), gpu.state().active.?.used);
+    try t.expectEqual(@as(usize, 0), gpu.state().active.?.coordinates);
+    try mapped.drawTextureMasks(mask, &items);
+    try t.expectEqual(@as(usize, 2), gpu.state().active.?.used);
+    try t.expect(gpu.state().active.?.coordinates > 0);
+    try mapped_frame.end();
     try gpu.capture(first, destination);
     try t.expectEqualSlices(u8, &expected, destination.pixels);
 }
