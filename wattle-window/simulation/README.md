@@ -55,19 +55,37 @@ python simulation/controller/suite.py \
   --profile full
 ```
 
-`full`: seven scenarios in both transports and dedicated/combined
-selections (28 runs), plus mixed. `cpu`: topology, immutable and mixed
+`full`: topology, immutable, input with compose, cursor shape, cursor
+SHM, IME and independent provider feedback (using the IME scenario) in
+both transports and dedicated/combined selections (28 runs), plus mixed.
+Activation and popup are separate witnesses. `cpu`: topology, immutable and mixed
 on CPU-only builds. `immutable`: four CPU-only immutable lanes.
 `ime-ab --repeats 3`: three balanced pairs per selection with exact editor
 receipts. The controller owns independent raster/editor oracles. Immutable
 covers repeated replacement while fullscreen-occluded, reveal, density,
 output retirement/replug and exact backing/FD retirement.
 
-For the input-enabled popup witness, run `controller/popup_live.py`
-with the same fixture environment, `--binary`, `--out`, and (for an
-`all` binary) `--backend native|libwayland`. It checks actual popup
-pixels and pointer clicks before and after reposition, then checks
-that only the popup disappears.
+To rerun only the input-enabled popup witness, from `wattle-window/`
+use the same frozen fixture identities and an unused evidence directory:
+
+```sh
+WATTLE_SIM_FIXTURE_ROOT=/path/to/frozen-fixtures \
+WATTLE_SIM_FIXTURE_MANIFEST=/path/to/fixture-hashes.sha256 \
+WATTLE_SIM_SCRATCH=/path/to/short-owned-scratch \
+PYTHONDONTWRITEBYTECODE=1 \
+python simulation/controller/popup_live.py \
+  --binary zig-out/bin/wattle-sim \
+  --backend native \
+  --out /path/to/new-evidence
+```
+
+For the combined binary select `native` or `libwayland` explicitly;
+for a dedicated binary omit `--backend`. The popup witness checks
+actual popup pixels and pointer clicks before and after reposition, then
+checks that only the popup disappears. The individual controllers in
+`simulation/controller/` accept the same fixture environment; the
+`SCENARIOS` table in `suite.py` records each suite case's controller
+and additional arguments for an exact rerun.
 
 The shared reactor services one display or a Zig/libwayland pair,
 alongside unrelated readiness and absolute deadlines. Retire every C preparation before unrelated work;
