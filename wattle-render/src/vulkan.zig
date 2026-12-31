@@ -2059,6 +2059,7 @@ const Tiles = struct {
     upload: []u8 = &.{},
     centres: []f64 = &.{},
     centre_keys: [2]?CentreKey = @splat(null),
+    sampled_images: u32 = 0,
     sampler: vk.VkSampler = null,
     set_layout: vk.VkDescriptorSetLayout = null,
     pool: vk.VkDescriptorPool = null,
@@ -2101,15 +2102,17 @@ const Tiles = struct {
             count * 3 + @min(max_links, count *| options.max_commands));
     }
 
-    fn init(allocator: std.mem.Allocator, device: *const Device, image: vk.VkImageView, transfer: Transfer, words: usize, upload_bytes: usize, rounded_geometry: bool) Error!Tiles {
+    fn init(allocator: std.mem.Allocator, device: *const Device, image: vk.VkImageView, transfer: Transfer, words: usize, upload_bytes: usize, sampled_images: u32, rounded_geometry: bool) Error!Tiles {
+        std.debug.assert(sampled_images > 0);
+        std.debug.assert(sampled_images <= image_slots);
         const limits = device.properties.limits;
-        if (limits.maxPerStageDescriptorSamplers < image_slots or limits.maxPerStageDescriptorSampledImages < image_slots or
-            limits.maxDescriptorSetSamplers < image_slots or limits.maxDescriptorSetSampledImages < image_slots or
-            limits.maxPerStageResources < image_slots + 2 or limits.maxComputeWorkGroupInvocations < local_width * side or
+        if (limits.maxPerStageDescriptorSamplers < sampled_images or limits.maxPerStageDescriptorSampledImages < sampled_images or
+            limits.maxDescriptorSetSamplers < sampled_images or limits.maxDescriptorSetSampledImages < sampled_images or
+            limits.maxPerStageResources < sampled_images + 2 or limits.maxComputeWorkGroupInvocations < local_width * side or
             limits.maxComputeWorkGroupSize[0] < local_width or limits.maxComputeWorkGroupSize[1] < side or
             transfer.capacity > limits.maxStorageBufferRange) return error.DeviceUnavailable;
         const logical = device.logical;
-        var self: Tiles = .{};
+        var self: Tiles = .{ .sampled_images = sampled_images };
         errdefer self.deinit(allocator, logical);
         self.work = try allocator.alloc(u32, words);
         if (upload_bytes != 0) self.upload = try allocator.alloc(u8, upload_bytes);
@@ -2125,7 +2128,7 @@ const Tiles = struct {
         };
         try checked(vk.vkCreateSampler(logical, &sampler_info, null, &self.sampler));
         const bindings = [_]vk.VkDescriptorSetLayoutBinding{
-            .{ .binding = 0, .descriptorType = vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = image_slots, .stageFlags = vk.VK_SHADER_STAGE_COMPUTE_BIT },
+            .{ .binding = 0, .descriptorType = vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = sampled_images, .stageFlags = vk.VK_SHADER_STAGE_COMPUTE_BIT },
             .{ .binding = 1, .descriptorType = vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 1, .stageFlags = vk.VK_SHADER_STAGE_COMPUTE_BIT },
             .{ .binding = 2, .descriptorType = vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = vk.VK_SHADER_STAGE_COMPUTE_BIT },
         };
@@ -2145,7 +2148,7 @@ const Tiles = struct {
         };
         try checked(vk.vkCreateDescriptorSetLayout(logical, &set_info, null, &self.set_layout));
         const sizes = [_]vk.VkDescriptorPoolSize{
-            .{ .type = vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = image_slots },
+            .{ .type = vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = sampled_images },
             .{ .type = vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 1 },
             .{ .type = vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1 },
         };
@@ -2172,16 +2175,18 @@ const Tiles = struct {
             .pPushConstantRanges = &range,
         };
         try checked(vk.vkCreatePipelineLayout(logical, &layout_info, null, &self.layout));
-        self.pipeline = try createPipeline(logical, self.layout, @embedFile("tile.comp.spv"));
-        if (rounded_geometry) self.rounded_pipeline = try createPipeline(logical, self.layout, @embedFile("tile-rounded.comp.spv"));
+        self.pipeline = try createPipeline(logical, self.layout, sampled_images, @embedFile("tile.comp.spv"));
+        if (rounded_geometry) self.rounded_pipeline = try createPipeline(logical, self.layout, sampled_images, @embedFile("tile-rounded.comp.spv"));
         self.bindTarget(logical, image, transfer);
         return self;
     }
 
-    fn createPipeline(device: vk.VkDevice, layout: vk.VkPipelineLayout, comptime bytes: []const u8) Error!vk.VkPipeline {
+    fn createPipeline(device: vk.VkDevice, layout: vk.VkPipelineLayout, sampled_images: u32, comptime bytes: []const u8) Error!vk.VkPipeline {
         const shader = try Sampling.createShader(device, bytes);
         defer vk.vkDestroyShaderModule(device, shader, null);
-        const info: vk.VkComputePipelineCreateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .stage = .{ .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = vk.VK_SHADER_STAGE_COMPUTE_BIT, .module = shader, .pName = "main" }, .layout = layout, .basePipelineIndex = -1 };
+        const entry: vk.VkSpecializationMapEntry = .{ .constantID = 0, .offset = 0, .size = @sizeOf(u32) };
+        const specialization: vk.VkSpecializationInfo = .{ .mapEntryCount = 1, .pMapEntries = &entry, .dataSize = @sizeOf(u32), .pData = &sampled_images };
+        const info: vk.VkComputePipelineCreateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .stage = .{ .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = vk.VK_SHADER_STAGE_COMPUTE_BIT, .module = shader, .pName = "main", .pSpecializationInfo = &specialization }, .layout = layout, .basePipelineIndex = -1 };
         var pipeline: vk.VkPipeline = null;
         checked(vk.vkCreateComputePipelines(device, null, 1, &info, null, &pipeline)) catch |err| {
             if (pipeline != null) vk.vkDestroyPipeline(device, pipeline, null);
@@ -2201,6 +2206,7 @@ const Tiles = struct {
     }
 
     fn bindTexture(self: *const Tiles, device: vk.VkDevice, slot: u32, view: vk.VkImageView) void {
+        std.debug.assert(slot < self.sampled_images);
         const source: vk.VkDescriptorImageInfo = .{ .sampler = self.sampler, .imageView = view, .imageLayout = vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
         const write: vk.VkWriteDescriptorSet = .{
             .sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -3363,7 +3369,8 @@ pub const Offscreen = opaque {
         impl.transfer_limit = transfer_limit;
         impl.transfer = try Transfer.init(&impl.device, transfer_bytes, initial_budget - impl.target().image.bytes, mapping_bytes != 0 or options.compute_tiles);
         if (compute_enabled and options.compute_tiles) {
-            impl.tiles = try Tiles.init(allocator, &impl.device, impl.target().image.view, impl.transfer, tile_bytes / 4, options.overlap_upload_bytes, options.rounded_geometry);
+            const sampled_images = @max(1, options.max_textures + if (options.sample_targets) options.max_targets else 0);
+            impl.tiles = try Tiles.init(allocator, &impl.device, impl.target().image.view, impl.transfer, tile_bytes / 4, options.overlap_upload_bytes, sampled_images, options.rounded_geometry);
             if (axis_capacity != 0) impl.tiles.centres = try allocator.alloc(f64, 2 * 4096);
         } else if (options.max_textures != 0 or options.rounded_geometry) {
             impl.sampling = try Sampling.init(impl.device.logical, impl.pass, options.max_textures, options.composite, mapping_bytes != 0, options.rounded_geometry, if (options.dmabuf) |config| config.max_imports != 0 else false);
@@ -4243,7 +4250,7 @@ pub const Offscreen = opaque {
         };
         errdefer entry.deinit(impl.device.logical, impl.pool);
         if (compute_enabled and writer == .compute and impl.tiles.export_pipeline == null) {
-            impl.tiles.export_pipeline = Tiles.createPipeline(impl.device.logical, impl.tiles.layout, @embedFile("tile-export.comp.spv")) catch |err| {
+            impl.tiles.export_pipeline = Tiles.createPipeline(impl.device.logical, impl.tiles.layout, impl.tiles.sampled_images, @embedFile("tile-export.comp.spv")) catch |err| {
                 if (err == error.DeviceLost) impl.failed = true;
                 return err;
             };
@@ -4998,6 +5005,43 @@ pub const Recording = struct {
         if (destination) |entry| entry.releaseRender(impl.command, impl.device.family);
     }
 };
+
+test "compute descriptor admission uses exact admitted image capacity" {
+    if (comptime !compute_enabled or !@import("executor_selection").hardware_tests) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var options: Options = .{
+        .extent = .{ .width = 8, .height = 8 },
+        .max_targets = 3,
+        .max_textures = 2,
+        .max_texture_bytes = 4,
+        .max_commands = 4,
+        .mapping_coordinates = 32,
+        .composite = true,
+        .compute_tiles = true,
+        .max_allocation_bytes = 1024 * 1024,
+    };
+    const ordinary = try Offscreen.init(allocator, options);
+    defer ordinary.deinit() catch |err| std.debug.panic("ordinary descriptor retirement: {t}", .{err});
+    try std.testing.expectEqual(@as(u32, 2), ordinary.state().tiles.sampled_images);
+    options.sample_targets = true;
+    const sampled = try Offscreen.init(allocator, options);
+    defer sampled.deinit() catch |err| std.debug.panic("sampled descriptor retirement: {t}", .{err});
+    const impl = sampled.state();
+    try std.testing.expectEqual(@as(u32, 5), impl.tiles.sampled_images);
+
+    // Borrow the actual device handles with deliberately narrowed reported
+    // descriptor ceilings. The real layout/pipeline must fit that admission.
+    var narrow = impl.device;
+    narrow.properties.limits.maxPerStageDescriptorSamplers = 5;
+    narrow.properties.limits.maxPerStageDescriptorSampledImages = 5;
+    narrow.properties.limits.maxDescriptorSetSamplers = 5;
+    narrow.properties.limits.maxDescriptorSetSampledImages = 5;
+    narrow.properties.limits.maxPerStageResources = 7;
+    var exact = try Tiles.init(allocator, &narrow, impl.target().image.view, impl.transfer, impl.tiles.work.len, 0, 5, false);
+    defer exact.deinit(allocator, narrow.logical);
+    try std.testing.expectEqual(@as(u32, 5), exact.sampled_images);
+    try std.testing.expectError(error.DeviceUnavailable, Tiles.init(allocator, &narrow, impl.target().image.view, impl.transfer, impl.tiles.work.len, 0, 6, false));
+}
 
 test "shared texture memory exact first fit against byte occupancy" {
     const capacity = 97;

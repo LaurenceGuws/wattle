@@ -277,7 +277,10 @@ grows to admitted demand, bounded by the largest of the target, per-texture
 payload limit, explicit transfer reservation, and coordinate or compute
 work plus the selected upload reservations. Each texture owns an
 independent image; raster uses a descriptor set per texture, compute a
-shared bounded sampled-image array. The device, pipeline, sampler,
+shared bounded sampled-image array. The compute layout, descriptor pool
+and shader array use the owner's admitted texture and sampled-target
+slots, with one unused slot for fill-only owners and an overall limit of
+512. The device, pipeline, sampler,
 descriptor pool and transfer buffer are shared. The transfer allocation prefers
 a host-visible, host-coherent, host-cached memory type admitted by the actual
 buffer requirements, with the existing coherent host-visible fallback when
