@@ -126,6 +126,13 @@ selects a rounded-capable pipeline only for lists containing such
 operations. Ordinary lists retain the existing compute shader.
 Clear/preserve reset list admission; rounded commands use the same
 frame lease, clipping, submission and retained-target ownership.
+Physical Vulkan raster composite samples accept an optional `rounded_clip`.
+Pass the original physical bounds and circular radius, not the scissored
+rectangle. The rectangular clip intersects it without remapping the source.
+The 8×8 coverage grid scales byte opacity (nearest, ties up) before source-over.
+This clips a single texture, not a group of overlapping samples. No extra
+draw or target is needed. Compute and opaque pipelines do not support it.
+
 No implicit fallback, application style or retained widget is added.
 
 ## Transparent raster preparation

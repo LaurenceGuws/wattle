@@ -22,6 +22,8 @@ layout(push_constant) uniform Mapping {
     uint source_format;
     uint opacity;
     uint tint;
+    ivec4 clip_bounds;
+    uint clip_radius;
 #endif
 } mapping;
 layout(location = 0) out vec4 pixel;
@@ -66,7 +68,18 @@ uvec4 priorBytes() {
 
 #endif
 
+#ifdef WATTLE_COMPOSITE
+#include "../../shaders/rounded.glsl"
+#endif
+
 void main() {
+#ifdef WATTLE_COMPOSITE
+    uint opacity = mapping.opacity;
+    if (mapping.clip_radius != 0u) {
+        uint coverage = roundFill(ivec2(gl_FragCoord.xy), mapping.clip_bounds, uvec2(mapping.clip_radius), 0u);
+        opacity = (opacity * coverage + 32u) / 64u;
+    }
+#endif
 #ifdef WATTLE_MAPPED
     if (gl_HelperInvocation) return;
 #endif
@@ -95,7 +108,7 @@ void main() {
     }
     if (!linear) {
 #ifdef WATTLE_COMPOSITE
-        pixel = vec4(sourceOverNearest(bytesAt(ivec2(nearest)), mapping.opacity, alpha_target)) / 255.0;
+        pixel = vec4(sourceOverNearest(bytesAt(ivec2(nearest)), opacity, alpha_target)) / 255.0;
 #else
         vec3 rgb = vec3(bytesAt(ivec2(nearest))) / 255.0;
         pixel = vec4(rgb, 0.0);
@@ -120,7 +133,7 @@ void main() {
     Channels low = top_lo + bottom_lo;
     Channels high = top_hi + bottom_hi + Channels(lessThan(low, top_lo));
 #ifdef WATTLE_COMPOSITE
-    pixel = vec4(sourceOver(high, low, mapping.opacity, alpha_target)) / 255.0;
+    pixel = vec4(sourceOver(high, low, opacity, alpha_target)) / 255.0;
 #else
     high += low >> 31u;
     pixel = vec4(vec3(high) / 255.0, 0.0);

@@ -11,6 +11,8 @@ pub const Mapping = extern struct {
     source_format: u32,
     opacity: u32,
     tint: u32,
+    clip_bounds: [4]i32 = @splat(0),
+    clip_radius: u32 = 0,
 };
 /// Mapping prefix used by the opaque raster pipeline.
 pub const opaque_mapping_bytes = @offsetOf(Mapping, "source_format");
@@ -23,7 +25,9 @@ comptime {
     std.debug.assert(opaque_mapping_bytes == 36);
     std.debug.assert(@offsetOf(Mapping, "opacity") == 40);
     std.debug.assert(@offsetOf(Mapping, "tint") == 44);
-    std.debug.assert(@sizeOf(Mapping) == 48);
+    std.debug.assert(@offsetOf(Mapping, "clip_bounds") == 48);
+    std.debug.assert(@offsetOf(Mapping, "clip_radius") == 64);
+    std.debug.assert(@sizeOf(Mapping) == 68);
 }
 
 // These records never leave the owning State. Admission resolves identity,
@@ -45,7 +49,7 @@ pub const PreparedSample = struct {
     mapping: Mapping,
 };
 comptime {
-    std.debug.assert(@sizeOf(Prepared) == 72);
+    std.debug.assert(@sizeOf(Prepared) == 92);
 }
 /// Shared Q16 axis reservation for one mapped operation.
 pub const MappedAxes = struct {

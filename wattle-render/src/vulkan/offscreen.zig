@@ -388,6 +388,9 @@ pub const Sample = struct {
     transform: SourceTransform = .normal,
     destination: Destination,
     clip: ?render.Rect = null,
+    /// Raster composite only. Full physical bounds before scissoring; radius
+    /// clamps to half the shorter side. Coverage scales this sample's opacity.
+    rounded_clip: ?struct { bounds: render.Rect, radius: u32 } = null,
     filter: render.Filter = .nearest,
     opacity: u8 = 255,
     /// Tint for alpha8 coverage; ignored by colour textures.
@@ -1558,10 +1561,27 @@ const State = struct {
                 }
             },
         }
+        if (kind == .texture) {
+            if (sample.rounded_clip) |clip| {
+                if (!self.options.composite) return error.CompositeUnavailable;
+                if (self.options.compute_tiles) return error.BackendUnavailable;
+                try clip.bounds.validate();
+                const extent = self.list.?.extent;
+                const root = try render.Geometry.root(extent, null);
+                const rounded = (try root.roundedProjection(extent, render.FractionalRect.fromRect(clip.bounds), .{
+                    .radius = @floatFromInt(clip.radius),
+                    .color = .{ .red = 0, .green = 0, .blue = 0 },
+                })) orelse return;
+                entry.rect = entry.rect.intersect(rounded.visible) orelse return;
+                const box = rounded.shape.bounds;
+                entry.mapping.clip_bounds = .{ box.x, box.y, @intCast(box.width), @intCast(box.height) };
+                entry.mapping.clip_radius = @min(rounded.shape.rx, rounded.shape.ry);
+            }
+        }
         if (sample.opacity == 0) return;
         const command = try self.reserveCommand();
         if (projection_for_axes) |projection| {
-            const visible = projection.visible;
+            const visible = entry.rect;
             entry.mapping.destination = .{
                 visible.x,                                        visible.y,
                 @bitCast(visible.width | (visible.height << 16)), @intCast(self.list.?.coordinates),

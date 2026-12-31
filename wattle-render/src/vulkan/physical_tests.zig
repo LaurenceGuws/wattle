@@ -140,6 +140,40 @@ test "physical operations mix with logical views and preserve their exact clippe
     try owner.capture(target);
     try std.testing.expectEqualSlices(u8, &expected, &actual);
 
+    // Compare scissored physical coverage with the independent CPU curve.
+    const white: render.Rgb = .{ .red = 255, .green = 255, .blue = 255 };
+    const black: render.Rgb = .{ .red = 0, .green = 0, .blue = 0 };
+    const solid = try owner.createTexture(try render.PixelView.init(&.{ 255, 255, 255, 255 }, .{
+        .extent = .{ .width = 1, .height = 1 },
+        .stride_bytes = 4,
+        .max_bytes = 4,
+        .format = .rgba8,
+    }));
+    const scissor: render.Rect = .{ .x = 2, .y = 1, .width = 17, .height = 16 };
+    try cpu.clear(black);
+    try (try root.child(scissor)).roundedRect(.{ .x = -3, .y = 1, .width = 18, .height = 12 }, .{ .color = white, .radius = 5 });
+    for ([_]render.Filter{ .nearest, .linear }) |filter| {
+        const frame = try owner.begin(null);
+        try frame.clear(black);
+        const rounded: gpu.Frame.PhysicalCommand = .{ .sample = .{
+            .texture = solid,
+            .filter = filter,
+            .clip = scissor,
+            .destination = if (filter == .linear) .{ .physical_fractional = .{ .x = -0.25, .y = 0, .width = 20, .height = 17 } } else .{ .physical = extent.bounds() },
+            .rounded_clip = .{ .bounds = .{ .x = -1, .y = 2, .width = 18, .height = 12 }, .radius = 5 },
+        } };
+        if (compute) {
+            try std.testing.expectError(error.BackendUnavailable, frame.drawPhysical(rounded));
+            try frame.abort();
+            break;
+        }
+        try frame.drawPhysical(rounded);
+        try frame.end();
+        try owner.capture(target);
+        try std.testing.expectEqualSlices(u8, &expected, &actual);
+    }
+    try owner.destroyTexture(solid);
+
     // A replacement target cannot inherit completed-content readiness.
     // Retained textures keep their identity across the idle replacement.
     const size: render.Extent = .{ .width = 7, .height = 5 };

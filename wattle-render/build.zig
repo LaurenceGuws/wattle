@@ -164,6 +164,7 @@ pub fn build(b: *std.Build) void {
             if (composite) {
                 compile.addArg("-DWATTLE_COMPOSITE=1");
                 compile.addFileInput(b.path("src/shaders/composite.glsl"));
+                compile.addFileInput(b.path("src/shaders/rounded.glsl"));
             }
             compile.addFileArg(b.path(b.fmt("src/vulkan/shaders/{s}", .{if (std.mem.eql(u8, name, "sampled.vert") or std.mem.eql(u8, name, "rounded.frag")) name else "sampled.frag"})));
             if (std.mem.eql(u8, name, "rounded.frag"))
