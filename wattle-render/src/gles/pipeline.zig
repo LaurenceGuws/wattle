@@ -215,5 +215,9 @@ fn link(read: device.DestinationRead) Error!gl.GLuint {
         if (written > 0 and written <= log.len) std.log.err("GLES program: {s}", .{log[0..@intCast(written)]});
         return error.ShaderFailure;
     }
+    // The linked executable owns its program state. Detach before the
+    // deferred deletion so neither shader remains resident until teardown.
+    gl.glDetachShader(program, vertex);
+    gl.glDetachShader(program, fragment);
     return program;
 }

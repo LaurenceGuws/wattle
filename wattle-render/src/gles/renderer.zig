@@ -1025,6 +1025,10 @@ test "real GLES exact retained textures and independent published DMA-BUF pixels
     const options = testOptions(fd, read);
     const gpu = try Renderer.init(t.allocator, options);
     defer gpu.deinit() catch |err| std.debug.panic("GLES test retirement: {t}", .{err});
+    var attached: gl.GLint = -1;
+    gl.glGetProgramiv(gpu.state().pipeline.program, gl.GL_ATTACHED_SHADERS, &attached);
+    try result.check();
+    try t.expectEqual(@as(gl.GLint, 0), attached);
     const command_bytes = @as(usize, options.max_commands) * @sizeOf(command.Instance);
     try t.expectEqual(command_bytes, gpu.info().command_bytes);
     const size: render.Extent = .{ .width = 96, .height = 64 };
