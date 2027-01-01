@@ -12,6 +12,9 @@ const format = vk.VK_FORMAT_B8G8R8A8_UNORM;
 const external = vk.VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
 const sync_fd = vk.VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
 
+/// Memory properties required for a newly allocated copy destination.
+pub const MemoryPlacement = enum { device_local, host_coherent_nonlocal };
+
 /// Device extensions required by the explicit external image and sync-file path.
 pub const extensions = [_][*c]const u8{
     vk.VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
@@ -199,7 +202,7 @@ pub const Image = struct {
     phase: enum { idle, submitted, consumed, ready, published } = .idle,
 
     /// Only a raster destination requires a compatible render pass.
-    pub const Writer = union(enum) { copy, raster: vk.VkRenderPass, compute };
+    pub const Writer = union(enum) { copy: MemoryPlacement, raster: vk.VkRenderPass, compute };
 
     /// Allocate the storage and exactly the submission resources for this writer.
     pub fn init(device: vk.VkDevice, pool: vk.VkCommandPool, properties: vk.VkPhysicalDeviceMemoryProperties, size: render.Extent, modifier: u64, budget: u64, generation: u64, writer: Writer, composite: bool, imported: ?owner.DmaBufDestination, role: Role) Error!Image {
@@ -244,8 +247,11 @@ pub const Image = struct {
             if (linux.errno(retained) != .SUCCESS) return error.DescriptorFailure;
             self.memory_fd = @intCast(retained);
         }
+        const placement: MemoryPlacement = if (writer == .copy) writer.copy else .device_local;
         const memory_type: u32 = for (properties.memoryTypes[0..properties.memoryTypeCount], 0..) |m, i| {
-            if (memory_bits & (@as(u32, 1) << @as(u5, @intCast(i))) != 0 and (imported != null or m.propertyFlags & vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT != 0) and m.propertyFlags & (vk.VK_MEMORY_PROPERTY_PROTECTED_BIT | vk.VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) == 0) break @intCast(i);
+            if (memory_bits & (@as(u32, 1) << @as(u5, @intCast(i))) == 0) continue;
+            if (m.propertyFlags & (vk.VK_MEMORY_PROPERTY_PROTECTED_BIT | vk.VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) != 0) continue;
+            if (imported != null or matchesExportHeap(m.propertyFlags, placement)) break @intCast(i);
         } else return error.MemoryTypeUnavailable;
         const dedicated: vk.VkMemoryDedicatedAllocateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, .image = image };
         const export_info: vk.VkExportMemoryAllocateInfo = .{ .sType = vk.VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, .pNext = &dedicated, .handleTypes = external };
@@ -602,4 +608,25 @@ pub fn importSyncFile(device: vk.VkDevice, semaphore: vk.VkSemaphore, fd: i32) E
     };
     const info: vk.VkImportSemaphoreFdInfoKHR = .{ .sType = vk.VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR, .semaphore = semaphore, .flags = vk.VK_SEMAPHORE_IMPORT_TEMPORARY_BIT, .handleType = sync_fd, .fd = copy };
     try checked(call(device, &info));
+}
+
+fn matchesExportHeap(flags: u32, placement: MemoryPlacement) bool {
+    const local = flags & vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT != 0;
+    const required = vk.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    return switch (placement) {
+        .device_local => local,
+        .host_coherent_nonlocal => !local and flags & required == required,
+    };
+}
+
+test "host copy requires coherent host visibility outside device-local memory" {
+    const visible = vk.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    const coherent = vk.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    const local = vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    try std.testing.expect(matchesExportHeap(visible | coherent, .host_coherent_nonlocal));
+    try std.testing.expect(!matchesExportHeap(visible, .host_coherent_nonlocal));
+    try std.testing.expect(!matchesExportHeap(coherent, .host_coherent_nonlocal));
+    try std.testing.expect(!matchesExportHeap(local | visible | coherent, .host_coherent_nonlocal));
+    try std.testing.expect(!matchesExportHeap(visible | coherent, .device_local));
+    try std.testing.expect(matchesExportHeap(local, .device_local));
 }

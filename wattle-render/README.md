@@ -907,6 +907,10 @@ has no Wayland transport dependency.
 
 `createExport` owns dedicated allocation and reusable copy recording
 under the same allocation budget as other renderer resources.
+Pass `.{ .modifier = modifier }` for device-local memory. Set
+`.memory = .host_coherent_nonlocal` to require host-visible, coherent
+memory outside device-local heaps. Placement does not select a modifier.
+An incompatible memory request returns `MemoryTypeUnavailable`.
 `ExportId` identifies an exact allocation occurrence; `ExportWrite`
 identifies one producer submission. `exportMemory` transfers an
 owned duplicate of the allocation's retained DMA-BUF descriptor,

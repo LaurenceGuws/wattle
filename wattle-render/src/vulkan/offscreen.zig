@@ -220,6 +220,14 @@ pub const DmaBufBinding = struct {
 
 /// Borrowed writable external allocation metadata.
 pub const DmaBufDestination = render.dmabuf.DmaBufDestination;
+/// Required memory properties for an owned copy export.
+pub const MemoryPlacement = export_image.MemoryPlacement;
+/// The consumer selects the layout independently of memory placement.
+pub const ExportOptions = struct {
+    modifier: u64,
+    memory: MemoryPlacement = .device_local,
+};
+
 /// Exact external image identity.
 pub const ExportId = render.dmabuf.ExportId;
 /// Exact producer write identity.
@@ -2779,9 +2787,9 @@ pub const Offscreen = opaque {
         return self.createExportImage(size, modifier, if (self.state().options.compute_tiles) .compute else .{ .raster = self.state().pass }, null, pixel_format, .external);
     }
 
-    /// Allocate a separate copy destination inside the existing allocation budget.
-    pub fn createExport(self: *Offscreen, size: render.Extent, modifier: u64) Error!ExportId {
-        return self.createExportImage(size, modifier, .copy, null, .xrgb8888, .external);
+    /// Allocate one GPU copy destination with the requested layout and placement.
+    pub fn createExport(self: *Offscreen, size: render.Extent, options: ExportOptions) Error!ExportId {
+        return self.createExportImage(size, options.modifier, .{ .copy = options.memory }, null, .xrgb8888, .external);
     }
 
     /// Allocate an explicitly local paired capture source in the same
@@ -2816,7 +2824,7 @@ pub const Offscreen = opaque {
         if (!try self.supportsCaptureDestination(destination.format, destination.extent, destination.modifier)) return error.FormatUnavailable;
         if (destination.stride < @as(u64, destination.extent.width) * 4) return error.InvalidStride;
         try self.checkDestinationStorage(destination.memory_fd);
-        return self.createExportImage(destination.extent, destination.modifier, .copy, destination, destination.format, .capture_destination);
+        return self.createExportImage(destination.extent, destination.modifier, .{ .copy = .device_local }, destination, destination.format, .capture_destination);
     }
 
     fn checkDestinationStorage(self: *Offscreen, memory_fd: i32) Error!void {
@@ -5280,4 +5288,9 @@ test "typed ARGB export preserves premultiplication across actual external reads
     try producer.destroyExport(id, release);
     export_live = false;
     try std.testing.expectEqual(@as(u32, 0), producer.info().export_count);
+}
+
+test "copy exports default to device-local memory" {
+    const options: ExportOptions = .{ .modifier = 0 };
+    try std.testing.expectEqual(export_image.MemoryPlacement.device_local, options.memory);
 }

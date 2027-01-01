@@ -128,14 +128,14 @@ pub const Slot = struct {
     fn create(owner: *gpu.Renderer, surface: *Window.Surface, offered: Window.DmaBufOffer, size: render.Extent, modifier: u64, fault: Fault) !Slot {
         if (fault.constructor()) |expected| {
             const before = owner.info();
-            if (owner.createExport(size, modifier)) |unexpected| {
+            if (owner.createExport(size, .{ .modifier = modifier })) |unexpected| {
                 try owner.destroyExport(unexpected, null);
                 return error.ExpectedRefusal;
             } else |err| if (err != expected) return err;
             if (!std.meta.eql(before, owner.info())) return error.ExportRollback;
             try harness.record("RECOVER {{\"fault\":\"{s}\",\"phase\":\"constructor\"}}\n", .{@tagName(fault)});
         }
-        const id = try owner.createExport(size, modifier);
+        const id = try owner.createExport(size, .{ .modifier = modifier });
         const exported = owner.exportMemory(id) catch |err| {
             try owner.destroyExport(id, null);
             return err;
@@ -388,7 +388,7 @@ fn partialImport(owner: *gpu.Renderer, surface: *Window.Surface, modifier: u64) 
     const offered = try offer(surface, owner);
     const before = d.dmabufImportedBytes();
     const allocations = owner.info();
-    const id = try owner.createExport(size, modifier);
+    const id = try owner.createExport(size, .{ .modifier = modifier });
     const memory = try owner.exportMemory(id);
     // zig-audit: acknowledge discard
     // reason: This fd is caller-owned; the failed import owns only queued duplicates.
@@ -480,7 +480,7 @@ fn execute(init: std.process.Init, surface: *Window.Surface, modifier: u64, faul
             try owner.resize(size);
             generation += 1;
             if (owner.info().export_count != 4) return error.ExportAccounting;
-            if (owner.createExport(size, modifier)) |_| return error.ExportLimitAdmitted else |err| if (err != error.ExportLimit) return err;
+            if (owner.createExport(size, .{ .modifier = modifier })) |_| return error.ExportLimitAdmitted else |err| if (err != error.ExportLimit) return err;
         }
         try scene.draw({}, seed, @intCast(i), dose);
         try scene.finish();

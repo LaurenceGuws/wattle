@@ -22,6 +22,10 @@ pub const DmaBufBinding = vulkan.DmaBufBinding;
 pub const DmaBufDestination = vulkan.DmaBufDestination;
 /// Selected physical DRM device.
 pub const DmaBufDevice = vulkan.DmaBufDevice;
+/// Required memory properties for an owned copy export.
+pub const MemoryPlacement = vulkan.MemoryPlacement;
+/// Copy destination layout and memory placement.
+pub const ExportOptions = vulkan.ExportOptions;
 /// Exact independently owned exported image.
 pub const ExportId = vulkan.ExportId;
 /// Exact producer submission receipt.
@@ -378,11 +382,11 @@ pub const Renderer = opaque {
         return self.state().gpu.supportsExport(size, modifier);
     }
 
-    /// Admit external image storage in the existing GPU owner.
-    pub fn createExport(self: *Renderer, size: render.Extent, modifier: u64) vulkan.Error!ExportId {
+    /// Allocate the requested copy destination under the shared budget.
+    pub fn createExport(self: *Renderer, size: render.Extent, options: ExportOptions) vulkan.Error!ExportId {
         const impl = self.state();
         try impl.drainIdle();
-        return impl.gpu.createExport(size, modifier);
+        return impl.gpu.createExport(size, options);
     }
 
     /// Check the exact modifier and direct write capability.
