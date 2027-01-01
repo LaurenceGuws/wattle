@@ -3,7 +3,8 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const test_fonts = testFontModule(b);
+    const test_fonts = testFontModule(b, target);
+    const foreign_linker = fontProofNeedsLlvm(target);
     // Foreign proof callers receive an asset through its owning package.
     b.addNamedLazyPath("wattle_text_test_font", b.path("testdata/primary.ttf"));
     const bundled = b.option(bool, "bundled", "Build pinned FreeType/HarfBuzz for this target") orelse false;
@@ -19,8 +20,8 @@ pub fn build(b: *std.Build) void {
     const contract_tests = b.addTest(.{
         .name = "wattle-text-contract",
         .root_module = contract,
-        .use_llvm = false,
-        .use_lld = false,
+        .use_llvm = foreign_linker,
+        .use_lld = foreign_linker,
     });
 
     const font_contract = b.createModule(.{
@@ -38,8 +39,8 @@ pub fn build(b: *std.Build) void {
     const font_tests = b.addTest(.{
         .name = "wattle-text-font",
         .root_module = font_contract,
-        .use_llvm = false,
-        .use_lld = false,
+        .use_llvm = foreign_linker,
+        .use_lld = foreign_linker,
     });
 
     const generated_contract = b.createModule(.{
@@ -63,6 +64,12 @@ pub fn build(b: *std.Build) void {
     check.dependOn(audit);
 
     const test_step = b.step("test", "Run text shaping and rasterization proofs");
+    if (target.result.os.tag == .windows) {
+        const build_tests = b.step("test-build", "Build Windows Text test executables and fixtures");
+        inline for (.{ contract_tests, font_tests, generated_tests }) |artifact|
+            build_tests.dependOn(&b.addInstallArtifact(artifact, .{}).step);
+        build_tests.dependOn(&b.addInstallDirectory(.{ .source_dir = b.path("testdata"), .install_dir = .bin, .install_subdir = "testdata" }).step);
+    }
     test_step.dependOn(&b.addRunArtifact(contract_tests).step);
     test_step.dependOn(&b.addRunArtifact(font_tests).step);
     test_step.dependOn(&b.addRunArtifact(generated_tests).step);
@@ -124,7 +131,11 @@ pub fn addLineProof(b: *std.Build, package_root: std.Build.LazyPath, target: std
     proof.addImport("wattle_text_line", line);
     proof.addImport("wattle_text", text);
     proof.addImport("test_fonts", fonts);
-    const tests = b.addTest(.{ .name = "wattle-text-line", .root_module = proof, .use_llvm = false, .use_lld = false });
+    const foreign_linker = fontProofNeedsLlvm(target);
+    const tests = b.addTest(.{ .name = "wattle-text-line", .root_module = proof, .use_llvm = foreign_linker, .use_lld = foreign_linker });
+    if (target.result.os.tag == .windows) {
+        if (b.top_level_steps.get("test-build")) |step| step.step.dependOn(&b.addInstallArtifact(tests, .{}).step);
+    }
     return &b.addRunArtifact(tests).step;
 }
 
@@ -146,7 +157,11 @@ pub fn addVisualProof(b: *std.Build, package_root: std.Build.LazyPath, target: s
     proof.addImport("wattle_text_visual", visual);
     proof.addImport("wattle_text", visual.import_table.get("wattle_text").?);
     proof.addImport("test_fonts", fonts);
-    const tests = b.addTest(.{ .name = "wattle-text-visual", .root_module = proof, .use_llvm = false, .use_lld = false });
+    const foreign_linker = fontProofNeedsLlvm(target);
+    const tests = b.addTest(.{ .name = "wattle-text-visual", .root_module = proof, .use_llvm = foreign_linker, .use_lld = foreign_linker });
+    if (target.result.os.tag == .windows) {
+        if (b.top_level_steps.get("test-build")) |step| step.step.dependOn(&b.addInstallArtifact(tests, .{}).step);
+    }
     return &b.addRunArtifact(tests).step;
 }
 
@@ -180,36 +195,34 @@ pub fn addModule(
     return module;
 }
 
-fn testFontModule(b: *std.Build) *std.Build.Module {
+/// Zig 0.17.0's native COFF linker rejects the MinGW CRT NAME_EXPORTAS
+/// import records used by the font libraries. Native codegen cannot use LLD.
+/// Keep the exception limited to proofs that link the actual font libraries.
+pub fn fontProofNeedsLlvm(target: std.Build.ResolvedTarget) bool {
+    return target.result.os.tag == .windows and target.result.cpu.arch == .x86_64;
+}
+
+fn testFontModule(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Module {
     const fonts = b.addOptions();
-    // zig-audit: acknowledge panic
-    // reason: Build graph construction has no recoverable allocator/configuration path here; aborting preserves the build-owner contract.
-    fonts.addOption([]const u8, "primary_font", b.root.joinString(b.allocator, "testdata/primary.ttf") catch @panic("OOM"));
-    // zig-audit: acknowledge panic
-    // reason: Build graph construction has no recoverable allocator/configuration path here; aborting preserves the build-owner contract.
-    fonts.addOption([]const u8, "symbol_font", b.root.joinString(b.allocator, "testdata/symbols.ttf") catch @panic("OOM"));
-    // zig-audit: acknowledge panic
-    // reason: Build graph construction has no recoverable allocator/configuration path here; aborting preserves the build-owner contract.
-    fonts.addOption([]const u8, "normal_ligature_font", b.root.joinString(b.allocator, "testdata/fira-code-medium.otf") catch @panic("OOM"));
-    // zig-audit: acknowledge panic
-    // reason: Build graph construction has no recoverable allocator/configuration path here; aborting preserves the build-owner contract.
-    fonts.addOption([]const u8, "colour_font", b.root.joinString(b.allocator, "testdata/colour.ttf") catch @panic("OOM"));
-    // zig-audit: acknowledge panic
-    // reason: Build graph construction cannot proceed without the deterministic negative font fixture path.
-    fonts.addOption([]const u8, "decomposed_colour_font", b.root.joinString(b.allocator, "testdata/colour-decomposed.ttf") catch @panic("OOM"));
-    // zig-audit: acknowledge panic
-    // reason: Build graph construction cannot proceed without its bounded test-font path; allocator exhaustion is fatal to this build process.
-    fonts.addOption([]const u8, "mono_font", b.root.joinString(b.allocator, "testdata/mono.bdf") catch @panic("OOM"));
-    // zig-audit: acknowledge panic
-    // reason: The deterministic test-font path is required by the proof graph.
-    fonts.addOption([]const u8, "caret_font", b.root.joinString(b.allocator, "testdata/carets.ttf") catch @panic("OOM"));
-    // zig-audit: acknowledge panic
-    // reason: This deterministic adjusted-ligature proof fixture must be present.
-    fonts.addOption([]const u8, "kerned_caret_font", b.root.joinString(b.allocator, "testdata/carets-kerned.ttf") catch @panic("OOM"));
-    for ([_][]const u8{ "full", "beh", "teh" }) |name| {
+    const cross_windows = target.result.os.tag == .windows and b.graph.host.result.os.tag != .windows;
+    const paths = [_]struct { name: []const u8, relative: []const u8 }{
+        .{ .name = "primary_font", .relative = "testdata/primary.ttf" },
+        .{ .name = "symbol_font", .relative = "testdata/symbols.ttf" },
+        .{ .name = "normal_ligature_font", .relative = "testdata/fira-code-medium.otf" },
+        .{ .name = "colour_font", .relative = "testdata/colour.ttf" },
+        .{ .name = "decomposed_colour_font", .relative = "testdata/colour-decomposed.ttf" },
+        .{ .name = "mono_font", .relative = "testdata/mono.bdf" },
+        .{ .name = "caret_font", .relative = "testdata/carets.ttf" },
+        .{ .name = "kerned_caret_font", .relative = "testdata/carets-kerned.ttf" },
+        .{ .name = "item_full_font", .relative = "testdata/item-full.ttf" },
+        .{ .name = "item_beh_font", .relative = "testdata/item-beh.ttf" },
+        .{ .name = "item_teh_font", .relative = "testdata/item-teh.ttf" },
+    };
+    for (paths) |fixture| {
         // zig-audit: acknowledge panic
-        // reason: Exact deterministic fixture path is required by the proof graph.
-        fonts.addOption([]const u8, b.fmt("item_{s}_font", .{name}), b.root.joinString(b.allocator, b.fmt("testdata/item-{s}.ttf", .{name})) catch @panic("OOM"));
+        // reason: Build-owner allocation failure prevents construction of the exact fixture identity.
+        const path = if (cross_windows) fixture.relative else b.root.joinString(b.allocator, fixture.relative) catch @panic("OOM");
+        fonts.addOption([]const u8, fixture.name, path);
     }
     return b.addModule("wattle_text_test_fonts", .{
         .root_source_file = fonts.getOutput(),

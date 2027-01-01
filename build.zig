@@ -45,8 +45,8 @@ pub fn build(b: *std.Build) void {
     selection.validate(target, selected.contains(.render) or (selected.contains(.ui) and !ui_editor_only));
     if (window_dmabuf and !selected.contains(.window))
         render_build.Selection.refuse("window-dmabuf requires the window package");
-    const window_backends = b.option(window_build.BackendSet, "window-backends", "Included Wayland transports") orelse .all;
-    const window_input = b.option(bool, "window-input", "Include window input/XKB modules and tests") orelse true;
+    const window_backends: window_build.BackendSet = b.option(window_build.BackendSet, "window-backends", "Included window implementations") orelse if (target.result.os.tag == .windows) .win32 else .all;
+    const window_input = b.option(bool, "window-input", "Include input-enabled Wayland modules and tests") orelse (window_backends != .win32);
 
     const bench_options = drawing_bench.Options.read(b);
     var child_bench = bench_options;
@@ -151,8 +151,11 @@ pub fn build(b: *std.Build) void {
             }
         }
     }
-    if (b.modules.get("wattle_platform") == null or (b.modules.get("wattle_window") == null and b.modules.get("wattle_window_libwayland") == null))
+    if (target.result.os.tag == .windows) {
+        clipboard_step.dependOn(&b.top_level_steps.get("zoo-win32-test").?.step);
+    } else if (b.modules.get("wattle_platform") == null or (b.modules.get("wattle_window") == null and b.modules.get("wattle_window_libwayland") == null)) {
         clipboard_step.dependOn(&b.addFail("Clipboard tests require Platform and input-enabled Window").step);
+    }
     if (target.result.os.tag == .linux) {
         const debug_dep = b.dependency("debug_mod", .{ .target = target, .optimize = optimize });
         test_step.dependOn(&debug_dep.builder.top_level_steps.get("test").?.step);

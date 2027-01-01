@@ -13,6 +13,56 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     const ui = b.modules.get("wattle_ui");
     const window = b.modules.get("wattle_window_cpu");
     const lab_build = b.step("clipboard-lab-build", "Build the selected private interactive Clipboard Lab transports");
+    if (target.result.os.tag == .windows) {
+        const win32_test = b.step("zoo-win32-test", "Execute the private Win32 CPU Zoo and clipboard proof");
+        if (render != null and image != null and ui != null and b.modules.get("wattle_window_win32") != null and b.modules.get("wattle_platform_win32") != null) {
+            const win32 = b.modules.get("wattle_window_win32").?;
+            const canary = b.createModule(.{ .root_source_file = b.path("zoo/win32_cpu.zig"), .target = target, .optimize = optimize });
+            canary.addImport("wattle_render", render.?);
+            canary.addImport("wattle_image", image.?);
+            canary.addImport("wattle_ui", ui.?);
+            canary.addImport("wattle_window_win32", win32);
+            canary.addImport("wattle_platform_win32", b.modules.get("wattle_platform_win32").?);
+            canary.addImport("win32-abi", win32.import_table.get("win32-abi").?);
+            const options = b.addOptions();
+            options.addOption(bool, "gpu", false);
+            options.addOption(bool, "gles", false);
+            options.addOption(bool, "compute", false);
+            options.addOption(Sdl, "sdl", .none);
+            canary.addOptions("selection", options);
+            // Text's Windows CRT import record is not yet supported by the pinned self-hosted COFF linker.
+            const executable = b.addExecutable(.{ .name = "wattle-zoo-win32", .root_module = canary, .use_llvm = true, .use_lld = true });
+            build_step.dependOn(&b.addInstallArtifact(executable, .{}).step);
+            test_step.dependOn(&executable.step);
+            const run = b.addRunArtifact(executable);
+            run.addArg("--private");
+            run.has_side_effects = true;
+            win32_test.dependOn(&run.step);
+            // Exercise the same owner and capture proof with native codegen and no Text or CRT linkage.
+            const ownership = b.createModule(.{ .root_source_file = b.path("zoo/win32_cpu.zig"), .target = target, .optimize = optimize });
+            ownership.addImport("wattle_render", render.?);
+            ownership.addImport("wattle_window_win32", win32);
+            ownership.addImport("wattle_platform_win32", b.modules.get("wattle_platform_win32").?);
+            ownership.addImport("win32-abi", win32.import_table.get("win32-abi").?);
+            const owner_tests = b.addTest(.{ .name = "wattle-zoo-win32-ownership", .root_module = ownership, .use_llvm = false, .use_lld = false });
+            test_step.dependOn(&owner_tests.step);
+            b.step("zoo-win32-test-build", "Build the native Win32 private ownership test executable").dependOn(&b.addInstallArtifact(owner_tests, .{}).step);
+            const owner_run = b.addRunArtifact(owner_tests);
+            owner_run.has_side_effects = true;
+            win32_test.dependOn(&owner_run.step);
+        } else {
+            const refusal = b.addFail("Win32 Zoo requires Render, Image, full UI, Window and Platform");
+            build_step.dependOn(&refusal.step);
+            win32_test.dependOn(&refusal.step);
+        }
+        const refusal = b.addFail("Selected operation requires a Wayland Zoo implementation");
+        bench.dependOn(&refusal.step);
+        lab_build.dependOn(&refusal.step);
+        wsi_build.dependOn(&refusal.step);
+        dmabuf_build.dependOn(&refusal.step);
+        return;
+    }
+
     if (render != null and image != null and ui != null and target.result.os.tag == .linux and
         b.modules.get("wattle_platform") != null and
         (b.modules.get("wattle_window") != null or b.modules.get("wattle_window_libwayland") != null))

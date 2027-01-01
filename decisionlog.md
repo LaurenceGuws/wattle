@@ -195,3 +195,5 @@ calculation in UI; callers own painting, input, selection and actions.
 - 2026-12-30 Captain requested “we need to get wattle's naming under control so we can make zig-audit's --name flag default”. He clarified “no need to rewrite external protocols, those cna get acks”. Use precise local names and acknowledge exact external format or protocol terminology at its declaration.
 
 - 2026-12-31 Captain: “we must just tidy up fixtures so I dont keep questioning them make the naming explict”. Keep offline fixture authoring and foreign reference provenance explicit at the owning package.
+
+- 2027-01-01 Captain: “are we doing the abi integgration correctly? should we not just eat a header?” Win32 uses the compiler-supplied SDK header via TranslateC, with declarations independent of C runtime linkage. Source editing and cross-builds on Home, actual Windows qualification on Dot.

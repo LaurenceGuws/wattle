@@ -9,6 +9,7 @@ pub const BackendSet = render_build.BackendSet;
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = optimizeOption(b);
+    const font_linker = text_build.fontProofNeedsLlvm(target);
     // The editing mechanism has no renderer, font or platform imports.
     const editor_only = b.option(bool, "editor-only", "Select only the dependency-free UI editor") orelse false;
     const editor = b.addModule("wattle_ui_editor", .{
@@ -105,7 +106,7 @@ pub fn build(b: *std.Build) void {
         field_proof.addImport("test_fonts", text.module("wattle_text_test_fonts"));
         field_proof.addAnonymousImport("caret.ttf", .{ .root_source_file = text.path("testdata/carets.ttf") });
         field_proof.addAnonymousImport("colour.ttf", .{ .root_source_file = text.path("testdata/colour.ttf") });
-        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "wattle-ui-visual-field", .root_module = field_proof, .use_llvm = false, .use_lld = false })).step);
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "wattle-ui-visual-field", .root_module = field_proof, .use_llvm = font_linker, .use_lld = font_linker })).step);
     }
     forward(b, "wattle_text", text.module("wattle_text"));
     forward(b, "wattle_text_test_fonts", text.module("wattle_text_test_fonts"));
@@ -133,7 +134,7 @@ pub fn build(b: *std.Build) void {
         icons.addAnonymousImport(name, .{ .root_source_file = b.path(b.fmt("assets/icons/raster/{s}", .{name})) });
     }
     const icon_tests = b.addTest(.{ .root_module = icons, .use_llvm = false, .use_lld = false });
-    const tests = b.addTest(.{ .root_module = module, .use_llvm = false, .use_lld = false });
+    const tests = b.addTest(.{ .root_module = module, .use_llvm = font_linker, .use_lld = font_linker });
     test_step.dependOn(&b.addRunArtifact(tests).step);
     test_step.dependOn(&b.addRunArtifact(icon_tests).step);
     test_step.dependOn(&render.builder.top_level_steps.get("test").?.step);

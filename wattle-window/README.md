@@ -1,9 +1,40 @@
 # Wattle Window
 
-A Linux Wayland client foundation for Zig 0.17.0. Independent of Wattle's
-renderer, image decoder and UI components. One semantic window model with
-explicit choice of Zig wire transport or libwayland per connection, no implicit
-fallback or live transport switch.
+Window lifecycle and presentation for Zig 0.17.0, independent of Wattle's
+renderer, image decoder and UI components. Windows x86_64 uses Win32 CPU
+toplevels; Linux has one Wayland model with explicit choice of Zig wire
+transport or libwayland per connection.
+
+## Win32 CPU
+
+The Windows x86_64 build selects `-Dbackends=win32 -Dinput=false` by
+default and exports `wattle_window_win32`. Zig translates the compiler's
+Windows SDK header for the ABI; User32/GDI32/Kernel32 provide native
+mechanisms without linking a C runtime. Handles remain opaque at the ABI,
+with a typed borrowed HWND for caller-authorized platform integration.
+
+- `Display.create` owns one registered window class per process and the
+  calling UI thread's per-monitor DPI context. `pump` dispatches a bounded
+  number of queued messages; `wait` has a caller-admitted finite timeout.
+  No dispatch while a frame is borrowed. Destroy surfaces before Display.
+- `Surface.create` admits an initially hidden, decorated toplevel. `show`
+  presents without taking focus. `setExtent` requests physical client size;
+  `status` reports actual client size, DPI, redraw need and close requests.
+  Applications own DPI/layout policy and decide when to destroy a closed
+  window. Current scope excludes keyboard, pointer, IME and GPU targets.
+- `Surface.begin` returns one occurrence-scoped `Frame`. `frame.buffer`
+  borrows a tightly packed top-down XRGB8888 DIB. Draw the complete buffer,
+  then `present` or `cancel` exactly once. A failed size admission preserves
+  the old mapping; a newly admitted size releases the old DIB before
+  allocating its replacement. Surface and total byte limits bound backing.
+  GDI copies committed pixels in `WM_PAINT` and flushes before storage reuse.
+  No backend substitution or automatic logical-size policy.
+- `zig build test` runs owned storage/geometry proofs on Windows;
+  `zig build test-build -Dtarget=x86_64-windows-gnu` cross-builds the exact
+  native test executable. The distribution Zoo owns the independent HWND
+  readback and cross-package clipboard proof.
+
+## Wayland
 
 The separate Linux module `wattle_data_control` owns one dedicated clipboard
 control connection and discovers the exact seat by name. Callers drive

@@ -1,6 +1,31 @@
 # Wattle Platform
 
-Caller-driven graphical application integration mechanisms. Linux
+Caller-driven graphical application integration mechanisms.
+
+## Win32 Unicode text
+
+Windows x86_64 exports `wattle_platform_win32` independently of Window and
+Render. `publish(hwnd, utf8, max_bytes)` validates UTF-8, rejects embedded
+NUL, bounds the requested NUL-terminated UTF-16 allocation and transfers ownership to
+`SetClipboardData(CF_UNICODETEXT)` only after success. `read(hwnd, output,
+max_bytes)` locks the immediate system-owned block, admits its full size,
+validates the terminated UTF-16 and checks output capacity before writing.
+Busy clipboard admission returns an error for caller-driven retry. Native
+clipboard retrieval is synchronous and can involve a delayed-rendering
+owner; byte limits do not impose a deadline on the OS call. Caller
+buffers are never borrowed after the synchronous call. Win32 requires
+`EmptyClipboard` before publishing, so an OS publication failure after
+that operation may leave the clipboard empty. No line-ending rewriting,
+background polling or application consent policy. Text only.
+
+The compiler's Windows SDK header supplies the Win32 ABI without a C
+runtime dependency. `test-build` cross-builds the native unit proof. The
+Zoo integrates actual publication and readback between HWNDs on its own
+noninteractive window station, without affecting the user's clipboard.
+
+## Linux
+
+Linux
 clipboard pipe mechanics are independent of Window, rendering, text
 and foreign libraries. Ordinary and primary selection specialize
 on the caller's exact selected Window API; no package-local connection

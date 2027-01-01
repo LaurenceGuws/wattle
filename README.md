@@ -25,22 +25,28 @@ obligation. SDL remains a comparison reference where capabilities overlap.
 | [wattle-unicode](wattle-unicode/README.md) | Unicode 17 grapheme boundaries, bidi and script properties | Zig standard library |
 | [wattle-text](wattle-text/README.md) | Font ownership, shaping, glyph rasterization and bounded visual line layout | FreeType/HarfBuzz; Unicode for layout |
 | [wattle-ui](wattle-ui/README.md) | Editing, text presentation, controls and optional icons | Render, Text (editing alone: Zig standard library) |
-| [wattle-window](wattle-window/README.md) | Wayland connections, presentation and input | Pinned protocol inputs; optional XKB and libwayland |
-| [wattle-platform](wattle-platform/README.md) | Clipboard transfers and focused selection ownership | Zig standard library; caller-selected Window API for clipboard |
+| [wattle-window](wattle-window/README.md) | Window lifecycle, presentation and input | Linux: pinned Wayland inputs, optional XKB/libwayland; Windows: Win32 |
+| [wattle-platform](wattle-platform/README.md) | Clipboard and data transfer mechanisms | Linux: Zig and selected Window API; Windows: Win32 |
 
-Platform owns bounded clipboard pipe transfers and focused ordinary
+On Linux, Platform owns bounded clipboard pipe transfers and focused ordinary
 and primary selection receive/source publication on either explicitly
 selected transport. Independent channel identities and one shared
 selection implementation are qualified by controlled and live consumers.
 Incoming and outgoing copy-only pointer drag/drop reuse the ordinary
 device, bounded read/send jobs and immutable source ownership.
-Window optionally owns serial-free attention hints and explicit
+Linux Window optionally owns serial-free attention hints and explicit
 input-authorized XDG activation requests; compositor policy remains
 independent. Move/ask, touch drags and drag icons remain open.
 CPU drawing and presentation are implemented; GPU
 rendering and presentation are not implied by the public exports. The
 private GPU, driver WSI and explicit DMA-BUF qualification graphs are
 explicit opt-in Zoo paths.
+
+Windows x86_64 selects the Win32 CPU Window and Unicode-text Clipboard
+modules. They use the compiler's SDK declarations and OS DLLs; their runtime
+requires no C library. Select the pinned bundled font libraries on Windows
+with `-Dtext-bundled=true`.
+The shared Zoo scene qualifies actual Win32 presentation and resize.
 
 ## Build
 

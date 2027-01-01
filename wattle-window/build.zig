@@ -1,13 +1,26 @@
 const std = @import("std");
 /// Compile only the selected transport implementations.
-pub const BackendSet = enum { all, wattle, libwayland };
+pub const BackendSet = enum { all, wattle, libwayland, win32 };
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = optimizeOption(b);
-    const backends = b.option(BackendSet, "backends", "Included transport modules") orelse .all;
-    const dep = b.dependency("wayland", .{ .target = target, .optimize = optimize });
+    const backends: BackendSet = b.option(BackendSet, "backends", "Included window implementations") orelse if (target.result.os.tag == .windows) .win32 else .all;
+    const input_enabled = b.option(bool, "input", "Include input-enabled Wayland modules and tests") orelse (backends != .win32);
     const dmabuf_enabled = b.option(bool, "dmabuf", "Include private Zig-wire DMA-BUF protocol ownership") orelse false;
+    if (backends == .win32) {
+        if (target.result.os.tag != .windows or target.result.cpu.arch != .x86_64 or input_enabled or dmabuf_enabled) {
+            std.log.err("Win32 Window requires Windows x86_64 and CPU-only selection", .{});
+            std.process.exit(1);
+        }
+        buildWin32(b, target, optimize);
+        return;
+    }
+    if (target.result.os.tag == .windows) {
+        std.log.err("Windows requires the Win32 Window implementation", .{});
+        std.process.exit(1);
+    }
+    const dep = b.dependency("wayland", .{ .target = target, .optimize = optimize });
     if (dmabuf_enabled and (backends == .libwayland or target.result.os.tag != .linux)) {
         std.log.err("Wattle selection: DMA-BUF protocol ownership requires the Linux Zig-wire transport", .{});
         std.process.exit(1);
@@ -29,7 +42,6 @@ pub fn build(b: *std.Build) void {
     addBindingMaintenance(b, dep);
     // Export the pinned protocol XML needed by existing C consumers.
     b.addNamedLazyPath("xdg-shell.xml", dep.namedLazyPath("wayland-protocols").path(b, "stable/xdg-shell/xdg-shell.xml"));
-    const input_enabled = b.option(bool, "input", "Include input/XKB modules and tests") orelse true;
     const test_step = b.step("test", "Run the selected window/transport qualification graph");
     if (target.result.os.tag == .linux) {
         const debug_dep = b.dependency("debug_mod", .{ .target = target, .optimize = optimize });
@@ -172,6 +184,9 @@ pub fn build(b: *std.Build) void {
     if (backends != .wattle) sim_test_module.addImport("lib-cpu", b.modules.get("wattle_window_libwayland_cpu").?);
     addTest(b, test_step, sim_test_module);
     const sim_name = switch (backends) {
+        // zig-audit: acknowledge unreachable
+        // reason: The Win32 build returned before composing the Wayland simulator.
+        .win32 => unreachable,
         .all => "wattle-sim",
         .wattle => "wattle-sim-native",
         .libwayland => "wattle-sim-libwayland",
@@ -225,6 +240,26 @@ pub fn build(b: *std.Build) void {
         const exe = b.addExecutable(.{ .name = b.fmt("wattle-window-bench-{s}", .{lane}), .root_module = bench_module, .use_llvm = optimize != .debug, .use_lld = false });
         bench.dependOn(&b.addInstallArtifact(exe, .{}).step);
     }
+    addChecks(b, test_step);
+    b.step("vendor-check", "Run upstream vendor checks, including scanner tests").dependOn(&dep.builder.top_level_steps.get("check").?.step);
+}
+
+fn buildWin32(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) void {
+    const module = b.addModule("wattle_window_win32", .{ .root_source_file = b.path("src/win32.zig"), .target = target, .optimize = optimize });
+    const translated = b.addTranslateC(.{ .root_source_file = b.path("src/win32.h"), .target = target, .optimize = optimize, .link_libc = true });
+    // Translate against the compiler's SDK headers; the generated declarations do not link libc.
+    module.addImport("win32-abi", b.createModule(.{ .root_source_file = translated.getOutput(), .target = target, .optimize = optimize, .link_libc = false }));
+    for ([_][]const u8{ "user32", "gdi32", "kernel32" }) |name| module.linkSystemLibrary(name, .{});
+    const tests = b.addTest(.{ .name = "wattle-window-win32-tests", .root_module = module, .use_llvm = false, .use_lld = false });
+    const test_step = b.step("test", "Run Win32 CPU storage proofs");
+    test_step.dependOn(&b.addRunArtifact(tests).step);
+    b.step("test-build", "Build Win32 Window test executable").dependOn(&b.addInstallArtifact(tests, .{}).step);
+    addChecks(b, test_step);
+    b.step("sim", "Build the private Window simulator").dependOn(&b.addFail("Wayland simulator requires a Wayland implementation").step);
+    b.step("bench-build", "Build selected window benchmark").dependOn(&b.addFail("Window transport benchmark requires a Wayland implementation").step);
+}
+
+fn addChecks(b: *std.Build, test_step: *std.Build.Step) void {
     const format = b.addFmt(.{ .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("src"), b.path("simulation") }, .check = true });
     const audit_command = b.addSystemCommand(&.{ "zig-audit", "check" });
     audit_command.setCwd(b.path("."));
@@ -235,7 +270,6 @@ pub fn build(b: *std.Build) void {
     check.dependOn(&format.step);
     check.dependOn(audit);
     check.dependOn(test_step);
-    b.step("vendor-check", "Run upstream vendor checks, including scanner tests").dependOn(&dep.builder.top_level_steps.get("check").?.step);
     b.default_step = check;
 }
 

@@ -297,6 +297,17 @@ variants. Loading a discovered face cannot change configured glyph selection.
 
 ## Build
 
+Windows x86_64 qualifies the pinned bundled libraries using
+`zig build test -Dbundled=true -Dvisual-layout=true` on a Windows host.
+Cross-build the same proofs with `zig build test-build -Dtarget=x86_64-windows-gnu
+-Dbundled=true -Dvisual-layout=true` and execute in the installed `bin/`
+directory with its `testdata/` fixtures. Zig 0.17.0's native COFF linker
+rejects the MinGW CRT `NAME_EXPORTAS` import records; for the actual linked
+font proofs (including UI proofs linked to them) only, Windows uses LLVM
+codegen and LLD. The pure generated
+glyph proof keeps native Zig codegen and linker.
+
+
 The package is pinned to the Zig version in `build.zig.zon` and expects
 FreeType and HarfBuzz development files to be available through the system
 toolchain.

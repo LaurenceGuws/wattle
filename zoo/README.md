@@ -13,6 +13,19 @@ Run an offscreen workload or an explicitly selected live Wayland window:
     zig-out/bin/wattle-zoo --frames 120 --dose 256 --seed 7
     zig-out/bin/wattle-zoo --live --frames 120 --dose 256 --seed 7
 
+On Windows x86_64 build the same CPU scene and the native ownership proof:
+
+    zig build zoo-build zoo-win32-test-build -Dtarget=x86_64-windows-gnu -Dtext-bundled=true -Doptimize=ReleaseSafe
+
+Execute `wattle-zoo-win32-ownership.exe` and `wattle-zoo-win32.exe --private`
+on Windows. The proofs create a new noninteractive window station (requires
+administrator membership), validate actual HWND resize and readback, stale
+frame/owner and allocation bounds, Unicode clipboard transfer and close
+requests. They retire all private resources. `wattle-zoo-win32.exe --visible`
+shows the same scene for up to five seconds and compares the actual client
+DC with the CPU buffer; run only on an explicitly admitted desktop. No
+clipboard operation takes place in visible mode.
+
 The initial scene combines a decoded static sprite, a changing 320x180
 RGBA raster, retained texture updates, fractional sprite placement, opacity,
 nearest/bilinear filtering, text shaping, glyph textures and a text-field
