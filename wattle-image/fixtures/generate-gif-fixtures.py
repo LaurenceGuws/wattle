@@ -3,6 +3,9 @@
 The test-only code packer writes explicit LZW code sequences. It does not
 decode GIF or use the production implementation as a pixel oracle.
 """
+if not __debug__:
+    raise SystemExit("This generator requires Python assertions; disable optimization")
+
 from pathlib import Path
 import struct
 

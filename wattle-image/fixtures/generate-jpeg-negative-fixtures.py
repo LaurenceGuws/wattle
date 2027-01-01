@@ -1,6 +1,9 @@
 """Generate structural negative JPEG corpus from the explicit fixture scratch.
 Usage: python generate-jpeg-negative-fixtures.py SCRATCH
 """
+if not __debug__:
+    raise SystemExit("This generator requires Python assertions; disable optimization")
+
 from pathlib import Path
 import struct,sys
 r=Path(sys.argv[1]).resolve()

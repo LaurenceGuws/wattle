@@ -3,6 +3,9 @@ and the exact unmodified STB snapshot. Use a fresh scratch directory, not the
 source tree. Normal package checks consume only the committed corpora.
 Usage: python generate-jpeg-positive-fixtures.py SCRATCH ORIGINAL_STB_DIRECTORY
 """
+if not __debug__:
+    raise SystemExit("This generator requires Python assertions; disable optimization")
+
 from pathlib import Path
 import subprocess,struct,hashlib,sys
 r=Path(sys.argv[1]).resolve()

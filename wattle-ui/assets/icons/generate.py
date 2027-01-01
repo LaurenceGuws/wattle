@@ -5,6 +5,9 @@ Source SVGs are pinned beside this script. Output is one tightly packed
 blob per icon, sizes in SIZES order, plus exact manifest. All source
 and output files are hashed. No runtime parser or package-manager step.
 """
+if not __debug__:
+    raise SystemExit("This generator requires Python assertions; disable optimization")
+
 import argparse
 import hashlib
 import json
