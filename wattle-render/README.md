@@ -15,6 +15,66 @@ shared device and allocations, raster pipelines, compute tile preparation,
 and external image transfers. Window and UI modules consume the selected
 renderer at build time.
 
+## D3D12 raster
+
+Select `-Dbackends=d3d12` on the Render child or
+`-Drenderer-backends=d3d12` on the distribution root for the private
+`wattle_render_d3d12` module on Windows x86_64. One explicitly indexed
+physical adapter (Shader Model 6.0), direct queue, pipeline and RTV descriptor
+heap serve independently owned targets. The first admitted drawing cut is
+whole-target clear and painter-ordered opaque integer/fractional fills,
+with Wattle's exact viewport and child clipping. Sampled texture, rounded
+coverage and preservation capabilities are subsequent cuts.
+
+- `Renderer.createTarget` admits a bounded RGBA8 UNORM offscreen resource.
+  `presentationHandles` lends the DXGI factory, D3D12 device and direct
+  queue for caller-owned swapchains. `adoptTarget` acquires an exact
+  same-device RTV backbuffer reference at PRESENT state; the caller retains
+  swapchain ownership and queues Present after submit on the same direct
+  queue. The receipt and DXGI acquisition govern buffer reuse. Capture
+  a backbuffer before presentation. Duplicate resource identities on this
+  owner are refused.
+- `begin`, `Frame.clear`, `Frame.canvas` and its child/fill operations
+  record bounded geometry in caller order. `submit` consumes the recording
+  and returns an occurrence-scoped submission. A different target can record
+  and submit while the earlier target's receipt is held. Each target owns
+  its allocator, command list and event; `Submission.wait(timeout_ms)`
+  consumes the receipt only after its exact fence completes. A timeout retains
+  ownership and can be retried. Adopted buffers return to PRESENT state.
+- `capture` acquires one bounded diagnostic readback, converts RGBA to
+  the caller's XRGB8888 storage and preserves row padding. Normal frames
+  have no readback or intermediate full-frame resource. A timed-out capture
+  retains its resource and resumes on the next capture of the same target.
+  Destroy idle targets before the renderer. The renderer owns no HWND or
+  Present policy.
+
+The SDK ABI is translated by Zig and the runtime imports Windows DLLs.
+The checked-in DXIL originates from the single `src/d3d12/fill.hlsl`
+source using the official Microsoft DXC v1.8.2505.1 Linux x86_64 release
+archive (SHA-256
+`f2213da1fc99dc8778c8823078e16ba97c7f80f86a1d4520ab1adf4b462bc48c`).
+From the Render package root regenerate and validate with that development
+tool:
+
+```sh
+dxc -T vs_6_0 -E vertex -O3 -Ges -WX -Fo src/d3d12/fill.vs.dxil src/d3d12/fill.hlsl
+dxc -T ps_6_0 -E fragment -O3 -Ges -WX -Fo src/d3d12/fill.ps.dxil src/d3d12/fill.hlsl
+dxv src/d3d12/fill.vs.dxil
+dxv src/d3d12/fill.ps.dxil
+```
+
+Update the recorded source and bytecode digests in the shader identity
+proof when regenerating a shader.
+
+`zig build d3d12-test-build -Dtarget=x86_64-windows-gnu -Dbackends=d3d12
+-Dd3d12-tests=true` builds the native Zig proof executable. Run it in a
+logged-in Windows session to exercise exact CPU geometry/padding, bounded
+target and command admission, fence retirement/reuse, and direct hidden HWND
+backbuffer rendering. No window is shown and no Present call is made.
+Hardware execution is explicitly enabled with `-Dd3d12-tests=true`.
+
+## Shared drawing contracts
+
 A root canvas defaults to physical pixel coordinates. An explicit Viewport
 maps a positive logical extent to a contained physical rectangle; fit
 preserves aspect by flooring the unconstrained dimension and centering

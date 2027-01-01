@@ -4,22 +4,24 @@ pub const benchmark = @import("bench/build_steps.zig");
 
 /// Explicit inclusion of private GPU implementations alongside the CPU
 /// module. No claim of a unified public runtime renderer.
-pub const BackendSet = enum { cpu, vulkan_raster, all, gles };
+pub const BackendSet = enum { cpu, vulkan_raster, all, gles, d3d12 };
 
 /// Implementation inclusion and hardware test selection are independent.
 pub const Selection = struct {
     backends: BackendSet,
     vulkan_tests: bool,
     gles_tests: bool,
+    d3d12_tests: bool,
     wsi: bool,
     dmabuf: bool,
 
     /// Read the one renderer-owned option vocabulary at either composition root.
     pub fn read(b: *std.Build, comptime backend_option: []const u8) Selection {
         return .{
-            .backends = b.option(BackendSet, backend_option, "Renderer modules: CPU, CPU + private raster, or CPU + both Vulkan executors, or CPU + GLES") orelse .cpu,
+            .backends = b.option(BackendSet, backend_option, "Renderer modules: CPU, CPU + private raster, or CPU + both Vulkan executors, or CPU + GLES, or CPU + D3D12") orelse .cpu,
             .vulkan_tests = b.option(bool, "vulkan-tests", "Execute hardware proofs for included Vulkan executors") orelse false,
             .gles_tests = b.option(bool, "gles-tests", "Execute actual GLES hardware proofs with explicit device admission") orelse false,
+            .d3d12_tests = b.option(bool, "d3d12-tests", "Execute D3D12 hardware and hidden HWND proofs in a logged-in Windows session") orelse false,
             .wsi = b.option(bool, "vulkan-wsi", "Include private Wayland WSI presentation") orelse false,
             .dmabuf = b.option(bool, "vulkan-dmabuf", "Include private explicit DMA-BUF image export") orelse false,
         };
@@ -35,6 +37,11 @@ pub const Selection = struct {
         return self.backends == .gles;
     }
 
+    /// Whether this graph includes the Windows D3D12 raster module.
+    pub fn d3d12(self: Selection) bool {
+        return self.backends == .d3d12;
+    }
+
     /// Whether the included Vulkan module admits the compute executor.
     pub fn compute(self: Selection) bool {
         return self.backends == .all;
@@ -42,11 +49,13 @@ pub const Selection = struct {
 
     /// Reject impossible selections during configuration, before exposing modules.
     pub fn validate(self: Selection, target: std.Build.ResolvedTarget, selected: bool) void {
-        if (!selected and (self.vulkan() or self.gles() or self.vulkan_tests or self.gles_tests or self.wsi or self.dmabuf))
+        if (!selected and (self.vulkan() or self.gles() or self.d3d12() or self.vulkan_tests or self.gles_tests or self.d3d12_tests or self.wsi or self.dmabuf))
             refuse("Renderer selection requires the render or ui package");
         if (!self.vulkan() and (self.vulkan_tests or self.wsi or self.dmabuf))
             refuse("Vulkan features and tests require vulkan_raster or all renderer backends");
         if (!self.gles() and self.gles_tests) refuse("GLES hardware proofs require the GLES backend");
+        if (!self.d3d12() and self.d3d12_tests) refuse("D3D12 hardware proofs require the D3D12 backend");
+        if (self.d3d12() and (target.result.os.tag != .windows or target.result.cpu.arch != .x86_64)) refuse("D3D12 requires Windows x86_64");
         if (self.gles() and target.result.os.tag != .linux) refuse("GLES DMA-BUF requires Linux");
         if ((self.wsi or self.dmabuf) and target.result.os.tag != .linux)
             refuse("Wayland WSI and DMA-BUF require Linux");
@@ -94,6 +103,28 @@ pub fn build(b: *std.Build) void {
             const utility_tests = b.addTest(.{ .root_module = runner_module.import_table.get("measurement").?, .use_llvm = false, .use_lld = false });
             test_step.dependOn(&b.addRunArtifact(utility_tests).step);
         }
+    }
+
+    if (selection.d3d12()) {
+        const abi = b.addTranslateC(.{ .root_source_file = b.path("src/d3d12/abi.h"), .target = target, .optimize = optimize, .link_libc = true });
+        const raster = b.addModule("wattle_render_d3d12", .{ .root_source_file = b.path("src/d3d12/renderer.zig"), .target = target, .optimize = optimize });
+        raster.addImport("wattle_render", module);
+        const abi_module = b.createModule(.{ .root_source_file = abi.getOutput(), .target = target, .optimize = optimize, .link_libc = false });
+        raster.addImport("d3d12_abi", abi_module);
+        for ([_][]const u8{ "d3d12", "dxgi", "kernel32" }) |name| raster.linkSystemLibrary(name, .{});
+        const proof_selection = b.addOptions();
+        proof_selection.addOption(bool, "hardware_tests", selection.d3d12_tests);
+        const proof_module = b.createModule(.{ .root_source_file = b.path("src/d3d12/tests.zig"), .target = target, .optimize = optimize });
+        proof_module.addImport("wattle_render_d3d12", raster);
+        proof_module.addImport("wattle_render", module);
+        proof_module.addImport("d3d12_abi", abi_module);
+        proof_module.addOptions("d3d12_selection", proof_selection);
+        proof_module.linkSystemLibrary("user32", .{});
+        const proof = b.addTest(.{ .name = "wattle-render-d3d12-tests", .root_module = proof_module, .use_llvm = false, .use_lld = false });
+        const run = b.addRunArtifact(proof);
+        run.has_side_effects = selection.d3d12_tests;
+        test_step.dependOn(&run.step);
+        b.step("d3d12-test-build", "Build native D3D12 renderer proofs").dependOn(&b.addInstallArtifact(proof, .{}).step);
     }
 
     if (selection.gles()) {

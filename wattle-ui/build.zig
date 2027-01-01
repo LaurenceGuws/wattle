@@ -52,10 +52,14 @@ pub fn build(b: *std.Build) void {
     const selection = render_build.Selection.read(b, "backends");
     selection.validate(target, true);
     const bench_options = render_build.benchmark.Options.read(b);
-    const render = b.dependency("wattle_render", .{ .target = target, .optimize = optimize, .backends = selection.backends, .@"vulkan-tests" = selection.vulkan_tests, .@"gles-tests" = selection.gles_tests, .@"vulkan-wsi" = selection.wsi, .@"vulkan-dmabuf" = selection.dmabuf, .@"drawing-bench-workloads" = bench_options.workloads, .@"drawing-bench-out" = bench_options.out, .@"drawing-bench-repeats" = bench_options.repeats, .@"drawing-bench-hardware-counters" = bench_options.hardware_counters, .@"drawing-bench-frame-trace" = bench_options.frame_trace, .@"drawing-bench-cpu" = bench_options.cpu, .@"drawing-bench-controller-cpu" = bench_options.controller_cpu, .@"drawing-bench-baseline" = bench_options.baseline, .@"drawing-bench-reference" = bench_options.reference, .@"drawing-bench-cwd" = bench_options.cwd });
+    const render = b.dependency("wattle_render", .{ .target = target, .optimize = optimize, .backends = selection.backends, .@"vulkan-tests" = selection.vulkan_tests, .@"gles-tests" = selection.gles_tests, .@"d3d12-tests" = selection.d3d12_tests, .@"vulkan-wsi" = selection.wsi, .@"vulkan-dmabuf" = selection.dmabuf, .@"drawing-bench-workloads" = bench_options.workloads, .@"drawing-bench-out" = bench_options.out, .@"drawing-bench-repeats" = bench_options.repeats, .@"drawing-bench-hardware-counters" = bench_options.hardware_counters, .@"drawing-bench-frame-trace" = bench_options.frame_trace, .@"drawing-bench-cpu" = bench_options.cpu, .@"drawing-bench-controller-cpu" = bench_options.controller_cpu, .@"drawing-bench-baseline" = bench_options.baseline, .@"drawing-bench-reference" = bench_options.reference, .@"drawing-bench-cwd" = bench_options.cwd });
     for ([_][]const u8{ "drawing-bench-build", "drawing-bench" }) |name| {
         if (render.builder.top_level_steps.get(name)) |step|
             b.step(name, step.description).dependOn(&step.step);
+    }
+    if (selection.d3d12()) {
+        const proof = render.builder.top_level_steps.get("d3d12-test-build").?;
+        b.step("d3d12-test-build", proof.description).dependOn(&proof.step);
     }
     if (selection.vulkan()) {
         b.step("vulkan-bench-build", "Build renderer sampling benchmarks").dependOn(&render.builder.top_level_steps.get("vulkan-bench-build").?.step);
@@ -114,6 +118,7 @@ pub fn build(b: *std.Build) void {
     forward(b, "wattle_render", render.module("wattle_render"));
     if (selection.vulkan()) forward(b, "wattle_render_vulkan_frame", render.module("wattle_render_vulkan_frame"));
     if (selection.gles()) forward(b, "wattle_render_gles", render.module("wattle_render_gles"));
+    if (selection.d3d12()) forward(b, "wattle_render_d3d12", render.module("wattle_render_d3d12"));
 
     const icons = b.addModule("wattle_icons", .{
         .root_source_file = b.path("src/icons.zig"),
