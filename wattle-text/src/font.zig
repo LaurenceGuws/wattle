@@ -10,9 +10,9 @@ const c = @import("font_abi");
 pub const max_fallbacks: u8 = 24;
 /// Bounds each copied font path to 4,096 bytes before external library access.
 pub const max_font_path_bytes: usize = 4_096;
-/// Bounds each owned in-memory font before any copy or library access.
+/// Bounds each in-memory font before any copy or library access.
 pub const max_font_bytes: usize = 32 * 1024 * 1024;
-/// Bounds aggregate copied font data in one in-memory font set.
+/// Bounds aggregate font data in one in-memory font set.
 pub const max_font_set_bytes: usize = 64 * 1024 * 1024;
 /// Bounds one shaping call before external library ingestion.
 pub const max_codepoints: u32 = 65_536;
@@ -313,12 +313,14 @@ pub const Raster = struct {
 
 const FontStorage = union(enum) {
     path: [:0]u8,
-    memory: []u8,
+    memory: []const u8,
+    embedded: []const u8,
 
     fn deinit(self: FontStorage, allocator: std.mem.Allocator) void {
         switch (self) {
             .path => |path| allocator.free(path),
             .memory => |bytes| allocator.free(bytes),
+            .embedded => {},
         }
     }
 };
@@ -376,7 +378,7 @@ fn openFace(library: c.FT_Library, storage: FontStorage, collection_index: u32, 
     var ft: c.FT_Face = undefined;
     const opened = switch (storage) {
         .path => |path| c.FT_New_Face(library, path.ptr, index, &ft),
-        .memory => |bytes| c.FT_New_Memory_Face(library, bytes.ptr, @intCast(bytes.len), index, &ft),
+        .memory, .embedded => |bytes| c.FT_New_Memory_Face(library, bytes.ptr, @intCast(bytes.len), index, &ft),
     };
     if (opened != 0) return error.FontOpen;
     errdefer doneFace(ft);
@@ -388,8 +390,9 @@ fn openFace(library: c.FT_Library, storage: FontStorage, collection_index: u32, 
 
 // Font construction, shaping, and rasterization.
 
-/// Owns copied paths or font data, one FT library, and initialized FT/HB faces in fallback
-/// order. Its mutable FreeType faces support one exclusive caller at a time;
+/// Owns one FT library and initialized FT/HB faces in fallback order.
+/// Each face retains copied sources or the immutable compiled primary.
+/// Its mutable FreeType faces support one exclusive caller at a time;
 /// methods borrow the owner for the call, and returned values retain no owner
 /// state.
 pub const FontSet = struct {
@@ -397,7 +400,7 @@ pub const FontSet = struct {
     allocator: std.mem.Allocator,
     /// Owns the initialized FreeType library until `deinit`.
     library: c.FT_Library,
-    /// Owns copied font sources and initialized FreeType/HarfBuzz faces.
+    /// Owns initialized FreeType/HarfBuzz faces and their source lifetimes.
     faces: []Face,
     /// The configured cascade precedes faces admitted by on-demand discovery.
     configured_count: usize,
@@ -411,18 +414,35 @@ pub const FontSet = struct {
     /// staged state.
     pub fn init(allocator: std.mem.Allocator, config: Config) InitError!FontSet {
         try validateConfig(config);
-        return initSources(false, allocator, config.primary, config.fallbacks, config.size);
+        return initSources(.path, allocator, config.primary, config.fallbacks, config.size);
     }
 
     /// Copies each font before creating its memory-backed FreeType face. Font
     /// faces are destroyed before their byte copies on every cleanup path.
     pub fn initMemory(allocator: std.mem.Allocator, config: MemoryConfig) InitError!FontSet {
         try validateMemoryConfig(config);
-        return initSources(true, allocator, config.primary, config.fallbacks, config.size);
+        return initSources(.memory, allocator, config.primary, config.fallbacks, config.size);
     }
 
+    /// Borrow the immutable compile-time primary and own copies of runtime
+    /// fallback bytes. Each face still owns its configured size and state.
+    pub fn initEmbedded(allocator: std.mem.Allocator, comptime primary: []const u8, fallbacks: []const []const u8, size: Size) InitError!FontSet {
+        try validateMemoryConfig(.{ .primary = primary, .fallbacks = fallbacks, .size = size });
+        // Prove the contents are compile-time known even if the address
+        // is known at compile time. Borrow the original compiled storage.
+        comptime {
+            const bytes: [primary.len]u8 = primary[0..primary.len].*;
+            // zig-audit: acknowledge discard
+            // reason: The array value proves the font contents are compile-time known without emitting a second runtime asset.
+            _ = bytes;
+        }
+        return initSources(.embedded, allocator, primary, fallbacks, size);
+    }
+
+    const SourceKind = enum { path, memory, embedded };
+
     fn initSources(
-        comptime memory_backed: bool,
+        comptime source_kind: SourceKind,
         allocator: std.mem.Allocator,
         primary: []const u8,
         fallbacks: []const []const u8,
@@ -442,10 +462,12 @@ pub const FontSet = struct {
 
         while (loaded < count) : (loaded += 1) {
             const source = if (loaded == 0) primary else fallbacks[loaded - 1];
-            const storage: FontStorage = if (memory_backed)
-                .{ .memory = allocator.dupe(u8, source) catch return error.OutOfMemory }
+            const storage: FontStorage = if (source_kind == .path)
+                .{ .path = allocator.dupeSentinel(u8, source, 0) catch return error.OutOfMemory }
+            else if (source_kind == .embedded and loaded == 0)
+                .{ .embedded = source }
             else
-                .{ .path = allocator.dupeSentinel(u8, source, 0) catch return error.OutOfMemory };
+                .{ .memory = allocator.dupe(u8, source) catch return error.OutOfMemory };
             errdefer storage.deinit(allocator);
             faces[loaded] = try openFace(library, storage, 0, size);
         }
@@ -472,7 +494,7 @@ pub const FontSet = struct {
         for (self.faces) |face| switch (face.storage) {
             .path => |path| if (face.collection_index == source.collection_index and
                 std.mem.eql(u8, path, source.path)) return false,
-            .memory => {},
+            .memory, .embedded => {},
         };
         const storage: FontStorage = .{ .path = self.allocator.dupeSentinel(u8, source.path, 0) catch return error.OutOfMemory };
         errdefer storage.deinit(self.allocator);

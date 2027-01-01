@@ -101,6 +101,18 @@ pub const FontSet = opaque {
         return @ptrCast(owner);
     }
 
+    /// Opens the immutable compile-time primary without copying it. Runtime
+    /// fallback bytes are copied, and all face state remains independently owned.
+    pub fn initEmbedded(allocator: std.mem.Allocator, comptime primary: []const u8, fallbacks: []const []const u8, size: Size) InitError!*FontSet {
+        try font.validateMemoryConfig(.{ .primary = primary, .fallbacks = fallbacks, .size = size });
+        const owner = allocator.create(FontOwner) catch return error.OutOfMemory;
+        errdefer allocator.destroy(owner);
+        owner.* = .{ .value = try font.FontSet.initEmbedded(allocator, primary, fallbacks, size) };
+        // zig-audit: acknowledge ptr_cast
+        // reason: Return the opaque handle to the allocated FontOwner.
+        return @ptrCast(owner);
+    }
+
     /// Copies bounded font bytes into this owner. Caller buffers may be
     /// released or overwritten as soon as construction returns.
     pub fn initMemory(allocator: std.mem.Allocator, config: MemoryConfig) InitError!*FontSet {

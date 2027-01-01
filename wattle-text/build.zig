@@ -15,6 +15,7 @@ pub fn build(b: *std.Build) void {
     });
     contract.addImport("wattle_text", module);
     contract.addImport("test_fonts", test_fonts);
+    contract.addAnonymousImport("embedded_primary_font", .{ .root_source_file = b.path("testdata/primary.ttf") });
     const contract_tests = b.addTest(.{
         .name = "wattle-text-contract",
         .root_module = contract,

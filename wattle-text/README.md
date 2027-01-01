@@ -337,10 +337,15 @@ opaque owner; callers may release or overwrite their input immediately after
 construction. FreeType faces close before their copied font storage is released,
 on both successful teardown and partial-construction failure.
 
+For compiled-in assets, `FontSet.initEmbedded(allocator, primary, fallbacks, size)`
+requires the primary font contents at compile time and uses immutable static
+storage. Independent font sets share those primary bytes while owning their
+face state, sizes and copied runtime fallbacks.
+
 Memory input is bounded before any allocation or library access: one required
 nonempty primary, at most 24 fallbacks, at most 32 MiB per font and 64 MiB total
-copied font data. Those limits do not include the separate external library
-allocations. Both loading paths use the same sizing, metrics, fallback selection,
+font data. Those limits do not include the separate external library
+allocations. All constructors use the same sizing, metrics, fallback selection,
 shaping and natural rasterization implementation.
 
 Font proofs compare path/memory metrics, source clusters, glyphs, variation

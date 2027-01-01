@@ -77,11 +77,11 @@ pub fn PainterFor(comptime Owner: type, comptime DrawingCanvas: type) type {
 
         /// Open the embedded or selected memory font; no glyph uploads yet.
         pub fn init(allocator: std.mem.Allocator, renderer: *Owner, options: Options) !*PainterType {
-            const font = try text.FontSet.initMemory(allocator, .{
-                .primary = options.primary orelse font_bytes,
-                .fallbacks = options.fallbacks,
-                .size = .{ .pixels = try pixelSize(options.font_size, options.scale) },
-            });
+            const size: text.Size = .{ .pixels = try pixelSize(options.font_size, options.scale) };
+            const font = if (options.primary) |primary|
+                try text.FontSet.initMemory(allocator, .{ .primary = primary, .fallbacks = options.fallbacks, .size = size })
+            else
+                try text.FontSet.initEmbedded(allocator, font_bytes, options.fallbacks, size);
             return finishInit(allocator, renderer, font, options.scale);
         }
 
@@ -656,6 +656,32 @@ fn allocationProof(allocator: std.mem.Allocator) !void {
 
 test "all Zig-owned text construction and upload allocation failures unwind" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationProof, .{});
+}
+
+test "bundled primary avoids a runtime font copy and preserves painter pixels" {
+    const a = std.testing.allocator;
+    const renderer = try render.Renderer.init(a, .{
+        .limits = .{ .max_textures = glyph_cache_capacity, .max_texture_bytes = 65536, .max_total_texture_bytes = 1024 * 1024 },
+    });
+    defer renderer.deinit();
+    var embedded_alloc = std.testing.FailingAllocator.init(a, .{});
+    var copied_alloc = std.testing.FailingAllocator.init(a, .{});
+    const embedded = try Painter.init(embedded_alloc.allocator(), renderer, .{ .font_size = 16, .scale = 1.5 });
+    defer embedded.deinit();
+    const copied = try Painter.init(copied_alloc.allocator(), renderer, .{ .font_size = 16, .scale = 1.5, .primary = font_bytes });
+    defer copied.deinit();
+    try std.testing.expectEqual(font_bytes.len, copied_alloc.allocated_bytes - embedded_alloc.allocated_bytes);
+    try std.testing.expectEqual(try embedded.width("Wλ"), try copied.width("Wλ"));
+    var pixels: [2][64 * 32 * 4]u8 = @splat(@splat(0));
+    for ([_]*Painter{ embedded, copied }, &pixels) |painter, *buffer| {
+        const target = try render.Target.init(buffer, .{ .width_px = 64, .height_px = 32, .stride_bytes = 64 * 4, .max_bytes = buffer.len });
+        const frame = try renderer.begin(target, null);
+        errdefer frame.abort() catch |err| std.log.err("fixture frame abort failed: {t}", .{err});
+        try painter.draw(try frame.canvas(), "Wλ", .{ .red = 255, .green = 255, .blue = 255 }, 0, 0);
+        try frame.end();
+    }
+    try std.testing.expect(!std.mem.allEqual(u8, &pixels[0], 0));
+    try std.testing.expectEqualSlices(u8, &pixels[0], &pixels[1]);
 }
 
 test "retained glyph draw matches the original borrowed Howl Text mask at fractional density" {

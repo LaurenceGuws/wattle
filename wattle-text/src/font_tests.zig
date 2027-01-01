@@ -719,6 +719,78 @@ fn memoryConstruction(allocator: std.mem.Allocator, bytes: []const u8) !void {
     try std.testing.expect(set.metrics().line_height > 0);
 }
 
+const embedded_primary = @embedFile("embedded_primary_font");
+
+fn embeddedConstruction(allocator: std.mem.Allocator, fallback: []const u8) !void {
+    const set = try text.FontSet.initEmbedded(allocator, embedded_primary, &.{fallback}, .{ .pixels = 18 });
+    defer set.deinit();
+    try std.testing.expectEqual(@as(?u8, 1), try set.faceFor(&.{ '0', 0xfe00 }));
+}
+
+test "embedded primary shares bytes across sizes and owns mutable fallback input" {
+    const a = std.testing.allocator;
+    const fallback = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, fonts.symbol_font, a, .limited(text.max_font_bytes));
+    defer a.free(fallback);
+    var copied_alloc = std.testing.FailingAllocator.init(a, .{});
+    var embedded_alloc = std.testing.FailingAllocator.init(a, .{});
+    {
+        const owned = try text.FontSet.initMemory(copied_alloc.allocator(), .{
+            .primary = embedded_primary,
+            .fallbacks = &.{fallback},
+            .size = .{ .pixels = 18 },
+        });
+        defer owned.deinit();
+        const embedded = try text.FontSet.initEmbedded(embedded_alloc.allocator(), embedded_primary, &.{fallback}, .{ .pixels = 18 });
+        defer embedded.deinit();
+        try std.testing.expectEqual(embedded_primary.len, copied_alloc.allocated_bytes - embedded_alloc.allocated_bytes);
+        try std.testing.expectEqual(@as(usize, 1), copied_alloc.allocations - embedded_alloc.allocations);
+        {
+            const larger = try text.FontSet.initEmbedded(a, embedded_primary, &.{fallback}, .{ .pixels = 30 });
+            defer larger.deinit();
+            try std.testing.expect(larger.metrics().line_height > embedded.metrics().line_height);
+            try std.testing.expectEqualDeep(owned.metrics(), embedded.metrics());
+        }
+        @memset(fallback, 0x5a);
+        const shaper = try text.ShapeBuffer.init(a, 16);
+        defer shaper.deinit();
+        const sequences = [_]text.Text{
+            .{ .codepoints = &.{ 'f', 'i' }, .clusters = &.{ 3, 3 } },
+            .{ .codepoints = &.{ '0', 0xfe00 }, .clusters = &.{ 9, 9 } },
+        };
+        for (sequences, 0..) |input, face| {
+            var left: [16]text.Glyph = undefined;
+            var right: [16]text.Glyph = undefined;
+            const lhs = try owned.shape(shaper, input, &left);
+            const rhs = try embedded.shape(shaper, input, &right);
+            try std.testing.expectEqual(@as(u8, @intCast(face)), rhs.face_index);
+            try std.testing.expectEqual(lhs.face_index, rhs.face_index);
+            try std.testing.expectEqualDeep(lhs.glyphs, rhs.glyphs);
+            for (lhs.glyphs) |glyph| {
+                var x = try owned.rasterize(a, lhs.face_index, glyph.id);
+                defer x.deinit();
+                var y = try embedded.rasterize(a, rhs.face_index, glyph.id);
+                defer y.deinit();
+                try std.testing.expectEqual(x.width, y.width);
+                try std.testing.expectEqual(x.height, y.height);
+                try std.testing.expectEqual(x.left, y.left);
+                try std.testing.expectEqual(x.top, y.top);
+                try std.testing.expectEqualSlices(u8, x.pixels, y.pixels);
+            }
+        }
+    }
+    try std.testing.expectEqual(copied_alloc.allocated_bytes, copied_alloc.freed_bytes);
+    try std.testing.expectEqual(embedded_alloc.allocated_bytes, embedded_alloc.freed_bytes);
+}
+
+test "embedded configuration and partial face failures unwind" {
+    try std.testing.expectError(error.InvalidConfig, text.FontSet.initEmbedded(std.testing.failing_allocator, "", &.{}, .{ .pixels = 18 }));
+    try std.testing.expectError(error.InvalidConfig, text.FontSet.initEmbedded(std.testing.failing_allocator, embedded_primary, &.{""}, .{ .pixels = 18 }));
+    try std.testing.expectError(error.FontOpen, text.FontSet.initEmbedded(std.testing.allocator, embedded_primary, &.{"bad font"}, .{ .pixels = 18 }));
+    const fallback = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, fonts.symbol_font, std.testing.allocator, .limited(text.max_font_bytes));
+    defer std.testing.allocator.free(fallback);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, embeddedConstruction, .{fallback});
+}
+
 test "memory fonts preserve path metrics and survive caller overwrite" {
     const original = try loadMemoryFixture(std.testing.allocator);
     defer std.testing.allocator.free(original);
