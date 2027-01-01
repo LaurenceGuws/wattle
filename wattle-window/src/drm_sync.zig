@@ -70,15 +70,20 @@ pub const Device = struct {
     // Verify both directions of the actual point-FD ioctl on the selected
     // DRM file, not the installed headers or a guessed kernel version.
     fn admitTimeline(self: Device) !void {
-        const a = try self.create();
-        defer self.destroy(a) catch |err| std.debug.panic("timeline probe retirement: {t}", .{err});
-        const b = try self.create();
-        defer self.destroy(b) catch |err| std.debug.panic("timeline probe retirement: {t}", .{err});
-        try self.importSyncFile(a, 1, -1);
-        const fd = try self.exportSyncFile(a, 1);
-        defer resources.closeOwned(fd);
-        try self.importSyncFile(b, 7, fd);
-        if (!try self.ready(b, 7, 0) or try self.ready(b, 8, 0)) return error.TimelineAdmission;
+        // A timeline export may itself be a fence chain. Linux forbids
+        // nesting that chain inside another timeline point.
+        const binary = try self.createObject(.{ .flags = 1 }); // DRM_SYNCOBJ_CREATE_SIGNALED
+        defer self.destroy(binary) catch |err| std.debug.panic("binary probe retirement: {t}", .{err});
+        const source = try self.exportBinary(binary);
+        defer resources.closeOwned(source);
+        const timeline = try self.create();
+        defer self.destroy(timeline) catch |err| std.debug.panic("timeline probe retirement: {t}", .{err});
+        try self.importSyncFile(timeline, 7, source);
+        if (!try self.ready(timeline, 7, 0) or try self.ready(timeline, 8, 0)) return error.TimelineAdmission;
+        const exported = try self.exportSyncFile(timeline, 7);
+        defer resources.closeOwned(exported);
+        var poll = [_]linux.pollfd{.{ .fd = exported, .events = linux.POLL.IN, .revents = 0 }};
+        if (linux.poll(&poll, 1, 0) != 1 or poll[0].revents != linux.POLL.IN) return error.TimelineAdmission;
     }
 
     /// Return the exact Linux dev_t from the admitted node.
@@ -106,7 +111,11 @@ pub const Device = struct {
 
     /// Allocate one exact kernel syncobj handle.
     pub fn create(self: Device) !u32 {
-        var info: Create = .{};
+        return self.createObject(.{});
+    }
+
+    fn createObject(self: Device, request: Create) !u32 {
+        var info = request;
         try self.ioctl(iowr(0xbf, Create), @intFromPtr(&info));
         if (info.handle == 0) return error.InvalidSyncobj;
         return info.handle;
@@ -175,7 +184,11 @@ pub const Device = struct {
         defer self.destroy(temp) catch |err| std.debug.panic("temporary syncobj retirement: {t}", .{err});
         var transfer: Transfer = .{ .src_handle = timeline, .dst_handle = temp, .src_point = point, .dst_point = 0 };
         try self.ioctl(iowr(0xcc, Transfer), @intFromPtr(&transfer));
-        var info: Handle = .{ .handle = temp, .flags = 1, .fd = -1 };
+        return self.exportBinary(temp);
+    }
+
+    fn exportBinary(self: Device, handle: u32) !i32 {
+        var info: Handle = .{ .handle = handle, .flags = 1, .fd = -1 };
         try self.ioctl(iowr(0xc1, Handle), @intFromPtr(&info));
         return checkedFd(info.fd);
     }
