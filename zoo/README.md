@@ -21,7 +21,8 @@ Execute `wattle-zoo-win32-ownership.exe` and `wattle-zoo-win32.exe --private`
 on Windows. The proofs create a new noninteractive window station (requires
 administrator membership), validate actual HWND resize and readback, stale
 frame/owner and allocation bounds, Unicode clipboard transfer, ordered native
-keyboard/pointer/character messages, queue exhaustion and close requests. They retire all private resources. `wattle-zoo-win32.exe --visible`
+keyboard/pointer/character messages, managed IME occurrence and queue
+exhaustion, focus retirement and close requests. They retire all private resources. `wattle-zoo-win32.exe --visible`
 shows the same scene for up to five seconds and compares the actual client
 DC with the CPU buffer; run only on an explicitly admitted desktop. No
 clipboard operation takes place in visible mode. `--input` opens the same
@@ -30,11 +31,19 @@ click, type `Wattle42`, press Right Arrow, move the pointer and scroll.
 It records matching text length, event counts and capture boundaries without
 recording arbitrary typed text. No desktop input is injected.
 
+`--ime` opens a separate one-minute manual composition proof with the Windows
+Yu Gothic font. Enable Japanese Microsoft IME, focus the window, use
+Ctrl+Caps Lock for Hiragana, type `a`, pause at あ, then press Enter.
+It draws the test preedit and caret, reads native candidate geometry,
+and records the test transaction and exact single あ commit. Run only
+on an explicitly admitted desktop and type only the test text.
+
 The initial scene combines a decoded static sprite, a changing 320x180
 RGBA raster, retained texture updates, fractional sprite placement, opacity,
 nearest/bilinear filtering, text shaping, glyph textures and a text-field
 composition display. Raster frames are synthetic: no video codec, audio,
-media clock, game engine or actual interactive IME is implied.
+media clock or game engine is implied. Live IME is exercised by the separate
+`--ime` proof.
 
 `--frames` accepts 1..3600, `--dose` accepts 0..4096 sprites per frame,
 `--seed` accepts u32, and `--width` / `--height` accept 96..4096.

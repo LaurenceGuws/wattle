@@ -249,7 +249,7 @@ fn buildWin32(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     const translated = b.addTranslateC(.{ .root_source_file = b.path("src/win32.h"), .target = target, .optimize = optimize, .link_libc = true });
     // Translate against the compiler's SDK headers; the generated declarations do not link libc.
     module.addImport("win32-abi", b.createModule(.{ .root_source_file = translated.getOutput(), .target = target, .optimize = optimize, .link_libc = false }));
-    for ([_][]const u8{ "user32", "gdi32", "kernel32" }) |name| module.linkSystemLibrary(name, .{});
+    for ([_][]const u8{ "user32", "gdi32", "kernel32", "imm32" }) |name| module.linkSystemLibrary(name, .{});
     const tests = b.addTest(.{ .name = "wattle-window-win32-tests", .root_module = module, .use_llvm = false, .use_lld = false });
     const test_step = b.step("test", "Run Win32 CPU storage proofs");
     test_step.dependOn(&b.addRunArtifact(tests).step);

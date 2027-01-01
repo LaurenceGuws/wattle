@@ -4,6 +4,7 @@ const std = @import("std");
 const window = @import("wattle_window_win32");
 const platform = @import("wattle_platform_win32");
 const render = @import("wattle_render");
+const ui = if (@import("builtin").is_test) void else @import("wattle_ui");
 const abi = @import("win32-abi");
 const Scene = @import("scene.zig").Scene;
 const Extent = window.Extent;
@@ -224,6 +225,57 @@ fn proveInput(display: *window.Display, first: *window.Surface, second: *window.
     std.debug.print("PASS ordered key, Unicode text, pointer, focus, bounded dispatch and input invalidation\n", .{});
 }
 
+fn proveIme(first: *window.Surface, second: *window.Surface) !void {
+    const t = std.testing;
+    const hwnd = try first.windowHandle();
+    const other = try second.windowHandle();
+    const caret: window.ImeCaret = .{ .x = 12, .y = 30, .width = 2, .height = 22 };
+    // zig-audit: acknowledge discard
+    // reason: SetFocus returns the previous HWND; the actual focus is checked below.
+    _ = abi.SetFocus(hwnd);
+    try t.expectEqual(@intFromPtr(hwnd), @intFromPtr(abi.GetFocus()));
+    try drainInput(first);
+    try drainInput(second);
+    try t.expectError(error.ImeFocus, second.beginIme(caret));
+    const field = try first.beginIme(caret);
+    try t.expectError(error.ImePending, first.beginIme(caret));
+    try first.updateImeCaret(field, .{ .x = 24, .y = 44, .width = 1, .height = 24 });
+    send(hwnd, abi.WM_CHAR, 'a', 1);
+    send(hwnd, abi.WM_IME_COMPOSITION, 0, 0);
+    send(hwnd, abi.WM_IME_CHAR, 0x65e5, 1);
+    send(hwnd, abi.WM_CHAR, 'b', 1);
+    try t.expectEqual(@as(u21, 'a'), (try first.nextInput()).?.text.scalar);
+    const marker = (try first.nextInput()).?.ime;
+    try t.expectEqual(field, marker.field);
+    try t.expectError(error.ImePending, first.nextInput());
+    try t.expectError(error.ImePending, first.endIme(field));
+    try t.expectError(error.ImeField, second.takeIme(marker, null));
+    var transaction: window.ImeTransaction = undefined;
+    try first.takeIme(marker, &transaction);
+    try t.expectEqualStrings("", transaction.preedit.?.text.utf8());
+    try t.expect(transaction.commit == null);
+    try t.expectError(error.ImeOccurrence, first.takeIme(marker, null));
+    try t.expectEqual(@as(u21, 'b'), (try first.nextInput()).?.text.scalar);
+    try t.expect((try first.nextInput()) == null);
+    try first.endIme(field);
+    const next_field = try first.beginIme(caret);
+    try t.expectError(error.ImeField, first.endIme(field));
+    for (0..9) |_| send(hwnd, abi.WM_IME_COMPOSITION, 0, 0);
+    try t.expectError(error.ImeOverflow, first.nextInput());
+    try t.expect((try first.nextInput()) == null);
+    try first.endIme(next_field);
+    const last_field = try first.beginIme(caret);
+    // zig-audit: acknowledge discard
+    // reason: SetFocus returns the previous HWND; the actual focus is checked below.
+    _ = abi.SetFocus(other);
+    try t.expectEqual(@intFromPtr(other), @intFromPtr(abi.GetFocus()));
+    try t.expectError(error.ImeFocus, first.updateImeCaret(last_field, caret));
+    try first.endIme(last_field);
+    try drainInput(first);
+    try drainInput(second);
+    std.debug.print("PASS managed IME occurrence, ordered markers, overflow, focus retirement and duplicate character exclusion\n", .{});
+}
+
 fn provePrivate(allocator: std.mem.Allocator, comptime with_scene: bool) !void {
     const station = try PrivateStation.create();
     defer station.destroy();
@@ -263,6 +315,7 @@ fn provePrivate(allocator: std.mem.Allocator, comptime with_scene: bool) !void {
     }
 
     try proveInput(display, first, second);
+    try proveIme(first, second);
     const owner = try first.windowHandle();
     const reader = try second.windowHandle();
     const text = "Wattle ♥ café 日本語 🦉";
@@ -336,6 +389,7 @@ const InputProof = struct {
                 }
             },
             .capture_lost => self.capture_lost = true,
+            .ime => return error.UnexpectedIme,
             .wheel => |wheel| if (wheel.delta != 0) {
                 self.wheels += 1;
             },
@@ -388,6 +442,153 @@ fn proveVisible(allocator: std.mem.Allocator, interactive: bool) !void {
     }
 }
 
+fn drawIme(surface: *window.Surface, renderer: *render.Renderer, painter: *ui.Painter, preedit: []const u8, cursor: ?u16, committed: []const u8) !window.ImeCaret {
+    const lease = try surface.begin();
+    var borrowed = true;
+    errdefer if (borrowed) surface.cancel(lease) catch |err| std.debug.panic("IME surface retirement: {t}", .{err});
+    const buffer = try lease.buffer(surface);
+    const target = try render.Target.init(buffer.pixels, .{
+        .width_px = buffer.layout.extent.width,
+        .height_px = buffer.layout.extent.height,
+        .stride_bytes = buffer.layout.stride,
+        .max_bytes = buffer.layout.bytes,
+    });
+    const frame = try renderer.begin(target, null);
+    var rendering = true;
+    errdefer if (rendering) frame.abort() catch |err| std.debug.panic("IME render retirement: {t}", .{err});
+    const ink: render.Rgb = .{ .red = 236, .green = 242, .blue = 250 };
+    try frame.clear(.{ .red = 21, .green = 29, .blue = 42 });
+    const canvas = try frame.canvas();
+    try painter.draw(canvas, "Japanese IME proof", ink, 24, 24);
+    try painter.draw(canvas, "Select Japanese / Hiragana, type a,", ink, 24, 64);
+    try painter.draw(canvas, "pause at the preedit, then Enter to commit.", ink, 24, 96);
+    try painter.draw(canvas, "Composition", ink, 24, 160);
+    const field = try canvas.child(.{ .x = 24, .y = 208, .width = 672, .height = 48 });
+    try field.fill(.{ .red = 45, .green = 57, .blue = 75 });
+    try painter.draw(field, preedit, ink, 8, 4);
+    const prefix_width = try painter.width(preedit[0 .. cursor orelse @as(u16, @intCast(preedit.len))]);
+    const caret_x: i32 = @intFromFloat(@min(660, @round(prefix_width + 8)));
+    try field.fillRect(.{ .x = caret_x, .y = 4, .width = 2, .height = 32 }, ink);
+    try painter.draw(canvas, "Committed", ink, 24, 296);
+    try painter.draw(canvas, committed, ink, 32, 344);
+    try frame.end();
+    rendering = false;
+    borrowed = false;
+    try surface.present(lease);
+    return .{ .x = 24 + caret_x, .y = 212, .width = 2, .height = 32 };
+}
+
+fn proveImeVisible(allocator: std.mem.Allocator) !void {
+    const display = try window.Display.create(allocator, limits);
+    defer display.destroy() catch |err| std.debug.panic("IME display retirement: {t}", .{err});
+    const surface = try window.Surface.create(display, initial, "Wattle Japanese IME proof");
+    defer surface.destroy() catch |err| std.debug.panic("IME surface retirement: {t}", .{err});
+    const renderer = try render.Renderer.init(allocator, .{ .limits = .{
+        .max_textures = ui.glyph_cache_capacity,
+        .max_texture_bytes = 1024 * 1024,
+        .max_total_texture_bytes = 16 * 1024 * 1024,
+    } });
+    defer renderer.deinit();
+    const painter = try ui.Painter.initPath(allocator, renderer, .{ .font_size = 24, .primary = "C:/Windows/Fonts/YuGothM.ttc" });
+    defer painter.deinit();
+    var caret = try drawIme(surface, renderer, painter, "", null, "");
+    try surface.show();
+    var field: ?window.ImeField = null;
+    var transaction: window.ImeTransaction = undefined;
+    var preedit: [3072]u8 = undefined;
+    var preedit_len: u16 = 0;
+    var cursor: ?u16 = null;
+    var committed: [3072]u8 = undefined;
+    var committed_len: u16 = 0;
+    var starts: u16 = 0;
+    var updates: u16 = 0;
+    var ends: u16 = 0;
+    var results: u16 = 0;
+    var placement = false;
+    var expected_preedit = false;
+    var focuses: u16 = 0;
+    var keys: u16 = 0;
+    var characters: u16 = 0;
+    var events: u32 = 0;
+    const deadline = abi.GetTickCount64() + 60000;
+    while (abi.GetTickCount64() < deadline and !(try surface.status()).close_requested) {
+        if ((try display.pump(64)).quit) break;
+        var changed = false;
+        for (0..window.input_capacity) |_| {
+            const event = (try surface.nextInput()) orelse break;
+            if (events == 8192) return error.InputProofLimit;
+            events += 1;
+            switch (event) {
+                .focus => |focused| {
+                    if (focused and field == null) {
+                        field = try surface.beginIme(caret);
+                        focuses += 1;
+                        std.debug.print("IME focus layout={x} selected={}\n", .{ @intFromPtr(abi.GetKeyboardLayout(0)), abi.ImmIsIME(abi.GetKeyboardLayout(0)) != 0 });
+                    }
+                    if (!focused and field != null) {
+                        try surface.endIme(field.?);
+                        field = null;
+                        preedit_len = 0;
+                        cursor = null;
+                        changed = true;
+                    }
+                },
+                .ime => |marker| {
+                    try surface.takeIme(marker, &transaction);
+                    switch (transaction.kind) {
+                        .start => starts += 1,
+                        .update => updates += 1,
+                        .end => ends += 1,
+                    }
+                    if (transaction.preedit) |value| {
+                        preedit_len = value.text.length;
+                        @memcpy(preedit[0..preedit_len], value.text.utf8());
+                        cursor = value.cursor;
+                        if (std.mem.eql(u8, value.text.utf8(), "あ")) expected_preedit = true;
+                    }
+                    if (transaction.commit) |value| {
+                        if (results != 0) return error.DuplicateImeCommit;
+                        results += 1;
+                        committed_len = value.length;
+                        @memcpy(committed[0..committed_len], value.utf8());
+                    }
+                    std.debug.print("IME {t} preedit={s} cursor={any} result={s}\n", .{ transaction.kind, preedit[0..preedit_len], cursor, committed[0..committed_len] });
+                    changed = true;
+                },
+                .key => keys += 1,
+                .text => |value| {
+                    characters += 1;
+                    if (value.scalar > 127) return error.DuplicateImeCommit;
+                },
+                else => {},
+            }
+        }
+        if (changed) {
+            caret = try drawIme(surface, renderer, painter, preedit[0..preedit_len], cursor, committed[0..committed_len]);
+            if (field) |active| {
+                try surface.updateImeCaret(active, caret);
+                if (preedit_len != 0) {
+                    const hwnd = try surface.windowHandle();
+                    const context = abi.ImmGetContext(hwnd) orelse return error.ImeContext;
+                    defer require(abi.ImmReleaseContext(hwnd, context) != 0);
+                    var candidate: abi.CANDIDATEFORM = undefined;
+                    if (abi.ImmGetCandidateWindow(context, 0, &candidate) == 0) return error.ImePlacement;
+                    placement = candidate.dwStyle == abi.CFS_EXCLUDE and candidate.ptCurrentPos.x == caret.x and candidate.ptCurrentPos.y == caret.y + @as(i32, @intCast(caret.height));
+                    if (!placement) return error.ImePlacement;
+                }
+            }
+        }
+        if (results == 1 and ends > 0) break;
+        const remaining = deadline -| abi.GetTickCount64();
+        if (remaining == 0 or try display.wait(@intCast(remaining)) == .timeout) break;
+    }
+    if (field) |active| try surface.endIme(active);
+    std.debug.print("IME starts={d} updates={d} ends={d} results={d} placement={} focus={d} keys={d} characters={d} layout={x}\n", .{ starts, updates, ends, results, placement, focuses, keys, characters, @intFromPtr(abi.GetKeyboardLayout(0)) });
+    if (starts == 0 or updates == 0 or ends == 0 or !placement or !expected_preedit or results != 1) return error.ImeProofIncomplete;
+    try std.testing.expectEqualStrings("あ", committed[0..committed_len]);
+    std.debug.print("PASS real Japanese preedit, caret placement and exact single commit\n", .{});
+}
+
 /// Execute an explicitly private or operator-visible finite proof.
 pub fn main(init: std.process.Init) !void {
     const args = (try init.minimal.args.toSlice(init.arena.allocator()))[1..];
@@ -395,6 +596,7 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, args[0], "--private")) return provePrivate(init.gpa, true);
     if (std.mem.eql(u8, args[0], "--visible")) return proveVisible(init.gpa, false);
     if (std.mem.eql(u8, args[0], "--input")) return proveVisible(init.gpa, true);
+    if (std.mem.eql(u8, args[0], "--ime")) return proveImeVisible(init.gpa);
     return error.InvalidOptions;
 }
 

@@ -3,6 +3,15 @@
 const std = @import("std");
 const win32 = @import("win32-abi");
 const input = @import("win32_input.zig");
+const ime = @import("win32_ime.zig");
+/// Unique managed editable occurrence.
+pub const ImeField = ime.Field;
+/// Physical client-pixel caret rectangle.
+pub const ImeCaret = ime.Caret;
+/// Ordered composition transaction identity.
+pub const ImeMarker = ime.Marker;
+/// Caller-owned composition and committed text.
+pub const ImeTransaction = ime.Transaction;
 /// Exact Win32 keyboard, character, pointer and focus message facts.
 pub const InputEvent = input.Event;
 /// Current thread focus, capture and keyboard modifier snapshot.
@@ -230,6 +239,7 @@ pub const Surface = opaque {
         if (window.hwnd) |hwnd| {
             if (win32.DestroyWindow(hwnd) == 0) return error.WindowRetirement;
         }
+        if (window.ime_owner) |owner| parent.allocator.destroy(owner);
         window.retireDib();
         std.debug.assert(parent.live > 0);
         parent.live -= 1;
@@ -283,7 +293,62 @@ pub const Surface = opaque {
         // zig-audit: acknowledge discard
         // reason: No input is delivered after the HWND occurrence has retired.
         _ = try window.handle();
-        return window.input_state.next();
+        if (window.ime_owner) |owner| {
+            if (owner.delivered != null and window.input_state.failure == null) return error.ImePending;
+        }
+        const event = window.input_state.next() catch |failure| {
+            if (window.ime_owner) |owner| owner.invalidate();
+            return failure;
+        };
+        if (event) |fact| {
+            if (fact == .ime) window.ime_owner.?.deliver(fact.ime);
+        }
+        return event;
+    }
+
+    /// Begin one explicitly managed, focused editable occurrence.
+    pub fn beginIme(self: *Surface, caret: ImeCaret) Error!ImeField {
+        const window = surfaceState(self);
+        try window.display.checkIdle();
+        if (window.ime_owner != null) return error.ImePending;
+        if (window.input_state.failure != null) return error.ImeInvalidated;
+        const hwnd = try window.handle();
+        const field: ImeField = .{ .identity = try allocateIdentity() };
+        const owner = try window.display.allocator.create(ime.Owner);
+        errdefer window.display.allocator.destroy(owner);
+        owner.* = try ime.Owner.init(hwnd, field, caret);
+        window.ime_owner = owner;
+        return field;
+    }
+
+    /// Move the native composition and candidate placement for this field.
+    pub fn updateImeCaret(self: *Surface, field: ImeField, caret: ImeCaret) Error!void {
+        const window = surfaceState(self);
+        try window.display.checkIdle();
+        const owner = window.ime_owner orelse return error.ImeField;
+        try owner.updateCaret(try window.handle(), field, caret);
+    }
+
+    /// Consume the composition associated with the last delivered input marker.
+    pub fn takeIme(self: *Surface, marker: ImeMarker, destination: ?*ImeTransaction) Error!void {
+        const window = surfaceState(self);
+        try window.display.checkThread();
+        const owner = window.ime_owner orelse return error.ImeField;
+        if (window.input_state.failure != null) {
+            owner.invalidate();
+            return error.ImeInvalidated;
+        }
+        try owner.take(marker, destination);
+    }
+
+    /// Retire a managed field after all delivered transactions are consumed.
+    pub fn endIme(self: *Surface, field: ImeField) Error!void {
+        const window = surfaceState(self);
+        try window.display.checkIdle();
+        const owner = window.ime_owner orelse return error.ImeField;
+        try owner.retire(try window.handle(), field);
+        window.ime_owner = null;
+        window.display.allocator.destroy(owner);
     }
 
     /// Query exact current thread focus and capture after input invalidation.
@@ -386,6 +451,7 @@ const SurfaceState = struct {
     close_requested: bool = false,
     paint_failed: bool = false,
     input_state: input.State = .{},
+    ime_owner: ?*ime.Owner = null,
 
     fn handle(self: *const SurfaceState) Error!Handle {
         return self.hwnd orelse error.WindowClosed;
@@ -550,6 +616,31 @@ fn windowProcedure(window_handle: win32.HWND, message: u32, wparam: usize, lpara
             window.hwnd = null;
         },
         else => {},
+    }
+    if (window.ime_owner) |owner| {
+        switch (message) {
+            win32.WM_IME_SETCONTEXT => {
+                const flags = @as(usize, @bitCast(lparam)) & ~@as(usize, win32.ISC_SHOWUICOMPOSITIONWINDOW);
+                return win32.DefWindowProcW(hwnd, message, wparam, @bitCast(flags));
+            },
+            win32.WM_IME_CHAR => return 0,
+            win32.WM_IME_STARTCOMPOSITION, win32.WM_IME_COMPOSITION, win32.WM_IME_ENDCOMPOSITION, win32.WM_KILLFOCUS => {
+                const marker = if (message == win32.WM_KILLFOCUS)
+                    owner.focusLost()
+                else
+                    owner.receive(hwnd, message, @truncate(@as(usize, @bitCast(lparam))));
+                if (marker) |pending| {
+                    if (pending) |fact| {
+                        if (!window.input_state.publishIme(fact)) owner.invalidate();
+                    }
+                } else |failure| {
+                    window.input_state.fail(failure);
+                    owner.invalidate();
+                }
+                if (message != win32.WM_KILLFOCUS) return 0;
+            },
+            else => {},
+        }
     }
     if (window.input_state.message(hwnd, message, wparam, lparam)) |result| return result;
     return win32.DefWindowProcW(hwnd, message, wparam, lparam);

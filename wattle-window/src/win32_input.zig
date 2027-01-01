@@ -2,13 +2,14 @@
 //! repeat; applications own shortcuts, editing and gesture policy.
 const std = @import("std");
 const win32 = @import("win32-abi");
+const ime = @import("win32_ime.zig");
 const Handle = std.os.windows.HANDLE;
 
 /// Maximum unread input events retained per surface.
 pub const max_events: u16 = 128;
 
 /// Overflow or malformed input invalidates the pending occurrence inventory.
-pub const Error = error{
+pub const Error = ime.Error || error{
     InputOverflow,
     InputMessage,
     InputEncoding,
@@ -85,6 +86,7 @@ pub const Event = union(enum) {
     pointer_leave,
     wheel: Wheel,
     capture_lost,
+    ime: ime.Marker,
 };
 
 /// Current thread focus/capture and keyboard state, used after invalidation.
@@ -121,8 +123,15 @@ pub const State = struct {
         return event;
     }
 
-    fn fail(self: *State, failure: Error) void {
+    /// Invalidate the unread queue with the first reported failure.
+    pub fn fail(self: *State, failure: Error) void {
         if (self.failure == null) self.failure = failure;
+    }
+
+    /// Publish the composition marker in native message order.
+    pub fn publishIme(self: *State, marker: ime.Marker) bool {
+        self.push(.{ .ime = marker });
+        return self.failure == null;
     }
 
     fn push(self: *State, event: Event) void {
@@ -326,7 +335,9 @@ fn decodeKey(kind: u32, wparam: usize, payload: u32, snapshot_value: Modifiers) 
     const previously_down = payload & (1 << 30) != 0;
     const transition_up = payload & (1 << 31) != 0;
     const repeats: u16 = @truncate(payload);
-    if (pressed == transition_up or repeats == 0 or (!pressed and (!previously_down or repeats != 1)))
+    // An IME-consumed press can produce a release with bit 30 clear.
+    // Preserve the actual previous-state bit independently of the transition.
+    if (pressed == transition_up or repeats == 0 or (!pressed and repeats != 1))
         return error.InputMessage;
     return .{
         .virtual_key = virtual_key,
@@ -445,6 +456,8 @@ test "Win32 key and pointer messages preserve signed positions and native identi
     try std.testing.expectEqual(@as(u8, 0x38), key.scan_code);
     try std.testing.expectEqual(flags, key.modifiers);
     try std.testing.expectError(error.InputMessage, decodeKey(win32.WM_KEYUP, 'A', 1, .{}));
+    const ime_release = try decodeKey(win32.WM_KEYUP, win32.VK_SPACE, 0x80390001, .{});
+    try std.testing.expect(!ime_release.pressed and !ime_release.previously_down);
     try std.testing.expectError(error.InputMessage, decodeKey(win32.WM_KEYDOWN, 256, 1, .{}));
     const position: u32 = 0xfffafff0;
     const button = try decodeButton(win32.WM_XBUTTONDBLCLK, (@as(usize, win32.XBUTTON2) << 16) | win32.MK_CONTROL, position);

@@ -42,8 +42,9 @@ rendering and presentation are not implied by the public exports. The
 private GPU, driver WSI and explicit DMA-BUF qualification graphs are
 explicit opt-in Zoo paths.
 
-Windows x86_64 selects the Win32 CPU Window (ordered keyboard, pointer
-and committed character input) and Unicode-text Clipboard modules. They use the compiler's SDK declarations and OS DLLs; their runtime
+Windows x86_64 selects the Win32 CPU Window (ordered keyboard, pointer,
+committed characters and managed IME input) and Unicode-text Clipboard
+modules. They use the compiler's SDK declarations and OS DLLs; their runtime
 requires no C library. Select the pinned bundled font libraries on Windows
 with `-Dtext-bundled=true`.
 The shared Zoo scene qualifies actual Win32 presentation and resize.

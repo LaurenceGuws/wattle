@@ -10,7 +10,7 @@ transport or libwayland per connection.
 The Windows x86_64 build selects `-Dbackends=win32` by default and
 exports `wattle_window_win32`. The `input` build option selects Linux
 Wayland/XKB support; Win32 includes its own input path. Zig translates the compiler's
-Windows SDK header for the ABI; User32/GDI32/Kernel32 provide native
+Windows SDK header for the ABI; User32/GDI32/Kernel32/IMM32 provide native
 mechanisms without linking a C runtime. Handles remain opaque at the ABI,
 with a typed borrowed HWND for caller-authorized platform integration.
 
@@ -35,13 +35,24 @@ with a typed borrowed HWND for caller-authorized platform integration.
   flag, native repeat count and actual thread modifier snapshot. Unicode
   UTF-16 character and committed IME messages combine only complete matching
   surrogate pairs; UTF-32 messages admit valid scalars. System characters
-  remain distinct from committed text. Default Win32 system-key and IME
-  composition UI remain active; explicit IME preedit and caret control are
-  a later capability cut. Pointer coordinates are signed physical client
-  pixels, wheel deltas retain Win32 units, and both X buttons and double
+  remain distinct from committed text. Win32 handles default composition
+  until the caller explicitly manages a field. Pointer coordinates are signed
+  physical client pixels, wheel deltas retain Win32 units, and both X buttons and double
   clicks retain their native identities. Capture/release is an explicit
   foreground-window caller gesture; another HWND's capture on the thread is
   refused and capture loss is an ordered event.
+- `Surface.beginIme` admits one focused editable occurrence and physical
+  client-pixel caret rectangle. `updateImeCaret` places native composition
+  and candidate UI through IMM32; the caller draws preedit, edits text and
+  owns focus policy. Composition markers share the ordinary input order.
+  `takeIme` copies each delivered transaction into caller storage or
+  explicitly discards it before further delivery. UTF-16 native strings
+  are admitted as bounded UTF-8 with checked scalar-boundary cursors.
+  Each managed occurrence owns at most eight pending transactions of 1024
+  UTF-16 units per preedit or commit. Focus loss invalidates the field;
+  end it after consuming pending transactions. Input failure invalidates
+  the whole unread inventory. `endIme` refuses unread transactions and
+  cancels a still-focused native composition before freeing the owner.
 - The per-surface queue holds 128 events in at most 4 KiB. Overflow or
   malformed input invalidates the unread inventory before delivery, with an
   explicit error and a current `inputSnapshot` for recovery. The caller
