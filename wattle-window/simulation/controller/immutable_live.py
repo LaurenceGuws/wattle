@@ -7,7 +7,6 @@ from pathlib import Path
 import subprocess
 import time
 
-import numpy as np
 from fixture import Fixture
 from support import Pipe, digest, dump, require, sample, stop, wait
 
@@ -57,14 +56,18 @@ def main():
             require(magic == b"P6" and maximum == b"255" and len(data) == w*h*3, "capture format")
             if (w, h) != expected:
                 return None
-            pixels = np.frombuffer(data, dtype=np.uint8).reshape(-1, 3)
+            pixel = bytes(color)
             if occluded:
                 # Fullscreen occluder is an independent application, not a
                 # stable raster oracle. Prove the background is not exposed.
-                if np.any(np.all(pixels == color, axis=1)):
-                    return None
+                # A matching triple straddling two pixels is not the background.
+                offset = data.find(pixel)
+                while offset != -1:
+                    if offset % 3 == 0:
+                        return None
+                    offset = data.find(pixel, offset + 1)
                 return {"occluded": True, "extent": [w, h]}
-            if not np.all(pixels == color):
+            if data != pixel * (w * h):
                 (out / "last-mismatch.ppm").write_bytes(raw)
                 return None
             return {"sha256": hashlib.sha256(raw).hexdigest(), "extent": [w, h], "color": list(color)}

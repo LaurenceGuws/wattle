@@ -1,9 +1,8 @@
 """Real cursor shape/fallback visibility and focus ownership on frozen private Snowman."""
 from pathlib import Path
 import argparse,hashlib,json,os,subprocess,time
-import numpy as np
 from fixture import Fixture
-from support import Pipe,sample,stop,wait,require,dump,digest
+from support import Pipe,sample,stop,wait,require,dump,digest,changed_pixels
 
 ap=argparse.ArgumentParser()
 ap.add_argument("--out",type=Path,required=True)
@@ -16,13 +15,20 @@ binary=a.binary.resolve(strict=True)
 f=None;child=None
 receipt={"result":"started","artifact":digest(binary),"mode":a.mode,"stages":[]}
 A,B,C="HEADLESS-2","HEADLESS-1","HEADLESS-3"
-blue=np.array((34,68,170),dtype=np.uint8)
-# Independent logical arrow oracle, for exact 1x/2x capture.
-arrow=np.zeros((24,24,4),dtype=np.uint8)
-for y in range(24):
- for x in range(24):
-  if 1<=y<=20 and x>=1 and (x<=min(y,13) or (y>=12 and 5<=x<=8)):
-   arrow[y,x,:]=(255,255,255,255) if 3<=y<=17 and x>=2 and x+1<=min(y,12) else (21,21,21,255)
+blue=bytes((34,68,170))
+
+def arrow_frame(base,width,pos,factor):
+ # One logical pixel of hotspot offset. The transparent pixels reveal the blue base.
+ x,y=((v-1)*factor for v in pos)
+ require(x>=0 and y>=0 and x+24*factor<=width and (y+24*factor)*width*3<=len(base),"cursor bounds")
+ expected=bytearray(base)
+ for row in range(1,21):
+  for col in range(1,min(row,13)+1):
+   shade=255 if 3<=row<=17 and 2<=col<min(row,12) else 21
+   for dy in range(factor):
+    start=((y+row*factor+dy)*width+x+col*factor)*3
+    expected[start:start+3*factor]=bytes([shade])*3*factor
+ return expected
 
 def capture(name,scale,logical,include_cursor):
  cmd=["grim","-o",name,"-s",str(scale),"-t","ppm"]
@@ -31,7 +37,7 @@ def capture(name,scale,logical,include_cursor):
  magic,dims,maxval,data=raw.split(b"\n",3);w,h=map(int,dims.split())
  require(magic==b"P6" and maxval==b"255" and len(data)==w*h*3,"capture format")
  if (w,h)!=(int(logical[0]*scale),int(logical[1]*scale)):return None
- return raw,np.frombuffer(data,dtype=np.uint8).reshape(h,w,3)
+ return raw,data
 
 def visual(name,scale,logical,pos,hidden=False,exact=True):
  def check():
@@ -39,31 +45,30 @@ def visual(name,scale,logical,pos,hidden=False,exact=True):
   shown=capture(name,scale,logical,True)
   if plain is None or shown is None:return None
   raw_base,base=plain;raw_seen,seen=shown
-  if not np.all(base==blue):return None
-  diff=np.any(seen!=base,axis=2)
+  width,height=(int(v*scale) for v in logical)
+  if base!=blue*(width*height):return None
+  count=0
+  bounds=None
   if hidden:
-   if diff.any():return None
-   bounds=None
+   if seen!=base:return None
   else:
-   if not diff.any():return None
-   ys,xs=np.where(diff)
-   bounds=[int(xs.min()),int(ys.min()),int(xs.max()+1),int(ys.max()+1)]
    px,py=(v*scale for v in pos)
-   if not (px-64*scale<=bounds[0]<=px+32*scale and py-64*scale<=bounds[1]<=py+32*scale and
-           bounds[2]<=px+64*scale and bounds[3]<=py+64*scale):
-    return None
+   left,top,right,bottom=width,height,0,0
+   for x,y in changed_pixels(base,seen,width):
+    if not (px-64*scale<=x<px+64*scale and py-64*scale<=y<py+64*scale):return None
+    left,top=min(left,x),min(top,y)
+    right,bottom=max(right,x+1),max(bottom,y+1)
+    count+=1
+   if not count or left>px+32*scale or top>py+32*scale:return None
+   bounds=[left,top,right,bottom]
    if a.mode=="shm" and exact and scale in (1,2):
-    factor=int(scale)
-    mask=np.repeat(np.repeat(arrow,factor,axis=0),factor,axis=1)
-    expected=base.copy()
-    x=int((pos[0]-1)*scale);y=int((pos[1]-1)*scale)
-    region=expected[y:y+24*factor,x:x+24*factor]
-    region[mask[:,:,3]!=0]=mask[:,:,:3][mask[:,:,3]!=0]
-    if not np.array_equal(expected,seen):
-     dump(out/"last-mismatch.json",{"output":name,"scale":scale,"bounds":bounds,"diff_pixels":int(diff.sum()),"different_from_expected":int(np.any(expected!=seen,axis=2).sum())})
+    expected=arrow_frame(base,width,pos,int(scale))
+    if expected!=seen:
+     different=sum(1 for _ in changed_pixels(expected,seen,width))
+     dump(out/"last-mismatch.json",{"output":name,"scale":scale,"bounds":bounds,"diff_pixels":count,"different_from_expected":different})
      (out/"last-mismatch.ppm").write_bytes(raw_seen)
      return None
-  return {"plain":raw_base,"cursor":raw_seen,"bounds":bounds,"changed_pixels":int(diff.sum())}
+  return {"plain":raw_base,"cursor":raw_seen,"bounds":bounds,"changed_pixels":count}
  return wait(check,"exact cursor visibility "+name,6)
 
 try:
@@ -171,7 +176,7 @@ try:
  for name,scale,logical in ((B,1.75,(1024,640)),(C,1,(1280,720))):
   def black():
    result=capture(name,scale,logical,False)
-   return result[0] if result is not None and not np.any(result[1]) else None
+   return result[0] if result is not None and result[1]==bytes(len(result[1])) else None
   raw=wait(black,"retired empty output "+name,6)
   receipt["retired"][name]=hashlib.sha256(raw).hexdigest()
   if not a.hash_only:(out/f"retired-{name}.ppm").write_bytes(raw)

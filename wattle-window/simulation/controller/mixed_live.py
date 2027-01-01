@@ -2,7 +2,7 @@
 from pathlib import Path
 import argparse,hashlib,json,os,subprocess,time
 from fixture import Fixture
-from support import Pipe,sample,stop,wait,require,dump,digest
+from support import Pipe,sample,stop,wait,require,dump,digest,layer_frame
 
 ap=argparse.ArgumentParser()
 ap.add_argument("--out",type=Path,required=True)
@@ -17,14 +17,7 @@ def capture(name,scale,logical,color):
     magic,dims,maxval,data=raw.split(b"\n",3);w,h=map(int,dims.split())
     require(magic==b"P6" and maxval==b"255" and len(data)==w*h*3,"capture format")
     if (w,h)!=(int(logical[0]*scale),int(logical[1]*scale)):return None
-    blank=bytes(w*3)
-    if color:
-        margin=int(16*scale);lw=int(128*scale);lh=int(64*scale)
-        require(margin+lw<=w and margin+lh<=h,"capture rectangle bounds")
-        row=bytes((w-margin-lw)*3)+bytes(color)*lw+bytes(margin*3)
-        expected=blank*margin+row*lh+blank*(h-margin-lh)
-    else:
-        expected=blank*h
+    expected=layer_frame(w,h,int(scale*120),(0,0,0),color)
     if expected!=data:
         (out/"last-mismatch.ppm").write_bytes(raw)
         return None

@@ -1,9 +1,8 @@
 """Actual mixed-density and replug proof; one shared canary per lane."""
 from fixture import Fixture
-from support import Pipe,sample,stop,wait,require,dump,digest
+from support import Pipe,sample,stop,wait,require,dump,digest,layer_frame,changed_pixels
 from pathlib import Path
 import argparse,hashlib,json,os,subprocess,time
-import numpy as np
 
 ap=argparse.ArgumentParser()
 ap.add_argument("--out",type=Path,required=True)
@@ -36,14 +35,12 @@ def capture(name,logical,scale,has_top,layer):
     magic,dims,maxval,data=raw.split(b"\n",3);w,h=map(int,dims.split())
     require(magic==b"P6" and maxval==b"255" and len(data)==w*h*3,"capture format")
     if (w,h)!=(logical[0]*scale//120,logical[1]*scale//120):return None
-    expected=np.empty((h,w,3),dtype=np.uint8);expected[:]=top_color if has_top else (0,0,0)
-    if layer:
-        margin=16*scale//120;lw=128*scale//120;lh=64*scale//120
-        expected[margin:margin+lh,w-margin-lw:w-margin]=colors[layer]
-    observed=np.frombuffer(data,dtype=np.uint8).reshape(h,w,3)
-    if not np.array_equal(observed,expected):
+    expected=layer_frame(w,h,scale,top_color if has_top else (0,0,0),colors[layer] if layer else None)
+    if data!=expected:
         (out/"last-mismatch.ppm").write_bytes(raw)
-        (out/"last-mismatch.json").write_text(json.dumps({"name":name,"size":[w,h],"different":int(np.any(expected!=observed,axis=2).sum()),"colors":np.unique(observed[::16,::16].reshape(-1,3),axis=0).tolist()[:30]})+"\n")
+        different=sum(1 for _ in changed_pixels(expected,data,w))
+        sampled=sorted({data[i:i+3] for y in range(0,h,16) for i in range(y*w*3,(y+1)*w*3,48)})
+        dump(out/"last-mismatch.json",{"name":name,"size":[w,h],"different":different,"colors":list(map(list,sampled[:30]))})
         return None
     return raw
 try:
