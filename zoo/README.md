@@ -20,11 +20,15 @@ On Windows x86_64 build the same CPU scene and the native ownership proof:
 Execute `wattle-zoo-win32-ownership.exe` and `wattle-zoo-win32.exe --private`
 on Windows. The proofs create a new noninteractive window station (requires
 administrator membership), validate actual HWND resize and readback, stale
-frame/owner and allocation bounds, Unicode clipboard transfer and close
-requests. They retire all private resources. `wattle-zoo-win32.exe --visible`
+frame/owner and allocation bounds, Unicode clipboard transfer, ordered native
+keyboard/pointer/character messages, queue exhaustion and close requests. They retire all private resources. `wattle-zoo-win32.exe --visible`
 shows the same scene for up to five seconds and compares the actual client
 DC with the CPU buffer; run only on an explicitly admitted desktop. No
-clipboard operation takes place in visible mode.
+clipboard operation takes place in visible mode. `--input` opens the same
+canary for up to 45 seconds and admits only an operator interaction proof:
+click, type `Wattle42`, press Right Arrow, move the pointer and scroll.
+It records matching text length, event counts and capture boundaries without
+recording arbitrary typed text. No desktop input is injected.
 
 The initial scene combines a decoded static sprite, a changing 320x180
 RGBA raster, retained texture updates, fractional sprite placement, opacity,

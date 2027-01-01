@@ -10,7 +10,7 @@ pub fn build(b: *std.Build) void {
     const dmabuf_enabled = b.option(bool, "dmabuf", "Include private Zig-wire DMA-BUF protocol ownership") orelse false;
     if (backends == .win32) {
         if (target.result.os.tag != .windows or target.result.cpu.arch != .x86_64 or input_enabled or dmabuf_enabled) {
-            std.log.err("Win32 Window requires Windows x86_64 and CPU-only selection", .{});
+            std.log.err("Win32 Window requires Windows x86_64; input/XKB and DMA-BUF selections are Wayland-specific", .{});
             std.process.exit(1);
         }
         buildWin32(b, target, optimize);

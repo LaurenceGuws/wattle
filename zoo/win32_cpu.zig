@@ -124,6 +124,106 @@ fn draw(comptime with_scene: bool, allocator: std.mem.Allocator, surface: *windo
     try compareClient(try surface.windowHandle(), buffer.layout, expected, visible);
 }
 
+fn send(hwnd: window.Hwnd, message: u32, wparam: usize, payload: u32) void {
+    // zig-audit: acknowledge discard
+    // reason: The private proof observes the ordered input events, not the default procedure's message-specific result.
+    _ = abi.SendMessageW(hwnd, message, wparam, @intCast(payload));
+}
+
+fn drainInput(surface: *window.Surface) !void {
+    for (0..window.input_capacity) |_| {
+        if ((try surface.nextInput()) == null) return;
+    }
+    try std.testing.expect((try surface.nextInput()) == null);
+}
+
+fn packedPoint(x: i32, y: i32) !u32 {
+    const sx = std.math.cast(i16, x) orelse return error.PointRange;
+    const sy = std.math.cast(i16, y) orelse return error.PointRange;
+    return @as(u16, @bitCast(sx)) | (@as(u32, @as(u16, @bitCast(sy))) << 16);
+}
+
+fn proveInput(display: *window.Display, first: *window.Surface, second: *window.Surface) !void {
+    const t = std.testing;
+    try t.expect(!(try display.pump(128)).quit);
+    try drainInput(first);
+    try drainInput(second);
+    const hwnd = try first.windowHandle();
+    try t.expectError(error.PointerCaptureUnavailable, first.capturePointer());
+    try t.expectError(error.PointerNotCaptured, first.releasePointer());
+
+    // Private HWND messages exercise the actual procedure and queue path.
+    // They are not claims of physical input or foreground capture authority.
+    send(hwnd, abi.WM_SETFOCUS, 0, 0);
+    send(hwnd, abi.WM_KEYDOWN, 'A', (0x1e << 16) | 1);
+    send(hwnd, abi.WM_SYSKEYDOWN, abi.VK_MENU, (1 << 30) | (1 << 29) | (1 << 24) | (0x38 << 16) | 3);
+    send(hwnd, abi.WM_KEYUP, 'A', (1 << 31) | (1 << 30) | (0x1e << 16) | 1);
+    send(hwnd, abi.WM_CHAR, 0xd83e, 1);
+    send(hwnd, abi.WM_CHAR, 0xdd89, 1);
+    try t.expectEqual(@as(isize, 1), abi.SendMessageW(hwnd, abi.WM_UNICHAR, abi.UNICODE_NOCHAR, 0));
+    send(hwnd, abi.WM_UNICHAR, 0x1f642, 1);
+    try t.expect((try first.nextInput()).?.focus);
+    const key = (try first.nextInput()).?.key;
+    try t.expect(key.pressed and !key.previously_down and !key.system);
+    try t.expectEqual(@as(u8, 'A'), key.virtual_key);
+    const repeated = (try first.nextInput()).?.key;
+    try t.expect(repeated.system and repeated.extended and repeated.previously_down);
+    try t.expectEqual(@as(u16, 3), repeated.repeat_count);
+    try t.expect(!(try first.nextInput()).?.key.pressed);
+    try t.expectEqual(@as(u21, 0x1f989), (try first.nextInput()).?.text.scalar);
+    try t.expectEqual(@as(u21, 0x1f642), (try first.nextInput()).?.text.scalar);
+    send(hwnd, abi.WM_IME_CHAR, 0x65e5, 1);
+    try t.expectEqual(@as(u21, 0x65e5), (try first.nextInput()).?.text.scalar);
+    try t.expect((try first.nextInput()) == null);
+    try t.expect((try second.nextInput()) == null);
+
+    send(hwnd, abi.WM_MOUSEMOVE, abi.MK_CONTROL, try packedPoint(20, 30));
+    const motion = (try first.nextInput()).?.pointer_move;
+    try t.expectEqual(@as(i32, 20), motion.position.x);
+    try t.expectEqual(@as(i32, 30), motion.position.y);
+    try t.expect(motion.keys.control);
+    send(hwnd, abi.WM_XBUTTONDBLCLK, (@as(usize, abi.XBUTTON2) << 16) | abi.MK_XBUTTON2, try packedPoint(-16, -6));
+    const button = (try first.nextInput()).?.pointer_button;
+    try t.expect(button.pressed and button.pointer.keys.x2);
+    try t.expectEqual(@as(u8, 2), button.clicks);
+    try t.expectEqual(@as(i32, -16), button.pointer.position.x);
+    try t.expectEqual(@as(i32, -6), button.pointer.position.y);
+    var screen: abi.POINT = .{ .x = 11, .y = 13 };
+    if (abi.ClientToScreen(hwnd, &screen) == 0) return error.PointRange;
+    send(hwnd, abi.WM_MOUSEHWHEEL, 0xff880000, try packedPoint(screen.x, screen.y));
+    const wheel = (try first.nextInput()).?.wheel;
+    try t.expect(wheel.horizontal);
+    try t.expectEqual(@as(i16, -120), wheel.delta);
+    try t.expectEqual(@as(i32, 11), wheel.pointer.position.x);
+    try t.expectEqual(@as(i32, 13), wheel.pointer.position.y);
+    send(hwnd, abi.WM_MOUSELEAVE, 0, 0);
+    try t.expectEqual(window.InputEvent.pointer_leave, (try first.nextInput()).?);
+    send(hwnd, abi.WM_CAPTURECHANGED, 0, 0);
+    try t.expectEqual(window.InputEvent.capture_lost, (try first.nextInput()).?);
+    send(hwnd, abi.WM_CHAR, 0xd800, 1);
+    send(hwnd, abi.WM_KILLFOCUS, 0, 0);
+    try t.expect(!(try first.nextInput()).?.focus);
+    try t.expect((try first.nextInput()) == null);
+
+    try t.expect(!(try display.pump(128)).quit);
+    try drainInput(first);
+    if (abi.PostMessageW(hwnd, abi.WM_CHAR, 'a', 1) == 0 or abi.PostMessageW(hwnd, abi.WM_CHAR, 'b', 1) == 0) return error.PostInput;
+    try t.expectEqual(@as(u16, 1), (try display.pump(1)).messages);
+    try t.expectEqual(@as(u21, 'a'), (try first.nextInput()).?.text.scalar);
+    try t.expect((try first.nextInput()) == null);
+    try t.expectEqual(@as(u16, 1), (try display.pump(1)).messages);
+    try t.expectEqual(@as(u21, 'b'), (try first.nextInput()).?.text.scalar);
+    for (0..window.input_capacity + 1) |_| send(hwnd, abi.WM_CHAR, 'a', 1);
+    try t.expectError(error.InputOverflow, first.nextInput());
+    try t.expect((try first.nextInput()) == null);
+    try t.expect(!(try first.inputSnapshot()).captured);
+    send(hwnd, abi.WM_CHAR, 'z', 1);
+    try t.expectEqual(@as(u21, 'z'), (try first.nextInput()).?.text.scalar);
+    try t.expect((try first.nextInput()) == null);
+    try t.expect((try second.nextInput()) == null);
+    std.debug.print("PASS ordered key, Unicode text, pointer, focus, bounded dispatch and input invalidation\n", .{});
+}
+
 fn provePrivate(allocator: std.mem.Allocator, comptime with_scene: bool) !void {
     const station = try PrivateStation.create();
     defer station.destroy();
@@ -162,6 +262,7 @@ fn provePrivate(allocator: std.mem.Allocator, comptime with_scene: bool) !void {
         try draw(with_scene, allocator, first, painter, @intCast(index % 2), false);
     }
 
+    try proveInput(display, first, second);
     const owner = try first.windowHandle();
     const reader = try second.windowHandle();
     const text = "Wattle ♥ café 日本語 🦉";
@@ -181,24 +282,110 @@ fn provePrivate(allocator: std.mem.Allocator, comptime with_scene: bool) !void {
     std.debug.print("PASS private resize, frame ownership, mapping budget, clipboard and close\n", .{});
 }
 
-fn proveVisible(allocator: std.mem.Allocator) !void {
+const InputProof = struct {
+    const expected = "Wattle42";
+    events: u16 = 0,
+    text_count: u8 = 0,
+    focus_gained: bool = false,
+    shift_seen: bool = false,
+    arrow_down: bool = false,
+    arrow_up: bool = false,
+    key_down: u16 = 0,
+    key_up: u16 = 0,
+    moves: u16 = 0,
+    wheels: u16 = 0,
+    capture_acquired: bool = false,
+    capture_released: bool = false,
+    capture_lost: bool = false,
+    captured_outside: bool = false,
+
+    fn consume(self: *InputProof, surface: *window.Surface, event: window.InputEvent) !void {
+        if (self.events == 4096) return error.InputProofLimit;
+        self.events += 1;
+        switch (event) {
+            .focus => |focused| self.focus_gained = self.focus_gained or focused,
+            .key => |key| {
+                if (key.pressed) self.key_down += 1 else self.key_up += 1;
+                if (key.virtual_key == 'W' and key.pressed and key.modifiers.shift) self.shift_seen = true;
+                if (key.virtual_key == abi.VK_RIGHT and key.extended) {
+                    if (key.pressed) self.arrow_down = true else self.arrow_up = true;
+                }
+            },
+            .text => |text| {
+                if (text.repeat_count > expected.len - self.text_count) return error.InputProofText;
+                for (0..text.repeat_count) |_| {
+                    if (text.scalar != expected[self.text_count]) return error.InputProofText;
+                    self.text_count += 1;
+                }
+            },
+            .pointer_move => |pointer| {
+                self.moves += 1;
+                const position = pointer.position;
+                if (self.capture_acquired and !self.capture_released and
+                    (position.x < 0 or position.y < 0 or position.x >= initial.width or position.y >= initial.height)) self.captured_outside = true;
+            },
+            .pointer_button => |button| if (button.button == .left) {
+                if (button.pressed) {
+                    try surface.capturePointer();
+                    self.capture_acquired = (try surface.inputSnapshot()).captured;
+                    self.capture_released = false;
+                    self.capture_lost = false;
+                } else if ((try surface.inputSnapshot()).captured) {
+                    try surface.releasePointer();
+                    self.capture_released = !(try surface.inputSnapshot()).captured;
+                }
+            },
+            .capture_lost => self.capture_lost = true,
+            .wheel => |wheel| if (wheel.delta != 0) {
+                self.wheels += 1;
+            },
+            else => {},
+        }
+    }
+
+    fn complete(self: InputProof) bool {
+        return self.focus_gained and self.text_count == expected.len and self.shift_seen and self.arrow_down and self.arrow_up and
+            self.key_down != 0 and self.key_up != 0 and self.moves != 0 and self.wheels != 0 and
+            self.capture_acquired and self.capture_released and self.capture_lost;
+    }
+
+    fn receipt(self: InputProof) void {
+        std.debug.print("INPUT focus={} text={d}/{d} shift={} arrow_down={} arrow_up={} key_down={d} key_up={d} moves={d} wheels={d} capture={} released={} loss={} outside={}\n", .{
+            self.focus_gained, self.text_count, expected.len, self.shift_seen, self.arrow_down, self.arrow_up, self.key_down, self.key_up, self.moves, self.wheels, self.capture_acquired, self.capture_released, self.capture_lost, self.captured_outside,
+        });
+    }
+};
+
+fn proveVisible(allocator: std.mem.Allocator, interactive: bool) !void {
     const display = try window.Display.create(allocator, limits);
     // All admitted surfaces retire before the display.
     defer display.destroy() catch |err| std.debug.panic("display retirement: {t}", .{err});
-    const surface = try window.Surface.create(display, initial, "Wattle CPU Zoo");
+    const surface = try window.Surface.create(display, initial, if (interactive) "Wattle input proof" else "Wattle CPU Zoo");
     // The visible proof retires its frame before destroying the surface.
     defer surface.destroy() catch |err| std.debug.panic("surface retirement: {t}", .{err});
     var scene = try Scene.init(allocator, .{ .width = initial.width, .height = initial.height }, dose);
     defer scene.deinit();
     try draw(true, allocator, surface, &scene, 0, true);
-    const deadline = abi.GetTickCount64() + 5000;
+    var receipt: InputProof = .{};
+    const deadline = abi.GetTickCount64() + @as(u64, if (interactive) 45000 else 5000);
     while (abi.GetTickCount64() < deadline and !(try surface.status()).close_requested) {
-        if ((try display.pump(128)).quit) break;
+        if ((try display.pump(64)).quit) break;
+        for (0..window.input_capacity) |_| {
+            const event = (try surface.nextInput()) orelse break;
+            if (interactive) try receipt.consume(surface, event);
+        }
+        if (interactive and receipt.complete()) break;
         const remaining = deadline -| abi.GetTickCount64();
         if (remaining == 0) break;
         if (try display.wait(@intCast(remaining)) == .timeout) break;
     }
-    std.debug.print("PASS visible CPU Zoo\n", .{});
+    if (interactive) {
+        receipt.receipt();
+        if (!receipt.complete()) return error.InputProofIncomplete;
+        std.debug.print("PASS interactive Win32 input\n", .{});
+    } else {
+        std.debug.print("PASS visible CPU Zoo\n", .{});
+    }
 }
 
 /// Execute an explicitly private or operator-visible finite proof.
@@ -206,7 +393,8 @@ pub fn main(init: std.process.Init) !void {
     const args = (try init.minimal.args.toSlice(init.arena.allocator()))[1..];
     if (args.len != 1) return error.InvalidOptions;
     if (std.mem.eql(u8, args[0], "--private")) return provePrivate(init.gpa, true);
-    if (std.mem.eql(u8, args[0], "--visible")) return proveVisible(init.gpa);
+    if (std.mem.eql(u8, args[0], "--visible")) return proveVisible(init.gpa, false);
+    if (std.mem.eql(u8, args[0], "--input")) return proveVisible(init.gpa, true);
     return error.InvalidOptions;
 }
 

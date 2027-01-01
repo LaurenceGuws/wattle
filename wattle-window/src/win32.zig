@@ -2,6 +2,13 @@
 //! GDI consumes window-owned XRGB storage; rendering and scheduling are external.
 const std = @import("std");
 const win32 = @import("win32-abi");
+const input = @import("win32_input.zig");
+/// Exact Win32 keyboard, character, pointer and focus message facts.
+pub const InputEvent = input.Event;
+/// Current thread focus, capture and keyboard modifier snapshot.
+pub const InputSnapshot = input.Snapshot;
+/// Maximum unread input events per surface.
+pub const input_capacity = input.max_events;
 /// Shared checked physical geometry and storage bounds.
 pub const geometry = @import("geometry.zig");
 /// Positive physical client extent.
@@ -11,7 +18,7 @@ pub const Hwnd = std.os.windows.HWND;
 const Handle = std.os.windows.HANDLE;
 
 /// Exact admission, ownership, geometry and Win32 failures.
-pub const Error = geometry.Error || std.mem.Allocator.Error || error{
+pub const Error = input.Error || geometry.Error || std.mem.Allocator.Error || error{
     InvalidLimits,
     InvalidTitle,
     WrongThread,
@@ -85,6 +92,7 @@ pub const Display = opaque {
         const instance = win32.GetModuleHandleW(null) orelse return error.WindowClass;
         var class: win32.WNDCLASSEXW = std.mem.zeroes(win32.WNDCLASSEXW);
         class.cbSize = @sizeOf(win32.WNDCLASSEXW);
+        class.style = win32.CS_DBLCLKS;
         class.lpfnWndProc = windowProcedure;
         class.hInstance = instance;
         class.hCursor = win32.LoadCursorW(null, win32.wattle_arrow_cursor) orelse return error.WindowClass;
@@ -267,6 +275,38 @@ pub const Surface = opaque {
         };
     }
 
+    /// Deliver the next ordered input fact. An input error invalidates the
+    /// unread inventory; retire application-held routes before resuming.
+    pub fn nextInput(self: *Surface) Error!?InputEvent {
+        const window = surfaceState(self);
+        try window.display.checkThread();
+        // zig-audit: acknowledge discard
+        // reason: No input is delivered after the HWND occurrence has retired.
+        _ = try window.handle();
+        return window.input_state.next();
+    }
+
+    /// Query exact current thread focus and capture after input invalidation.
+    pub fn inputSnapshot(self: *Surface) Error!InputSnapshot {
+        const window = surfaceState(self);
+        try window.display.checkThread();
+        return input.snapshot(try window.handle());
+    }
+
+    /// Explicit caller-owned pointer capture for a foreground-window gesture.
+    pub fn capturePointer(self: *Surface) Error!void {
+        const window = surfaceState(self);
+        try window.display.checkIdle();
+        try input.capture(try window.handle());
+    }
+
+    /// Release only this HWND's capture. Loss is also an ordered input fact.
+    pub fn releasePointer(self: *Surface) Error!void {
+        const window = surfaceState(self);
+        try window.display.checkIdle();
+        try input.release(try window.handle());
+    }
+
     /// Borrow the HWND on its UI thread, for caller-authorized platform integration.
     /// Destruction and changes to window-owned storage remain with Surface.
     pub fn windowHandle(self: *Surface) Error!Hwnd {
@@ -345,6 +385,7 @@ const SurfaceState = struct {
     committed: bool = false,
     close_requested: bool = false,
     paint_failed: bool = false,
+    input_state: input.State = .{},
 
     fn handle(self: *const SurfaceState) Error!Handle {
         return self.hwnd orelse error.WindowClosed;
@@ -510,6 +551,7 @@ fn windowProcedure(window_handle: win32.HWND, message: u32, wparam: usize, lpara
         },
         else => {},
     }
+    if (window.input_state.message(hwnd, message, wparam, lparam)) |result| return result;
     return win32.DefWindowProcW(hwnd, message, wparam, lparam);
 }
 
