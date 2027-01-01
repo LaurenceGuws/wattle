@@ -1,5 +1,6 @@
 """Shared development utilities and exact Window capture comparisons."""
 
+import hashlib
 import sys
 from pathlib import Path
 
@@ -33,3 +34,14 @@ def changed_pixels(before, after, width):
             for i in range(0, stride, 3):
                 if left[i:i + 3] != right[i:i + 3]:
                     yield i // 3, start // stride
+
+
+def xrgb_digest(rgb, byteorder):
+    """Hash packed P6 pixels as zero-padded XRGB8888 words in the requested byte order."""
+    require(len(rgb) % 3 == 0 and byteorder in ("little", "big"), "XRGB capture format")
+    pixels = bytearray(len(rgb) // 3 * 4)
+    red, green, blue = (2, 1, 0) if byteorder == "little" else (1, 2, 3)
+    pixels[red::4] = rgb[0::3]
+    pixels[green::4] = rgb[1::3]
+    pixels[blue::4] = rgb[2::3]
+    return hashlib.sha256(pixels).hexdigest()

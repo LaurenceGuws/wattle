@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """Actual independently presented Zoo windows on a private three-output fixture."""
-import argparse, hashlib, json, os, re, subprocess, sys, time
+import argparse, json, os, re, subprocess, sys, time
 from pathlib import Path
-import numpy as np
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/"wattle-window/simulation/controller"))
 from fixture import Fixture
-from support import Pipe,digest,dump,require,sample,stop,wait
+from support import Pipe, digest, dump, require, sample, stop, wait, xrgb_digest
 from controller import freeze_binaries
 
 def main():
@@ -73,9 +72,7 @@ def main():
         magic,dims,maximum,data=raw.split(b"\n",3);w,h=map(int,dims.split())
         require(magic==b"P6" and maximum==b"255" and len(data)==w*h*3,"capture format")
         if (w,h)!=(r["width"],r["height"]):return None
-        rgb=np.frombuffer(data,dtype=np.uint8).reshape(h,w,3)
-        pixels=rgb[:,:,0].astype("<u4")<<16 | rgb[:,:,1].astype("<u4")<<8 | rgb[:,:,2].astype("<u4")
-        actual=hashlib.sha256(pixels.tobytes()).hexdigest()
+        actual = xrgb_digest(data, "little")
         (out/f"stage-{r['stage']}-role-{r['role']}.ppm").write_bytes(raw)
         return actual if actual==r["sha256"] else None
     try:

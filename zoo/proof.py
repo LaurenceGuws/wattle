@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Independent live raster capture using the existing private fixture."""
 import argparse
-import hashlib
 import json
 import select
 import subprocess
@@ -9,11 +8,9 @@ import sys
 import time
 from pathlib import Path
 
-import numpy as np
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "wattle-window/simulation/controller"))
 from fixture import Fixture
-from support import digest, dump, require, sample, stop, wait
+from support import digest, dump, require, sample, stop, wait, xrgb_digest
 
 
 def main():
@@ -71,10 +68,7 @@ def main():
             require(magic == b"P6" and maximum == b"255" and len(data) == width * height * 3, "capture format")
             if (width, height) != extent:
                 return False
-            rgb = np.frombuffer(data, dtype=np.uint8).reshape(height, width, 3)
-            xrgb = np.zeros((height, width), dtype="=u4")
-            xrgb[:] = rgb[:, :, 0].astype(np.uint32) << 16 | rgb[:, :, 1].astype(np.uint32) << 8 | rgb[:, :, 2]
-            actual = hashlib.sha256(xrgb.tobytes()).hexdigest()
+            actual = xrgb_digest(data, sys.byteorder)
             if actual != live["sha256"]:
                 (out / "last-mismatch.ppm").write_bytes(raw)
                 return False
