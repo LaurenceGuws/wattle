@@ -36,7 +36,7 @@ pub const composite_access: vk.VkAccessFlags = vk.VK_ACCESS_COLOR_ATTACHMENT_WRI
 // returns a span; the shared Vulkan memory is owned by the stable State.
 /// Fixed-capacity shared device-local texture arena.
 pub const TextureMemory = struct {
-    const Span = struct { offset: u64, bytes: u64 };
+    const Span = render.byte_spans.Span;
     memory: vk.VkDeviceMemory = null,
     memory_type: u32 = 0,
     capacity: u64 = 0,
@@ -91,35 +91,16 @@ pub const TextureMemory = struct {
     fn reserve(self: *TextureMemory, requirements: vk.VkMemoryRequirements) Error!u64 {
         if (requirements.memoryTypeBits & (@as(u32, 1) << @as(u5, @intCast(self.memory_type))) == 0)
             return error.MemoryTypeUnavailable;
-        if (self.count == self.spans.len or requirements.size == 0 or requirements.size > self.capacity)
-            return error.MemoryBudget;
-        const alignment = requirements.alignment;
-        if (alignment == 0 or !std.math.isPowerOfTwo(alignment)) return error.VulkanFailure;
-        var cursor: u64 = 0;
-        for (0..self.count + 1) |i| {
-            const end = if (i == self.count) self.capacity else self.spans[i].offset;
-            const offset = (std.math.add(u64, cursor, alignment - 1) catch return error.MemoryBudget) & ~(alignment - 1);
-            if (offset <= end and requirements.size <= end - offset) {
-                std.mem.copyBackwards(Span, self.spans[i + 1 .. self.count + 1], self.spans[i..self.count]);
-                self.spans[i] = .{ .offset = offset, .bytes = requirements.size };
-                self.count += 1;
-                return offset;
-            }
-            if (i < self.count) cursor = self.spans[i].offset + self.spans[i].bytes;
-        }
-        return error.MemoryBudget;
+        return render.byte_spans.reserve(self.spans, &self.count, self.capacity, requirements.size, requirements.alignment) catch |err| switch (err) {
+            error.InvalidAlignment => error.VulkanFailure,
+            error.MemoryBudget => error.MemoryBudget,
+        };
     }
 
     fn release(self: *TextureMemory, offset: u64, bytes: u64) void {
-        for (self.spans[0..self.count], 0..) |span, i| {
-            if (span.offset != offset or span.bytes != bytes) continue;
-            std.mem.copyForwards(Span, self.spans[i .. self.count - 1], self.spans[i + 1 .. self.count]);
-            self.count -= 1;
-            return;
-        }
         // zig-audit: acknowledge unreachable
         // reason: Every pooled image owns one exact live span.
-        unreachable;
+        if (!render.byte_spans.release(self.spans, &self.count, offset, bytes)) unreachable;
     }
 };
 

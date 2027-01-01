@@ -3,6 +3,8 @@ const std = @import("std");
 const abi = @import("d3d12_abi");
 const render = @import("wattle_render");
 const driver = @import("device.zig");
+const draw = @import("commands.zig");
+const upload = @import("upload.zig");
 const Device = driver.Device;
 
 /// Exact target admission, retirement and diagnostic readback failures.
@@ -16,9 +18,6 @@ pub const Error = driver.Error || render.Error || error{
     ReadbackLayout,
     TargetUninitialized,
 };
-
-/// One projected, painter-ordered opaque fill.
-pub const Fill = struct { rect: render.Rect, color: render.Rgb };
 
 /// Readback is acquired only for explicit capture and held until its fence.
 pub const Readback = struct {
@@ -103,6 +102,7 @@ pub const Target = struct {
     armed: bool = false,
     pending: ?u64 = null,
     readback: ?Readback = null,
+    frame_upload: ?upload.Upload = null,
     initialized: bool = false,
     failed: bool = false,
 
@@ -186,6 +186,7 @@ pub const Target = struct {
     /// GPU removal or completed work is admitted by the caller before retirement.
     pub fn deinit(self: Target) void {
         if (self.readback) |buffer| buffer.deinit();
+        if (self.frame_upload) |buffer| buffer.deinit();
         driver.closeEvent(self.event);
         driver.release(abi.ID3D12GraphicsCommandList, self.commands);
         driver.release(abi.ID3D12CommandAllocator, self.allocator);
@@ -226,33 +227,29 @@ pub const Target = struct {
         self.commands.lpVtbl.*.ResourceBarrier.?(self.commands, 1, &barrier);
     }
 
-    /// Render all admitted operations directly into the selected target.
-    pub fn submit(self: *Target, device: *Device, clear: render.Rgb, fills: []const Fill) Error!u64 {
+    /// Render the immutable frame upload directly into the selected target.
+    pub fn submit(self: *Target, device: *Device, clear: render.Rgb, binding: ?draw.Binding, source_address: u64) Error!u64 {
         if (self.pending != null) return error.TargetBusy;
         const serial = try device.next();
         try self.reset(device.pipeline);
         const list = self.commands;
         self.transition(self.resting, abi.D3D12_RESOURCE_STATE_RENDER_TARGET);
-        const rgba = [4]f32{ @as(f32, @floatFromInt(clear.red)) / 255, @as(f32, @floatFromInt(clear.green)) / 255, @as(f32, @floatFromInt(clear.blue)) / 255, 1 };
-        list.lpVtbl.*.ClearRenderTargetView.?(list, self.descriptor, &rgba, 0, null);
-        if (fills.len != 0) {
+        if (binding) |parameters| {
+            std.debug.assert(self.frame_upload != null and source_address != 0);
             list.lpVtbl.*.SetGraphicsRootSignature.?(list, device.signature);
             list.lpVtbl.*.OMSetRenderTargets.?(list, 1, &self.descriptor, 0, null);
             const viewport: abi.D3D12_VIEWPORT = .{ .Width = @floatFromInt(self.extent.width), .Height = @floatFromInt(self.extent.height), .MaxDepth = 1 };
+            const scissor: abi.D3D12_RECT = .{ .right = @intCast(self.extent.width), .bottom = @intCast(self.extent.height) };
             list.lpVtbl.*.RSSetViewports.?(list, 1, &viewport);
+            list.lpVtbl.*.RSSetScissorRects.?(list, 1, &scissor);
             list.lpVtbl.*.IASetPrimitiveTopology.?(list, abi.D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            for (fills) |fill| {
-                std.debug.assert(fill.rect.x >= 0 and fill.rect.y >= 0);
-                const scissor: abi.D3D12_RECT = .{
-                    .left = fill.rect.x,
-                    .top = fill.rect.y,
-                    .right = fill.rect.x + @as(i32, @intCast(fill.rect.width)),
-                    .bottom = fill.rect.y + @as(i32, @intCast(fill.rect.height)),
-                };
-                list.lpVtbl.*.RSSetScissorRects.?(list, 1, &scissor);
-                list.lpVtbl.*.SetGraphicsRoot32BitConstant.?(list, 0, fill.color.word(), 0);
-                list.lpVtbl.*.DrawInstanced.?(list, 3, 1, 0, 0);
-            }
+            list.lpVtbl.*.SetGraphicsRoot32BitConstants.?(list, 0, @sizeOf(draw.Binding) / 4, &parameters, 0);
+            list.lpVtbl.*.SetGraphicsRootShaderResourceView.?(list, 1, self.frame_upload.?.address);
+            list.lpVtbl.*.SetGraphicsRootShaderResourceView.?(list, 2, source_address);
+            list.lpVtbl.*.DrawInstanced.?(list, 3, 1, 0, 0);
+        } else {
+            const rgba = [4]f32{ @as(f32, @floatFromInt(clear.red)) / 255, @as(f32, @floatFromInt(clear.green)) / 255, @as(f32, @floatFromInt(clear.blue)) / 255, 1 };
+            list.lpVtbl.*.ClearRenderTargetView.?(list, self.descriptor, &rgba, 0, null);
         }
         self.transition(abi.D3D12_RESOURCE_STATE_RENDER_TARGET, self.resting);
         try self.close();

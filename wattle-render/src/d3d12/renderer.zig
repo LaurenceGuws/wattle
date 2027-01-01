@@ -1,19 +1,20 @@
 //! Direct3D 12 raster ownership. One shared device and independently fenced
-//! targets. The first admitted drawing cut is clear and opaque clipped fills.
+//! targets. One ordered raster compositor owns fill and sampled drawing.
 const std = @import("std");
 const render = @import("wattle_render");
 const abi = @import("d3d12_abi");
 const driver = @import("device.zig");
 const targets = @import("target.zig");
+const commands = @import("commands.zig");
+const textures = @import("textures.zig");
 
 /// Native and shared geometry failures, plus exact frame and budget admission.
-pub const Error = targets.Error || std.mem.Allocator.Error || error{
+pub const Error = targets.Error || commands.Error || textures.Error || std.mem.Allocator.Error || error{
     InvalidLimits,
     TargetLimit,
     TargetsLive,
     FrameRequired,
     ClearRequired,
-    CommandBudget,
 };
 
 /// Positive caller-owned command and target storage budgets. Capture storage
@@ -25,6 +26,10 @@ pub const Limits = struct {
     max_total_target_bytes: u64,
     max_readback_bytes: u64,
     max_commands: u32,
+    max_coordinates: u32,
+    max_tile_references: u32,
+    max_frame_bytes: u64,
+    textures: render.Limits = .{ .max_textures = 0, .max_texture_bytes = 0, .max_total_texture_bytes = 0 },
 };
 
 /// Explicit physical adapter selection; no automatic software fallback.
@@ -48,7 +53,7 @@ const Active = struct {
     id: TargetId,
     geometry: render.Geometry,
     clear: ?render.Rgb = null,
-    count: usize = 0,
+    recording: commands.Recording = .{},
 };
 
 const State = struct {
@@ -56,7 +61,8 @@ const State = struct {
     limits: Limits,
     device: driver.Device,
     targets: Table,
-    fills: []targets.Fill,
+    scratch: commands.Scratch,
+    textures: textures.Pool,
     allocated: u64 = 0,
     active: ?Active = null,
     capture_target: ?TargetId = null,
@@ -88,16 +94,20 @@ pub const Renderer = opaque {
     pub fn init(allocator: std.mem.Allocator, options: Options) Error!*Renderer {
         const limits = options.limits;
         if (limits.max_targets == 0 or limits.max_targets > 256 or limits.max_side == 0 or limits.max_side > 8192 or
-            limits.max_target_bytes < 4 or limits.max_total_target_bytes < limits.max_target_bytes or limits.max_commands == 0 or limits.max_commands > 65535)
+            limits.max_target_bytes < 4 or limits.max_total_target_bytes < limits.max_target_bytes or limits.max_commands == 0 or limits.max_commands > 65535 or
+            limits.max_coordinates > 16 * 1024 * 1024 or limits.max_tile_references == 0 or limits.max_tile_references > 16 * 1024 * 1024 or
+            limits.max_frame_bytes < 65536 or limits.max_frame_bytes > 256 * 1024 * 1024)
             return error.InvalidLimits;
         const impl = try allocator.create(State);
         errdefer allocator.destroy(impl);
         const table = try Table.init(allocator, limits.max_targets);
         errdefer table.deinit(allocator);
-        const fills = try allocator.alloc(targets.Fill, limits.max_commands);
-        errdefer allocator.free(fills);
+        const scratch = try commands.Scratch.init(allocator, limits.max_commands, limits.max_coordinates, limits.max_tile_references);
+        errdefer scratch.deinit(allocator);
+        const pool = try textures.Pool.init(allocator, limits.textures);
+        errdefer pool.deinit(allocator);
         const device = try driver.Device.init(options.adapter_index, limits.max_targets);
-        impl.* = .{ .allocator = allocator, .limits = limits, .device = device, .targets = table, .fills = fills };
+        impl.* = .{ .allocator = allocator, .limits = limits, .device = device, .targets = table, .scratch = scratch, .textures = pool };
         // zig-audit: acknowledge ptr_cast
         // reason: Hide the stable State allocation and mutable native handles.
         return @ptrCast(impl);
@@ -108,11 +118,14 @@ pub const Renderer = opaque {
         const impl = self.state();
         try impl.idle();
         for (impl.targets.slots) |slot| if (slot != null) return error.TargetsLive;
+        impl.textures.reap(&impl.device);
+        if (impl.textures.usage.textures != 0) return error.TexturesLive;
         std.debug.assert(impl.allocated == 0 and impl.capture_target == null);
         const allocator = impl.allocator;
+        impl.textures.deinit(allocator);
+        impl.scratch.deinit(allocator);
         impl.device.deinit();
         impl.targets.deinit(allocator);
-        allocator.free(impl.fills);
         allocator.destroy(impl);
     }
 
@@ -126,6 +139,49 @@ pub const Renderer = opaque {
     /// Actual admitted driver-reflected target allocation bytes.
     pub fn targetBytes(self: *Renderer) u64 {
         return self.state().allocated;
+    }
+
+    /// Exact retained texture payload and slot inventory.
+    pub fn usage(self: *Renderer) render.Usage {
+        return self.state().textures.usage;
+    }
+
+    /// Actual driver-reflected shared texture arena allocation.
+    pub fn textureBytes(self: *Renderer) u64 {
+        const buffer = self.state().textures.buffer orelse return 0;
+        return buffer.allocation;
+    }
+
+    /// Actual live target-owned frame-upload allocations.
+    pub fn frameBytes(self: *Renderer) u64 {
+        var bytes: u64 = 0;
+        for (self.state().targets.slots) |slot| {
+            if (slot) |target| if (target.frame_upload) |buffer| {
+                bytes += buffer.allocation;
+            };
+        }
+        return bytes;
+    }
+
+    /// Admit a tightly packed retained texture into the shared arena.
+    pub fn createTexture(self: *Renderer, source: render.PixelView) Error!render.Texture {
+        const impl = self.state();
+        if (impl.active == null) impl.textures.reap(&impl.device);
+        return impl.textures.create(&impl.device, source);
+    }
+
+    /// Update a completed texture's exact contained subregion.
+    pub fn updateTexture(self: *Renderer, handle: render.Texture, origin: render.Offset, source: render.PixelView) Error!void {
+        const impl = self.state();
+        try impl.idle();
+        try impl.textures.update(&impl.device, handle, origin, source);
+    }
+
+    /// Revoke a handle immediately; recordings and GPU work retain its
+    /// storage until their exact use completes.
+    pub fn destroyTexture(self: *Renderer, handle: render.Texture) Error!void {
+        const impl = self.state();
+        try impl.textures.destroy(&impl.device, handle, impl.active != null);
     }
 
     /// Admit an independent offscreen RGBA8 target.
@@ -186,6 +242,7 @@ pub const Renderer = opaque {
     pub fn begin(self: *Renderer, id: TargetId, viewport: ?render.Viewport) Error!Frame {
         const impl = self.state();
         try impl.idle();
+        impl.textures.reap(&impl.device);
         const target = try impl.lookup(id);
         if (target.pending != null) return error.TargetBusy;
         if (target.failed) return error.TargetFailed;
@@ -210,6 +267,7 @@ pub const Renderer = opaque {
         if (impl.limits.max_readback_bytes == 0) return error.ReadbackBudget;
         defer impl.capture_target = if (target.readback != null) id else null;
         try target.capture(&impl.device, destination, impl.limits.max_readback_bytes, timeout_ms);
+        impl.textures.reap(&impl.device);
     }
 };
 
@@ -227,23 +285,24 @@ pub const Frame = struct {
         return impl;
     }
 
-    /// Set the initial target colour and discard previous unsubmitted fills.
+    /// Set the initial target colour and discard previous unsubmitted draws.
     pub fn clear(self: Frame, color: render.Rgb) Error!void {
         const impl = try self.recording();
         impl.active.?.clear = color;
-        impl.active.?.count = 0;
+        impl.active.?.recording = .{};
     }
 
     /// Derive the root geometry of this recording.
     pub fn canvas(self: Frame) Error!Canvas {
         const impl = try self.recording();
-        return .{ .frame = self, .mapping = impl.active.?.geometry };
+        return Canvas.fromGeometry(self, impl.active.?.geometry);
     }
 
     /// Discard a recording without executing GPU work.
     pub fn abort(self: Frame) Error!void {
         const impl = try self.recording();
         impl.active = null;
+        impl.textures.reap(&impl.device);
     }
 
     /// Publish one independently fenced submission. Pre-execution failures
@@ -253,8 +312,12 @@ pub const Frame = struct {
         const active = impl.active.?;
         const clear_color = active.clear orelse return error.ClearRequired;
         const target = try impl.lookup(active.id);
-        const serial = try target.submit(&impl.device, clear_color, impl.fills[0..active.count]);
+        const binding = if (active.recording.commands == 0) null else try impl.scratch.prepare(impl.allocator, &impl.device, &target.frame_upload, target.extent, active.recording, clear_color, impl.limits.max_frame_bytes);
+        const source_address = if (active.recording.samples != 0) impl.textures.buffer.?.address else if (binding != null) target.frame_upload.?.address else 0;
+        const serial = try target.submit(&impl.device, clear_color, binding, source_address);
+        impl.scratch.markUsed(active.recording, &impl.textures, serial);
         impl.active = null;
+        impl.textures.reap(&impl.device);
         return .{ .owner = self.owner, .id = active.id, .serial = serial };
     }
 };
@@ -271,6 +334,7 @@ pub const Submission = struct {
         const impl = self.owner.state();
         const target = try impl.lookup(self.id);
         try target.wait(&impl.device, self.serial, timeout_ms);
+        if (impl.active == null) impl.textures.reap(&impl.device);
     }
 };
 
@@ -278,14 +342,32 @@ pub const Submission = struct {
 /// same checked projection as the CPU renderer.
 pub const Canvas = struct {
     frame: Frame,
-    mapping: render.Geometry,
+    viewport: render.Viewport,
+    bounds: render.Rect,
+    clip: ?render.Rect,
+
+    fn fromGeometry(frame: Frame, mapping: render.Geometry) Canvas {
+        return .{ .frame = frame, .viewport = mapping.viewport, .bounds = mapping.bounds, .clip = mapping.clip };
+    }
+
+    fn geometry(self: Canvas) render.Geometry {
+        return .{ .viewport = self.viewport, .bounds = self.bounds, .clip = self.clip };
+    }
+
+    /// Verify a live canvas belongs to the exact retained texture owner.
+    pub fn validateOwner(self: Canvas, owner: *Renderer) Error!void {
+        if (self.frame.owner != owner) return error.WrongOwner;
+        // zig-audit: acknowledge discard
+        // reason: Validate the frame and inherited geometry before external drawing.
+        _ = try self.live();
+    }
 
     fn live(self: Canvas) Error!*State {
         const impl = try self.frame.recording();
         const active = impl.active.?;
-        if (!std.meta.eql(self.mapping.viewport, active.geometry.viewport)) return error.InvalidGeometry;
+        if (!std.meta.eql(self.viewport, active.geometry.viewport)) return error.InvalidGeometry;
         const target = try impl.lookup(active.id);
-        try self.mapping.validate(target.extent);
+        try self.geometry().validate(target.extent);
         return impl;
     }
 
@@ -293,12 +375,12 @@ pub const Canvas = struct {
     pub fn child(self: Canvas, local: render.Rect) Error!Canvas {
         const impl = try self.live();
         const target = try impl.lookup(impl.active.?.id);
-        return .{ .frame = self.frame, .mapping = try self.mapping.child(target.extent, local) };
+        return fromGeometry(self.frame, try self.geometry().child(target.extent, local));
     }
 
     /// Fill this view's visible extent.
     pub fn fill(self: Canvas, color: render.Rgb) Error!void {
-        try self.fillRect(.{ .x = 0, .y = 0, .width = self.mapping.bounds.width, .height = self.mapping.bounds.height }, color);
+        try self.fillRect(.{ .x = 0, .y = 0, .width = self.bounds.width, .height = self.bounds.height }, color);
     }
 
     /// Draw one clipped integer rectangle.
@@ -312,10 +394,52 @@ pub const Canvas = struct {
         const impl = try self.live();
         const active = &impl.active.?;
         const target = try impl.lookup(active.id);
-        const visible = (try self.mapping.project(target.extent, rect)) orelse return;
+        const visible = (try self.geometry().project(target.extent, rect)) orelse return;
         if (active.clear == null) return error.ClearRequired;
-        if (active.count == impl.fills.len) return error.CommandBudget;
-        impl.fills[active.count] = .{ .rect = visible, .color = color };
-        active.count += 1;
+        try impl.scratch.fill(&active.recording, visible, color);
+    }
+
+    /// Sample a retained colour texture with exact encoded alpha.
+    pub fn drawTexture(self: Canvas, handle: render.Texture, options: render.Sample) Error!void {
+        try self.sample(handle, options, .{ .red = 255, .green = 255, .blue = 255 }, false);
+    }
+
+    /// Sample retained coverage tinted by opaque RGB.
+    pub fn drawTextureMask(self: Canvas, handle: render.Texture, options: render.Sample, tint: render.Rgb) Error!void {
+        try self.sample(handle, options, tint, true);
+    }
+
+    /// Admit a batch of ordered masks atomically.
+    pub const Mask = render.Mask;
+
+    /// Record an ordered run, rolling back all counters on admission failure.
+    pub fn drawTextureMasks(self: Canvas, handle: render.Texture, masks: []const Mask) Error!void {
+        const impl = try self.live();
+        const source = try impl.textures.lookup(handle);
+        if (source.format != .alpha8) return error.FormatMismatch;
+        if (masks.len > impl.limits.max_commands) return error.CommandBudget;
+        const before = impl.active.?.recording;
+        errdefer impl.active.?.recording = before;
+        for (masks) |mask| {
+            try self.sample(handle, .{
+                .source = mask.source,
+                .destination = .{ .x = @floatFromInt(mask.x), .y = @floatFromInt(mask.y), .width = @floatFromInt(mask.source.width), .height = @floatFromInt(mask.source.height) },
+                .filter = .nearest,
+                .opacity = mask.opacity,
+            }, mask.tint, true);
+        }
+    }
+
+    fn sample(self: Canvas, handle: render.Texture, options: render.Sample, tint: render.Rgb, mask: bool) Error!void {
+        const impl = try self.live();
+        const active = &impl.active.?;
+        const source = try impl.textures.lookup(handle);
+        if ((source.format == .alpha8) != mask) return error.FormatMismatch;
+        if (options.rounded_clip != null) return error.UnsupportedClip;
+        const crop = try source.extent.crop(options.source);
+        const target = try impl.lookup(active.id);
+        const projection = (try self.geometry().samplingProjection(target.extent, options.destination)) orelse return;
+        if (active.clear == null) return error.ClearRequired;
+        try impl.scratch.sample(&active.recording, handle, source, crop, projection, options, tint);
     }
 };

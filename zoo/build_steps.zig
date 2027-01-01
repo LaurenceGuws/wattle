@@ -2,7 +2,7 @@ const std = @import("std");
 const Sdl = enum { none, software, vulkan };
 
 /// Build the real cross-package canary, without acquiring unselected packages.
-pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, test_step: *std.Build.Step, vulkan_tests: bool, gles_tests: bool, compute_enabled: bool, wsi_enabled: bool, dmabuf_enabled: bool) void {
+pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, test_step: *std.Build.Step, vulkan_tests: bool, gles_tests: bool, d3d12_tests: bool, compute_enabled: bool, wsi_enabled: bool, dmabuf_enabled: bool) void {
     const sdl_enabled = b.option(bool, "sdl-bench", "Build opt-in SDL3 reference Zoo executables") orelse false;
     const build_step = b.step("zoo-build", "Build Wattle Zoo");
     const bench = b.step("zoo-bench", "Measure the finite CPU sprite dose curve");
@@ -54,6 +54,21 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
             const refusal = b.addFail("Win32 Zoo requires Render, Image, full UI, Window and Platform");
             build_step.dependOn(&refusal.step);
             win32_test.dependOn(&refusal.step);
+        }
+        if (render != null and ui != null and b.modules.get("wattle_render_d3d12") != null) {
+            const text_proof = b.createModule(.{ .root_source_file = b.path("zoo/d3d12_text.zig"), .target = target, .optimize = optimize });
+            text_proof.addImport("wattle_render", render.?);
+            text_proof.addImport("wattle_render_d3d12", b.modules.get("wattle_render_d3d12").?);
+            text_proof.addImport("wattle_ui", ui.?);
+            const options = b.addOptions();
+            options.addOption(bool, "hardware_tests", d3d12_tests);
+            text_proof.addOptions("selection", options);
+            // The Windows Text dependencies require the qualified CRT COFF linker.
+            const proof = b.addTest(.{ .name = "wattle-zoo-d3d12-text", .root_module = text_proof, .use_llvm = true, .use_lld = true });
+            const run = b.addRunArtifact(proof);
+            run.has_side_effects = d3d12_tests;
+            test_step.dependOn(&run.step);
+            b.step("zoo-d3d12-text-test-build", "Build D3D12 real glyph-cache proof").dependOn(&b.addInstallArtifact(proof, .{}).step);
         }
         const refusal = b.addFail("Selected operation requires a Wayland Zoo implementation");
         bench.dependOn(&refusal.step);

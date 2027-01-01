@@ -130,7 +130,7 @@ pub fn build(b: *std.Build) void {
     if (bench_options.workloads == .ui) {
         drawing_bench.addSteps(b, target, optimize, b.path("wattle-render/bench"), b.path("utils"), b.path("zoo/ui_benchmark.zig"), bench_options);
     }
-    zoo.addSteps(b, target, optimize, test_step, selection.vulkan_tests, selection.gles_tests, selection.compute(), selection.wsi, selection.dmabuf and window_dmabuf);
+    zoo.addSteps(b, target, optimize, test_step, selection.vulkan_tests, selection.gles_tests, selection.d3d12_tests, selection.compute(), selection.wsi, selection.dmabuf and window_dmabuf);
     const clipboard_step = b.step("clipboard-test", "Run selected integrated clipboard wire and ownership proofs");
     if (b.modules.get("wattle_platform")) |platform| {
         const socket_proof = b.createModule(.{ .root_source_file = b.path("wattle-window/src/socket_test_support.zig"), .target = target, .optimize = optimize });

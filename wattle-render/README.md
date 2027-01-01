@@ -21,10 +21,12 @@ Select `-Dbackends=d3d12` on the Render child or
 `-Drenderer-backends=d3d12` on the distribution root for the private
 `wattle_render_d3d12` module on Windows x86_64. One explicitly indexed
 physical adapter (Shader Model 6.0), direct queue, pipeline and RTV descriptor
-heap serve independently owned targets. The first admitted drawing cut is
-whole-target clear and painter-ordered opaque integer/fractional fills,
-with Wattle's exact viewport and child clipping. Sampled texture, rounded
-coverage and preservation capabilities are subsequent cuts.
+heap serve independently owned targets. Whole-target clear and
+painter-ordered clipped solid and sampled draws use Wattle's exact
+viewport, child geometry and Q16 inverse mapping. Nearest and alpha-aware
+bilinear sampling support alpha8 coverage, straight RGBA8, XRGB8888 and
+premultiplied ARGB8888. Rounded coverage and preservation are subsequent
+capabilities.
 
 - `Renderer.createTarget` admits a bounded RGBA8 UNORM offscreen resource.
   `presentationHandles` lends the DXGI factory, D3D12 device and direct
@@ -34,8 +36,25 @@ coverage and preservation capabilities are subsequent cuts.
   queue. The receipt and DXGI acquisition govern buffer reuse. Capture
   a backbuffer before presentation. Duplicate resource identities on this
   owner are refused.
-- `begin`, `Frame.clear`, `Frame.canvas` and its child/fill operations
-  record bounded geometry in caller order. `submit` consumes the recording
+- `createTexture` admits a tightly packed retained payload into one lazy
+  shared upload arena. Its committed capacity is the explicitly selected
+  total texture budget rounded down to 64 KiB; sorted, aligned spans reuse
+  storage without a native resource per glyph. `usage` counts live and
+  deferred payloads; `textureBytes` reports actual committed arena bytes.
+  Create textures during recording or while unrelated targets execute.
+  Updates require idle recording and completion of that texture's last GPU
+  use. Destruction revokes the exact handle immediately; recorded and
+  submitted draws retain the span through their fences. The empty arena is
+  released.
+- `begin`, `Frame.clear`, `Frame.canvas`, its child/fill and retained
+  sample/mask operations record bounded geometry in caller order. A mask
+  batch rolls back all record counters on refusal. The CPU prepares exact
+  Q16 axes and ordered tile references; one raster shader composes encoded
+  RGB exactly once per pixel directly into the RTV. Command, coordinate,
+  tile-reference and per-target upload limits bound the work. Each target
+  owns its lazily acquired immutable frame upload through the fence;
+  `frameBytes` reports actual committed upload bytes.
+  `submit` consumes the recording
   and returns an occurrence-scoped submission. A different target can record
   and submit while the earlier target's receipt is held. Each target owns
   its allocator, command list and event; `Submission.wait(timeout_ms)`
@@ -49,7 +68,7 @@ coverage and preservation capabilities are subsequent cuts.
   Present policy.
 
 The SDK ABI is translated by Zig and the runtime imports Windows DLLs.
-The checked-in DXIL originates from the single `src/d3d12/fill.hlsl`
+The checked-in DXIL originates from the single `src/d3d12/draw.hlsl`
 source using the official Microsoft DXC v1.8.2505.1 Linux x86_64 release
 archive (SHA-256
 `f2213da1fc99dc8778c8823078e16ba97c7f80f86a1d4520ab1adf4b462bc48c`).
@@ -57,10 +76,10 @@ From the Render package root regenerate and validate with that development
 tool:
 
 ```sh
-dxc -T vs_6_0 -E vertex -O3 -Ges -WX -Fo src/d3d12/fill.vs.dxil src/d3d12/fill.hlsl
-dxc -T ps_6_0 -E fragment -O3 -Ges -WX -Fo src/d3d12/fill.ps.dxil src/d3d12/fill.hlsl
-dxv src/d3d12/fill.vs.dxil
-dxv src/d3d12/fill.ps.dxil
+dxc -T vs_6_0 -E vertex -O3 -Ges -WX -Fo src/d3d12/draw.vs.dxil src/d3d12/draw.hlsl
+dxc -T ps_6_0 -E fragment -O3 -Ges -WX -Fo src/d3d12/draw.ps.dxil src/d3d12/draw.hlsl
+dxv src/d3d12/draw.vs.dxil
+dxv src/d3d12/draw.ps.dxil
 ```
 
 Update the recorded source and bytecode digests in the shader identity
@@ -68,9 +87,10 @@ proof when regenerating a shader.
 
 `zig build d3d12-test-build -Dtarget=x86_64-windows-gnu -Dbackends=d3d12
 -Dd3d12-tests=true` builds the native Zig proof executable. Run it in a
-logged-in Windows session to exercise exact CPU geometry/padding, bounded
-target and command admission, fence retirement/reuse, and direct hidden HWND
-backbuffer rendering. No window is shown and no Present call is made.
+logged-in Windows session to exercise exact CPU geometry/padding, retained
+textures, all admitted alpha formats, hostile mappings, bounded admission,
+independent fence retirement/reuse, and textured drawing directly into a
+hidden HWND backbuffer. No window is shown and no Present call is made.
 Hardware execution is explicitly enabled with `-Dd3d12-tests=true`.
 
 ## Shared drawing contracts

@@ -12,6 +12,8 @@ pub const Frame = cpu.Frame;
 pub const Texture = texture_registry.Texture;
 /// Backend-internal identity machinery; not an application resource API.
 pub const texture_registry = @import("texture_registry.zig");
+/// Backend-internal exact byte-span suballocation.
+pub const byte_spans = @import("byte_spans.zig");
 /// Backend-internal exact inverse sampling coordinates.
 pub const sampling_mapping = @import("sampling_mapping.zig");
 /// Shared Linux external image metadata and descriptor operations.

@@ -153,6 +153,18 @@ pub const Device = struct {
         return self.device.lpVtbl.*.GetDeviceRemovedReason.?(self.device) < 0;
     }
 
+    /// Observe the shared queue completion value. UINT64_MAX indicates removal.
+    pub fn completedValue(self: *const Device) u64 {
+        return self.fence.lpVtbl.*.GetCompletedValue.?(self.fence);
+    }
+
+    /// Query whether the exact resource's last GPU use is complete.
+    pub fn completed(self: *const Device, serial: u64) bool {
+        if (serial == 0) return true;
+        const value = self.completedValue();
+        return value != std.math.maxInt(u64) and value >= serial;
+    }
+
     /// Resolve one admitted descriptor slot without allocating another heap.
     pub fn descriptor(self: *const Device, slot: u32) Error!abi.D3D12_CPU_DESCRIPTOR_HANDLE {
         const offset = @as(u64, slot) * self.descriptor_increment;
@@ -199,9 +211,9 @@ pub const Device = struct {
         if (timeout_ms == std.math.maxInt(u32)) return error.InvalidWait;
         std.debug.assert(serial > 0 and serial <= self.serial);
         if (self.lost()) return error.DeviceLost;
-        const completed = self.fence.lpVtbl.*.GetCompletedValue.?(self.fence);
-        if (completed == std.math.maxInt(u64)) return error.DeviceLost;
-        if (!armed.* and completed >= serial) return;
+        const value = self.fence.lpVtbl.*.GetCompletedValue.?(self.fence);
+        if (value == std.math.maxInt(u64)) return error.DeviceLost;
+        if (!armed.* and value >= serial) return;
         if (self.unsignalled == serial) try self.signal();
         if (!armed.*) {
             try check(self.fence.lpVtbl.*.SetEventOnCompletion.?(self.fence, serial, event), error.FenceWait);
@@ -227,12 +239,24 @@ pub fn closeEvent(event: abi.HANDLE) void {
 }
 
 fn createSignature(device: *abi.ID3D12Device) Error!*abi.ID3D12RootSignature {
-    const parameter: abi.D3D12_ROOT_PARAMETER = .{
-        .ParameterType = abi.D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-        .unnamed_0 = .{ .Constants = .{ .Num32BitValues = 1 } },
-        .ShaderVisibility = abi.D3D12_SHADER_VISIBILITY_PIXEL,
+    const parameters = [_]abi.D3D12_ROOT_PARAMETER{
+        .{
+            .ParameterType = abi.D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            .unnamed_0 = .{ .Constants = .{ .Num32BitValues = 5 } },
+            .ShaderVisibility = abi.D3D12_SHADER_VISIBILITY_PIXEL,
+        },
+        .{
+            .ParameterType = abi.D3D12_ROOT_PARAMETER_TYPE_SRV,
+            .unnamed_0 = .{ .Descriptor = .{ .ShaderRegister = 0 } },
+            .ShaderVisibility = abi.D3D12_SHADER_VISIBILITY_PIXEL,
+        },
+        .{
+            .ParameterType = abi.D3D12_ROOT_PARAMETER_TYPE_SRV,
+            .unnamed_0 = .{ .Descriptor = .{ .ShaderRegister = 1 } },
+            .ShaderVisibility = abi.D3D12_SHADER_VISIBILITY_PIXEL,
+        },
     };
-    const desc: abi.D3D12_ROOT_SIGNATURE_DESC = .{ .NumParameters = 1, .pParameters = &parameter };
+    const desc: abi.D3D12_ROOT_SIGNATURE_DESC = .{ .NumParameters = parameters.len, .pParameters = &parameters };
     var blob: [*c]abi.ID3DBlob = null;
     var diagnostic: [*c]abi.ID3DBlob = null;
     const result = abi.D3D12SerializeRootSignature(&desc, abi.D3D_ROOT_SIGNATURE_VERSION_1, &blob, &diagnostic);
@@ -251,8 +275,8 @@ fn createSignature(device: *abi.ID3D12Device) Error!*abi.ID3D12RootSignature {
 }
 
 fn createPipeline(device: *abi.ID3D12Device, signature: *abi.ID3D12RootSignature) Error!*abi.ID3D12PipelineState {
-    const vertex = @embedFile("fill.vs.dxil");
-    const fragment = @embedFile("fill.ps.dxil");
+    const vertex = @embedFile("draw.vs.dxil");
+    const fragment = @embedFile("draw.ps.dxil");
     const blend: abi.D3D12_RENDER_TARGET_BLEND_DESC = .{
         .SrcBlend = abi.D3D12_BLEND_ONE,
         .DestBlend = abi.D3D12_BLEND_ZERO,
