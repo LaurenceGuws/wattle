@@ -1,7 +1,6 @@
 """Frozen real private reference provider + independent UTF-8 editor oracle."""
 from pathlib import Path
 import argparse, hashlib, json, os, select, subprocess, time
-import numpy as np
 from fixture import Fixture
 from support import Pipe, sample, stop, require, dump, digest, wait
 ap=argparse.ArgumentParser();ap.add_argument('--out',type=Path,required=True);ap.add_argument('--binary',type=Path,required=True);ap.add_argument("--backend",choices=("native","libwayland"));a=ap.parse_args()
@@ -108,10 +107,11 @@ try:
     provider.command('ime-connect','ime_connected');provider.until('ime_red');composition('compose-reconnected-provider')
     receipt['final_sample']=snap()
     # Uniform test surface; not a rendered-preedit glyph claim.
+    expected_rgb = bytes((34, 68, 170)) * (1280 * 720)
     def pixel():
         raw=subprocess.check_output(['grim','-o','HEADLESS-2','-t','ppm','-'],env=f.env,stderr=subprocess.PIPE,timeout=5)
         magic,dim,maxval,data=raw.split(b'\n',3);require(magic==b'P6' and maxval==b'255' and dim==b'1280 720','raster format')
-        return hashlib.sha256(raw).hexdigest() if np.all(np.frombuffer(data,dtype=np.uint8).reshape(-1,3)==(34,68,170)) else None
+        return hashlib.sha256(raw).hexdigest() if data == expected_rgb else None
     receipt['pixel_hash']=wait(pixel,'exact unchanged test surface',6)
     before=snap();time.sleep(1);after=snap();receipt['idle']={k:after[k]-before[k] for k in ('cpu_ticks','user_ticks','system_ticks')};require(receipt['idle']['cpu_ticks']==0,'idle CPU')
     pipe.send(b'q');line=pipe.line();require(line[0]=='leases' and len(line)==5,str(line));receipt['leases']=dict(zip(('prepared','completed','cancelled','blocked'),map(int,line[1:])));require(receipt['leases']['prepared']==receipt['leases']['completed']+receipt['leases']['cancelled'],'lease balance')

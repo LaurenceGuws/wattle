@@ -69,8 +69,8 @@ wlroots library, exact manifest). The controller owns isolated environment
 and processes; never use a physical session or inherited `WAYLAND_SOCKET`.
 The private marker is a guard, not a sandbox. Requirements: Python,
 grim, taskset, Linux procfs, and foot for immutable fullscreen occlusion.
-NumPy is needed by the topology, immutable, cursor and IME controllers;
-the mixed witness compares exact RGB bytes using only Python's standard library.
+NumPy is needed by the topology, immutable and cursor controllers;
+the mixed and IME witnesses compare exact RGB bytes using only Python's standard library.
 The qualified affinity layout uses CPUs 3 (server), 4 (controller/actor),
 5 (client). Scratch must be owned and short enough for Unix socket paths.
 
