@@ -14,6 +14,7 @@ pub const Error = ime.Error || error{
     InputMessage,
     InputEncoding,
     KeyboardState,
+    KeyboardTranslation,
     PointerTracking,
     PointerCaptureBusy,
     PointerCaptureUnavailable,
@@ -42,6 +43,10 @@ pub const Modifiers = packed struct(u16) {
     reserved: u2 = 0,
 };
 
+/// Unlocked printable identities queried from the selected keyboard layout.
+/// Null identifies a dead, non-printable or multi-scalar mapping.
+pub const LayoutIdentity = struct { primary: ?u21, shifted: ?u21 };
+
 /// The actual virtual key, scan code and status flags of one key message.
 pub const Key = struct {
     virtual_key: u8,
@@ -55,6 +60,16 @@ pub const Key = struct {
     alt_context: bool,
     repeat_count: u16,
     modifiers: Modifiers,
+    layout: ?LayoutIdentity = null,
+    text: [64]u8 = undefined,
+    text_len: u8 = 0,
+    compose_consumed: bool = false,
+
+    /// Borrow only this key's locally translated UTF-8.
+    pub fn utf8(self: *const Key) []const u8 {
+        std.debug.assert(self.text_len <= self.text.len);
+        return self.text[0..self.text_len];
+    }
 };
 
 /// Native source of a character fact. Managed compositions arrive as markers.
@@ -211,7 +226,7 @@ pub const State = struct {
 
     /// Receive the exact window-procedure message. Null retains default Win32
     /// behavior, including Alt+F4, system menu and native IME processing.
-    pub fn message(self: *State, hwnd: Handle, kind: u32, wparam: usize, lparam: isize) ?isize {
+    pub fn message(self: *State, hwnd: Handle, kind: u32, wparam: usize, lparam: isize, translation: ?*Translation) ?isize {
         const payload: u32 = @truncate(@as(usize, @bitCast(lparam)));
         switch (kind) {
             win32.WM_SETFOCUS, win32.WM_KILLFOCUS => self.focus(kind == win32.WM_SETFOCUS),
@@ -220,14 +235,21 @@ pub const State = struct {
                 self.push(.layout_changed);
             },
             win32.WM_KEYDOWN, win32.WM_KEYUP, win32.WM_SYSKEYDOWN, win32.WM_SYSKEYUP => {
-                const current = modifiers() catch |failure| {
+                if (self.failure != null) return null;
+                const state = keyboardState() catch |failure| {
                     self.fail(failure);
                     return null;
                 };
-                const key = decodeKey(kind, wparam, payload, current) catch |failure| {
+                var key = decodeKey(kind, wparam, payload, decodeModifiers(&state)) catch |failure| {
                     self.fail(failure);
                     return null;
                 };
+                if (translation) |owner| {
+                    owner.translate(hwnd, &key, &state) catch |failure| {
+                        self.fail(failure);
+                        return null;
+                    };
+                }
                 self.push(.{ .key = key });
             },
             win32.WM_CHAR, win32.WM_SYSCHAR => {
@@ -312,12 +334,12 @@ pub const State = struct {
 
 comptime {
     std.debug.assert(max_events <= std.math.maxInt(u16) / 2);
-    std.debug.assert(@sizeOf(State) <= 4096);
+    std.debug.assert(@sizeOf(State) <= 16 * 1024);
 }
 
 /// Observe actual thread focus, capture and queued modifier state.
 pub fn snapshot(hwnd: Handle) Error!Snapshot {
-    return .{ .focused = win32.GetFocus() == hwnd, .captured = win32.GetCapture() == hwnd, .modifiers = try modifiers() };
+    return .{ .focused = win32.GetFocus() == hwnd, .captured = win32.GetCapture() == hwnd, .modifiers = decodeModifiers(&(try keyboardState())) };
 }
 
 /// Capture only the foreground toplevel, refusing another HWND's capture on this thread.
@@ -339,10 +361,140 @@ pub fn release(hwnd: Handle) Error!void {
     if (win32.ReleaseCapture() == 0) return error.PointerCaptureUnavailable;
 }
 
-fn modifiers() Error!Modifiers {
+fn keyboardState() Error![256]u8 {
     var state: [256]u8 = undefined;
     if (win32.GetKeyboardState(&state) == 0) return error.KeyboardState;
-    return decodeModifiers(&state);
+    return state;
+}
+
+const translation_units = 16;
+const no_state_change = 4;
+const empty_keyboard: [256]u8 = @splat(0);
+
+/// The display owns the thread's direct dead-key occurrence. Native IME and
+/// system messages retain TranslateMessage; only a dequeued ordinary keydown
+/// can enter this owner. A sent key message cannot authorize translated text.
+pub const Translation = struct {
+    dead: ?struct { hwnd: Handle, layout: win32.HKL, retiring: bool = false } = null,
+
+    /// Retire a locally pending dead key without emitting its spacing form.
+    pub fn cancel(self: *Translation, hwnd: Handle) Error!void {
+        const pending = self.dead orelse return;
+        if (pending.hwnd != hwnd) return;
+        self.dead.?.retiring = true;
+        var units: [translation_units]u16 = undefined;
+        for (0..4) |_| {
+            if (win32.ToUnicodeEx(win32.VK_SPACE, 0x39, &empty_keyboard, &units, units.len, 0, pending.layout) > 0) {
+                self.dead = null;
+                return;
+            }
+        }
+        return error.KeyboardTranslation;
+    }
+
+    fn translate(self: *Translation, hwnd: Handle, key: *Key, state: *const [256]u8) Error!void {
+        std.debug.assert(key.pressed);
+        std.debug.assert(!key.system);
+        const layout = win32.GetKeyboardLayout(0) orelse return error.KeyboardState;
+        if (self.dead) |pending| {
+            if (pending.hwnd != hwnd or pending.layout != layout or pending.retiring) try self.cancel(pending.hwnd);
+        }
+        const composing = self.dead != null;
+        var units: [translation_units]u16 = undefined;
+        const count = win32.ToUnicodeEx(key.virtual_key, key.scan_code, state, &units, units.len, 0, layout);
+        if (count < 0) {
+            self.dead = .{ .hwnd = hwnd, .layout = layout };
+            key.compose_consumed = true;
+            key.layout = null;
+            return;
+        }
+        if (count > 0) {
+            self.dead = null;
+            if (count > units.len) return error.KeyboardTranslation;
+            if (composing) key.compose_consumed = true;
+            try acceptTranslation(key, units[0..@intCast(count)]);
+        }
+        // Query after the real translation has consumed any pending native
+        // character. Never inspect layout identities inside a dead occurrence.
+        if (!composing) {
+            var shifted = empty_keyboard;
+            shifted[win32.VK_SHIFT] = 0x80;
+            shifted[win32.VK_LSHIFT] = 0x80;
+            key.layout = .{
+                .primary = try queryIdentity(key, layout, &empty_keyboard),
+                .shifted = try queryIdentity(key, layout, &shifted),
+            };
+        }
+    }
+};
+
+fn queryIdentity(key: *const Key, layout: win32.HKL, state: *const [256]u8) Error!?u21 {
+    var units: [translation_units]u16 = undefined;
+    const count = win32.ToUnicodeEx(key.virtual_key, key.scan_code, state, &units, units.len, no_state_change, layout);
+    if (count <= 0) return null;
+    if (count > units.len) return error.KeyboardTranslation;
+    var iter = std.unicode.Utf16LeIterator.init(units[0..@intCast(count)]);
+    const scalar = (iter.nextCodepoint() catch return error.InputEncoding) orelse return null;
+    if ((iter.nextCodepoint() catch return error.InputEncoding) != null) return null;
+    return if (printable(scalar)) scalar else null;
+}
+
+fn printable(scalar: u21) bool {
+    return scalar >= 32 and !(scalar >= 127 and scalar <= 159);
+}
+
+fn acceptTranslation(key: *Key, units: []const u16) Error!void {
+    std.debug.assert(units.len <= translation_units);
+    std.debug.assert(key.text_len == 0);
+    var iter = std.unicode.Utf16LeIterator.init(units);
+    for (0..units.len) |_| {
+        const scalar = (iter.nextCodepoint() catch return error.InputEncoding) orelse break;
+        if (!printable(scalar)) continue;
+        const size = std.unicode.utf8Encode(scalar, key.text[key.text_len..]) catch return error.InputEncoding;
+        key.text_len += size;
+    }
+}
+
+/// Keys that must retain native message translation even with a closed IME.
+pub fn usesNativeTranslation(virtual_key: usize) bool {
+    return switch (virtual_key) {
+        win32.VK_SHIFT,
+        win32.VK_LSHIFT,
+        win32.VK_RSHIFT,
+        win32.VK_CONTROL,
+        win32.VK_LCONTROL,
+        win32.VK_RCONTROL,
+        win32.VK_MENU,
+        win32.VK_LMENU,
+        win32.VK_RMENU,
+        win32.VK_LWIN,
+        win32.VK_RWIN,
+        win32.VK_CAPITAL,
+        win32.VK_NUMLOCK,
+        win32.VK_SCROLL,
+        win32.VK_PROCESSKEY,
+        win32.VK_PACKET,
+        win32.VK_KANA,
+        win32.VK_KANJI,
+        win32.VK_CONVERT,
+        win32.VK_NONCONVERT,
+        win32.VK_MODECHANGE,
+        => true,
+        else => false,
+    };
+}
+
+/// IMM reports keyboard layouts through the compatibility provider too.
+/// The focused context's open state governs native translation ownership.
+pub fn imeOpen(hwnd: Handle) Error!bool {
+    const context = win32.ImmGetContext(hwnd) orelse return false;
+    const open = win32.ImmGetOpenStatus(context) != 0;
+    if (win32.ImmReleaseContext(hwnd, context) == 0) return error.KeyboardState;
+    return open;
+}
+
+comptime {
+    std.debug.assert(translation_units * 3 <= @sizeOf(@FieldType(Key, "text")));
 }
 
 fn decodeModifiers(state: *const [256]u8) Modifiers {
@@ -540,4 +692,12 @@ test "keyboard snapshot distinguishes aggregate, side and toggle bits" {
     state[win32.VK_LSHIFT] = 1;
     const remaining = decodeModifiers(&state);
     try std.testing.expect(remaining.shift and remaining.right_shift and !remaining.left_shift);
+}
+
+test "direct translated text validates scalars and drops only control characters" {
+    var key = try decodeKey(win32.WM_KEYDOWN, 0x41, 0x001e0001, .{});
+    try acceptTranslation(&key, &.{ 0x01, 0x41, 0xd83e, 0xdd89, 0x7f, 0x00e9 });
+    try std.testing.expectEqualStrings("A🦉é", key.utf8());
+    key.text_len = 0;
+    try std.testing.expectError(error.InputEncoding, acceptTranslation(&key, &.{0xd800}));
 }

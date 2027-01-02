@@ -450,6 +450,14 @@ const InputProof = struct {
             .key => |key| {
                 if (key.pressed) self.key_down += 1 else self.key_up += 1;
                 if (key.virtual_key == 'W' and key.pressed and key.modifiers.shift) self.shift_seen = true;
+                const bytes = key.utf8();
+                if (bytes.len != 0) {
+                    if (@as(usize, key.repeat_count) * bytes.len > expected.len - self.text_count) return error.InputProofText;
+                    for (0..key.repeat_count) |_| {
+                        if (!std.mem.eql(u8, bytes, expected[self.text_count..][0..bytes.len])) return error.InputProofText;
+                        self.text_count += @intCast(bytes.len);
+                    }
+                }
                 if (key.virtual_key == abi.VK_RIGHT and key.extended) {
                     if (key.pressed) self.arrow_down = true else self.arrow_up = true;
                 }

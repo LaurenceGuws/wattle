@@ -52,9 +52,16 @@ with a typed borrowed HWND for caller-authorized platform integration.
   remain distinct. Win32 may collapse grouped modifier releases. Unicode
   UTF-16 character and committed IME messages combine only complete matching
   surrogate pairs; UTF-32 messages admit valid scalars. System characters
-  remain distinct from committed text. Text identifies its native character,
-  Unicode or unmanaged IME source. Win32 handles default composition
-  until the caller explicitly manages a field. Pointer coordinates are signed
+  remain distinct from committed text. A dequeued ordinary keydown in a
+  closed IMM context carries the actual layout's unlocked primary/shifted
+  identities and its bounded UTF-8 translation. One stateful ToUnicodeEx
+  call owns that occurrence, with read-only identity queries outside pending
+  dead-key composition. Native system, Unicode packet and open IME input
+  retain TranslateMessage. Independent character messages identify their
+  native source. `cancelKeyComposition` retires a directly owned dead key
+  on a logical field boundary. A caller with logical fields dispatches and
+  routes one message at a time across those boundaries. Native focus and
+  layout change retire local dead composition automatically. Pointer coordinates are signed
   physical client pixels, wheel deltas retain Win32 units, and both X buttons and double
   clicks retain their native identities. Capture/release is an explicit
   foreground-window caller gesture; another HWND's capture on the thread is

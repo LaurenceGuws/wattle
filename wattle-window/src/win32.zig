@@ -110,12 +110,14 @@ pub const Display = opaque {
         class.hInstance = instance;
         class.hCursor = win32.LoadCursorW(null, win32.wattle_arrow_cursor) orelse return error.WindowClass;
         class.lpszClassName = class_name;
-        if (win32.RegisterClassExW(&class) == 0) return error.WindowClass;
+        const class_atom = win32.RegisterClassExW(&class);
+        if (class_atom == 0) return error.WindowClass;
         owner.* = .{
             .allocator = allocator,
             .identity = identity,
             .thread = win32.GetCurrentThreadId(),
             .instance = instance,
+            .class_atom = class_atom,
             .previous_dpi = previous_dpi,
             .limits = limits,
         };
@@ -130,6 +132,8 @@ pub const Display = opaque {
         try owner.checkThread();
         if (owner.live != 0) return error.WindowsLive;
         std.debug.assert(owner.mapped == 0 and owner.active_frames == 0);
+        std.debug.assert(owner.queued_key == null);
+        if (owner.translation.dead) |pending| try owner.translation.cancel(pending.hwnd);
         if (win32.UnregisterClassW(class_name, owner.instance) == 0) return error.WindowRetirement;
         restoreDpi(owner.previous_dpi);
         owner.allocator.destroy(owner);
@@ -153,12 +157,30 @@ pub const Display = opaque {
             var message: win32.MSG = undefined;
             if (win32.PeekMessageW(&message, null, 0, 0, win32.PM_REMOVE) == 0) break;
             if (message.message == win32.WM_QUIT) return .{ .messages = count + 1, .quit = true };
-            // zig-audit: acknowledge discard
-            // reason: TranslateMessage and DispatchMessage return message-specific results; the window procedure owns the outcome.
-            _ = win32.TranslateMessage(&message);
+            std.debug.assert(owner.queued_key == null);
+            if (message.hwnd) |hwnd| {
+                if ((message.message == win32.WM_KEYDOWN or message.message == win32.WM_SYSKEYDOWN) and
+                    hwnd == win32.GetFocus() and win32.GetClassLongW(hwnd, win32.GCW_ATOM) == owner.class_atom)
+                {
+                    if (message.message == win32.WM_KEYDOWN and !input.usesNativeTranslation(message.wParam) and !try input.imeOpen(hwnd)) {
+                        owner.queued_key = .{ .hwnd = hwnd, .wparam = message.wParam, .lparam = message.lParam };
+                    } else if (message.wParam != win32.VK_SHIFT and message.wParam != win32.VK_LSHIFT and message.wParam != win32.VK_RSHIFT) {
+                        try owner.translation.cancel(hwnd);
+                    }
+                }
+            }
+            if (owner.queued_key == null) {
+                // zig-audit: acknowledge discard
+                // reason: Native system and IME messages retain their normal translation.
+                _ = win32.TranslateMessage(&message);
+            }
             // zig-audit: acknowledge discard
             // reason: DispatchMessage's result belongs to the dispatched message.
             _ = win32.DispatchMessageW(&message);
+            if (owner.queued_key != null) {
+                owner.queued_key = null;
+                return error.InputMessage;
+            }
         }
         return .{ .messages = count, .quit = false };
     }
@@ -191,6 +213,9 @@ const DisplayState = struct {
     identity: u64,
     thread: u32,
     instance: Handle,
+    class_atom: u16,
+    queued_key: ?struct { hwnd: Handle, wparam: usize, lparam: isize } = null,
+    translation: input.Translation = .{},
     previous_dpi: Handle,
     limits: Limits,
     live: u16 = 0,
@@ -329,6 +354,7 @@ pub const Surface = opaque {
         }
         const event = window.input_state.next() catch |failure| {
             if (window.ime_owner) |owner| owner.invalidate();
+            try window.display.translation.cancel(try window.handle());
             return failure;
         };
         if (event) |fact| {
@@ -350,6 +376,13 @@ pub const Surface = opaque {
         const window = surfaceState(self);
         try window.display.checkThread();
         return ime.selected();
+    }
+
+    /// Cancel only this surface's locally pending keyboard composition.
+    pub fn cancelKeyComposition(self: *Surface) Error!void {
+        const window = surfaceState(self);
+        try window.display.checkThread();
+        try window.display.translation.cancel(try window.handle());
     }
 
     /// Begin one explicitly managed, focused editable occurrence.
@@ -699,6 +732,16 @@ fn windowProcedure(window_handle: win32.HWND, message: u32, wparam: usize, lpara
     // zig-audit: acknowledge ptr_from_int
     // reason: WM_NCCREATE previously stored the exact live SurfaceState address in this HWND.
     const window: *SurfaceState = @ptrFromInt(address);
+    if (message == win32.WM_KILLFOCUS or message == win32.WM_INPUTLANGCHANGE or message == win32.WM_NCDESTROY) {
+        window.display.translation.cancel(hwnd) catch |failure| window.input_state.fail(failure);
+    }
+    var translation: ?*input.Translation = null;
+    if (window.display.queued_key) |queued| {
+        if (message == win32.WM_KEYDOWN and queued.hwnd == hwnd and queued.wparam == wparam and queued.lparam == lparam) {
+            window.display.queued_key = null;
+            translation = &window.display.translation;
+        }
+    }
     switch (message) {
         win32.WM_CLOSE => {
             window.close_requested = true;
@@ -759,7 +802,7 @@ fn windowProcedure(window_handle: win32.HWND, message: u32, wparam: usize, lpara
             else => {},
         }
     }
-    if (window.input_state.message(hwnd, message, wparam, lparam)) |result| return result;
+    if (window.input_state.message(hwnd, message, wparam, lparam, translation)) |result| return result;
     return win32.DefWindowProcW(hwnd, message, wparam, lparam);
 }
 
