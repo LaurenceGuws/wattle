@@ -167,6 +167,7 @@ fn proveInput(display: *window.Display, first: *window.Surface, second: *window.
     const key = (try first.nextInput()).?.key;
     try t.expect(key.pressed and !key.previously_down and !key.system);
     try t.expectEqual(@as(u8, 'A'), key.virtual_key);
+    try t.expectEqual(@as(?u21, 'A'), key.unshifted);
     const repeated = (try first.nextInput()).?.key;
     try t.expect(repeated.system and repeated.extended and repeated.previously_down);
     try t.expectEqual(@as(u16, 3), repeated.repeat_count);

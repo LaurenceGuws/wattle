@@ -36,6 +36,8 @@ pub const Modifiers = packed struct(u8) {
 /// The actual virtual key, scan code and status flags of one key message.
 pub const Key = struct {
     virtual_key: u8,
+    /// MapVirtualKeyW's unshifted virtual-key character, excluding dead keys.
+    unshifted: ?u21,
     scan_code: u8,
     extended: bool,
     pressed: bool,
@@ -329,6 +331,14 @@ fn modifiers() Modifiers {
     };
 }
 
+fn unshiftedCharacter(virtual_key: u8) ?u21 {
+    const mapped = win32.MapVirtualKeyW(virtual_key, win32.MAPVK_VK_TO_CHAR);
+    // The high bit marks a dead key; committed text arrives separately.
+    if (mapped == 0 or mapped & 0x80000000 != 0) return null;
+    const scalar = std.math.cast(u21, mapped) orelse return null;
+    return if (std.unicode.utf8ValidCodepoint(scalar)) scalar else null;
+}
+
 fn decodeKey(kind: u32, wparam: usize, payload: u32, snapshot_value: Modifiers) Error!Key {
     const virtual_key = std.math.cast(u8, wparam) orelse return error.InputMessage;
     const pressed = kind == win32.WM_KEYDOWN or kind == win32.WM_SYSKEYDOWN;
@@ -341,6 +351,7 @@ fn decodeKey(kind: u32, wparam: usize, payload: u32, snapshot_value: Modifiers) 
         return error.InputMessage;
     return .{
         .virtual_key = virtual_key,
+        .unshifted = unshiftedCharacter(virtual_key),
         .scan_code = @truncate(payload >> 16),
         .extended = payload & (1 << 24) != 0,
         .pressed = pressed,
