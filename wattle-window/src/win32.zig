@@ -72,8 +72,10 @@ pub const Status = struct {
 
 /// Bounded dispatch receipt; quit remains caller policy.
 pub const Pump = struct { messages: u16, quit: bool };
-/// Outcome of a bounded message wait.
-pub const Wait = enum { ready, timeout };
+/// A selected caller handle is already consumed if it is auto-reset.
+pub const Wait = union(enum) { messages, handle: usize, timeout };
+/// Win32 reserves one wait slot for the thread message queue.
+pub const wait_handle_limit = win32.MAXIMUM_WAIT_OBJECTS - 1;
 
 const class_name = std.unicode.utf8ToUtf16LeStringLiteral("Wattle.Win32");
 var next_identity: std.atomic.Value(u64) = .init(1);
@@ -161,16 +163,24 @@ pub const Display = opaque {
         return .{ .messages = count, .quit = false };
     }
 
-    /// Wait for queued messages, with no implicit infinite wait or dispatch.
-    pub fn wait(self: *Display, timeout_ms: u32) Error!Wait {
+    /// Wait without dispatching for queued messages or one borrowed caller handle.
+    /// Borrow distinct event or process handles with SYNCHRONIZE access.
+    /// Keep them valid until return. Null explicitly requests an indefinite wait.
+    /// A finite timeout must fit Win32 milliseconds.
+    pub fn wait(self: *Display, handles: []const Handle, timeout_ms: ?u32) Error!Wait {
         const owner = displayState(self);
         try owner.checkIdle();
-        if (timeout_ms == std.math.maxInt(u32)) return error.InvalidWait;
-        return switch (win32.MsgWaitForMultipleObjectsEx(0, null, timeout_ms, win32.QS_ALLINPUT, win32.MWMO_INPUTAVAILABLE)) {
-            0 => .ready,
-            win32.WAIT_TIMEOUT => .timeout,
-            else => error.MessageWait,
-        };
+        if (handles.len > wait_handle_limit or timeout_ms == std.math.maxInt(u32)) return error.InvalidWait;
+        var abi_handles: [wait_handle_limit]win32.HANDLE = undefined;
+        for (handles, 0..) |handle, index| {
+            if (std.mem.indexOfScalar(Handle, handles[0..index], handle) != null) return error.InvalidWait;
+            abi_handles[index] = handle;
+        }
+        const result = win32.MsgWaitForMultipleObjectsEx(@intCast(handles.len), &abi_handles, timeout_ms orelse win32.INFINITE, win32.QS_ALLINPUT, win32.MWMO_INPUTAVAILABLE);
+        if (result < handles.len) return .{ .handle = result };
+        if (result == handles.len) return .messages;
+        if (result == win32.WAIT_TIMEOUT) return .timeout;
+        return error.MessageWait;
     }
 };
 

@@ -15,7 +15,11 @@ with a typed borrowed HWND for caller-authorized platform integration.
 
 - `Display.create` owns one registered window class per process and the
   calling UI thread's per-monitor DPI context. `pump` dispatches a bounded
-  number of queued messages; `wait` has a caller-admitted finite timeout.
+  number of queued messages; `wait` observes queued messages and up to 63
+  distinct borrowed event or process handles with a finite timeout or explicit
+  indefinite wait. It reports the selected handle index without dispatching
+  messages. An auto-reset event is consumed by the wait. A message receipt
+  can precede an already signalled handle.
   A borrowed CPU frame excludes dispatch. Destroy surfaces before Display.
 - `Surface.create` admits an initially hidden, decorated toplevel. `show`
   presents without taking focus. `setExtent` requests physical client size;

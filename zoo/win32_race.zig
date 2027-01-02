@@ -305,7 +305,7 @@ const Race = struct {
             const remaining = self.clock.nanos(deadline - now);
             // zig-audit: acknowledge discard
             // reason: The bounded window owner wait is followed by message pumping and the exact clock.
-            _ = try self.display.wait(@intCast(@min(100, (remaining + 999999) / 1_000_000)));
+            _ = try self.display.wait(&.{}, @intCast(@min(100, (remaining + 999999) / 1_000_000)));
         }
     }
 
@@ -351,7 +351,7 @@ const Race = struct {
                         if (abi.GetTickCount64() >= deadline) break;
                         // zig-audit: acknowledge discard
                         // reason: Yield a bounded wait between busy presentation attempts.
-                        _ = try self.display.wait(1);
+                        _ = try self.display.wait(&.{}, 1);
                     },
                     .status => return error.PresentationFailed,
                 }
@@ -695,9 +695,9 @@ fn idleProbe(race: *Race, seconds: u32) !void {
             if (pump.quit or (try race.slots[0].?.surface.status()).close_requested) return error.WindowClosed;
             messages += pump.messages;
             const remaining = race.clock.nanos(deadline - now);
-            const outcome = try race.display.wait(@intCast(@min(100, (remaining + 999999) / 1_000_000)));
+            const outcome = try race.display.wait(&.{}, @intCast(@min(100, (remaining + 999999) / 1_000_000)));
             waits += 1;
-            if (outcome == .ready) ready += 1;
+            if (outcome == .messages) ready += 1;
         }
         const end = try Clock.now();
         if (end < deadline) return error.IdleProbeLimit;

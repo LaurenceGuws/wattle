@@ -276,6 +276,77 @@ fn proveIme(first: *window.Surface, second: *window.Surface) !void {
     std.debug.print("PASS managed IME occurrence, ordered markers, overflow, focus retirement and duplicate character exclusion\n", .{});
 }
 
+fn signalWake(event: std.os.windows.HANDLE) void {
+    abi.Sleep(25);
+    require(abi.SetEvent(event) != 0);
+}
+
+fn proveWait(display: *window.Display, first: *window.Surface) !void {
+    const wake = abi.CreateEventW(null, 0, 0, null) orelse return error.WakeEvent;
+    defer require(abi.CloseHandle(wake) != 0);
+    const other = abi.CreateEventW(null, 0, 0, null) orelse return error.WakeEvent;
+    defer require(abi.CloseHandle(other) != 0);
+    try std.testing.expectError(error.InvalidWait, display.wait(&.{ wake, wake }, 0));
+    try std.testing.expectError(error.InvalidWait, display.wait(&(@as([window.wait_handle_limit + 1]std.os.windows.HANDLE, @splat(wake))), 0));
+    try std.testing.expectError(error.InvalidWait, display.wait(&.{}, std.math.maxInt(u32)));
+    try std.testing.expect(abi.SetEvent(other) != 0);
+    var selected: ?usize = null;
+    for (0..16) |_| {
+        switch (try display.wait(&.{ wake, other }, 100)) {
+            .handle => |index| {
+                selected = index;
+                break;
+            },
+            .messages => try std.testing.expect(!(try display.pump(128)).quit),
+            .timeout => return error.WakeEvent,
+        }
+    }
+    try std.testing.expectEqual(@as(?usize, 1), selected);
+    try std.testing.expect(abi.WaitForSingleObject(other, 0) == abi.WAIT_TIMEOUT);
+    try std.testing.expect(abi.SetEvent(wake) != 0);
+    try std.testing.expect(abi.PostMessageW(try first.windowHandle(), abi.WM_APP, 0, 0) != 0);
+    var saw_message = false;
+    selected = null;
+    for (0..16) |_| {
+        switch (try display.wait(&.{wake}, 100)) {
+            .handle => |index| selected = index,
+            .messages => {
+                const pump = try display.pump(128);
+                try std.testing.expect(!pump.quit);
+                saw_message = saw_message or pump.messages != 0;
+            },
+            .timeout => break,
+        }
+    }
+    try std.testing.expectEqual(@as(?usize, 0), selected);
+    try std.testing.expect(saw_message);
+    try std.testing.expect(abi.WaitForSingleObject(wake, 0) == abi.WAIT_TIMEOUT);
+    for (0..16) |_| {
+        if ((try display.wait(&.{ wake, other }, 0)) == .timeout) break;
+        try std.testing.expect(!(try display.pump(128)).quit);
+    } else return error.WakeEvent;
+    {
+        const signaler = try std.Thread.spawn(.{}, signalWake, .{wake});
+        defer signaler.join();
+        // The worker can signal after the UI thread enters the wait.
+        // A real queued message may arrive first and must be dispatched normally.
+        selected = null;
+        for (0..16) |_| {
+            switch (try display.wait(&.{wake}, 1000)) {
+                .handle => |index| {
+                    selected = index;
+                    break;
+                },
+                .messages => try std.testing.expect(!(try display.pump(128)).quit),
+                .timeout => return error.WakeEvent,
+            }
+        }
+        try std.testing.expectEqual(@as(?usize, 0), selected);
+        try std.testing.expect(abi.WaitForSingleObject(wake, 0) == abi.WAIT_TIMEOUT);
+    }
+    std.debug.print("PASS message wait, exact caller wake index, auto-reset and bounded admission\n", .{});
+}
+
 fn provePrivate(allocator: std.mem.Allocator, comptime with_scene: bool) !void {
     const station = try PrivateStation.create();
     defer station.destroy();
@@ -290,9 +361,11 @@ fn provePrivate(allocator: std.mem.Allocator, comptime with_scene: bool) !void {
     defer second.destroy() catch |err| std.debug.panic("surface retirement: {t}", .{err});
     try std.testing.expectError(error.WindowLimit, window.Surface.create(display, initial, "Limit"));
     try std.testing.expectError(error.WindowsLive, display.destroy());
+    try proveWait(display, first);
     const first_frame = try first.begin();
     try std.testing.expectError(error.FrameActive, first.begin());
     try std.testing.expectError(error.FrameActive, display.pump(16));
+    try std.testing.expectError(error.FrameActive, display.wait(&.{}, 0));
     try std.testing.expectError(error.WrongOwner, first_frame.buffer(second));
     try std.testing.expectError(error.WrongOwner, second.present(first_frame));
     try first.cancel(first_frame);
@@ -431,7 +504,7 @@ fn proveVisible(allocator: std.mem.Allocator, interactive: bool) !void {
         if (interactive and receipt.complete()) break;
         const remaining = deadline -| abi.GetTickCount64();
         if (remaining == 0) break;
-        if (try display.wait(@intCast(remaining)) == .timeout) break;
+        if (try display.wait(&.{}, @intCast(remaining)) == .timeout) break;
     }
     if (interactive) {
         receipt.receipt();
@@ -580,7 +653,7 @@ fn proveImeVisible(allocator: std.mem.Allocator) !void {
         }
         if (results == 1 and ends > 0) break;
         const remaining = deadline -| abi.GetTickCount64();
-        if (remaining == 0 or try display.wait(@intCast(remaining)) == .timeout) break;
+        if (remaining == 0 or try display.wait(&.{}, @intCast(remaining)) == .timeout) break;
     }
     if (field) |active| try surface.endIme(active);
     std.debug.print("IME starts={d} updates={d} ends={d} results={d} placement={} focus={d} keys={d} characters={d} layout={x}\n", .{ starts, updates, ends, results, placement, focuses, keys, characters, @intFromPtr(abi.GetKeyboardLayout(0)) });

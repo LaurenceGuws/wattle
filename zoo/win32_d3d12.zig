@@ -42,7 +42,7 @@ fn present(display: *window.Display, surface: *window.Surface, lease: window.Pre
                 if (abi.GetTickCount64() >= deadline) break;
                 // zig-audit: acknowledge discard
                 // reason: A bounded message wait makes the nonblocking presentation retry responsive.
-                _ = try display.wait(2);
+                _ = try display.wait(&.{}, 2);
             },
             .status => |status| {
                 std.debug.print("Unexpected flip presentation status {x}\n", .{@as(u32, @bitCast(status))});
