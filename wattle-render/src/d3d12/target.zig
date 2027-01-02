@@ -101,6 +101,7 @@ const CopyBuffer = struct {
 /// allocator are never reused until its own submission has retired.
 pub const Target = struct {
     generation: u64,
+    chain_owned: bool = false,
     extent: render.Extent,
     resource: *abi.ID3D12Resource,
     identity: usize,
@@ -122,17 +123,7 @@ pub const Target = struct {
     /// Adoption acquires a reference only after the native description agrees.
     pub fn init(device: *Device, extent: render.Extent, slot: u32, generation: u64, limit: u64, external: ?*abi.ID3D12Resource) Error!Target {
         try extent.validate();
-        var desc: abi.D3D12_RESOURCE_DESC = .{
-            .Dimension = abi.D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            .Width = extent.width,
-            .Height = extent.height,
-            .DepthOrArraySize = 1,
-            .MipLevels = 1,
-            .Format = abi.DXGI_FORMAT_R8G8B8A8_UNORM,
-            .SampleDesc = .{ .Count = 1 },
-            .Layout = abi.D3D12_TEXTURE_LAYOUT_UNKNOWN,
-            .Flags = abi.D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-        };
+        var desc = targetDescription(extent);
         if (external) |resource| {
             var owner_ptr: [*c]abi.ID3D12Device = null;
             // zig-audit: acknowledge ptr_cast
@@ -320,6 +311,15 @@ pub const Target = struct {
         self.initialized = true;
     }
 
+    /// Consume any pending diagnostic copy without mapping its pixels.
+    pub fn discardCapture(self: *Target, device: *Device, timeout_ms: u32) Error!void {
+        const buffer = self.readback orelse return error.WrongSubmission;
+        try device.wait(self.pending.?, self.event, &self.armed, timeout_ms);
+        self.pending = null;
+        self.readback = null;
+        buffer.deinit();
+    }
+
     /// Start one explicit readback. A timeout preserves its fenced storage
     /// and the next capture call on this target resumes the wait.
     pub fn capture(self: *Target, device: *Device, destination: render.Target, limit: u64, timeout_ms: u32) Error!void {
@@ -351,6 +351,28 @@ pub const Target = struct {
         try buffer.copy(destination);
     }
 };
+
+fn targetDescription(extent: render.Extent) abi.D3D12_RESOURCE_DESC {
+    return .{
+        .Dimension = abi.D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        .Width = extent.width,
+        .Height = extent.height,
+        .DepthOrArraySize = 1,
+        .MipLevels = 1,
+        .Format = abi.DXGI_FORMAT_R8G8B8A8_UNORM,
+        .SampleDesc = .{ .Count = 1 },
+        .Layout = abi.D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        .Flags = abi.D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    };
+}
+
+/// Driver-reflected RTV requirement before committing a native pair.
+pub fn targetAllocation(device: *Device, extent: render.Extent) Error!u64 {
+    const desc = targetDescription(extent);
+    const allocation = try allocationInfo(device, &desc);
+    if (allocation < @as(u64, extent.width) * extent.height * 4) return error.TargetBudget;
+    return allocation;
+}
 
 fn allocationInfo(device: *Device, desc: *const abi.D3D12_RESOURCE_DESC) Error!u64 {
     var allocation: abi.D3D12_RESOURCE_ALLOCATION_INFO = undefined;

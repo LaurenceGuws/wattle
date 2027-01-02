@@ -49,6 +49,16 @@ and increasing sprite doses. Build the exact executable with
 `zig build zoo-d3d12-test-build` using the same target and options.
 The proof uses the established Windows Text LLVM/LLD linker exception.
 
+With Win32 Window and full Image/UI also selected,
+`zig build zoo-d3d12-presentation-build` builds the hidden presentation
+test and the `wattle-zoo-win32-d3d12` canary. It exercises the actual
+external HWND lease, full Zoo pixels, two independent flip chains and
+physical resize, with zero window-owned DIB bytes. The hidden test runs
+with `-Dd3d12-tests=true` in a logged-in Windows session. The executable
+accepts `--hidden` or an explicitly authorized `--visible` run. Visible
+mode presents the finite scene without taking keyboard focus, compares
+the displayed client rectangle in memory and closes both windows.
+
 The initial scene combines a decoded static sprite, a changing 320x180
 RGBA raster, retained texture updates, fractional sprite placement, opacity,
 nearest/bilinear filtering, text shaping, glyph textures and a text-field

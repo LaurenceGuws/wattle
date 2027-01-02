@@ -657,3 +657,169 @@ test "D3D12 independent preserved targets with overlapping rounded samples and e
     try t.expectEqualSlices(u8, &expected[0], &actual);
     std.debug.print("D3D12 overlapping preserved targets: exact pixels, two 64 KiB copies retired\n", .{});
 }
+
+fn retireChainProof(chain: *raster.Swapchain) void {
+    chain.discardReady(timeout_ms) catch |err| switch (err) {
+        error.PresentRequired, error.DeviceLost => {},
+        else => std.debug.panic("discarded swapchain frame retirement: {t}", .{err}),
+    };
+    chain.destroy(timeout_ms) catch |err| std.debug.panic("swapchain retirement: {t}", .{err});
+}
+
+fn presentHidden(chain: *raster.Swapchain) !void {
+    for (0..120) |_| {
+        switch (try chain.present(0)) {
+            .presented => return,
+            .busy => abi.Sleep(1),
+            .status => |status| {
+                std.debug.print("Unexpected DXGI status {x}\n", .{@as(u32, @bitCast(status))});
+                return error.PresentationFailed;
+            },
+        }
+    }
+    return error.PresentTimeout;
+}
+
+fn compareReady(chain: *raster.Swapchain, extent: render.Extent) !void {
+    const stride = @as(usize, extent.width) * 4 + 12;
+    const length = stride * extent.height;
+    const allocator = std.testing.allocator;
+    const expected = try allocator.alloc(u8, length);
+    defer allocator.free(expected);
+    const actual = try allocator.alloc(u8, length);
+    defer allocator.free(actual);
+    @memset(expected, 0xcd);
+    @memset(actual, 0xcd);
+    const config: render.Target.Options = .{ .width_px = extent.width, .height_px = extent.height, .stride_bytes = stride, .max_bytes = length };
+    const cpu = try render.Target.init(expected, config);
+    try cpu.clear(background);
+    try paint(try render.Canvas.root(cpu), extent);
+    try chain.captureReady(try render.Target.init(actual, config), timeout_ms);
+    try std.testing.expectEqualSlices(u8, expected, actual);
+}
+
+fn recordChain(chain: *raster.Swapchain, extent: render.Extent) !raster.Submission {
+    const frame = try chain.begin(null, timeout_ms);
+    errdefer frame.abort() catch |err| std.debug.panic("Swapchain frame retirement: {t}", .{err});
+    try frame.clear(background);
+    try paint(try frame.canvas(), extent);
+    return frame.submit();
+}
+
+test "D3D12 real flip rotation, independent chains and retryable post-Present resize" {
+    if (!selected.hardware_tests) return error.SkipZigTest;
+    const t = std.testing;
+    var configured = options;
+    configured.limits.max_targets = 4;
+    const renderer = try raster.Renderer.init(t.allocator, configured);
+    defer renderer.deinit() catch |err| std.debug.panic("renderer retirement: {t}", .{err});
+    const instance = abi.GetModuleHandleW(null) orelse return error.ModuleHandle;
+    const name = std.unicode.utf8ToUtf16LeStringLiteral("Wattle.D3D12.FlipProof");
+    const class: abi.WNDCLASSW = .{ .lpfnWndProc = abi.DefWindowProcW, .hInstance = instance, .lpszClassName = name };
+    if (abi.RegisterClassW(&class) == 0) return error.WindowClass;
+    // zig-audit: acknowledge panic
+    // reason: Both exact hidden HWNDs retire before their class.
+    defer if (abi.UnregisterClassW(name, instance) == 0) @panic("Window class retirement");
+    const hwnd_a = abi.CreateWindowExW(0, name, name, abi.WS_POPUP, 0, 0, @intCast(small.width), @intCast(small.height), null, null, instance, null) orelse return error.WindowCreation;
+    // zig-audit: acknowledge panic
+    // reason: The proof retires its unique hidden HWND.
+    defer if (abi.DestroyWindow(hwnd_a) == 0) @panic("Hidden HWND retirement");
+    const hwnd_b = abi.CreateWindowExW(0, name, name, abi.WS_POPUP, 0, 0, @intCast(small.width), @intCast(small.height), null, null, instance, null) orelse return error.WindowCreation;
+    // zig-audit: acknowledge panic
+    // reason: The proof retires its second unique hidden HWND.
+    defer if (abi.DestroyWindow(hwnd_b) == 0) @panic("Hidden HWND retirement");
+    {
+        // Logical pixel bytes fit, but the exact driver target allocation
+        // cannot fit either slot. Refusal leaves no admitted pair or chain.
+        var limited = options;
+        limited.limits.max_target_bytes = 4096;
+        limited.limits.max_total_target_bytes = 8192;
+        const tight = try raster.Renderer.init(t.allocator, limited);
+        defer tight.deinit() catch |err| std.debug.panic("tight renderer retirement: {t}", .{err});
+        // zig-audit: acknowledge ptr_cast
+        // reason: The borrowed SDK HWND has the standard HWND identity.
+        try t.expectError(error.TargetBudget, tight.createSwapchain(@ptrCast(hwnd_a), small));
+        try t.expectEqual(@as(u64, 0), tight.targetBytes());
+    }
+    // zig-audit: acknowledge ptr_cast
+    // reason: The borrowed SDK HWND has the standard HWND identity.
+    const a = try renderer.createSwapchain(@ptrCast(hwnd_a), small);
+    defer retireChainProof(a);
+    // zig-audit: acknowledge ptr_cast
+    // reason: The borrowed SDK HWND has the standard HWND identity.
+    const b = try renderer.createSwapchain(@ptrCast(hwnd_b), small);
+    defer retireChainProof(b);
+    try t.expectError(error.SwapchainsLive, renderer.deinit());
+    try t.expectError(error.TargetLimit, renderer.createTarget(small));
+    try t.expectError(error.PresentRequired, a.present(0));
+    const aborted = try a.begin(null, timeout_ms);
+    try aborted.abort();
+    try t.expectError(error.PresentRequired, a.present(0));
+    const initial_a = try a.currentIndex();
+    const initial_b = try b.currentIndex();
+    const first = try recordChain(a, small);
+    try t.expectError(error.PresentPending, a.begin(null, timeout_ms));
+    try t.expectError(error.PresentPending, a.resize(small, timeout_ms));
+    try t.expectError(error.WrongOwner, renderer.destroyTarget(first.id));
+    try t.expectError(error.WrongOwner, renderer.begin(first.id, null));
+    try t.expectError(error.InvalidPresentInterval, a.present(5));
+    const sibling = try recordChain(b, small);
+    try compareReady(a, small);
+    try presentHidden(a);
+    try t.expectError(error.PresentRequired, a.present(0));
+    try t.expect(try a.currentIndex() != initial_a);
+    try t.expectEqual(initial_b, try b.currentIndex());
+    try presentHidden(b);
+    try t.expect(try b.currentIndex() != initial_b);
+    try t.expectError(error.WrongSubmission, first.wait(timeout_ms));
+
+    // Present without a diagnostic readback or a CPU wait before Present.
+    const second = try recordChain(a, small);
+    try presentHidden(a);
+    try t.expectEqual(initial_a, try a.currentIndex());
+    const cancelled = try recordChain(a, small);
+    try a.discardReady(timeout_ms);
+    try t.expectError(error.WrongSubmission, cancelled.wait(timeout_ms));
+    try t.expectEqual(initial_a, try a.currentIndex());
+
+    // A post-Present queue point must survive an actual timeout. Inject
+    // one private gate after the last present, then release it and retry.
+    const handles = renderer.presentationHandles();
+    var gate_ptr: [*c]abi.ID3D12Fence = null;
+    // zig-audit: acknowledge ptr_cast
+    // reason: The exact IID identifies the private test gate.
+    try t.expect(handles.device.lpVtbl.*.CreateFence.?(handles.device, 0, abi.D3D12_FENCE_FLAG_NONE, &abi.IID_ID3D12Fence, @ptrCast(&gate_ptr)) >= 0);
+    const gate: *abi.ID3D12Fence = gate_ptr orelse return error.FenceCreation;
+    // zig-audit: acknowledge discard
+    // reason: Retire the exact private test fence reference.
+    defer _ = gate.lpVtbl.*.Release.?(gate);
+    try t.expect(handles.queue.lpVtbl.*.Wait.?(handles.queue, gate, 1) >= 0);
+    var gated = true;
+    // zig-audit: acknowledge panic
+    // reason: Release the admitted private GPU gate on every exit.
+    defer if (gated and gate.lpVtbl.*.Signal.?(gate, 1) < 0) @panic("Test gate retirement");
+    const resized: render.Extent = .{ .width = 101, .height = 73 };
+    try t.expectError(error.TargetBudget, a.resize(.{ .width = 4096, .height = 4096 }, 0));
+    try t.expectEqual(small, a.extent().?);
+    try t.expectError(error.FenceTimeout, a.resize(resized, 0));
+    try t.expectError(error.DrainPending, a.begin(null, 0));
+    try t.expectEqual(small, a.extent().?);
+    try t.expect(gate.lpVtbl.*.Signal.?(gate, 1) >= 0);
+    gated = false;
+    try a.resize(resized, timeout_ms);
+    try t.expectEqual(resized, a.extent().?);
+    try t.expectEqual(small, b.extent().?);
+    try t.expectError(error.StaleTexture, second.wait(timeout_ms));
+    // The sibling retains its own exact receipt across the queue drain.
+    try sibling.wait(timeout_ms);
+    const after = try recordChain(a, resized);
+    try compareReady(a, resized);
+    try presentHidden(a);
+    try t.expectError(error.WrongSubmission, after.wait(timeout_ms));
+    try a.resize(resized, timeout_ms);
+    const sibling_again = try recordChain(b, small);
+    try compareReady(b, small);
+    try presentHidden(b);
+    try t.expectError(error.WrongSubmission, sibling_again.wait(timeout_ms));
+    std.debug.print("D3D12 actual hidden flip chains: independent rotation, post-Present timeout/retry and {d}x{d} replacement exact\n", .{ resized.width, resized.height });
+}

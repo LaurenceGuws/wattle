@@ -50,7 +50,7 @@ with `-Dtext-bundled=true`.
 The shared Zoo scene qualifies actual Win32 presentation and resize. The
 private D3D12 raster module admits independent targets, rounded coverage,
 retained textures with exact alpha compositing, preservation of owned images
-and direct acquired DXGI backbuffers. Select it with
+and direct DXGI flip-discard presentation. Select it with
 `-Drenderer-backends=d3d12`; see the Render package contract.
 
 ## Build

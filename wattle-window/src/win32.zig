@@ -1,5 +1,5 @@
-//! Win32 CPU toplevels on one caller-owned UI thread.
-//! GDI consumes window-owned XRGB storage; rendering and scheduling are external.
+//! Win32 toplevels on one caller-owned UI thread.
+//! CPU storage or an explicitly borrowed external presentation HWND.
 const std = @import("std");
 const win32 = @import("win32-abi");
 const input = @import("win32_input.zig");
@@ -48,6 +48,9 @@ pub const Error = input.Error || geometry.Error || std.mem.Allocator.Error || er
     WindowRetirement,
     BitmapAllocation,
     PresentationFailed,
+    PresentationMode,
+    PresentationBorrowed,
+    StalePresentation,
     MessageWait,
 };
 
@@ -72,7 +75,7 @@ pub const Pump = struct { messages: u16, quit: bool };
 /// Outcome of a bounded message wait.
 pub const Wait = enum { ready, timeout };
 
-const class_name = std.unicode.utf8ToUtf16LeStringLiteral("Wattle.Win32.Cpu");
+const class_name = std.unicode.utf8ToUtf16LeStringLiteral("Wattle.Win32");
 var next_identity: std.atomic.Value(u64) = .init(1);
 
 fn allocateIdentity() Error!u64 {
@@ -91,8 +94,7 @@ fn allocateIdentity() Error!u64 {
 pub const Display = opaque {
     /// Register the process-local class and borrow this thread's DPI context.
     pub fn create(allocator: std.mem.Allocator, limits: Limits) Error!*Display {
-        if (limits.windows == 0 or limits.max_side == 0 or limits.max_surface_bytes < 4 or limits.max_mapped_bytes < 4 or
-            limits.max_surface_bytes > limits.max_mapped_bytes) return error.InvalidLimits;
+        if (limits.windows == 0 or limits.max_side == 0 or limits.max_surface_bytes < 4) return error.InvalidLimits;
         const owner = try allocator.create(DisplayState);
         errdefer allocator.destroy(owner);
         const identity = try allocateIdentity();
@@ -131,6 +133,13 @@ pub const Display = opaque {
         owner.allocator.destroy(owner);
     }
 
+    /// Actual window-owned mapped CPU backing bytes.
+    pub fn mappedBytes(self: *Display) Error!usize {
+        const owner = displayState(self);
+        try owner.checkThread();
+        return owner.mapped;
+    }
+
     /// Dispatch at most the caller's budget of already queued thread messages.
     /// A borrowed frame excludes dispatch until presentation or cancellation.
     pub fn pump(self: *Display, budget: u16) Error!Pump {
@@ -164,6 +173,8 @@ pub const Display = opaque {
         };
     }
 };
+
+const PresentationMode = enum { cpu, external };
 
 const DisplayState = struct {
     allocator: std.mem.Allocator,
@@ -207,6 +218,15 @@ fn restoreDpi(previous: Handle) void {
 pub const Surface = opaque {
     /// Create an independent initially hidden toplevel.
     pub fn create(display: *Display, extent: Extent, title: []const u8) Error!*Surface {
+        return createWithMode(display, extent, title, .cpu);
+    }
+
+    /// Create a toplevel whose client is presented by an external owner.
+    pub fn createExternal(display: *Display, extent: Extent, title: []const u8) Error!*Surface {
+        return createWithMode(display, extent, title, .external);
+    }
+
+    fn createWithMode(display: *Display, extent: Extent, title: []const u8, mode: PresentationMode) Error!*Surface {
         const parent = displayState(display);
         try parent.checkIdle();
         if (parent.live == parent.limits.windows) return error.WindowLimit;
@@ -220,7 +240,7 @@ pub const Surface = opaque {
         wide_title[units] = 0;
         const window = try parent.allocator.create(SurfaceState);
         errdefer parent.allocator.destroy(window);
-        window.* = .{ .display = parent };
+        window.* = .{ .display = parent, .mode = mode };
         const hwnd = win32.CreateWindowExW(0, class_name, wide_title[0..units :0], win32.WS_OVERLAPPEDWINDOW, win32.CW_USEDEFAULT, win32.CW_USEDEFAULT, @intCast(extent.width), @intCast(extent.height), null, null, parent.instance, window) orelse return error.WindowCreation;
         std.debug.assert(window.hwnd == hwnd);
         errdefer retireWindow(hwnd);
@@ -236,6 +256,7 @@ pub const Surface = opaque {
         const window = surfaceState(self);
         const parent = window.display;
         try parent.checkIdle();
+        if (window.presentation != null) return error.PresentationBorrowed;
         if (window.hwnd) |hwnd| {
             if (win32.DestroyWindow(hwnd) == 0) return error.WindowRetirement;
         }
@@ -276,7 +297,7 @@ pub const Surface = opaque {
         const extent = try clientExtent(hwnd);
         const dpi = win32.GetDpiForWindow(hwnd);
         if (dpi == 0) return error.WindowGeometry;
-        const current = if (window.dib) |dib| dib.layout.extent else null;
+        const current = if (window.mode == .external) window.presented_extent else if (window.dib) |dib| dib.layout.extent else null;
         return .{
             .extent = extent,
             .dpi = dpi,
@@ -382,12 +403,37 @@ pub const Surface = opaque {
         return @ptrCast(try window.handle());
     }
 
+    /// Borrow the HWND for the lifetime of one external presentation owner.
+    /// The lease excludes destruction and CPU backing, and permits dispatch,
+    /// resize, focus and other ordinary window operations.
+    pub fn borrowPresentation(self: *Surface) Error!PresentationLease {
+        const window = surfaceState(self);
+        try window.display.checkIdle();
+        if (window.mode != .external) return error.PresentationMode;
+        if (window.presentation != null) return error.PresentationBorrowed;
+        // zig-audit: acknowledge discard
+        // reason: Admit only the exact live HWND occurrence.
+        _ = try window.handle();
+        const serial = try allocateIdentity();
+        window.presentation = serial;
+        return .{ .surface = self, .display_identity = window.display.identity, .serial = serial };
+    }
+
+    /// Retire the external owner after it has released the native HWND.
+    pub fn releasePresentation(self: *Surface, lease: PresentationLease) Error!void {
+        const window = try verifyPresentation(self, lease);
+        window.presentation = null;
+        window.presented_extent = null;
+        window.committed = false;
+    }
+
     /// Borrow one complete physical XRGB8888 target. A new size retires the
     /// old mapping before allocation, with no simultaneous backing allocation.
     pub fn begin(self: *Surface) Error!Frame {
         const window = surfaceState(self);
         const parent = window.display;
         try parent.checkThread();
+        if (window.mode != .cpu) return error.PresentationMode;
         if (window.active != null) return error.FrameActive;
         if (parent.next_frame == std.math.maxInt(u64)) return error.IdentityExhausted;
         const extent = (try clientExtent(try window.handle())) orelse return error.NotDrawable;
@@ -425,6 +471,34 @@ pub const Surface = opaque {
     }
 };
 
+/// Exact lifetime of an externally presented HWND. A successful native
+/// presentation acknowledges the extent actually displayed by the owner.
+pub const PresentationLease = struct {
+    surface: *Surface,
+    display_identity: u64,
+    serial: u64,
+
+    /// Borrow the native handle while this occurrence remains admitted.
+    pub fn hwnd(self: PresentationLease, surface: *Surface) Error!Hwnd {
+        const window = try verifyPresentation(surface, self);
+        // zig-audit: acknowledge ptr_cast
+        // reason: The live lease identifies the exact Win32 HWND.
+        return @ptrCast(try window.handle());
+    }
+
+    /// Acknowledge a successful external presentation of this physical extent.
+    pub fn presented(self: PresentationLease, surface: *Surface, extent: Extent) Error!void {
+        const window = try verifyPresentation(surface, self);
+        const native = try window.handle();
+        const current = (try clientExtent(native)) orelse return error.NotDrawable;
+        if (!std.meta.eql(current, extent)) return error.StalePresentation;
+        if (win32.ValidateRect(native, null) == 0) return error.PresentationFailed;
+        window.presented_extent = extent;
+        window.committed = true;
+        window.paint_failed = false;
+    }
+};
+
 /// Borrowed complete physical XRGB8888 storage for this frame only.
 pub const Buffer = struct { layout: geometry.Layout, pixels: []u8 };
 
@@ -444,6 +518,9 @@ pub const Frame = struct {
 
 const SurfaceState = struct {
     display: *DisplayState,
+    mode: PresentationMode,
+    presentation: ?u64 = null,
+    presented_extent: ?Extent = null,
     hwnd: ?Handle = null,
     dib: ?Dib = null,
     active: ?u64 = null,
@@ -476,11 +553,21 @@ fn surfaceState(surface: *Surface) *SurfaceState {
     return @ptrCast(@alignCast(surface));
 }
 
+fn verifyPresentation(surface: *Surface, lease: PresentationLease) Error!*SurfaceState {
+    const window = surfaceState(surface);
+    try window.display.checkThread();
+    if (lease.surface != surface or lease.display_identity != window.display.identity) return error.WrongOwner;
+    if (window.presentation != lease.serial) return error.StalePresentation;
+    std.debug.assert(window.mode == .external and window.dib == null);
+    return window;
+}
+
 fn verifyFrame(surface: *Surface, frame: Frame) Error!*SurfaceState {
     const window = surfaceState(surface);
     try window.display.checkThread();
     if (frame.surface != surface or frame.display_identity != window.display.identity) return error.WrongOwner;
     if (window.active != frame.serial) return error.StaleFrame;
+    std.debug.assert(window.mode == .cpu);
     return window;
 }
 
@@ -594,6 +681,11 @@ fn windowProcedure(window_handle: win32.HWND, message: u32, wparam: usize, lpara
         },
         win32.WM_ERASEBKGND => return 1,
         win32.WM_PAINT => {
+            if (window.mode == .external) {
+                window.committed = false;
+                if (win32.ValidateRect(hwnd, null) == 0) window.paint_failed = true;
+                return 0;
+            }
             var paint: win32.PAINTSTRUCT = undefined;
             const dc = win32.BeginPaint(hwnd, &paint) orelse {
                 window.paint_failed = true;
@@ -606,7 +698,7 @@ fn windowProcedure(window_handle: win32.HWND, message: u32, wparam: usize, lpara
         win32.WM_PRINTCLIENT => {
             // zig-audit: acknowledge ptr_from_int
             // reason: WM_PRINTCLIENT supplies an opaque HDC value in WPARAM.
-            if (wparam != 0) paintClient(window, hwnd, @ptrFromInt(wparam));
+            if (window.mode == .cpu and wparam != 0) paintClient(window, hwnd, @ptrFromInt(wparam));
             return 0;
         },
         win32.WM_NCDESTROY => {

@@ -188,9 +188,21 @@ pub const Device = struct {
         // zig-audit: acknowledge ptr_cast
         // reason: ID3D12GraphicsCommandList inherits ID3D12CommandList.
         const lists = [_][*c]abi.ID3D12CommandList{@ptrCast(commands)};
+        self.queue.lpVtbl.*.ExecuteCommandLists.?(self.queue, lists.len, &lists);
+        self.recordPoint(serial);
+    }
+
+    /// Fence the exact queue prefix, including earlier DXGI Present calls.
+    pub fn point(self: *Device) Error!u64 {
+        const serial = try self.next();
+        self.recordPoint(serial);
+        return serial;
+    }
+
+    fn recordPoint(self: *Device, serial: u64) void {
+        std.debug.assert(self.unsignalled == null and serial == self.serial + 1);
         self.serial = serial;
         self.unsignalled = serial;
-        self.queue.lpVtbl.*.ExecuteCommandLists.?(self.queue, lists.len, &lists);
         // Signal failure leaves the exact serial owned by unsignalled; wait
         // retries it, and next cannot admit a later serial until it succeeds.
         // zig-audit: acknowledge empty_catch

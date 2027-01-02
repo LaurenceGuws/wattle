@@ -75,6 +75,30 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
             run.has_side_effects = d3d12_tests;
             test_step.dependOn(&run.step);
             b.step("zoo-d3d12-test-build", "Build D3D12 real glyph-cache and Zoo scene proofs").dependOn(&b.addInstallArtifact(proof, .{}).step);
+            if (image != null and b.modules.get("wattle_window_win32") != null) {
+                const win32 = b.modules.get("wattle_window_win32").?;
+                const presentation = b.createModule(.{ .root_source_file = b.path("zoo/win32_d3d12.zig"), .target = target, .optimize = optimize });
+                presentation.addImport("wattle_render", render.?);
+                presentation.addImport("wattle_render_d3d12", b.modules.get("wattle_render_d3d12").?);
+                presentation.addImport("wattle_ui", ui.?);
+                presentation.addImport("wattle_image", image.?);
+                presentation.addImport("wattle_window_win32", win32);
+                presentation.addImport("win32-abi", win32.import_table.get("win32-abi").?);
+                presentation.addOptions("selection", options);
+                // Compositor readback is a canary-only DLL dependency.
+                presentation.linkSystemLibrary("dwmapi", .{});
+                const presentation_tests = b.addTest(.{ .name = "wattle-zoo-win32-d3d12-tests", .root_module = presentation, .use_llvm = true, .use_lld = true });
+                const presentation_run = b.addRunArtifact(presentation_tests);
+                presentation_run.has_side_effects = d3d12_tests;
+                test_step.dependOn(&presentation_run.step);
+                const canary = b.addExecutable(.{ .name = "wattle-zoo-win32-d3d12", .root_module = presentation, .use_llvm = true, .use_lld = true });
+                test_step.dependOn(&canary.step);
+                const presentation_build = b.step("zoo-d3d12-presentation-build", "Build hidden flip-chain proofs and the explicitly visible Win32 Zoo");
+                presentation_build.dependOn(&b.addInstallArtifact(presentation_tests, .{}).step);
+                const canary_install = &b.addInstallArtifact(canary, .{}).step;
+                presentation_build.dependOn(canary_install);
+                build_step.dependOn(canary_install);
+            }
         }
         const refusal = b.addFail("Selected operation requires a Wayland Zoo implementation");
         bench.dependOn(&refusal.step);

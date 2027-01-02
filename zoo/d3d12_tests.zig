@@ -5,6 +5,7 @@ const gpu = @import("wattle_render_d3d12");
 const ui = @import("wattle_ui");
 const selection = @import("selection");
 const scene = if (selection.full_scene) @import("scene.zig") else struct {};
+const d3d12_scene = if (selection.full_scene) @import("d3d12_scene.zig") else struct {};
 
 const gpu_painter_type = ui.PainterFor(gpu.Renderer, gpu.Canvas);
 const extent: render.Extent = .{ .width = 640, .height = 220 };
@@ -99,76 +100,56 @@ test "D3D12 real Wattle glyph cache matches CPU across independent recordings an
 test "D3D12 full seeded Zoo exact against CPU across target replacement and dose" {
     if (!selection.full_scene or !selection.hardware_tests) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    const renderer = try gpu.Renderer.init(allocator, .{ .adapter_index = 0, .limits = .{
-        .max_targets = 1,
-        .max_side = 4096,
-        .max_target_bytes = 40 * 1024 * 1024,
-        .max_total_target_bytes = 40 * 1024 * 1024,
-        .max_readback_bytes = 40 * 1024 * 1024,
-        .max_commands = scene.max_dose + 1024,
-        .max_coordinates = 2 * 1024 * 1024,
-        .max_tile_references = 1024 * 1024,
-        .max_frame_bytes = 16 * 1024 * 1024,
-        .textures = .{ .max_textures = ui.glyph_cache_capacity * 2 + 2, .max_texture_bytes = 1024 * 1024, .max_total_texture_bytes = 4 * 1024 * 1024 },
-    } });
+    const renderer = try gpu.Renderer.init(allocator, d3d12_scene.options(1));
     defer renderer.deinit() catch |err| std.debug.panic("D3D12 renderer retirement: {t}", .{err});
     var cpu = try scene.Scene.init(allocator, scene.logical, scene.max_dose);
     defer cpu.deinit();
-    var decoded = try scene.decodeSprite(allocator);
-    defer decoded.deinit();
-    const sprite = try renderer.createTexture(try scene.view(decoded.pixels, .{ .width = decoded.width, .height = decoded.height }));
-    defer renderer.destroyTexture(sprite) catch |err| std.debug.panic("sprite retirement: {t}", .{err});
-    const raster = try allocator.alloc(u8, scene.video.width * scene.video.height * 4);
-    defer allocator.free(raster);
-    @memset(raster, 0);
-    const video_texture = try renderer.createTexture(try scene.view(raster, scene.video));
-    defer renderer.destroyTexture(video_texture) catch |err| std.debug.panic("stream retirement: {t}", .{err});
+    {
+        var workload = try d3d12_scene.Scene.init(allocator, renderer);
+        defer workload.deinit();
 
-    const sizes = [_]render.Extent{ .{ .width = 360, .height = 260 }, .{ .width = 900, .height = 650 }, .{ .width = 3840, .height = 2160 }, .{ .width = 360, .height = 260 } };
-    const doses = [_]u32{ 0, 64, 1024, scene.max_dose };
-    var previous: ?gpu.TargetId = null;
-    for (sizes, doses) |size, dose| {
-        const id = try renderer.createTarget(size);
-        defer renderer.destroyTarget(id) catch |err| std.debug.panic("target retirement: {t}", .{err});
-        if (previous) |retired| try std.testing.expectError(error.StaleTexture, renderer.begin(retired, null));
-        previous = id;
-        const viewport = try render.Viewport.fitExtent(size, scene.logical);
-        const scale = @min(@as(f32, @floatFromInt(viewport.physical.width)) / scene.logical.width, @as(f32, @floatFromInt(viewport.physical.height)) / scene.logical.height);
-        const painter = try gpu_painter_type.init(allocator, renderer, .{ .font_size = 18, .scale = scale });
-        defer painter.deinit();
-        const pitch = @as(usize, size.width) * 4 + 12;
-        const expected = try allocator.alloc(u8, pitch * size.height);
-        defer allocator.free(expected);
-        const actual = try allocator.alloc(u8, expected.len);
-        defer allocator.free(actual);
-        @memset(expected, 0xcd);
-        @memset(actual, 0xcd);
-        const config: render.Target.Options = .{ .width_px = size.width, .height_px = size.height, .stride_bytes = pitch, .max_bytes = expected.len };
-        const reference = try render.Target.init(expected, config);
-        const destination = try render.Target.init(actual, config);
-        for (0..3) |iteration| {
-            const seed = 19;
-            const step: u32 = @intCast(iteration);
-            const source = try scene.generateRaster(raster, seed, step);
-            try renderer.updateTexture(video_texture, .{ .x = 0, .y = 0 }, source);
-            const frame = try renderer.begin(id, viewport);
-            var recording = true;
-            errdefer if (recording) frame.abort() catch |err| std.debug.panic("frame retirement: {t}", .{err});
-            try frame.clear(scene.background);
-            try scene.paintContent(gpu_painter_type, try frame.canvas(), painter, video_texture, sprite, seed, step, dose);
-            const receipt = try frame.submit();
-            recording = false;
-            try receipt.wait(timeout_ms);
-            try cpu.draw(reference, seed, step, dose);
-            try renderer.capture(id, destination, timeout_ms);
-            try std.testing.expectEqualSlices(u8, expected, actual);
+        const sizes = [_]render.Extent{ .{ .width = 360, .height = 260 }, .{ .width = 900, .height = 650 }, .{ .width = 3840, .height = 2160 }, .{ .width = 360, .height = 260 } };
+        const doses = [_]u32{ 0, 64, 1024, scene.max_dose };
+        var previous: ?gpu.TargetId = null;
+        for (sizes, doses) |size, dose| {
+            const id = try renderer.createTarget(size);
+            defer renderer.destroyTarget(id) catch |err| std.debug.panic("target retirement: {t}", .{err});
+            if (previous) |retired| try std.testing.expectError(error.StaleTexture, renderer.begin(retired, null));
+            previous = id;
+            const viewport = try render.Viewport.fitExtent(size, scene.logical);
+            const pitch = @as(usize, size.width) * 4 + 12;
+            const expected = try allocator.alloc(u8, pitch * size.height);
+            defer allocator.free(expected);
+            const actual = try allocator.alloc(u8, expected.len);
+            defer allocator.free(actual);
+            @memset(expected, 0xcd);
+            @memset(actual, 0xcd);
+            const config: render.Target.Options = .{ .width_px = size.width, .height_px = size.height, .stride_bytes = pitch, .max_bytes = expected.len };
+            const reference = try render.Target.init(expected, config);
+            const destination = try render.Target.init(actual, config);
+            for (0..3) |iteration| {
+                const seed = 19;
+                const step: u32 = @intCast(iteration);
+                try workload.prepare(viewport, seed, step);
+                const frame = try renderer.begin(id, viewport);
+                var recording = true;
+                errdefer if (recording) frame.abort() catch |err| std.debug.panic("frame retirement: {t}", .{err});
+                try workload.draw(frame, seed, step, dose);
+                const receipt = try frame.submit();
+                recording = false;
+                try receipt.wait(timeout_ms);
+                try cpu.draw(reference, seed, step, dose);
+                try renderer.capture(id, destination, timeout_ms);
+                try std.testing.expectEqualSlices(u8, expected, actual);
+            }
+            std.debug.print("D3D12 Zoo {d}x{d} dose={d}: {d} exact pixels, target={d} texture_arena={d} upload={d}\n", .{
+                size.width,             size.height,             dose,                  size.width * size.height * 3,
+                renderer.targetBytes(), renderer.textureBytes(), renderer.frameBytes(),
+            });
         }
-        std.debug.print("D3D12 Zoo {d}x{d} dose={d}: {d} exact pixels, target={d} texture_arena={d} upload={d}\n", .{
-            size.width,             size.height,             dose,                  size.width * size.height * 3,
-            renderer.targetBytes(), renderer.textureBytes(), renderer.frameBytes(),
-        });
     }
     try std.testing.expectEqual(@as(u64, 0), renderer.targetBytes());
     try std.testing.expectEqual(@as(u64, 0), renderer.frameBytes());
-    try std.testing.expectEqual(@as(u32, 2), renderer.usage().textures);
+    try std.testing.expectEqual(@as(u32, 0), renderer.usage().textures);
+    try std.testing.expectEqual(@as(u64, 0), renderer.textureBytes());
 }

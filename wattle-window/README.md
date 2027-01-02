@@ -1,11 +1,10 @@
 # Wattle Window
 
 Window lifecycle and presentation for Zig 0.17.0, independent of Wattle's
-renderer, image decoder and UI components. Windows x86_64 uses Win32 CPU
-toplevels; Linux has one Wayland model with explicit choice of Zig wire
+renderer, image decoder and UI components. Windows x86_64 uses Win32 CPU and externally presented toplevels; Linux has one Wayland model with explicit choice of Zig wire
 transport or libwayland per connection.
 
-## Win32 CPU
+## Win32
 
 The Windows x86_64 build selects `-Dbackends=win32` by default and
 exports `wattle_window_win32`. The `input` build option selects Linux
@@ -17,7 +16,7 @@ with a typed borrowed HWND for caller-authorized platform integration.
 - `Display.create` owns one registered window class per process and the
   calling UI thread's per-monitor DPI context. `pump` dispatches a bounded
   number of queued messages; `wait` has a caller-admitted finite timeout.
-  No dispatch while a frame is borrowed. Destroy surfaces before Display.
+  A borrowed CPU frame excludes dispatch. Destroy surfaces before Display.
 - `Surface.create` admits an initially hidden, decorated toplevel. `show`
   presents without taking focus. `setExtent` requests physical client size;
   `status` reports actual client size, DPI, redraw need and close requests.
@@ -30,6 +29,17 @@ with a typed borrowed HWND for caller-authorized platform integration.
   allocating its replacement. Surface and total byte limits bound backing.
   GDI copies committed pixels in `WM_PAINT` and flushes before storage reuse.
   No backend substitution or automatic logical-size policy.
+- `Surface.createExternal` admits the same input and geometry owner with
+  no DIB backing. `borrowPresentation` grants one exact HWND lifetime;
+  duplicate leases and surface destruction while borrowed are refused.
+  The caller creates and retires its presentation resources, then calls
+  `releasePresentation`. A successful native flip calls
+  `PresentationLease.presented` with its actual client extent. A stale
+  extent is refused. WM_PAINT validates the region and reports redraw
+  need without copying or filling a GDI backing. External leases permit
+  message dispatch and resize. `Display.mappedBytes` counts only actual
+  CPU backing allocations; external-only callers may set the mapped byte
+  budget to zero.
 - `Surface.nextInput` delivers ordered, allocation-free Win32 key, focus,
   character and pointer facts. Keys retain virtual key, scan code, extended
   flag, native repeat count and actual thread modifier snapshot. Unicode
@@ -57,8 +67,7 @@ with a typed borrowed HWND for caller-authorized platform integration.
   malformed input invalidates the unread inventory before delivery, with an
   explicit error and a current `inputSnapshot` for recovery. The caller
   retires its held keys, text and gesture routes on invalidation/focus loss.
-  `Display.pump` remains caller-budgeted. No synthetic authority or hidden
-  worker, and no GPU targets yet.
+  `Display.pump` remains caller-budgeted and no worker runs implicitly.
 - `zig build test` runs owned storage, geometry and input proofs on Windows;
   `zig build test-build -Dtarget=x86_64-windows-gnu` cross-builds the exact
   native test executable. The distribution Zoo owns the independent HWND

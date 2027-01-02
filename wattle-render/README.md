@@ -36,6 +36,22 @@ and sampled clips share the exact 8×8 subpixel coverage contract.
   queue. The receipt and DXGI acquisition govern buffer reuse. Capture
   a backbuffer before presentation. Duplicate resource identities on this
   owner are refused.
+- `Renderer.createSwapchain` owns a two-buffer DXGI flip-discard chain
+  for a caller-owned live HWND. `Swapchain.begin` uses DXGI's current
+  index, waiting only for that target's rendering receipt when needed.
+  The ordinary `Frame.submit` publishes one ready image. `present`
+  uses the caller's synchronization interval and a nonblocking DXGI
+  attempt; busy retains the same ready image for explicit retry. A
+  successful native status consumes it. `captureReady` is an explicit
+  diagnostic capture before presentation; `discardReady` retires an
+  unpresented image. Direct operations on chain-owned targets are refused.
+  `resize` and `destroy` fence the queue after earlier Present calls,
+  release both old buffer references and consume the exact drain receipt.
+  A timeout leaves the drain owned for retry. Replacement preflights
+  both driver-reflected allocations. A native replacement failure
+  releases the swapchain and all its buffers; the owner can retry
+  admission or retire. The renderer admits no automatic window,
+  fullscreen or pacing policy.
 - `createTexture` admits a tightly packed retained payload into one lazy
   shared upload arena. Its committed capacity is the explicitly selected
   total texture budget rounded down to 64 KiB; sorted, aligned spans reuse
@@ -70,8 +86,8 @@ and sampled clips share the exact 8×8 subpixel coverage contract.
 - `capture` acquires one bounded diagnostic readback, converts RGBA to
   the caller's XRGB8888 storage and preserves row padding. Clear-based frames have no readback or intermediate colour resource. A timed-out capture
   retains its resource and resumes on the next capture of the same target.
-  Destroy idle targets before the renderer. The renderer owns no HWND or
-  Present policy.
+  Destroy swapchains and idle targets before the renderer. The caller
+  retains HWND and presentation scheduling policy.
 
 The SDK ABI is translated by Zig and the runtime imports Windows DLLs.
 The checked-in DXIL originates from the single `src/d3d12/draw.hlsl`
@@ -97,7 +113,8 @@ logged-in Windows session to exercise exact CPU geometry/padding, retained
 textures, all admitted alpha formats, hostile mappings, rounded coverage,
 exact preservation, bounded admission, independent fence retirement/reuse,
 and textured drawing directly into a
-hidden HWND backbuffer. No window is shown and no Present call is made.
+hidden HWND backbuffer. The flip-chain proof executes actual hidden Present,
+rotation, independent chains and post-Present resize without showing a window.
 Hardware execution is explicitly enabled with `-Dd3d12-tests=true`.
 
 ## Shared drawing contracts
