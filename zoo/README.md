@@ -56,8 +56,9 @@ external HWND lease, full Zoo pixels, two independent flip chains and
 physical resize, with zero window-owned DIB bytes. The hidden test runs
 with `-Dd3d12-tests=true` in a logged-in Windows session. The executable
 accepts `--hidden` or an explicitly authorized `--visible` run. Visible
-mode presents the finite scene without taking keyboard focus, compares
-the displayed client rectangle in memory and closes both windows.
+mode requests square compositor corners for the canary's full rectangular
+pixel comparison, presents the finite scene without taking keyboard focus,
+compares the displayed client rectangle in memory and closes both windows.
 
 The initial scene combines a decoded static sprite, a changing 320x180
 RGBA raster, retained texture updates, fractional sprite placement, opacity,

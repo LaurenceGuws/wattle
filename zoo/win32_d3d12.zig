@@ -57,6 +57,12 @@ fn placeVisible(surface: *window.Surface) !void {
     // zig-audit: acknowledge ptr_cast
     // reason: The surface lends the exact native HWND at its thread.
     const hwnd: abi.HWND = @ptrCast(try surface.windowHandle());
+    // A full rectangular pixel comparison needs the compositor to leave
+    // the canary's client corners intact. Older DWM versions do not admit
+    // the corner attribute; the exact comparison remains mandatory.
+    const corners: abi.DWM_WINDOW_CORNER_PREFERENCE = abi.DWMWCP_DONOTROUND;
+    const result = abi.DwmSetWindowAttribute(hwnd, abi.DWMWA_WINDOW_CORNER_PREFERENCE, &corners, @sizeOf(@TypeOf(corners)));
+    if (result < 0 and result != abi.E_INVALIDARG) return error.WindowGeometry;
     const monitor = abi.MonitorFromWindow(hwnd, abi.MONITOR_DEFAULTTONEAREST) orelse return error.WindowGeometry;
     var info: abi.MONITORINFO = .{ .cbSize = @sizeOf(abi.MONITORINFO) };
     if (abi.GetMonitorInfoW(monitor, &info) == 0) return error.WindowGeometry;
@@ -100,6 +106,11 @@ fn compareVisible(display: *window.Display, surface: *window.Surface, expected: 
     const pixels: [*]const u8 = @ptrCast(bits orelse return error.CaptureBitmap);
     const row_bytes = @as(usize, expected.width_px) * 4;
     var mismatches: usize = 0;
+    var corners: usize = 0;
+    var top: u32 = expected.height_px;
+    var bottom: u32 = 0;
+    var left: u32 = expected.width_px;
+    var right: u32 = 0;
     for (0..30) |_| {
         if ((try display.pump(64)).quit) return error.WindowClosed;
         const status = try surface.status();
@@ -111,11 +122,22 @@ fn compareVisible(display: *window.Display, surface: *window.Surface, expected: 
         if (abi.DwmFlush() < 0) return error.CompositorFlush;
         if (abi.BitBlt(dc, 0, 0, width, height, source, origin.x, origin.y, abi.SRCCOPY | abi.CAPTUREBLT) == 0 or abi.GdiFlush() == 0) return error.CapturePixels;
         mismatches = 0;
+        corners = 0;
+        top = expected.height_px;
+        bottom = 0;
+        left = expected.width_px;
+        right = 0;
         for (0..expected.height_px) |y| {
             const actual = pixels[y * row_bytes ..][0..row_bytes];
             const reference = expected.pixels[y * expected.stride_bytes ..][0..row_bytes];
             for (0..expected.width_px) |x| {
-                if (!std.mem.eql(u8, actual[x * 4 ..][0..3], reference[x * 4 ..][0..3])) mismatches += 1;
+                if (std.mem.eql(u8, actual[x * 4 ..][0..3], reference[x * 4 ..][0..3])) continue;
+                mismatches += 1;
+                left = @min(left, @as(u32, @intCast(x)));
+                right = @max(right, @as(u32, @intCast(x)));
+                top = @min(top, @as(u32, @intCast(y)));
+                bottom = @max(bottom, @as(u32, @intCast(y)));
+                if ((x < 16 or x + 16 >= expected.width_px) and (y < 16 or y + 16 >= expected.height_px)) corners += 1;
             }
         }
         if (mismatches == 0) {
@@ -124,7 +146,9 @@ fn compareVisible(display: *window.Display, surface: *window.Surface, expected: 
         }
         abi.Sleep(8);
     }
-    std.debug.print("Visible DWM mismatch: {d}/{d} pixels\n", .{ mismatches, @as(usize, expected.width_px) * expected.height_px });
+    std.debug.print("Visible DWM mismatch: {d}/{d} pixels; bounds ({d},{d})-({d},{d}), corner pixels {d}\n", .{
+        mismatches, @as(usize, expected.width_px) * expected.height_px, left, top, right, bottom, corners,
+    });
     return error.PixelMismatch;
 }
 
