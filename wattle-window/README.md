@@ -47,7 +47,9 @@ with a typed borrowed HWND for caller-authorized platform integration.
 - `Surface.nextInput` delivers ordered, allocation-free Win32 key, focus,
   character and pointer facts. Keys retain virtual key, scan code, extended
   flag, native repeat count, unshifted virtual-key character when available,
-  and actual thread modifier snapshot. Unicode
+  and one actual queued keyboard-state snapshot including both sides of
+  the Shift, Control, Alt and Windows keys. The aggregate and side bits
+  remain distinct. Win32 may collapse grouped modifier releases. Unicode
   UTF-16 character and committed IME messages combine only complete matching
   surrogate pairs; UTF-32 messages admit valid scalars. System characters
   remain distinct from committed text. Text identifies its native character,

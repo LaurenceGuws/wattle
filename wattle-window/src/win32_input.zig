@@ -13,6 +13,7 @@ pub const Error = ime.Error || error{
     InputOverflow,
     InputMessage,
     InputEncoding,
+    KeyboardState,
     PointerTracking,
     PointerCaptureBusy,
     PointerCaptureUnavailable,
@@ -23,13 +24,21 @@ pub const Error = ime.Error || error{
 pub const Point = struct { x: i32, y: i32 };
 
 /// Win32's keyboard state snapshot, not a count of physical key transitions.
-pub const Modifiers = packed struct(u8) {
+pub const Modifiers = packed struct(u16) {
     shift: bool = false,
     control: bool = false,
     alt: bool = false,
     logo: bool = false,
     caps_lock: bool = false,
     num_lock: bool = false,
+    left_shift: bool = false,
+    right_shift: bool = false,
+    left_control: bool = false,
+    right_control: bool = false,
+    left_alt: bool = false,
+    right_alt: bool = false,
+    left_super: bool = false,
+    right_super: bool = false,
     reserved: u2 = 0,
 };
 
@@ -211,7 +220,11 @@ pub const State = struct {
                 self.push(.layout_changed);
             },
             win32.WM_KEYDOWN, win32.WM_KEYUP, win32.WM_SYSKEYDOWN, win32.WM_SYSKEYUP => {
-                const key = decodeKey(kind, wparam, payload, modifiers()) catch |failure| {
+                const current = modifiers() catch |failure| {
+                    self.fail(failure);
+                    return null;
+                };
+                const key = decodeKey(kind, wparam, payload, current) catch |failure| {
                     self.fail(failure);
                     return null;
                 };
@@ -303,8 +316,8 @@ comptime {
 }
 
 /// Observe actual thread focus, capture and queued modifier state.
-pub fn snapshot(hwnd: Handle) Snapshot {
-    return .{ .focused = win32.GetFocus() == hwnd, .captured = win32.GetCapture() == hwnd, .modifiers = modifiers() };
+pub fn snapshot(hwnd: Handle) Error!Snapshot {
+    return .{ .focused = win32.GetFocus() == hwnd, .captured = win32.GetCapture() == hwnd, .modifiers = try modifiers() };
 }
 
 /// Capture only the foreground toplevel, refusing another HWND's capture on this thread.
@@ -326,14 +339,28 @@ pub fn release(hwnd: Handle) Error!void {
     if (win32.ReleaseCapture() == 0) return error.PointerCaptureUnavailable;
 }
 
-fn modifiers() Modifiers {
+fn modifiers() Error!Modifiers {
+    var state: [256]u8 = undefined;
+    if (win32.GetKeyboardState(&state) == 0) return error.KeyboardState;
+    return decodeModifiers(&state);
+}
+
+fn decodeModifiers(state: *const [256]u8) Modifiers {
     return .{
-        .shift = win32.GetKeyState(win32.VK_SHIFT) < 0,
-        .control = win32.GetKeyState(win32.VK_CONTROL) < 0,
-        .alt = win32.GetKeyState(win32.VK_MENU) < 0,
-        .logo = win32.GetKeyState(win32.VK_LWIN) < 0 or win32.GetKeyState(win32.VK_RWIN) < 0,
-        .caps_lock = win32.GetKeyState(win32.VK_CAPITAL) & 1 != 0,
-        .num_lock = win32.GetKeyState(win32.VK_NUMLOCK) & 1 != 0,
+        .shift = state[win32.VK_SHIFT] & 0x80 != 0,
+        .control = state[win32.VK_CONTROL] & 0x80 != 0,
+        .alt = state[win32.VK_MENU] & 0x80 != 0,
+        .logo = (state[win32.VK_LWIN] | state[win32.VK_RWIN]) & 0x80 != 0,
+        .caps_lock = state[win32.VK_CAPITAL] & 1 != 0,
+        .num_lock = state[win32.VK_NUMLOCK] & 1 != 0,
+        .left_shift = state[win32.VK_LSHIFT] & 0x80 != 0,
+        .right_shift = state[win32.VK_RSHIFT] & 0x80 != 0,
+        .left_control = state[win32.VK_LCONTROL] & 0x80 != 0,
+        .right_control = state[win32.VK_RCONTROL] & 0x80 != 0,
+        .left_alt = state[win32.VK_LMENU] & 0x80 != 0,
+        .right_alt = state[win32.VK_RMENU] & 0x80 != 0,
+        .left_super = state[win32.VK_LWIN] & 0x80 != 0,
+        .right_super = state[win32.VK_RWIN] & 0x80 != 0,
     };
 }
 
@@ -488,4 +515,29 @@ test "Win32 key and pointer messages preserve signed positions and native identi
     const wheel = decodeWheel(win32.WM_MOUSEHWHEEL, 0xff880000, position);
     try std.testing.expect(wheel.horizontal);
     try std.testing.expectEqual(@as(i16, -120), wheel.delta);
+}
+
+test "keyboard snapshot distinguishes aggregate, side and toggle bits" {
+    var state: [256]u8 = @splat(0);
+    state[win32.VK_SHIFT] = 0x80;
+    state[win32.VK_LSHIFT] = 0x80;
+    state[win32.VK_RSHIFT] = 0x80;
+    state[win32.VK_CONTROL] = 0x80;
+    state[win32.VK_RCONTROL] = 0x80;
+    state[win32.VK_CAPITAL] = 1;
+    state[win32.VK_NUMLOCK] = 0x80;
+    state[win32.VK_LWIN] = 0x80;
+    try std.testing.expectEqual(Modifiers{
+        .shift = true,
+        .control = true,
+        .logo = true,
+        .caps_lock = true,
+        .left_shift = true,
+        .right_shift = true,
+        .right_control = true,
+        .left_super = true,
+    }, decodeModifiers(&state));
+    state[win32.VK_LSHIFT] = 1;
+    const remaining = decodeModifiers(&state);
+    try std.testing.expect(remaining.shift and remaining.right_shift and !remaining.left_shift);
 }
