@@ -1,4 +1,4 @@
-//! One isolated Win32 clipboard read. The caller owns consent and deadlines;
+//! One isolated Win32 clipboard transfer. The caller owns consent and deadlines;
 //! the kernel job owns process retirement. No thread waits on a foreign provider.
 const std = @import("std");
 const abi = @import("win32-abi");
@@ -6,17 +6,24 @@ const clipboard = @import("win32_clipboard.zig");
 const windows = std.os.windows;
 
 /// Reserved entrypoint for the consumer's own executable, before UI startup.
-pub const argument = "--wattle-clipboard-read";
+pub const argument = "--wattle-clipboard-transfer";
 const prefix = "Local\\WattleClipboard-";
 const name_length = prefix.len + 32;
-const capacity_limit = 1024 * 1024;
-const signature: u64 = 0x5754434c49505231;
+const read_limit = 1024 * 1024;
+const publish_limit = 64 * 1024 * 1024;
+const signature: u64 = 0x5754434c49505431;
+const Operation = enum(u32) { read, publish, _ };
+
+/// The caller owns the exact requested byte limit or immutable text to publish.
+pub const Request = union(enum) { read: usize, publish: []const u8 };
+
 const Result = enum(u32) { pending, complete, invalid, limit, busy, empty, memory, provider, focus, _ };
 const Header = extern struct {
     signature: u64,
     window: u64,
     owner_pid: u32,
     capacity: u32,
+    operation: Operation,
     length: u32 = 0,
     result: Result = .pending,
 };
@@ -27,7 +34,7 @@ pub const Error = clipboard.Error || error{ ClipboardProcess, ClipboardMapping, 
 fn require(ok: bool) void {
     // zig-audit: acknowledge panic
     // reason: Every native handle and view is exclusively owned; failed retirement is an invariant violation.
-    if (!ok) @panic("clipboard read retirement failed");
+    if (!ok) @panic("clipboard transfer retirement failed");
 }
 
 const Mapping = struct {
@@ -71,16 +78,21 @@ fn wideName(name: []const u8, buffer: *[name_length + 1]u16) Error![:0]u16 {
 
 /// The process handle is the only readiness source. The caller never waits
 /// synchronously for a provider and retains at most one operation per owner.
-pub const Read = struct {
+pub const Transfer = struct {
     mapping: Mapping,
     process: abi.HANDLE,
     job: abi.HANDLE,
+    operation: Operation,
     cancelled: bool = false,
 
     /// Create an exclusive page-file mapping and start the exact consumer
     /// executable suspended. The job is assigned before any code executes.
-    pub fn start(allocator: std.mem.Allocator, io: std.Io, owner: windows.HWND, capacity: usize) !Read {
-        if (capacity == 0 or capacity > capacity_limit) return error.ClipboardLimit;
+    pub fn start(allocator: std.mem.Allocator, io: std.Io, owner: windows.HWND, request: Request) !Transfer {
+        const capacity = try requestCapacity(request);
+        const operation: Operation = switch (request) {
+            .read => .read,
+            .publish => .publish,
+        };
         // zig-audit: acknowledge ptr_cast
         // reason: The translated SDK and consumer identify the same borrowed HWND.
         const hwnd: abi.HWND = @ptrCast(owner);
@@ -105,7 +117,11 @@ pub const Read = struct {
             return failure;
         };
         errdefer mapping.close();
-        mapping.header().* = .{ .signature = signature, .window = @intFromPtr(owner), .owner_pid = pid, .capacity = @intCast(capacity) };
+        mapping.header().* = .{ .signature = signature, .window = @intFromPtr(owner), .owner_pid = pid, .capacity = @intCast(capacity), .operation = operation };
+        if (request == .publish) {
+            @memcpy(mapping.payload(), request.publish);
+            mapping.header().length = @intCast(capacity);
+        }
         const job = abi.CreateJobObjectW(null, null) orelse return error.ClipboardProcess;
         errdefer require(abi.CloseHandle(job) != 0);
         var limits: abi.JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std.mem.zeroes(abi.JOBOBJECT_EXTENDED_LIMIT_INFORMATION);
@@ -124,7 +140,7 @@ pub const Read = struct {
         if (abi.ResumeThread(thread) != 1) return error.ClipboardProcess;
         // Retire the initial thread; only the process completion handle remains.
         require(abi.CloseHandle(thread) != 0);
-        return .{ .mapping = mapping, .process = process, .job = job };
+        return .{ .mapping = mapping, .process = process, .job = job, .operation = operation };
     }
 
     fn spawn(allocator: std.mem.Allocator, io: std.Io, name: []const u8, capacity: usize) !abi.PROCESS_INFORMATION {
@@ -149,14 +165,14 @@ pub const Read = struct {
     }
 
     /// Borrow the completion handle for the caller's message wait set.
-    pub fn handle(self: Read) windows.HANDLE {
+    pub fn handle(self: Transfer) windows.HANDLE {
         // zig-audit: acknowledge ptr_cast
         // reason: The non-null process handle remains owned until retirement.
         return @ptrCast(self.process.?);
     }
 
     /// Query process completion without waiting.
-    pub fn ready(self: Read) Error!bool {
+    pub fn ready(self: Transfer) Error!bool {
         return switch (abi.WaitForSingleObject(self.process, 0)) {
             abi.WAIT_OBJECT_0 => true,
             abi.WAIT_TIMEOUT => false,
@@ -165,8 +181,8 @@ pub const Read = struct {
     }
 
     /// Cancel authority and request termination without joining the process.
-    /// Keep the handle until signaled before starting another read.
-    pub fn cancel(self: *Read) Error!void {
+    /// Keep the handle until signaled before starting another transfer.
+    pub fn cancel(self: *Transfer) Error!void {
         if (self.cancelled) return;
         self.cancelled = true;
         if (try self.ready()) return;
@@ -174,18 +190,20 @@ pub const Read = struct {
     }
 
     /// Borrow exact validated bytes only after successful process completion.
-    pub fn collect(self: Read) Error![]const u8 {
+    pub fn collect(self: Transfer) Error![]const u8 {
         if (self.cancelled) return error.ClipboardCancelled;
         if (!try self.ready()) return error.ClipboardPending;
         var code: u32 = 0;
         if (abi.GetExitCodeProcess(self.process, &code) == 0 or code != 0) return error.ClipboardProcess;
         const header = self.mapping.header().*;
         const bytes = self.mapping.payload();
-        if (header.signature != signature or header.capacity != bytes.len or header.length > bytes.len) return error.ClipboardMapping;
+        if (header.signature != signature or header.operation != self.operation or header.capacity != bytes.len or header.length > bytes.len) return error.ClipboardMapping;
         return switch (header.result) {
             .complete => complete: {
                 const text = bytes[0..header.length];
-                if (!std.unicode.utf8ValidateSlice(text) or std.mem.indexOfScalar(u8, text, 0) != null) return error.InvalidText;
+                if (self.operation == .publish) {
+                    if (text.len != bytes.len) return error.ClipboardMapping;
+                } else if (!std.unicode.utf8ValidateSlice(text) or std.mem.indexOfScalar(u8, text, 0) != null) return error.InvalidText;
                 break :complete text;
             },
             .invalid => error.InvalidText,
@@ -193,7 +211,7 @@ pub const Read = struct {
             .busy => error.ClipboardBusy,
             .empty => error.ClipboardEmpty,
             .memory => error.ClipboardMemory,
-            .provider => error.ClipboardRead,
+            .provider => if (self.operation == .read) error.ClipboardRead else error.ClipboardPublish,
             .focus => error.ClipboardFocus,
             .pending => error.ClipboardProcess,
             else => error.ClipboardMapping,
@@ -202,7 +220,7 @@ pub const Read = struct {
 
     /// Close the kill-on-close job and release the parent mapping without
     /// waiting for a provider, even when the graphical host is shutting down.
-    pub fn deinit(self: Read) void {
+    pub fn deinit(self: Transfer) void {
         if (self.ready() catch false) std.crypto.secureZero(u8, self.mapping.payload());
         require(abi.CloseHandle(self.job) != 0);
         require(abi.CloseHandle(self.process) != 0);
@@ -210,11 +228,11 @@ pub const Read = struct {
     }
 };
 
-/// Execute exactly one isolated read from the private mapping. Called by the
+/// Execute exactly one isolated transfer from the private mapping. Called by the
 /// consumer's reserved child entrypoint, without creating a GUI or reactor.
 pub fn serve(name: []const u8, size: []const u8) !u8 {
     const capacity = try std.fmt.parseInt(usize, size, 10);
-    if (capacity == 0 or capacity > capacity_limit) return error.ClipboardLimit;
+    if (capacity > publish_limit) return error.ClipboardLimit;
     var wide: [name_length + 1]u16 = undefined;
     const handle = abi.OpenFileMappingW(abi.FILE_MAP_READ | abi.FILE_MAP_WRITE, 0, try wideName(name, &wide)) orelse return error.ClipboardMapping;
     const mapping = Mapping.map(handle, capacity) catch |failure| {
@@ -223,7 +241,12 @@ pub fn serve(name: []const u8, size: []const u8) !u8 {
     };
     defer mapping.close();
     const header = mapping.header();
-    if (header.signature != signature or header.capacity != capacity or header.result != .pending or header.length != 0 or header.window == 0) return error.ClipboardMapping;
+    if (header.signature != signature or header.capacity != capacity or header.result != .pending or header.window == 0) return error.ClipboardMapping;
+    switch (header.operation) {
+        .read => if (capacity == 0 or capacity > read_limit or header.length != 0) return error.ClipboardMapping,
+        .publish => if (header.length != capacity) return error.ClipboardMapping,
+        else => return error.ClipboardMapping,
+    }
     var process_info: windows.PROCESS.BASIC_INFORMATION = undefined;
     if (windows.ntdll.NtQueryInformationProcess(windows.GetCurrentProcess(), .BasicInformation, &process_info, @sizeOf(@TypeOf(process_info)), null) != .SUCCESS or
         process_info.InheritedFromUniqueProcessId != header.owner_pid) return error.ClipboardMapping;
@@ -231,35 +254,59 @@ pub fn serve(name: []const u8, size: []const u8) !u8 {
     // reason: The request supplies an HWND identity that is validated against the exact foreground window and process before use.
     const hwnd: abi.HWND = @ptrFromInt(header.window);
     var pid: u32 = 0;
-    if (abi.GetWindowThreadProcessId(hwnd, &pid) == 0 or pid != header.owner_pid or abi.GetForegroundWindow() != hwnd) {
+    if (abi.GetWindowThreadProcessId(hwnd, &pid) == 0 or pid != header.owner_pid or (header.operation == .read and abi.GetForegroundWindow() != hwnd)) {
         header.result = .focus;
         return 0;
     }
-    const utf16_limit = std.mem.alignForward(usize, 2 * (capacity + 1), 4096);
     // zig-audit: acknowledge ptr_cast
     // reason: The exact admitted native HWND is non-null.
-    const bytes = clipboard.read(@ptrCast(hwnd.?), mapping.payload(), utf16_limit) catch |failure| {
-        header.result = switch (failure) {
-            error.InvalidText => .invalid,
-            error.ClipboardLimit => .limit,
-            error.ClipboardBusy => .busy,
-            error.ClipboardEmpty => .empty,
-            error.ClipboardMemory => .memory,
-            error.ClipboardRead, error.ClipboardPublish => .provider,
-        };
-        return 0;
-    };
-    header.length = @intCast(bytes.len);
+    const owner: windows.HWND = @ptrCast(hwnd.?);
+    switch (header.operation) {
+        .read => {
+            const utf16_limit = std.mem.alignForward(usize, 2 * (capacity + 1), 4096);
+            const bytes = clipboard.read(owner, mapping.payload(), utf16_limit) catch |failure| {
+                header.result = resultForError(failure);
+                return 0;
+            };
+            header.length = @intCast(bytes.len);
+        },
+        .publish => clipboard.publish(owner, mapping.payload(), 2 * (capacity + 1)) catch |failure| {
+            header.result = resultForError(failure);
+            return 0;
+        },
+        else => return error.ClipboardMapping,
+    }
     header.result = .complete;
     return 0;
 }
 
-test "isolated read admits only the bounded private mapping envelope" {
+fn requestCapacity(request: Request) Error!usize {
+    return switch (request) {
+        .read => |capacity| if (capacity == 0 or capacity > read_limit) error.ClipboardLimit else capacity,
+        .publish => |bytes| if (bytes.len > publish_limit) error.ClipboardLimit else bytes.len,
+    };
+}
+
+fn resultForError(failure: clipboard.Error) Result {
+    return switch (failure) {
+        error.InvalidText => .invalid,
+        error.ClipboardLimit => .limit,
+        error.ClipboardBusy => .busy,
+        error.ClipboardEmpty => .empty,
+        error.ClipboardMemory => .memory,
+        error.ClipboardRead, error.ClipboardPublish => .provider,
+    };
+}
+
+test "isolated transfer admits only the bounded private mapping envelope" {
     var wide: [name_length + 1]u16 = undefined;
     const name = prefix ++ "0123456789abcdef0123456789abcdef";
     try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral(name), try wideName(name, &wide));
     try std.testing.expectError(error.ClipboardMapping, wideName("Other\\0123456789abcdef0123456789abcdef", &wide));
     try std.testing.expectError(error.ClipboardMapping, wideName(prefix ++ "0123456789abcdef0123456789abcdeg", &wide));
-    try std.testing.expectError(error.ClipboardLimit, serve(name, "0"));
-    try std.testing.expectError(error.ClipboardLimit, serve(name, "1048577"));
+    try std.testing.expectEqual(@as(usize, 0), try requestCapacity(.{ .publish = "" }));
+    try std.testing.expectEqual(@as(usize, 3), try requestCapacity(.{ .publish = "abc" }));
+    try std.testing.expectError(error.ClipboardLimit, requestCapacity(.{ .read = 0 }));
+    try std.testing.expectError(error.ClipboardLimit, requestCapacity(.{ .read = read_limit + 1 }));
+    try std.testing.expectError(error.ClipboardLimit, serve(name, "67108865"));
 }

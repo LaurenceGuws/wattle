@@ -18,16 +18,21 @@ buffers are never borrowed after the synchronous call. Win32 requires
 that operation may leave the clipboard empty. No line-ending rewriting,
 background polling or application consent policy. Text only.
 
-`transfer.Read` provides a separate bounded process lifetime for native text
-retrieval. A consumer dispatches the reserved child argument to `transfer.serve`
+`transfer.Transfer` provides a separate bounded process lifetime for native text
+retrieval and publication. A consumer dispatches the reserved child argument to `transfer.serve`
 before starting the graphical runtime. Each request owns an exclusive random
 page-file mapping, a suspended child of the same executable and a kill-on-close
 job. The process handle is the only completion interest. The caller chooses the
 deadline and can cancel without joining a foreign clipboard provider. Keep the
 cancelled process handle until signalled before admitting another request.
-Collection borrows validated UTF-8 from the mapping only after process exit.
+Collection borrows validated UTF-8 or the exact successfully published source
+payload from the mapping only after process exit. Read destinations must remain
+foreground. An admitted immutable publication retains its user-granted authority
+across focus loss while the consumer's exact HWND remains live.
 Closing the owner retires the job and parent mapping without waiting for a
-provider. The synchronous `publish` operation retains its existing contract.
+provider. An interrupted publication may already have emptied or changed the
+clipboard. A caller applying a cut must wait for successful completion and
+revalidate the selection. Immediate `read` and `publish` retain their exact contracts.
 
 The compiler's Windows SDK header supplies the Win32 ABI without a C
 runtime dependency. `test-build` cross-builds the native unit proof. The

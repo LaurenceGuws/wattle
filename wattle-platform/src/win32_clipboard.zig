@@ -16,8 +16,8 @@ pub const Error = error{
 
 const win32 = @import("win32-abi");
 
-/// Isolated read lifetime for callers that cannot block their graphical reactor.
-pub const transfer = @import("win32_clipboard_read.zig");
+/// Isolated transfer lifetime for callers that cannot block their graphical reactor.
+pub const transfer = @import("win32_clipboard_transfer.zig");
 
 /// Copy exactly the supplied UTF-8 into a NUL-terminated UTF-16 allocation.
 /// Both UTF-8 input and requested UTF-16 storage (including the terminator) are
