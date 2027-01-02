@@ -105,7 +105,7 @@ test "D3D12 full seeded Zoo exact against CPU across target replacement and dose
     var cpu = try scene.Scene.init(allocator, scene.logical, scene.max_dose);
     defer cpu.deinit();
     {
-        var workload = try d3d12_scene.Scene.init(allocator, renderer);
+        var workload = try d3d12_scene.Scene.init(allocator, renderer, 1);
         defer workload.deinit();
 
         const sizes = [_]render.Extent{ .{ .width = 360, .height = 260 }, .{ .width = 900, .height = 650 }, .{ .width = 3840, .height = 2160 }, .{ .width = 360, .height = 260 } };
@@ -130,11 +130,11 @@ test "D3D12 full seeded Zoo exact against CPU across target replacement and dose
             for (0..3) |iteration| {
                 const seed = 19;
                 const step: u32 = @intCast(iteration);
-                try workload.prepare(viewport, seed, step);
+                try workload.prepare(viewport, seed, step, 0);
                 const frame = try renderer.begin(id, viewport);
                 var recording = true;
                 errdefer if (recording) frame.abort() catch |err| std.debug.panic("frame retirement: {t}", .{err});
-                try workload.draw(frame, seed, step, dose);
+                try workload.draw(frame, seed, step, dose, 0);
                 const receipt = try frame.submit();
                 recording = false;
                 try receipt.wait(timeout_ms);

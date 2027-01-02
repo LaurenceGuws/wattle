@@ -98,6 +98,34 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
                 const canary_install = &b.addInstallArtifact(canary, .{}).step;
                 presentation_build.dependOn(canary_install);
                 build_step.dependOn(canary_install);
+                const race_build = b.step("zoo-win32-race-build", "Build the matched native Win32 CPU and D3D12 Zoo racers");
+                if (b.lazyDependency("cli_mod", .{ .target = target, .optimize = optimize })) |cli_dep| {
+                    const frame_timing = b.createModule(.{ .root_source_file = b.path("utils/frame_timing.zig"), .target = target, .optimize = optimize });
+                    const timing_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("utils/frame_timing.zig"), .target = b.graph.host, .optimize = .debug }), .use_llvm = false, .use_lld = false });
+                    const timing_run = b.addRunArtifact(timing_tests);
+                    race_build.dependOn(&timing_run.step);
+                    test_step.dependOn(&timing_run.step);
+                    inline for ([_]bool{ false, true }) |d3d12| {
+                        const race = b.createModule(.{ .root_source_file = b.path("zoo/win32_race.zig"), .target = target, .optimize = optimize });
+                        race.addImport("wattle_render", render.?);
+                        race.addImport("wattle_ui", ui.?);
+                        race.addImport("wattle_image", image.?);
+                        race.addImport("wattle_window_win32", win32);
+                        race.addImport("win32-abi", win32.import_table.get("win32-abi").?);
+                        race.addImport("cli", cli_dep.module("cli"));
+                        race.addImport("frame-timing", frame_timing);
+                        if (d3d12) race.addImport("wattle_render_d3d12", b.modules.get("wattle_render_d3d12").?);
+                        race.addOptions("selection", options);
+                        const race_selection = b.addOptions();
+                        race_selection.addOption(bool, "d3d12", d3d12);
+                        race.addOptions("race_selection", race_selection);
+                        race.linkSystemLibrary("dwmapi", .{});
+                        const executable_name = if (d3d12) "wattle-zoo-win32-d3d12-race" else "wattle-zoo-win32-cpu-race";
+                        const racer = b.addExecutable(.{ .name = executable_name, .root_module = race, .use_llvm = true, .use_lld = true });
+                        race_build.dependOn(&b.addInstallArtifact(racer, .{}).step);
+                        test_step.dependOn(&racer.step);
+                    }
+                }
             }
         }
         const refusal = b.addFail("Selected operation requires a Wayland Zoo implementation");

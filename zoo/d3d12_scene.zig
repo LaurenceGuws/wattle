@@ -30,12 +30,14 @@ pub const Scene = struct {
     renderer: *gpu.Renderer,
     raster: []u8,
     sprite: render.Texture,
-    video_texture: render.Texture,
+    streams: [2]render.Texture = undefined,
+    stream_count: usize,
     painter: ?*Painter = null,
     scale: f32 = 0,
 
     /// Admit the actual decoded sprite and one reusable raster stream.
-    pub fn init(allocator: std.mem.Allocator, renderer: *gpu.Renderer) !Scene {
+    pub fn init(allocator: std.mem.Allocator, renderer: *gpu.Renderer, stream_count: usize) !Scene {
+        if (stream_count == 0 or stream_count > 2) return error.InvalidStreamCount;
         var decoded = try scene.decodeSprite(allocator);
         defer decoded.deinit();
         const sprite = try renderer.createTexture(try scene.view(decoded.pixels, .{ .width = decoded.width, .height = decoded.height }));
@@ -43,20 +45,31 @@ pub const Scene = struct {
         const raster = try allocator.alloc(u8, scene.video.width * scene.video.height * 4);
         errdefer allocator.free(raster);
         @memset(raster, 0);
-        const stream = try renderer.createTexture(try scene.view(raster, scene.video));
-        return .{ .allocator = allocator, .renderer = renderer, .raster = raster, .sprite = sprite, .video_texture = stream };
+        var result: Scene = .{ .allocator = allocator, .renderer = renderer, .raster = raster, .sprite = sprite, .stream_count = 0 };
+        errdefer for (result.streams[0..result.stream_count]) |stream| {
+            renderer.destroyTexture(stream) catch |err| std.debug.panic("stream retirement: {t}", .{err});
+        };
+        const source = try scene.view(raster, scene.video);
+        for (result.streams[0..stream_count]) |*stream| {
+            stream.* = try renderer.createTexture(source);
+            result.stream_count += 1;
+        }
+        return result;
     }
 
     /// Retire the painter and both retained textures after submitted work.
     pub fn deinit(self: *Scene) void {
         if (self.painter) |painter| painter.deinit();
-        self.renderer.destroyTexture(self.video_texture) catch |err| std.debug.panic("stream retirement: {t}", .{err});
+        for (self.streams[0..self.stream_count]) |stream| {
+            self.renderer.destroyTexture(stream) catch |err| std.debug.panic("stream retirement: {t}", .{err});
+        }
         self.renderer.destroyTexture(self.sprite) catch |err| std.debug.panic("sprite retirement: {t}", .{err});
         self.allocator.free(self.raster);
     }
 
     /// Update the exact stream and painter density before borrowing a frame.
-    pub fn prepare(self: *Scene, viewport: render.Viewport, seed: u32, iteration: u32) !void {
+    pub fn prepare(self: *Scene, viewport: render.Viewport, seed: u32, iteration: u32, stream: usize) !void {
+        if (stream >= self.stream_count) return error.InvalidStream;
         const scale = @min(@as(f32, @floatFromInt(viewport.physical.width)) / scene.logical.width, @as(f32, @floatFromInt(viewport.physical.height)) / scene.logical.height);
         if (self.painter == null or self.scale != scale) {
             const painter = try Painter.init(self.allocator, self.renderer, .{ .font_size = 18, .scale = scale });
@@ -65,12 +78,13 @@ pub const Scene = struct {
             self.scale = scale;
         }
         const source = try scene.generateRaster(self.raster, seed, iteration);
-        try self.renderer.updateTexture(self.video_texture, .{ .x = 0, .y = 0 }, source);
+        try self.renderer.updateTexture(self.streams[stream], .{ .x = 0, .y = 0 }, source);
     }
 
     /// Record the shared full scene through the exact acquired canvas.
-    pub fn draw(self: *Scene, frame: gpu.Frame, seed: u32, iteration: u32, dose: u32) !void {
+    pub fn draw(self: *Scene, frame: gpu.Frame, seed: u32, iteration: u32, dose: u32, stream: usize) !void {
+        if (stream >= self.stream_count) return error.InvalidStream;
         try frame.clear(scene.background);
-        try scene.paintContent(Painter, try frame.canvas(), self.painter.?, self.video_texture, self.sprite, seed, iteration, dose);
+        try scene.paintContent(Painter, try frame.canvas(), self.painter.?, self.streams[stream], self.sprite, seed, iteration, dose);
     }
 };

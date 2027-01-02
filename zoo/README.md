@@ -60,6 +60,35 @@ mode requests square compositor corners for the canary's full rectangular
 pixel comparison, presents the finite scene without taking keyboard focus,
 compares the displayed client rectangle in memory and closes both windows.
 
+The matched Win32 race is built by `zig build zoo-win32-race-build`
+with D3D12, full UI/Image and Win32 selected. The two optimized executables
+are `wattle-zoo-win32-cpu-race` and `wattle-zoo-win32-d3d12-race`.
+Their `verify` action emits deterministic per-frame XRGB identities at
+doses 0, 64, 1024 and 4096 outside measured work. The `race` action
+measures warm idle, refresh-paced and uncapped dose curves, one/two/four
+window lifecycle and repeated physical resize. `--seconds` admits an
+active interval of 1–10 seconds per dose. Both use actual visible Window
+owners; the second window stays visible and the other two remain hidden
+after one initial draw. The D3D12 lane shares its painter and sprite and
+uses two stream textures with exact per-stream completion before update.
+Normal timed draws contain no readback.
+
+Typed RACE JSON receipts include QPC wall and frame-service latency,
+process CPU time, accepted submissions, missed pace slots, busy retries
+and renderer-owned allocation bytes. The clocks and submitted counts do
+not claim per-window scanout timing. `--observe` emits an acknowledged
+snapshot marker and waits on one bounded, PID-scoped Win32 event (name
+provided in the receipt), allowing an external sampler to observe working
+set, private working set, GPU memory and compositor state between trials.
+The timed interval excludes snapshot waiting and serialization.
+The separate `render-only` action warms each dose and measures the same
+scene on owned targets with no window presentation. Its D3D12 receipt
+includes host time spent on stream reuse, preparation, recording and
+submission, and waits for completed GPU work before timing closes.
+`idle-probe --seconds 30` distinguishes process CPU from caller-thread
+CPU through a bounded idle observation, an explicit DWM flush and one
+interval-zero flip. These diagnostics retain their own timing receipts.
+
 The initial scene combines a decoded static sprite, a changing 320x180
 RGBA raster, retained texture updates, fractional sprite placement, opacity,
 nearest/bilinear filtering, text shaping, glyph textures and a text-field

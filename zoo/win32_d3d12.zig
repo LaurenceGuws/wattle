@@ -179,7 +179,7 @@ fn prove(allocator: std.mem.Allocator, visible: bool) !void {
 
     const renderer = try gpu.Renderer.init(allocator, d3d12_scene.options(4));
     defer renderer.deinit() catch |err| std.debug.panic("renderer retirement: {t}", .{err});
-    var workload = try d3d12_scene.Scene.init(allocator, renderer);
+    var workload = try d3d12_scene.Scene.init(allocator, renderer, 1);
     defer workload.deinit();
     var reference_scene = try scene.Scene.init(allocator, scene.logical, scene.max_dose);
     defer reference_scene.deinit();
@@ -193,7 +193,7 @@ fn prove(allocator: std.mem.Allocator, visible: bool) !void {
     const sizes = [_]window.Extent{ initial, .{ .width = if (visible) 720 else 900, .height = if (visible) 520 else 650 }, initial };
     const doses = [_]u32{ 64, 1024, scene.max_dose };
     const sprite = workload.sprite;
-    const stream = workload.video_texture;
+    const stream = workload.streams[0];
     const interval: u32 = if (visible) 1 else 0;
     for (sizes, doses, 0..) |size, dose, phase| {
         try surface.setExtent(size);
@@ -203,7 +203,7 @@ fn prove(allocator: std.mem.Allocator, visible: bool) !void {
         try t.expectEqual(physical, chain.extent().?);
         try t.expectEqual(render.Extent{ .width = sibling_size.width, .height = sibling_size.height }, other.extent().?);
         try t.expectEqual(sprite, workload.sprite);
-        try t.expectEqual(stream, workload.video_texture);
+        try t.expectEqual(stream, workload.streams[0]);
         const viewport = try render.Viewport.fitExtent(physical, scene.logical);
         const stride = @as(usize, size.width) * 4 + 12;
         const expected = try allocator.alloc(u8, stride * size.height);
@@ -218,11 +218,11 @@ fn prove(allocator: std.mem.Allocator, visible: bool) !void {
         const seed = 19;
         for (0..3) |iteration| {
             const step: u32 = @intCast(phase * 3 + iteration);
-            try workload.prepare(viewport, seed, step);
+            try workload.prepare(viewport, seed, step, 0);
             const frame = try chain.begin(viewport, timeout_ms);
             var recording = true;
             errdefer if (recording) frame.abort() catch |err| std.debug.panic("frame retirement: {t}", .{err});
-            try workload.draw(frame, seed, step, dose);
+            try workload.draw(frame, seed, step, dose, 0);
             // zig-audit: acknowledge discard
             // reason: The chain owns the exact submitted occurrence and its readback/Present lifecycle.
             _ = try frame.submit();
@@ -237,7 +237,7 @@ fn prove(allocator: std.mem.Allocator, visible: bool) !void {
         const frame = try chain.begin(viewport, timeout_ms);
         var recording = true;
         errdefer if (recording) frame.abort() catch |err| std.debug.panic("frame retirement: {t}", .{err});
-        try workload.draw(frame, seed, @intCast(phase * 3 + 2), dose);
+        try workload.draw(frame, seed, @intCast(phase * 3 + 2), dose, 0);
         // zig-audit: acknowledge discard
         // reason: The exact pending fence is retired by the chain on reuse or resize.
         _ = try frame.submit();
