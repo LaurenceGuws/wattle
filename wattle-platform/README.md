@@ -18,6 +18,17 @@ buffers are never borrowed after the synchronous call. Win32 requires
 that operation may leave the clipboard empty. No line-ending rewriting,
 background polling or application consent policy. Text only.
 
+`transfer.Read` provides a separate bounded process lifetime for native text
+retrieval. A consumer dispatches the reserved child argument to `transfer.serve`
+before starting the graphical runtime. Each request owns an exclusive random
+page-file mapping, a suspended child of the same executable and a kill-on-close
+job. The process handle is the only completion interest. The caller chooses the
+deadline and can cancel without joining a foreign clipboard provider. Keep the
+cancelled process handle until signalled before admitting another request.
+Collection borrows validated UTF-8 from the mapping only after process exit.
+Closing the owner retires the job and parent mapping without waiting for a
+provider. The synchronous `publish` operation retains its existing contract.
+
 The compiler's Windows SDK header supplies the Win32 ABI without a C
 runtime dependency. `test-build` cross-builds the native unit proof. The
 Zoo integrates actual publication and readback between HWNDs on its own

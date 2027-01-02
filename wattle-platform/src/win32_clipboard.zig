@@ -16,6 +16,9 @@ pub const Error = error{
 
 const win32 = @import("win32-abi");
 
+/// Isolated read lifetime for callers that cannot block their graphical reactor.
+pub const transfer = @import("win32_clipboard_read.zig");
+
 /// Copy exactly the supplied UTF-8 into a NUL-terminated UTF-16 allocation.
 /// Both UTF-8 input and requested UTF-16 storage (including the terminator) are
 /// bounded by max_bytes. Newline and selection policy belong to the caller.
@@ -130,4 +133,8 @@ test "clipboard decode admits complete text or leaves caller output intact" {
     const decoded = try copyText(sample[0 .. sample.len + 1], &destination, 32);
     try t.expectEqualStrings("café 🦉", decoded);
     try t.expectEqual(@as(u8, 0xcc), destination[decoded.len]);
+}
+
+test {
+    std.testing.refAllDecls(transfer);
 }
