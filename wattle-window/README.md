@@ -56,7 +56,10 @@ with a typed borrowed HWND for caller-authorized platform integration.
   closed IMM context carries the actual layout's unlocked primary/shifted
   identities and its bounded UTF-8 translation. One stateful ToUnicodeEx
   call owns that occurrence, with read-only identity queries outside pending
-  dead-key composition. Native system, Unicode packet and open IME input
+  dead-key composition. Other queued Alt chords borrow read-only translation
+  and retain their actual modifiers. Native window commands and Alt-number
+  sequences keep TranslateMessage and default system handling, with an
+  explicit system-owned key fact. Unicode packet and open IME input also
   retain TranslateMessage. Independent character messages identify their
   native source. `cancelKeyComposition` retires a directly owned dead key
   on a logical field boundary. A caller with logical fields dispatches and

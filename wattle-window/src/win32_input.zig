@@ -58,6 +58,8 @@ pub const Key = struct {
     previously_down: bool,
     system: bool,
     alt_context: bool,
+    /// The native window action or Alt-number entry owns this occurrence.
+    system_owned: bool = false,
     repeat_count: u16,
     modifiers: Modifiers,
     layout: ?LayoutIdentity = null,
@@ -226,7 +228,7 @@ pub const State = struct {
 
     /// Receive the exact window-procedure message. Null retains default Win32
     /// behavior, including Alt+F4, system menu and native IME processing.
-    pub fn message(self: *State, hwnd: Handle, kind: u32, wparam: usize, lparam: isize, translation: ?*Translation) ?isize {
+    pub fn message(self: *State, hwnd: Handle, kind: u32, wparam: usize, lparam: isize, translation: ?*Translation, alt_number_active: bool) ?isize {
         const payload: u32 = @truncate(@as(usize, @bitCast(lparam)));
         switch (kind) {
             win32.WM_SETFOCUS, win32.WM_KILLFOCUS => self.focus(kind == win32.WM_SETFOCUS),
@@ -244,6 +246,7 @@ pub const State = struct {
                     self.fail(failure);
                     return null;
                 };
+                if (alt_number_active and !usesNativeTranslation(key.virtual_key)) key.system_owned = true;
                 if (translation) |owner| {
                     owner.translate(hwnd, &key, &state) catch |failure| {
                         self.fail(failure);
@@ -372,8 +375,9 @@ const no_state_change = 4;
 const empty_keyboard: [256]u8 = @splat(0);
 
 /// The display owns the thread's direct dead-key occurrence. Native IME and
-/// system messages retain TranslateMessage; only a dequeued ordinary keydown
-/// can enter this owner. A sent key message cannot authorize translated text.
+/// reserved system messages retain TranslateMessage. Other queued Alt chords
+/// use read-only translation so they cannot advance the native Alt-number state.
+/// A sent key message cannot authorize translated text.
 pub const Translation = struct {
     dead: ?struct { hwnd: Handle, layout: win32.HKL, retiring: bool = false } = null,
 
@@ -394,15 +398,17 @@ pub const Translation = struct {
 
     fn translate(self: *Translation, hwnd: Handle, key: *Key, state: *const [256]u8) Error!void {
         std.debug.assert(key.pressed);
-        std.debug.assert(!key.system);
+        std.debug.assert(!key.system_owned);
+        if (key.system) try self.cancel(hwnd);
         const layout = win32.GetKeyboardLayout(0) orelse return error.KeyboardState;
         if (self.dead) |pending| {
             if (pending.hwnd != hwnd or pending.layout != layout or pending.retiring) try self.cancel(pending.hwnd);
         }
         const composing = self.dead != null;
         var units: [translation_units]u16 = undefined;
-        const count = win32.ToUnicodeEx(key.virtual_key, key.scan_code, state, &units, units.len, 0, layout);
+        const count = win32.ToUnicodeEx(key.virtual_key, key.scan_code, state, &units, units.len, if (key.system) no_state_change else 0, layout);
         if (count < 0) {
+            if (key.system) return;
             self.dead = .{ .hwnd = hwnd, .layout = layout };
             key.compose_consumed = true;
             key.layout = null;
@@ -453,6 +459,30 @@ fn acceptTranslation(key: *Key, units: []const u16) Error!void {
         const size = std.unicode.utf8Encode(scalar, key.text[key.text_len..]) catch return error.InputEncoding;
         key.text_len += size;
     }
+}
+
+/// Native Alt-number entry starts at a nonextended digit position or
+/// keypad Plus (Windows also supports optional hexadecimal Alt entry).
+pub fn startsNativeAltNumber(virtual_key: usize, payload: u32) bool {
+    if (payload & (1 << 29) == 0) return false;
+    if (virtual_key >= win32.VK_NUMPAD0 and virtual_key <= win32.VK_NUMPAD9) return true;
+    if (virtual_key == win32.VK_ADD) return true;
+    if (payload & (1 << 24) != 0) return false;
+    const scan: u8 = @truncate(payload >> 16);
+    return switch (scan) {
+        0x47...0x49, 0x4b...0x4d, 0x4f...0x53 => true,
+        else => false,
+    };
+}
+
+/// Windows owns these Alt system commands and native numeric entry.
+pub fn systemOwned(virtual_key: usize, payload: u32) bool {
+    if (payload & (1 << 29) == 0) return false;
+    if (startsNativeAltNumber(virtual_key, payload)) return true;
+    return switch (virtual_key) {
+        win32.VK_F4, win32.VK_SPACE, win32.VK_TAB, win32.VK_ESCAPE, win32.VK_F6, win32.VK_SNAPSHOT => true,
+        else => false,
+    };
 }
 
 /// Keys that must retain native message translation even with a closed IME.
@@ -543,6 +573,7 @@ fn decodeKey(kind: u32, wparam: usize, payload: u32, snapshot_value: Modifiers) 
         .previously_down = previously_down,
         .system = kind == win32.WM_SYSKEYDOWN or kind == win32.WM_SYSKEYUP,
         .alt_context = payload & (1 << 29) != 0,
+        .system_owned = (kind == win32.WM_SYSKEYDOWN or kind == win32.WM_SYSKEYUP) and systemOwned(virtual_key, payload),
         .repeat_count = repeats,
         .modifiers = snapshot_value,
     };
@@ -700,4 +731,17 @@ test "direct translated text validates scalars and drops only control characters
     try std.testing.expectEqualStrings("A🦉é", key.utf8());
     key.text_len = 0;
     try std.testing.expectError(error.InputEncoding, acceptTranslation(&key, &.{0xd800}));
+}
+
+test "Win32 Alt system commands and number positions retain native ownership" {
+    const alt_context: u32 = 1 << 29;
+    try std.testing.expect(systemOwned(win32.VK_F4, alt_context));
+    try std.testing.expect(systemOwned(win32.VK_SPACE, alt_context));
+    try std.testing.expect(!systemOwned(win32.VK_F4, 0));
+    try std.testing.expect(!systemOwned('A', alt_context | (0x1e << 16)));
+    try std.testing.expect(startsNativeAltNumber(win32.VK_NUMPAD1, alt_context | (0x4f << 16)));
+    try std.testing.expect(startsNativeAltNumber(win32.VK_END, alt_context | (0x4f << 16)));
+    try std.testing.expect(!systemOwned(win32.VK_END, alt_context | (1 << 24) | (0x4f << 16)));
+    try std.testing.expect(startsNativeAltNumber(win32.VK_ADD, alt_context | (0x4e << 16)));
+    try std.testing.expect(!systemOwned(win32.VK_DIVIDE, alt_context | (1 << 24) | (0x35 << 16)));
 }

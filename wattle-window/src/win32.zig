@@ -159,11 +159,21 @@ pub const Display = opaque {
             if (message.message == win32.WM_QUIT) return .{ .messages = count + 1, .quit = true };
             std.debug.assert(owner.queued_key == null);
             if (message.hwnd) |hwnd| {
+                if ((message.message == win32.WM_KEYUP or message.message == win32.WM_SYSKEYUP or
+                    message.message == win32.WM_KEYDOWN or message.message == win32.WM_SYSKEYDOWN) and
+                    owner.alt_number == hwnd and win32.GetKeyState(win32.VK_MENU) >= 0)
+                {
+                    owner.alt_number = null;
+                }
                 if ((message.message == win32.WM_KEYDOWN or message.message == win32.WM_SYSKEYDOWN) and
                     hwnd == win32.GetFocus() and win32.GetClassLongW(hwnd, win32.GCW_ATOM) == owner.class_atom)
                 {
-                    if (message.message == win32.WM_KEYDOWN and !input.usesNativeTranslation(message.wParam) and !try input.imeOpen(hwnd)) {
-                        owner.queued_key = .{ .hwnd = hwnd, .wparam = message.wParam, .lparam = message.lParam };
+                    const payload: u32 = @truncate(@as(usize, @bitCast(message.lParam)));
+                    const system = message.message == win32.WM_SYSKEYDOWN;
+                    if (system and input.startsNativeAltNumber(message.wParam, payload)) owner.alt_number = hwnd;
+                    const local = owner.alt_number != hwnd and (!system or (payload & (1 << 29) != 0 and !input.systemOwned(message.wParam, payload)));
+                    if (local and !input.usesNativeTranslation(message.wParam) and !try input.imeOpen(hwnd)) {
+                        owner.queued_key = .{ .hwnd = hwnd, .kind = message.message, .wparam = message.wParam, .lparam = message.lParam };
                     } else if (message.wParam != win32.VK_SHIFT and message.wParam != win32.VK_LSHIFT and message.wParam != win32.VK_RSHIFT) {
                         try owner.translation.cancel(hwnd);
                     }
@@ -214,7 +224,9 @@ const DisplayState = struct {
     thread: u32,
     instance: Handle,
     class_atom: u16,
-    queued_key: ?struct { hwnd: Handle, wparam: usize, lparam: isize } = null,
+    queued_key: ?struct { hwnd: Handle, kind: u32, wparam: usize, lparam: isize } = null,
+    // The native Alt-number sequence keeps keyboard translation until Alt retires.
+    alt_number: ?Handle = null,
     translation: input.Translation = .{},
     previous_dpi: Handle,
     limits: Limits,
@@ -733,11 +745,12 @@ fn windowProcedure(window_handle: win32.HWND, message: u32, wparam: usize, lpara
     // reason: WM_NCCREATE previously stored the exact live SurfaceState address in this HWND.
     const window: *SurfaceState = @ptrFromInt(address);
     if (message == win32.WM_KILLFOCUS or message == win32.WM_INPUTLANGCHANGE or message == win32.WM_NCDESTROY) {
+        if (window.display.alt_number == hwnd) window.display.alt_number = null;
         window.display.translation.cancel(hwnd) catch |failure| window.input_state.fail(failure);
     }
     var translation: ?*input.Translation = null;
     if (window.display.queued_key) |queued| {
-        if (message == win32.WM_KEYDOWN and queued.hwnd == hwnd and queued.wparam == wparam and queued.lparam == lparam) {
+        if (message == queued.kind and queued.hwnd == hwnd and queued.wparam == wparam and queued.lparam == lparam) {
             window.display.queued_key = null;
             translation = &window.display.translation;
         }
@@ -802,7 +815,7 @@ fn windowProcedure(window_handle: win32.HWND, message: u32, wparam: usize, lpara
             else => {},
         }
     }
-    if (window.input_state.message(hwnd, message, wparam, lparam, translation)) |result| return result;
+    if (window.input_state.message(hwnd, message, wparam, lparam, translation, window.display.alt_number == hwnd)) |result| return result;
     return win32.DefWindowProcW(hwnd, message, wparam, lparam);
 }
 
