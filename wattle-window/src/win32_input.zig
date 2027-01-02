@@ -48,8 +48,10 @@ pub const Key = struct {
     modifiers: Modifiers,
 };
 
+/// Native source of a character fact. Managed compositions arrive as markers.
+pub const TextSource = enum { character, system, ime, unichar };
 /// One Unicode scalar and the repeat count of its character message.
-pub const Text = struct { scalar: u21, repeat_count: u16 };
+pub const Text = struct { scalar: u21, repeat_count: u16, source: TextSource = .character };
 
 /// The exact low-word MK_* facts delivered with Win32 mouse messages.
 pub const PointerKeys = packed struct(u16) {
@@ -80,6 +82,7 @@ pub const Wheel = struct { pointer: Pointer, horizontal: bool, delta: i16 };
 /// Ordered input messages. System characters are separate from committed text.
 pub const Event = union(enum) {
     focus: bool,
+    layout_changed,
     key: Key,
     text: Text,
     system_character: Text,
@@ -94,8 +97,7 @@ pub const Event = union(enum) {
 /// Current thread focus/capture and keyboard state, used after invalidation.
 pub const Snapshot = struct { focused: bool, captured: bool, modifiers: Modifiers };
 
-const CharacterKind = enum { character, system, ime, unichar };
-const HighSurrogate = struct { unit: u16, repeat_count: u16, kind: CharacterKind };
+const HighSurrogate = struct { unit: u16, repeat_count: u16, kind: TextSource };
 
 /// Internal per-surface bounded input owner. No pointers into message storage
 /// or heap allocation are retained by a callback.
@@ -155,7 +157,7 @@ pub const State = struct {
         self.push(.{ .focus = focused });
     }
 
-    fn character(self: *State, value: usize, repetitions: u16, kind: CharacterKind) void {
+    fn character(self: *State, value: usize, repetitions: u16, kind: TextSource) void {
         if (self.failure != null) return;
         if (repetitions == 0) {
             self.fail(error.InputMessage);
@@ -166,7 +168,7 @@ pub const State = struct {
                 self.fail(error.InputEncoding);
                 return;
             }
-            self.publishScalar(@intCast(value), repetitions, false);
+            self.publishScalar(@intCast(value), repetitions, kind);
             return;
         }
         const unit = std.math.cast(u16, value) orelse {
@@ -180,22 +182,22 @@ pub const State = struct {
                 return;
             }
             const scalar = 0x10000 + (@as(u21, pending.unit - 0xd800) << 10) + (unit - 0xdc00);
-            self.publishScalar(scalar, repetitions, kind == .system);
+            self.publishScalar(scalar, repetitions, kind);
         } else if (unit >= 0xd800 and unit <= 0xdbff) {
             self.high = .{ .unit = unit, .repeat_count = repetitions, .kind = kind };
         } else if (unit >= 0xdc00 and unit <= 0xdfff) {
             self.fail(error.InputEncoding);
         } else {
-            self.publishScalar(unit, repetitions, kind == .system);
+            self.publishScalar(unit, repetitions, kind);
         }
     }
 
-    fn publishScalar(self: *State, scalar: u21, repetitions: u16, system: bool) void {
+    fn publishScalar(self: *State, scalar: u21, repetitions: u16, source: TextSource) void {
         std.debug.assert(scalar <= 0x10ffff);
         std.debug.assert(scalar < 0xd800 or scalar > 0xdfff);
         std.debug.assert(repetitions != 0);
-        const text: Text = .{ .scalar = scalar, .repeat_count = repetitions };
-        self.push(if (system) .{ .system_character = text } else .{ .text = text });
+        const text: Text = .{ .scalar = scalar, .repeat_count = repetitions, .source = source };
+        self.push(if (source == .system) .{ .system_character = text } else .{ .text = text });
     }
 
     /// Receive the exact window-procedure message. Null retains default Win32
@@ -204,6 +206,10 @@ pub const State = struct {
         const payload: u32 = @truncate(@as(usize, @bitCast(lparam)));
         switch (kind) {
             win32.WM_SETFOCUS, win32.WM_KILLFOCUS => self.focus(kind == win32.WM_SETFOCUS),
+            win32.WM_INPUTLANGCHANGE => {
+                self.high = null;
+                self.push(.layout_changed);
+            },
             win32.WM_KEYDOWN, win32.WM_KEYUP, win32.WM_SYSKEYDOWN, win32.WM_SYSKEYUP => {
                 const key = decodeKey(kind, wparam, payload, modifiers()) catch |failure| {
                     self.fail(failure);
@@ -407,9 +413,9 @@ fn decodeWheel(kind: u32, wparam: usize, payload: u32) Wheel {
 
 test "bounded input queue wraps and reports invalidation before any partial delivery" {
     var input: State = .{};
-    for (0..max_events) |i| input.publishScalar(@intCast(i), 1, false);
+    for (0..max_events) |i| input.publishScalar(@intCast(i), 1, .character);
     for (0..max_events / 2) |i| try std.testing.expectEqual(@as(u21, @intCast(i)), (try input.next()).?.text.scalar);
-    for (0..max_events / 2) |i| input.publishScalar(@intCast(max_events + i), 1, false);
+    for (0..max_events / 2) |i| input.publishScalar(@intCast(max_events + i), 1, .character);
     for (max_events / 2..max_events + max_events / 2) |i| try std.testing.expectEqual(@as(u21, @intCast(i)), (try input.next()).?.text.scalar);
     try std.testing.expect((try input.next()) == null);
     for (0..max_events + 1) |_| input.push(.pointer_leave);
@@ -426,10 +432,12 @@ test "UTF-16 and UTF-32 character facts retain order, pairing and repeat counts"
     input.character(0xdd89, 2, .character);
     input.character(0x1f642, 1, .unichar);
     input.character('x', 1, .system);
+    input.character(0x3042, 1, .ime);
     try std.testing.expectEqual(Text{ .scalar = 'a', .repeat_count = 3 }, (try input.next()).?.text);
     try std.testing.expectEqual(Text{ .scalar = 0x1f989, .repeat_count = 2 }, (try input.next()).?.text);
-    try std.testing.expectEqual(@as(u21, 0x1f642), (try input.next()).?.text.scalar);
-    try std.testing.expectEqual(@as(u21, 'x'), (try input.next()).?.system_character.scalar);
+    try std.testing.expectEqual(Text{ .scalar = 0x1f642, .repeat_count = 1, .source = .unichar }, (try input.next()).?.text);
+    try std.testing.expectEqual(Text{ .scalar = 'x', .repeat_count = 1, .source = .system }, (try input.next()).?.system_character);
+    try std.testing.expectEqual(Text{ .scalar = 0x3042, .repeat_count = 1, .source = .ime }, (try input.next()).?.text);
     try std.testing.expect((try input.next()) == null);
 }
 

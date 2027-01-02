@@ -337,6 +337,21 @@ pub const Surface = opaque {
         return event;
     }
 
+    /// Check queued native input, including synchronous callback deliveries.
+    /// A caller can avoid entering a message wait with unread window facts.
+    pub fn inputPending(self: *Surface) Error!bool {
+        const window = surfaceState(self);
+        try window.display.checkThread();
+        return window.input_state.failure != null or window.input_state.count != 0;
+    }
+
+    /// Query the current UI thread's selected native input method.
+    pub fn imeSelected(self: *Surface) Error!bool {
+        const window = surfaceState(self);
+        try window.display.checkThread();
+        return ime.selected();
+    }
+
     /// Begin one explicitly managed, focused editable occurrence.
     pub fn beginIme(self: *Surface, caret: ImeCaret) Error!ImeField {
         const window = surfaceState(self);
@@ -726,9 +741,9 @@ fn windowProcedure(window_handle: win32.HWND, message: u32, wparam: usize, lpara
                 return win32.DefWindowProcW(hwnd, message, wparam, @bitCast(flags));
             },
             win32.WM_IME_CHAR => return 0,
-            win32.WM_IME_STARTCOMPOSITION, win32.WM_IME_COMPOSITION, win32.WM_IME_ENDCOMPOSITION, win32.WM_KILLFOCUS => {
-                const marker = if (message == win32.WM_KILLFOCUS)
-                    owner.focusLost()
+            win32.WM_IME_STARTCOMPOSITION, win32.WM_IME_COMPOSITION, win32.WM_IME_ENDCOMPOSITION, win32.WM_KILLFOCUS, win32.WM_INPUTLANGCHANGE => {
+                const marker = if (message == win32.WM_KILLFOCUS or message == win32.WM_INPUTLANGCHANGE)
+                    owner.retireOccurrence()
                 else
                     owner.receive(hwnd, message, @truncate(@as(usize, @bitCast(lparam))));
                 if (marker) |pending| {
@@ -739,7 +754,7 @@ fn windowProcedure(window_handle: win32.HWND, message: u32, wparam: usize, lpara
                     window.input_state.fail(failure);
                     owner.invalidate();
                 }
-                if (message != win32.WM_KILLFOCUS) return 0;
+                if (message != win32.WM_KILLFOCUS and message != win32.WM_INPUTLANGCHANGE) return 0;
             },
             else => {},
         }

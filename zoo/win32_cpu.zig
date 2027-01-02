@@ -175,7 +175,9 @@ fn proveInput(display: *window.Display, first: *window.Surface, second: *window.
     try t.expectEqual(@as(u21, 0x1f989), (try first.nextInput()).?.text.scalar);
     try t.expectEqual(@as(u21, 0x1f642), (try first.nextInput()).?.text.scalar);
     send(hwnd, abi.WM_IME_CHAR, 0x65e5, 1);
-    try t.expectEqual(@as(u21, 0x65e5), (try first.nextInput()).?.text.scalar);
+    const ime_text = (try first.nextInput()).?.text;
+    try t.expectEqual(@as(u21, 0x65e5), ime_text.scalar);
+    try t.expectEqual(.ime, ime_text.source);
     try t.expect((try first.nextInput()) == null);
     try t.expect((try second.nextInput()) == null);
 
@@ -241,8 +243,10 @@ fn proveIme(first: *window.Surface, second: *window.Surface) !void {
     const field = try first.beginIme(caret);
     try t.expectError(error.ImePending, first.beginIme(caret));
     try first.updateImeCaret(field, .{ .x = 24, .y = 44, .width = 1, .height = 24 });
+    try t.expect(!try first.inputPending());
     send(hwnd, abi.WM_CHAR, 'a', 1);
     send(hwnd, abi.WM_IME_COMPOSITION, 0, 0);
+    try t.expect(try first.inputPending());
     send(hwnd, abi.WM_IME_CHAR, 0x65e5, 1);
     send(hwnd, abi.WM_CHAR, 'b', 1);
     try t.expectEqual(@as(u21, 'a'), (try first.nextInput()).?.text.scalar);
@@ -257,6 +261,7 @@ fn proveIme(first: *window.Surface, second: *window.Surface) !void {
     try t.expect(transaction.commit == null);
     try t.expectError(error.ImeOccurrence, first.takeIme(marker, null));
     try t.expectEqual(@as(u21, 'b'), (try first.nextInput()).?.text.scalar);
+    try t.expect(!try first.inputPending());
     try t.expect((try first.nextInput()) == null);
     try first.endIme(field);
     const next_field = try first.beginIme(caret);
@@ -265,6 +270,17 @@ fn proveIme(first: *window.Surface, second: *window.Surface) !void {
     try t.expectError(error.ImeOverflow, first.nextInput());
     try t.expect((try first.nextInput()) == null);
     try first.endIme(next_field);
+    const layout_field = try first.beginIme(caret);
+    send(hwnd, abi.WM_IME_COMPOSITION, 0, 0);
+    // zig-audit: acknowledge discard
+    // reason: The private HWND receives a layout boundary using its current thread layout; observe the ordered marker and retirement below.
+    _ = abi.SendMessageW(hwnd, abi.WM_INPUTLANGCHANGE, 0, @bitCast(@intFromPtr(abi.GetKeyboardLayout(0))));
+    const before_layout = (try first.nextInput()).?.ime;
+    try t.expectEqual(layout_field, before_layout.field);
+    try first.takeIme(before_layout, null);
+    try t.expectEqual(.layout_changed, std.meta.activeTag((try first.nextInput()).?));
+    try t.expectError(error.ImeFocus, first.updateImeCaret(layout_field, caret));
+    try first.endIme(layout_field);
     const last_field = try first.beginIme(caret);
     // zig-audit: acknowledge discard
     // reason: SetFocus returns the previous HWND; the actual focus is checked below.
@@ -274,7 +290,7 @@ fn proveIme(first: *window.Surface, second: *window.Surface) !void {
     try first.endIme(last_field);
     try drainInput(first);
     try drainInput(second);
-    std.debug.print("PASS managed IME occurrence, ordered markers, overflow, focus retirement and duplicate character exclusion\n", .{});
+    std.debug.print("PASS managed IME occurrence, ordered markers, overflow, layout/focus retirement and duplicate character exclusion\n", .{});
 }
 
 fn signalWake(event: std.os.windows.HANDLE) void {
@@ -606,6 +622,14 @@ fn proveImeVisible(allocator: std.mem.Allocator) !void {
                         cursor = null;
                         changed = true;
                     }
+                },
+                .layout_changed => {
+                    if (field) |previous| try surface.endIme(previous);
+                    field = null;
+                    preedit_len = 0;
+                    cursor = null;
+                    if ((try surface.inputSnapshot()).focused) field = try surface.beginIme(caret);
+                    changed = true;
                 },
                 .ime => |marker| {
                     try surface.takeIme(marker, &transaction);

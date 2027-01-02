@@ -97,7 +97,7 @@ pub const Owner = struct {
         // zig-audit: acknowledge discard
         // reason: Validate geometry even when the current keyboard layout has no IME.
         _ = try caret.rectangle();
-        if (imeSelected()) {
+        if (selected()) {
             const context = win32.ImmGetContext(hwnd) orelse return error.ImeContext;
             defer releaseContext(hwnd, context);
             const existing = win32.ImmGetCompositionStringW(context, win32.GCS_COMPSTR, null, 0);
@@ -117,7 +117,7 @@ pub const Owner = struct {
         // zig-audit: acknowledge discard
         // reason: Validate geometry even when the current keyboard layout has no IME.
         _ = try caret.rectangle();
-        if (imeSelected()) try placeForWindow(hwnd, caret);
+        if (selected()) try placeForWindow(hwnd, caret);
         if (self.mode != .active or win32.GetFocus() != hwnd) return error.ImeFocus;
         self.caret = caret;
     }
@@ -146,9 +146,9 @@ pub const Owner = struct {
         self.delivered = null;
     }
 
-    /// Focus retirement precedes the ordinary focus-loss message. Do not
-    /// cancel another HWND's native composition from a focus callback.
-    pub fn focusLost(self: *Owner) Error!?Marker {
+    /// Native focus or layout retirement precedes the ordinary input fact.
+    /// The old input context has already lost its occurrence.
+    pub fn retireOccurrence(self: *Owner) Error!?Marker {
         if (self.mode != .active) return null;
         self.mode = .invalidated;
         if (!self.composing) return null;
@@ -250,7 +250,8 @@ pub const Owner = struct {
     }
 };
 
-fn imeSelected() bool {
+/// Whether the current UI thread has selected a native input method.
+pub fn selected() bool {
     return win32.ImmIsIME(win32.GetKeyboardLayout(0)) != 0;
 }
 
