@@ -15,31 +15,42 @@ pub const Error = driver.Error || render.Error || error{
     TargetFailed,
     WrongSubmission,
     ReadbackBudget,
-    ReadbackLayout,
+    CopyLayout,
+    PreserveBudget,
     TargetUninitialized,
 };
 
-/// Readback is acquired only for explicit capture and held until its fence.
-pub const Readback = struct {
+/// A temporary row-pitched GPU copy, held until its exact fence.
+const CopyBuffer = struct {
     buffer: *abi.ID3D12Resource,
     footprint: abi.D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     bytes: u64,
+    allocation: u64,
 
-    fn init(device: *Device, target: *Target, limit: u64) Error!Readback {
-        var desc: abi.D3D12_RESOURCE_DESC = undefined;
-        if (target.resource.lpVtbl.*.GetDesc.?(target.resource, &desc) != &desc) return error.AbiReturn;
+    fn init(device: *Device, extent: render.Extent, limit: u64, heap_type: abi.D3D12_HEAP_TYPE) Error!CopyBuffer {
+        const desc: abi.D3D12_RESOURCE_DESC = .{
+            .Dimension = abi.D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            .Width = extent.width,
+            .Height = extent.height,
+            .DepthOrArraySize = 1,
+            .MipLevels = 1,
+            .Format = abi.DXGI_FORMAT_R8G8B8A8_UNORM,
+            .SampleDesc = .{ .Count = 1 },
+            .Layout = abi.D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        };
+        const budget_error: Error = if (heap_type == abi.D3D12_HEAP_TYPE_READBACK) error.ReadbackBudget else error.PreserveBudget;
         var footprint: abi.D3D12_PLACED_SUBRESOURCE_FOOTPRINT = undefined;
         var rows: u32 = undefined;
         var row_bytes: u64 = undefined;
         var bytes: u64 = undefined;
         device.device.lpVtbl.*.GetCopyableFootprints.?(device.device, &desc, 0, 1, 0, &footprint, &rows, &row_bytes, &bytes);
         const pitch = footprint.Footprint.RowPitch;
-        if (footprint.Offset != 0 or rows != target.extent.height or row_bytes != @as(u64, target.extent.width) * 4 or
-            footprint.Footprint.Width != target.extent.width or footprint.Footprint.Height != target.extent.height or
+        if (footprint.Offset != 0 or rows != extent.height or row_bytes != @as(u64, extent.width) * 4 or
+            footprint.Footprint.Width != extent.width or footprint.Footprint.Height != extent.height or
             footprint.Footprint.Depth != 1 or footprint.Footprint.Format != desc.Format or pitch < row_bytes or
             pitch % abi.D3D12_TEXTURE_DATA_PITCH_ALIGNMENT != 0 or bytes < @as(u64, pitch) * (rows - 1) + row_bytes)
-            return error.ReadbackLayout;
-        if (bytes > limit) return error.ReadbackBudget;
+            return error.CopyLayout;
+        if (bytes > limit) return budget_error;
         const buffer_desc: abi.D3D12_RESOURCE_DESC = .{
             .Dimension = abi.D3D12_RESOURCE_DIMENSION_BUFFER,
             .Width = bytes,
@@ -50,20 +61,20 @@ pub const Readback = struct {
             .Layout = abi.D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
         };
         const allocation = try allocationInfo(device, &buffer_desc);
-        if (allocation < bytes or allocation > limit) return error.ReadbackBudget;
-        const heap: abi.D3D12_HEAP_PROPERTIES = .{ .Type = abi.D3D12_HEAP_TYPE_READBACK, .CreationNodeMask = 1, .VisibleNodeMask = 1 };
+        if (allocation < bytes or allocation > limit) return budget_error;
+        const heap: abi.D3D12_HEAP_PROPERTIES = .{ .Type = heap_type, .CreationNodeMask = 1, .VisibleNodeMask = 1 };
         var pointer: [*c]abi.ID3D12Resource = null;
         // zig-audit: acknowledge ptr_cast
         // reason: The exact IID identifies the interface pointer returned by COM.
         try driver.check(device.device.lpVtbl.*.CreateCommittedResource.?(device.device, &heap, abi.D3D12_HEAP_FLAG_NONE, &buffer_desc, abi.D3D12_RESOURCE_STATE_COPY_DEST, null, &abi.IID_ID3D12Resource, @ptrCast(&pointer)), error.ResourceCreation);
-        return .{ .buffer = try driver.require(abi.ID3D12Resource, pointer, error.ResourceCreation), .footprint = footprint, .bytes = bytes };
+        return .{ .buffer = try driver.require(abi.ID3D12Resource, pointer, error.ResourceCreation), .footprint = footprint, .bytes = bytes, .allocation = allocation };
     }
 
-    fn deinit(self: Readback) void {
+    fn deinit(self: CopyBuffer) void {
         driver.release(abi.ID3D12Resource, self.buffer);
     }
 
-    fn copy(self: Readback, destination: render.Target) Error!void {
+    fn copy(self: CopyBuffer, destination: render.Target) Error!void {
         // zig-audit: acknowledge anyopaque
         // reason: COM Map returns a void pointer to the admitted readback allocation.
         var mapped: ?*anyopaque = null;
@@ -101,7 +112,8 @@ pub const Target = struct {
     event: abi.HANDLE,
     armed: bool = false,
     pending: ?u64 = null,
-    readback: ?Readback = null,
+    readback: ?CopyBuffer = null,
+    prior: ?CopyBuffer = null,
     frame_upload: ?upload.Upload = null,
     initialized: bool = false,
     failed: bool = false,
@@ -186,11 +198,17 @@ pub const Target = struct {
     /// GPU removal or completed work is admitted by the caller before retirement.
     pub fn deinit(self: Target) void {
         if (self.readback) |buffer| buffer.deinit();
+        if (self.prior) |buffer| buffer.deinit();
         if (self.frame_upload) |buffer| buffer.deinit();
         driver.closeEvent(self.event);
         driver.release(abi.ID3D12GraphicsCommandList, self.commands);
         driver.release(abi.ID3D12CommandAllocator, self.allocator);
         driver.release(abi.ID3D12Resource, self.resource);
+    }
+
+    /// Only owned images have a lifetime and contents completely governed here.
+    pub fn isAdopted(self: *const Target) bool {
+        return self.resting == abi.D3D12_RESOURCE_STATE_PRESENT;
     }
 
     fn reset(self: *Target, pipeline: ?*abi.ID3D12PipelineState) Error!void {
@@ -213,12 +231,12 @@ pub const Target = struct {
         };
     }
 
-    fn transition(self: *Target, before: abi.D3D12_RESOURCE_STATES, after: abi.D3D12_RESOURCE_STATES) void {
+    fn transition(self: *Target, resource: *abi.ID3D12Resource, before: abi.D3D12_RESOURCE_STATES, after: abi.D3D12_RESOURCE_STATES) void {
         if (before == after) return;
         const barrier: abi.D3D12_RESOURCE_BARRIER = .{
             .Type = abi.D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
             .unnamed_0 = .{ .Transition = .{
-                .pResource = self.resource,
+                .pResource = resource,
                 .Subresource = abi.D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                 .StateBefore = before,
                 .StateAfter = after,
@@ -228,31 +246,65 @@ pub const Target = struct {
     }
 
     /// Render the immutable frame upload directly into the selected target.
-    pub fn submit(self: *Target, device: *Device, clear: render.Rgb, binding: ?draw.Binding, source_address: u64) Error!u64 {
+    /// Preservation borrows one bounded region until this submission retires.
+    pub fn submit(self: *Target, device: *Device, clear: ?render.Rgb, binding: ?draw.Binding, source_address: u64, damage: ?render.Rect) Error!u64 {
         if (self.pending != null) return error.TargetBusy;
+        std.debug.assert(self.prior == null);
+        std.debug.assert((damage != null) == (clear == null and binding != null));
+        std.debug.assert(clear != null or (self.initialized and !self.isAdopted()));
         const serial = try device.next();
+        const prior = if (damage) |region| try CopyBuffer.init(device, .{ .width = region.width, .height = region.height }, self.allocation, abi.D3D12_HEAP_TYPE_DEFAULT) else null;
+        errdefer if (prior) |buffer| buffer.deinit();
+        const prior_address = if (prior) |buffer| buffer.buffer.lpVtbl.*.GetGPUVirtualAddress.?(buffer.buffer) else source_address;
+        if (prior != null and (prior_address == 0 or prior_address % 4 != 0)) return error.InvalidAddress;
         try self.reset(device.pipeline);
         const list = self.commands;
-        self.transition(self.resting, abi.D3D12_RESOURCE_STATE_RENDER_TARGET);
-        if (binding) |parameters| {
+        if (prior) |buffer| {
+            const region = damage.?;
+            self.transition(self.resource, self.resting, abi.D3D12_RESOURCE_STATE_COPY_SOURCE);
+            const source: abi.D3D12_TEXTURE_COPY_LOCATION = .{ .pResource = self.resource, .Type = abi.D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .unnamed_0 = .{ .SubresourceIndex = 0 } };
+            const to: abi.D3D12_TEXTURE_COPY_LOCATION = .{ .pResource = buffer.buffer, .Type = abi.D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .unnamed_0 = .{ .PlacedFootprint = buffer.footprint } };
+            const box: abi.D3D12_BOX = .{
+                .left = @intCast(region.x),
+                .top = @intCast(region.y),
+                .right = @as(u32, @intCast(region.x)) + region.width,
+                .bottom = @as(u32, @intCast(region.y)) + region.height,
+                .back = 1,
+            };
+            list.lpVtbl.*.CopyTextureRegion.?(list, &to, 0, 0, 0, &source, &box);
+            self.transition(buffer.buffer, abi.D3D12_RESOURCE_STATE_COPY_DEST, abi.D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            self.transition(self.resource, abi.D3D12_RESOURCE_STATE_COPY_SOURCE, abi.D3D12_RESOURCE_STATE_RENDER_TARGET);
+        } else if (binding != null or clear != null) {
+            self.transition(self.resource, self.resting, abi.D3D12_RESOURCE_STATE_RENDER_TARGET);
+        }
+        if (binding) |value| {
+            var parameters = value;
             std.debug.assert(self.frame_upload != null and source_address != 0);
             list.lpVtbl.*.SetGraphicsRootSignature.?(list, device.signature);
             list.lpVtbl.*.OMSetRenderTargets.?(list, 1, &self.descriptor, 0, null);
             const viewport: abi.D3D12_VIEWPORT = .{ .Width = @floatFromInt(self.extent.width), .Height = @floatFromInt(self.extent.height), .MaxDepth = 1 };
-            const scissor: abi.D3D12_RECT = .{ .right = @intCast(self.extent.width), .bottom = @intCast(self.extent.height) };
+            const region = damage orelse self.extent.bounds();
+            const scissor: abi.D3D12_RECT = .{ .left = region.x, .top = region.y, .right = region.x + @as(i32, @intCast(region.width)), .bottom = region.y + @as(i32, @intCast(region.height)) };
+            if (prior) |buffer| {
+                parameters.prior_x = @intCast(region.x);
+                parameters.prior_y = @intCast(region.y);
+                parameters.prior_pitch = buffer.footprint.Footprint.RowPitch;
+            }
             list.lpVtbl.*.RSSetViewports.?(list, 1, &viewport);
             list.lpVtbl.*.RSSetScissorRects.?(list, 1, &scissor);
             list.lpVtbl.*.IASetPrimitiveTopology.?(list, abi.D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             list.lpVtbl.*.SetGraphicsRoot32BitConstants.?(list, 0, @sizeOf(draw.Binding) / 4, &parameters, 0);
             list.lpVtbl.*.SetGraphicsRootShaderResourceView.?(list, 1, self.frame_upload.?.address);
             list.lpVtbl.*.SetGraphicsRootShaderResourceView.?(list, 2, source_address);
+            list.lpVtbl.*.SetGraphicsRootShaderResourceView.?(list, 3, prior_address);
             list.lpVtbl.*.DrawInstanced.?(list, 3, 1, 0, 0);
-        } else {
-            const rgba = [4]f32{ @as(f32, @floatFromInt(clear.red)) / 255, @as(f32, @floatFromInt(clear.green)) / 255, @as(f32, @floatFromInt(clear.blue)) / 255, 1 };
+        } else if (clear) |color| {
+            const rgba = [4]f32{ @as(f32, @floatFromInt(color.red)) / 255, @as(f32, @floatFromInt(color.green)) / 255, @as(f32, @floatFromInt(color.blue)) / 255, 1 };
             list.lpVtbl.*.ClearRenderTargetView.?(list, self.descriptor, &rgba, 0, null);
         }
-        self.transition(abi.D3D12_RESOURCE_STATE_RENDER_TARGET, self.resting);
+        if (binding != null or clear != null) self.transition(self.resource, abi.D3D12_RESOURCE_STATE_RENDER_TARGET, self.resting);
         try self.close();
+        self.prior = prior;
         self.pending = serial;
         device.execute(list, serial);
         return serial;
@@ -263,6 +315,8 @@ pub const Target = struct {
         if (self.pending != serial or self.readback != null) return error.WrongSubmission;
         try device.wait(serial, self.event, &self.armed, timeout_ms);
         self.pending = null;
+        if (self.prior) |buffer| buffer.deinit();
+        self.prior = null;
         self.initialized = true;
     }
 
@@ -276,14 +330,14 @@ pub const Target = struct {
         if (self.readback == null) {
             if (self.pending != null) return error.TargetBusy;
             const serial = try device.next();
-            const buffer = try Readback.init(device, self, limit);
+            const buffer = try CopyBuffer.init(device, self.extent, limit, abi.D3D12_HEAP_TYPE_READBACK);
             errdefer buffer.deinit();
             try self.reset(null);
-            self.transition(self.resting, abi.D3D12_RESOURCE_STATE_COPY_SOURCE);
+            self.transition(self.resource, self.resting, abi.D3D12_RESOURCE_STATE_COPY_SOURCE);
             const source: abi.D3D12_TEXTURE_COPY_LOCATION = .{ .pResource = self.resource, .Type = abi.D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .unnamed_0 = .{ .SubresourceIndex = 0 } };
             const to: abi.D3D12_TEXTURE_COPY_LOCATION = .{ .pResource = buffer.buffer, .Type = abi.D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .unnamed_0 = .{ .PlacedFootprint = buffer.footprint } };
             self.commands.lpVtbl.*.CopyTextureRegion.?(self.commands, &to, 0, 0, 0, &source, null);
-            self.transition(abi.D3D12_RESOURCE_STATE_COPY_SOURCE, self.resting);
+            self.transition(self.resource, abi.D3D12_RESOURCE_STATE_COPY_SOURCE, self.resting);
             try self.close();
             self.readback = buffer;
             self.pending = serial;

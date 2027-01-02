@@ -76,9 +76,9 @@ fn compare(renderer: *raster.Renderer, id: raster.TargetId, extent: render.Exten
 test "D3D12 shader source and checked-in DXIL identities" {
     const sources = [_][]const u8{ @embedFile("draw.hlsl"), @embedFile("draw.vs.dxil"), @embedFile("draw.ps.dxil") };
     const digests = [_][]const u8{
-        "96e1ed39da445597d7288400f8af4e6fe20c43448084b38c8526c37ec69a1a41",
+        "aaf963b6a0f68952bcfc534e7db338376393e3231acb9e00e3a7e0ff9d49fba3",
         "8e1b73d389124b4316278733601431bace37d9c2f0821a2f68e5a0769ba46335",
-        "15e563d7ba94bbef402716a7dffe798d3e3fe288a2f63222af0cf805117fa0b6",
+        "f01eb2d56b3b763556dad664b9f7ec020263bcb8e50ccb985f29cf0949197010",
     };
     for (sources, digests) |source, expected| {
         var digest: [32]u8 = undefined;
@@ -107,7 +107,7 @@ test "D3D12 exact independent target leases, budgets and CPU geometry" {
     const viewport: render.Viewport = .{ .logical = .{ .width = 23, .height = 17 }, .physical = .{ .x = 1, .y = 2, .width = 33, .height = 19 } };
     const first = try renderer.begin(a, viewport);
     try t.expectError(error.FrameActive, renderer.begin(b, null));
-    try t.expectError(error.ClearRequired, first.submit());
+    try t.expectError(error.LoadRequired, first.submit());
     try first.clear(background);
     try paint(try first.canvas(), viewport.logical);
     try t.expectError(error.CommandBudget, (try first.canvas()).fill(ink));
@@ -203,6 +203,9 @@ test "D3D12 adopts the exact hidden HWND backbuffer and restores PRESENT state" 
     }
     try (try recordSamples(renderer, id, &handles, small, null)).wait(timeout_ms);
     try compare(renderer, id, small, null, &views);
+    const refused = try renderer.begin(id, null);
+    try std.testing.expectError(error.ImageUnavailable, refused.preserve());
+    try refused.abort();
     // No ShowWindow or Present. Both references and the hidden HWND retire.
 }
 
@@ -451,6 +454,7 @@ test "D3D12 bounded tile and coordinate admission, atomic mask batch and upload 
     defer if (texture_live) renderer.destroyTexture(texture) catch |err| std.debug.panic("texture retirement: {t}", .{err});
     const canvas = try frame.canvas();
     try t.expectError(error.TileBudget, canvas.fill(ink));
+    try t.expectError(error.TileBudget, canvas.roundedRect(render.FractionalRect.fromRect(small.bounds()), .{ .radius = 4, .color = ink }));
     const masks = [_]raster.Canvas.Mask{
         .{ .source = .{ .x = 0, .y = 0, .width = 1, .height = 1 }, .x = 4, .y = 5, .tint = ink },
         .{ .source = .{ .x = 1, .y = 0, .width = 1, .height = 1 }, .x = 6, .y = 7, .tint = ink },
@@ -482,4 +486,174 @@ test "D3D12 bounded tile and coordinate admission, atomic mask batch and upload 
     try t.expectError(error.UploadBudget, oversized.submit());
     try oversized.clear(second_ink);
     try (try oversized.submit()).wait(timeout_ms);
+    const patch = try renderer.begin(b, null);
+    try patch.preserve();
+    try (try patch.canvas()).fillRect(.{ .x = 0, .y = 0, .width = 1, .height = 1 }, ink);
+    try t.expectError(error.UploadBudget, patch.submit());
+    try t.expectEqual(@as(u64, 0), renderer.preserveBytes());
+    try patch.abort();
+    const pixels = try t.allocator.alloc(u32, 4096 * 2048);
+    defer t.allocator.free(pixels);
+    const bytes = std.mem.sliceAsBytes(pixels);
+    try renderer.capture(b, try render.Target.init(bytes, .{ .width_px = 4096, .height_px = 2048, .stride_bytes = 4096 * 4, .max_bytes = bytes.len }), timeout_ms);
+    for (pixels) |pixel| try t.expectEqual(second_ink.word(), pixel);
+}
+
+// zig-audit: acknowledge anytype
+// reason: Identical actual CPU and D3D12 rounded drawing contract.
+fn roundedScene(canvas: anytype, index: usize) !void {
+    try canvas.roundedRect(.{ .x = 1.25, .y = 3.5, .width = 44, .height = 26 }, .{ .radius = 13, .color = ink, .opacity = 128 });
+    try canvas.roundedRect(.{ .x = 39, .y = 8, .width = 34, .height = 22 }, .{ .radius = 4, .stroke = 1.25, .color = second_ink, .opacity = 211 });
+    try canvas.fillRect(.{ .x = 2, .y = 18, .width = 21, .height = 3 }, background);
+    const clip = try canvas.child(.{ .x = 9, .y = 6, .width = 49, .height = 31 });
+    try clip.roundedRect(.{ .x = -14.5, .y = -9.25, .width = 56.5, .height = 30.5 }, .{ .radius = 11, .corner_style = .continuous, .stroke = 2, .color = second_ink, .opacity = 97 });
+    try clip.roundedRect(.{ .x = 18.375, .y = 17.25, .width = 28.5, .height = 24.75 }, .{ .radius = 5.5, .corner_style = .continuous, .color = background });
+    try canvas.roundedRect(.{ .x = 45.5, .y = 33.5, .width = 21.25, .height = 11.5 }, .{ .radius = 300, .stroke = if (index % 2 == 0) 20 else 0.5, .color = ink });
+    try canvas.roundedRect(.{ .x = -0.5, .y = 44, .width = 9.5, .height = 8.25 }, .{ .radius = 0, .color = ink });
+    try canvas.roundedRect(.{ .x = 67, .y = 45, .width = 7, .height = 8 }, .{ .radius = 3, .color = ink, .opacity = 0 });
+}
+
+test "D3D12 analytic rounded coverage at six densities and maximum clipped radius" {
+    if (!selected.hardware_tests) return error.SkipZigTest;
+    const t = std.testing;
+    var configured = options;
+    configured.limits.max_commands = 16;
+    const renderer = try raster.Renderer.init(t.allocator, configured);
+    defer renderer.deinit() catch |err| std.debug.panic("renderer retirement: {t}", .{err});
+    const extent: render.Extent = .{ .width = 162, .height = 118 };
+    const id = try renderer.createTarget(extent);
+    defer renderer.destroyTarget(id) catch |err| std.debug.panic("target retirement: {t}", .{err});
+    const stride = extent.width * 4 + 12;
+    var expected: [stride * extent.height]u8 = @splat(0xcd);
+    var actual: [expected.len]u8 = @splat(0xcd);
+    const config: render.Target.Options = .{ .width_px = extent.width, .height_px = extent.height, .stride_bytes = stride, .max_bytes = expected.len };
+    const cpu = try render.Target.init(&expected, config);
+    const destination = try render.Target.init(&actual, config);
+    for ([_]u32{ 120, 150, 180, 192, 210, 240 }, 0..) |density, index| {
+        const viewport: render.Viewport = .{ .logical = .{ .width = 76, .height = 54 }, .physical = .{ .x = 3, .y = 2, .width = (76 * density + 60) / 120, .height = (54 * density + 60) / 120 } };
+        try cpu.clear(background);
+        try roundedScene(try render.Canvas.rootMapped(cpu, viewport), index);
+        const frame = try renderer.begin(id, viewport);
+        try frame.clear(background);
+        try roundedScene(try frame.canvas(), index);
+        try (try frame.submit()).wait(timeout_ms);
+        try renderer.capture(id, destination, timeout_ms);
+        try t.expectEqualSlices(u8, &expected, &actual);
+    }
+    // Exercise the maximum admitted physical radii near their diagonal
+    // boundaries, including 60-bit products and signed clipped geometry.
+    for ([_]render.CornerStyle{ .circular, .continuous }) |corner_style| {
+        const rect: render.FractionalRect = .{ .x = if (corner_style == .circular) -600 else -287, .y = if (corner_style == .circular) -600 else -287, .width = 4096, .height = 4096 };
+        const style: render.RoundedPaint = .{ .radius = 2048, .stroke = 1, .color = ink, .opacity = 177, .corner_style = corner_style };
+        try cpu.clear(background);
+        try (try render.Canvas.root(cpu)).roundedRect(rect, style);
+        const frame = try renderer.begin(id, null);
+        try frame.clear(background);
+        try (try frame.canvas()).roundedRect(rect, style);
+        try (try frame.submit()).wait(timeout_ms);
+        try renderer.capture(id, destination, timeout_ms);
+        try t.expectEqualSlices(u8, &expected, &actual);
+    }
+    try t.expectEqual(@as(u64, 0), renderer.textureBytes());
+    try t.expectEqual(@as(u64, 0), renderer.preserveBytes());
+    std.debug.print("D3D12 rounded six densities and maximum radius: {d} exact pixels\n", .{extent.width * extent.height * 8});
+}
+
+test "D3D12 independent preserved targets with overlapping rounded samples and exact retirement" {
+    if (!selected.hardware_tests) return error.SkipZigTest;
+    const t = std.testing;
+    const renderer = try raster.Renderer.init(t.allocator, sampleOptions());
+    defer renderer.deinit() catch |err| std.debug.panic("renderer retirement: {t}", .{err});
+    const a = try renderer.createTarget(small);
+    defer renderer.destroyTarget(a) catch |err| std.debug.panic("target retirement: {t}", .{err});
+    const b = try renderer.createTarget(small);
+    defer renderer.destroyTarget(b) catch |err| std.debug.panic("target retirement: {t}", .{err});
+    const stride = small.width * 4 + 12;
+    var expected: [2][stride * small.height]u8 = @splat(@splat(0xcd));
+    var actual: [stride * small.height]u8 = @splat(0xcd);
+    const config: render.Target.Options = .{ .width_px = small.width, .height_px = small.height, .stride_bytes = stride, .max_bytes = actual.len };
+    const destination = try render.Target.init(&actual, config);
+    var storage: [4][80]u8 = undefined;
+    const views = try makeViews(&storage);
+    var handles: [4]render.Texture = undefined;
+    var created: usize = 0;
+    defer for (handles[0..created]) |handle| {
+        renderer.destroyTexture(handle) catch |err| std.debug.panic("texture retirement: {t}", .{err});
+    };
+    for (views, 0..) |view, index| {
+        handles[index] = try renderer.createTexture(view);
+        created += 1;
+    }
+
+    const viewport: render.Viewport = .{ .logical = .{ .width = 23, .height = 17 }, .physical = .{ .x = 1, .y = 2, .width = 33, .height = 19 } };
+    const ids = [_]raster.TargetId{ a, b };
+    for (ids, 0..) |id, index| {
+        const frame = try renderer.begin(id, viewport);
+        try t.expectError(error.ImageUnavailable, frame.preserve());
+        const color = if (index == 0) background else second_ink;
+        try frame.clear(color);
+        try paint(try frame.canvas(), viewport.logical);
+        try (try frame.submit()).wait(timeout_ms);
+        const cpu = try render.Target.init(&expected[index], config);
+        try cpu.clear(color);
+        try paint(try render.Canvas.rootMapped(cpu, viewport), viewport.logical);
+    }
+
+    const empty = try renderer.begin(a, null);
+    try empty.preserve();
+    const empty_receipt = try empty.submit();
+    try t.expectEqual(@as(u64, 0), renderer.preserveBytes());
+    try t.expectError(error.TargetBusy, renderer.begin(a, null));
+    try empty_receipt.wait(timeout_ms);
+    try renderer.capture(a, destination, timeout_ms);
+    try t.expectEqualSlices(u8, &expected[0], &actual);
+
+    var receipts: [2]raster.Submission = undefined;
+    for (ids, 0..) |id, index| {
+        const frame = try renderer.begin(id, viewport);
+        try frame.clear(ink);
+        try (try frame.canvas()).fill(ink);
+        try frame.preserve(); // resets the rejected clear and its draw.
+        const canvas = try frame.canvas();
+        const reference = try render.Canvas.rootMapped(try render.Target.init(&expected[index], config), viewport);
+        const rect: render.FractionalRect = .{ .x = 4.25, .y = 3.5, .width = 13, .height = 9.5 };
+        const style: render.RoundedPaint = .{ .radius = 4.5, .stroke = 1.5, .corner_style = .continuous, .color = second_ink, .opacity = 123 };
+        try t.expectError(error.InvalidGeometry, canvas.roundedRect(rect, .{ .radius = std.math.nan(f64), .color = ink }));
+        try canvas.roundedRect(rect, style);
+        try reference.roundedRect(rect, style);
+        for (views, handles, 0..) |view, handle, format_index| {
+            const sample: render.Sample = .{
+                .destination = .{ .x = 3.25 + @as(f64, @floatFromInt(format_index)), .y = 4.25, .width = 12.5, .height = 9.5 },
+                .filter = if (index == 0) .nearest else .linear,
+                .opacity = 173,
+                .rounded_clip = .{ .bounds = .{ .x = 7, .y = 6, .width = 20, .height = 13 }, .radius = 6, .corner_style = if (format_index % 2 == 0) .circular else .continuous },
+            };
+            if (view.format == .alpha8) {
+                try canvas.drawTextureMask(handle, sample, ink);
+                try reference.drawMask(view, sample, ink);
+            } else {
+                try canvas.drawTexture(handle, sample);
+                try reference.drawImage(view, sample);
+            }
+        }
+        receipts[index] = try frame.submit();
+        try t.expectEqual(@as(u64, 65536) * (index + 1), renderer.preserveBytes());
+        try t.expectError(error.TargetBusy, renderer.begin(id, null));
+    }
+    try receipts[1].wait(timeout_ms);
+    try t.expectEqual(@as(u64, 65536), renderer.preserveBytes());
+    try receipts[0].wait(timeout_ms);
+    try t.expectEqual(@as(u64, 0), renderer.preserveBytes());
+    for (ids, 0..) |id, index| {
+        try renderer.capture(id, destination, timeout_ms);
+        try t.expectEqualSlices(u8, &expected[index], &actual);
+    }
+    const aborted = try renderer.begin(a, null);
+    try aborted.preserve();
+    try (try aborted.canvas()).fill(background);
+    try aborted.abort();
+    try t.expectError(error.StaleFrame, aborted.preserve());
+    try renderer.capture(a, destination, timeout_ms);
+    try t.expectEqualSlices(u8, &expected[0], &actual);
+    std.debug.print("D3D12 overlapping preserved targets: exact pixels, two 64 KiB copies retired\n", .{});
 }

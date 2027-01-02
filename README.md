@@ -48,9 +48,9 @@ modules. They use the compiler's SDK declarations and OS DLLs; their runtime
 requires no C library. Select the pinned bundled font libraries on Windows
 with `-Dtext-bundled=true`.
 The shared Zoo scene qualifies actual Win32 presentation and resize. The
-private D3D12 raster module admits independent targets, clipped fills,
-retained textures with exact alpha compositing and direct acquired DXGI
-backbuffers. Select it with
+private D3D12 raster module admits independent targets, rounded coverage,
+retained textures with exact alpha compositing, preservation of owned images
+and direct acquired DXGI backbuffers. Select it with
 `-Drenderer-backends=d3d12`; see the Render package contract.
 
 ## Build

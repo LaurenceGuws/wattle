@@ -85,6 +85,10 @@ pub const CornerStyle = geometry.CornerStyle;
 pub const RoundedPaint = geometry.RoundedPaint;
 /// Original target-relative rounded sample clip.
 pub const RoundedClip = geometry.RoundedClip;
+/// Backend-internal admitted rounded geometry.
+pub const RoundedShape = @import("rounded.zig").Shape;
+/// Backend-internal shape and distinct visible bounds.
+pub const RoundedProjection = @import("rounded.zig").Projection;
 /// Exact visible and unclipped sample geometry.
 pub const SamplingProjection = geometry.SamplingProjection;
 

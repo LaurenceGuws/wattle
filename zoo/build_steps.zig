@@ -56,19 +56,25 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
             win32_test.dependOn(&refusal.step);
         }
         if (render != null and ui != null and b.modules.get("wattle_render_d3d12") != null) {
-            const text_proof = b.createModule(.{ .root_source_file = b.path("zoo/d3d12_text.zig"), .target = target, .optimize = optimize });
-            text_proof.addImport("wattle_render", render.?);
-            text_proof.addImport("wattle_render_d3d12", b.modules.get("wattle_render_d3d12").?);
-            text_proof.addImport("wattle_ui", ui.?);
+            const d3d12_proof = b.createModule(.{ .root_source_file = b.path("zoo/d3d12_tests.zig"), .target = target, .optimize = optimize });
+            d3d12_proof.addImport("wattle_render", render.?);
+            d3d12_proof.addImport("wattle_render_d3d12", b.modules.get("wattle_render_d3d12").?);
+            d3d12_proof.addImport("wattle_ui", ui.?);
+            if (image) |module| d3d12_proof.addImport("wattle_image", module);
             const options = b.addOptions();
             options.addOption(bool, "hardware_tests", d3d12_tests);
-            text_proof.addOptions("selection", options);
+            options.addOption(bool, "full_scene", image != null);
+            options.addOption(bool, "gpu", false);
+            options.addOption(bool, "gles", false);
+            options.addOption(bool, "compute", false);
+            options.addOption(Sdl, "sdl", .none);
+            d3d12_proof.addOptions("selection", options);
             // The Windows Text dependencies require the qualified CRT COFF linker.
-            const proof = b.addTest(.{ .name = "wattle-zoo-d3d12-text", .root_module = text_proof, .use_llvm = true, .use_lld = true });
+            const proof = b.addTest(.{ .name = "wattle-zoo-d3d12", .root_module = d3d12_proof, .use_llvm = true, .use_lld = true });
             const run = b.addRunArtifact(proof);
             run.has_side_effects = d3d12_tests;
             test_step.dependOn(&run.step);
-            b.step("zoo-d3d12-text-test-build", "Build D3D12 real glyph-cache proof").dependOn(&b.addInstallArtifact(proof, .{}).step);
+            b.step("zoo-d3d12-test-build", "Build D3D12 real glyph-cache and Zoo scene proofs").dependOn(&b.addInstallArtifact(proof, .{}).step);
         }
         const refusal = b.addFail("Selected operation requires a Wayland Zoo implementation");
         bench.dependOn(&refusal.step);

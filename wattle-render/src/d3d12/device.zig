@@ -242,7 +242,7 @@ fn createSignature(device: *abi.ID3D12Device) Error!*abi.ID3D12RootSignature {
     const parameters = [_]abi.D3D12_ROOT_PARAMETER{
         .{
             .ParameterType = abi.D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-            .unnamed_0 = .{ .Constants = .{ .Num32BitValues = 5 } },
+            .unnamed_0 = .{ .Constants = .{ .Num32BitValues = 9 } },
             .ShaderVisibility = abi.D3D12_SHADER_VISIBILITY_PIXEL,
         },
         .{
@@ -253,6 +253,11 @@ fn createSignature(device: *abi.ID3D12Device) Error!*abi.ID3D12RootSignature {
         .{
             .ParameterType = abi.D3D12_ROOT_PARAMETER_TYPE_SRV,
             .unnamed_0 = .{ .Descriptor = .{ .ShaderRegister = 1 } },
+            .ShaderVisibility = abi.D3D12_SHADER_VISIBILITY_PIXEL,
+        },
+        .{
+            .ParameterType = abi.D3D12_ROOT_PARAMETER_TYPE_SRV,
+            .unnamed_0 = .{ .Descriptor = .{ .ShaderRegister = 2 } },
             .ShaderVisibility = abi.D3D12_SHADER_VISIBILITY_PIXEL,
         },
     };

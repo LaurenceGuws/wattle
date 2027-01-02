@@ -6,24 +6,24 @@ const driver = @import("device.zig");
 const texture = @import("textures.zig");
 const upload = @import("upload.zig");
 
-/// A rejected record must leave all three inventories unchanged.
+/// A rejected record must leave every admitted inventory unchanged.
 pub const Error = render.Error || upload.Error || std.mem.Allocator.Error || error{
     CommandBudget,
     MappingBudget,
     TileBudget,
-    UnsupportedClip,
 };
 
 const tile_side = 32;
 const Format = enum(u32) { fill, alpha8, rgba8, xrgb8888, argb8888_premultiplied };
 
-/// Exact shader ABI, four-word groups followed by two sample parameters.
+/// Exact shader ABI, three four-word groups and three parameters.
 pub const Record = extern struct {
     rect: [4]u32,
     source: [4]u32 = @splat(0), // byte offset, packed stride, format, ink
     axes: [4]u32 = @splat(0), // x/y table offsets, crop width/height
     opacity: u32 = 255,
     linear: u32 = 0,
+    shape: u32 = 0, // one-based index, zero for unrounded
 };
 
 /// Shader root constants describing one immutable submitted upload.
@@ -33,17 +33,23 @@ pub const Binding = extern struct {
     tiles_offset: u32,
     references_offset: u32,
     axes_offset: u32,
+    shapes_offset: u32,
+    prior_x: u32 = 0,
+    prior_y: u32 = 0,
+    prior_pitch: u32 = 0,
 };
 
 comptime {
-    std.debug.assert(@sizeOf(Record) == 56);
+    std.debug.assert(@sizeOf(Record) == 60);
     std.debug.assert(@offsetOf(Record, "source") == 16);
     std.debug.assert(@offsetOf(Record, "axes") == 32);
     std.debug.assert(@offsetOf(Record, "opacity") == 48);
-    std.debug.assert(@sizeOf(Binding) == 20);
+    std.debug.assert(@offsetOf(Record, "shape") == 56);
+    std.debug.assert(@sizeOf(Binding) == 36);
 }
 
-const Command = struct { record: Record, texture_id: ?render.Texture = null };
+const Command = struct { record: Record, texture_id: ?render.Texture = null, shape: ?render.RoundedShape = null };
+const shape_words = 9;
 const Tile = struct { cursor: u32 = 0, count: u32 = 0 };
 
 /// One recording's exact admitted inventory.
@@ -52,6 +58,7 @@ pub const Recording = struct {
     coordinates: usize = 0,
     references: u32 = 0,
     samples: u32 = 0,
+    shapes: u32 = 0,
 };
 
 /// CPU scratch is shared by the one recording. Each target owns the
@@ -98,10 +105,27 @@ pub const Scratch = struct {
         recording.references += references;
     }
 
+    /// Append exact admitted rounded coverage and paint.
+    pub fn rounded(self: *Scratch, recording: *Recording, projection: render.RoundedProjection, style: render.RoundedPaint) Error!void {
+        if (style.opacity == 0) return;
+        const references = try self.check(recording.*, projection.visible, 0);
+        recording.shapes += 1;
+        self.records[recording.commands] = .{
+            .shape = projection.shape,
+            .record = .{
+                .rect = rectangle(projection.visible),
+                .source = .{ 0, 0, @backingInt(Format.fill), style.color.word() },
+                .opacity = style.opacity,
+                .shape = recording.shapes,
+            },
+        };
+        recording.commands += 1;
+        recording.references += references;
+    }
+
     /// Append a checked sample using the original translated destination and
     /// exact CPU Q16 inverse mapping, including clipped/fractional draws.
-    pub fn sample(self: *Scratch, recording: *Recording, handle: render.Texture, source: *const texture.Texture, crop: render.Rect, projection: render.SamplingProjection, options: render.Sample, tint: render.Rgb) Error!void {
-        if (options.rounded_clip != null) return error.UnsupportedClip;
+    pub fn sample(self: *Scratch, recording: *Recording, handle: render.Texture, source: *const texture.Texture, crop: render.Rect, projection: render.SamplingProjection, options: render.Sample, tint: render.Rgb, shape: ?render.RoundedShape) Error!void {
         if (options.opacity == 0) return;
         const visible = projection.visible;
         const count = @as(usize, visible.width) + visible.height;
@@ -118,20 +142,40 @@ pub const Scratch = struct {
             .xrgb8888 => .xrgb8888,
             .argb8888_premultiplied => .argb8888_premultiplied,
         };
+        if (shape != null) recording.shapes += 1;
         self.records[recording.commands] = .{
             .texture_id = handle,
+            .shape = shape,
             .record = .{
                 .rect = rectangle(visible),
                 .source = .{ @intCast(offset), source.stride(), @backingInt(format), tint.word() },
                 .axes = .{ @intCast(x), @intCast(y), crop.width, crop.height },
                 .opacity = options.opacity,
                 .linear = @intFromBool(options.filter == .linear),
+                .shape = if (shape != null) recording.shapes else 0,
             },
         };
         recording.commands += 1;
         recording.coordinates += count;
         recording.references += references;
         recording.samples += 1;
+    }
+
+    /// Enclose the exact admitted visible records for a preserving copy.
+    pub fn damage(self: *const Scratch, recording: Recording) render.Rect {
+        std.debug.assert(recording.commands != 0);
+        var left: u32 = std.math.maxInt(u32);
+        var top: u32 = std.math.maxInt(u32);
+        var right: u32 = 0;
+        var bottom: u32 = 0;
+        for (self.records[0..recording.commands]) |command| {
+            const rect = command.record.rect;
+            left = @min(left, rect[0]);
+            top = @min(top, rect[1]);
+            right = @max(right, rect[0] + rect[2]);
+            bottom = @max(bottom, rect[1] + rect[3]);
+        }
+        return .{ .x = @intCast(left), .y = @intCast(top), .width = right - left, .height = bottom - top };
     }
 
     /// Mark exact retained resources once execution has consumed the recording.
@@ -148,7 +192,8 @@ pub const Scratch = struct {
         const columns = tileCount(extent.width);
         const count = @as(usize, columns) * tileCount(extent.height);
         const axes_offset = recording.commands * @sizeOf(Record);
-        const tiles_offset = axes_offset + recording.coordinates * @sizeOf(u32);
+        const shapes_offset = axes_offset + recording.coordinates * @sizeOf(u32);
+        const tiles_offset = shapes_offset + @as(usize, recording.shapes) * shape_words * @sizeOf(u32);
         const references_offset = tiles_offset + count * 8;
         const bytes = references_offset + @as(usize, recording.references) * 4;
         if (bytes > limit or bytes > std.math.maxInt(u32)) return error.UploadBudget;
@@ -179,6 +224,15 @@ pub const Scratch = struct {
         std.debug.assert(prefix == recording.references);
         for (self.records[0..recording.commands], 0..) |command, index| {
             @memcpy(storage[index * @sizeOf(Record) ..][0..@sizeOf(Record)], std.mem.asBytes(&command.record));
+            if (command.shape) |shape| {
+                const words = [shape_words]u32{
+                    @bitCast(shape.bounds.x),        @bitCast(shape.bounds.y), shape.bounds.width, shape.bounds.height,
+                    shape.rx,                        shape.ry,                 shape.inset_x,      shape.inset_y,
+                    @backingInt(shape.corner_style),
+                };
+                const offset = shapes_offset + @as(usize, command.record.shape - 1) * @sizeOf(@TypeOf(words));
+                @memcpy(storage[offset..][0..@sizeOf(@TypeOf(words))], std.mem.asBytes(&words));
+            }
             const range = TileRange.fromWords(command.record.rect);
             for (range.top..range.bottom) |row| {
                 for (range.left..range.right) |column| {
@@ -189,13 +243,14 @@ pub const Scratch = struct {
                 }
             }
         }
-        @memcpy(storage[axes_offset..tiles_offset], std.mem.sliceAsBytes(self.coordinates[0..recording.coordinates]));
+        @memcpy(storage[axes_offset..shapes_offset], std.mem.sliceAsBytes(self.coordinates[0..recording.coordinates]));
         return .{
             .clear = clear.word(),
             .tile_columns = columns,
             .tiles_offset = @intCast(tiles_offset),
             .references_offset = @intCast(references_offset),
             .axes_offset = @intCast(axes_offset),
+            .shapes_offset = @intCast(shapes_offset),
         };
     }
 };

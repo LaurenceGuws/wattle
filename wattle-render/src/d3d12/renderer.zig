@@ -14,7 +14,8 @@ pub const Error = targets.Error || commands.Error || textures.Error || std.mem.A
     TargetLimit,
     TargetsLive,
     FrameRequired,
-    ClearRequired,
+    LoadRequired,
+    ImageUnavailable,
 };
 
 /// Positive caller-owned command and target storage budgets. Capture storage
@@ -48,11 +49,13 @@ pub const PresentationHandles = struct {
 };
 
 const Table = render.texture_registry.Table(targets.Target);
+const Load = union(enum) { clear: render.Rgb, preserve };
+
 const Active = struct {
     serial: u64,
     id: TargetId,
     geometry: render.Geometry,
-    clear: ?render.Rgb = null,
+    load: ?Load = null,
     recording: commands.Recording = .{},
 };
 
@@ -163,6 +166,17 @@ pub const Renderer = opaque {
         return bytes;
     }
 
+    /// Actual temporary preserved-image allocations for pending targets.
+    pub fn preserveBytes(self: *Renderer) u64 {
+        var bytes: u64 = 0;
+        for (self.state().targets.slots) |slot| {
+            if (slot) |target| if (target.prior) |buffer| {
+                bytes += buffer.allocation;
+            };
+        }
+        return bytes;
+    }
+
     /// Admit a tightly packed retained texture into the shared arena.
     pub fn createTexture(self: *Renderer, source: render.PixelView) Error!render.Texture {
         const impl = self.state();
@@ -238,7 +252,7 @@ pub const Renderer = opaque {
     }
 
     /// Admit one recording while other targets retain their submissions.
-    /// Every frame starts with an explicit whole-target clear.
+    /// Every frame explicitly clears or preserves an admitted image.
     pub fn begin(self: *Renderer, id: TargetId, viewport: ?render.Viewport) Error!Frame {
         const impl = self.state();
         try impl.idle();
@@ -288,7 +302,16 @@ pub const Frame = struct {
     /// Set the initial target colour and discard previous unsubmitted draws.
     pub fn clear(self: Frame, color: render.Rgb) Error!void {
         const impl = try self.recording();
-        impl.active.?.clear = color;
+        impl.active.?.load = .{ .clear = color };
+        impl.active.?.recording = .{};
+    }
+
+    /// Retain the last completed owned image and discard unsubmitted draws.
+    pub fn preserve(self: Frame) Error!void {
+        const impl = try self.recording();
+        const target = try impl.lookup(impl.active.?.id);
+        if (!target.initialized or target.isAdopted()) return error.ImageUnavailable;
+        impl.active.?.load = .preserve;
         impl.active.?.recording = .{};
     }
 
@@ -310,11 +333,16 @@ pub const Frame = struct {
     pub fn submit(self: Frame) Error!Submission {
         const impl = try self.recording();
         const active = impl.active.?;
-        const clear_color = active.clear orelse return error.ClearRequired;
+        const load = active.load orelse return error.LoadRequired;
+        const clear_color = switch (load) {
+            .clear => |color| color,
+            .preserve => null,
+        };
         const target = try impl.lookup(active.id);
-        const binding = if (active.recording.commands == 0) null else try impl.scratch.prepare(impl.allocator, &impl.device, &target.frame_upload, target.extent, active.recording, clear_color, impl.limits.max_frame_bytes);
+        const binding = if (active.recording.commands == 0) null else try impl.scratch.prepare(impl.allocator, &impl.device, &target.frame_upload, target.extent, active.recording, clear_color orelse .{ .red = 0, .green = 0, .blue = 0 }, impl.limits.max_frame_bytes);
         const source_address = if (active.recording.samples != 0) impl.textures.buffer.?.address else if (binding != null) target.frame_upload.?.address else 0;
-        const serial = try target.submit(&impl.device, clear_color, binding, source_address);
+        const damage = if (clear_color == null and binding != null) impl.scratch.damage(active.recording) else null;
+        const serial = try target.submit(&impl.device, clear_color, binding, source_address, damage);
         impl.scratch.markUsed(active.recording, &impl.textures, serial);
         impl.active = null;
         impl.textures.reap(&impl.device);
@@ -395,8 +423,18 @@ pub const Canvas = struct {
         const active = &impl.active.?;
         const target = try impl.lookup(active.id);
         const visible = (try self.geometry().project(target.extent, rect)) orelse return;
-        if (active.clear == null) return error.ClearRequired;
+        if (active.load == null) return error.LoadRequired;
         try impl.scratch.fill(&active.recording, visible, color);
+    }
+
+    /// Project original rounded geometry and admit one ordered draw.
+    pub fn roundedRect(self: Canvas, local: render.FractionalRect, style: render.RoundedPaint) Error!void {
+        const impl = try self.live();
+        const active = &impl.active.?;
+        const target = try impl.lookup(active.id);
+        const projection = (try self.geometry().roundedProjection(target.extent, local, style)) orelse return;
+        if (active.load == null) return error.LoadRequired;
+        try impl.scratch.rounded(&active.recording, projection, style);
     }
 
     /// Sample a retained colour texture with exact encoded alpha.
@@ -435,11 +473,12 @@ pub const Canvas = struct {
         const active = &impl.active.?;
         const source = try impl.textures.lookup(handle);
         if ((source.format == .alpha8) != mask) return error.FormatMismatch;
-        if (options.rounded_clip != null) return error.UnsupportedClip;
         const crop = try source.extent.crop(options.source);
         const target = try impl.lookup(active.id);
-        const projection = (try self.geometry().samplingProjection(target.extent, options.destination)) orelse return;
-        if (active.clear == null) return error.ClearRequired;
-        try impl.scratch.sample(&active.recording, handle, source, crop, projection, options, tint);
+        const clip = if (options.rounded_clip) |shape| try shape.project(target.extent) else null;
+        var projection = (try self.geometry().samplingProjection(target.extent, options.destination)) orelse return;
+        if (options.rounded_clip != null) projection.visible = projection.visible.intersect((clip orelse return).visible) orelse return;
+        if (active.load == null) return error.LoadRequired;
+        try impl.scratch.sample(&active.recording, handle, source, crop, projection, options, tint, if (clip) |p| p.shape else null);
     }
 };

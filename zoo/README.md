@@ -39,12 +39,14 @@ and records the test transaction and exact single あ commit. Run only
 on an explicitly admitted desktop and type only the test text.
 
 With the Windows D3D12 renderer selected, the distribution test graph also
-builds `wattle-zoo-d3d12-text`. Its hardware proof
+builds `wattle-zoo-d3d12`. Its hardware proofs
 (`-Drenderer-backends=d3d12 -Dd3d12-tests=true -Dtext-bundled=true`)
-runs the real Wattle UI glyph painter through independently submitted
-targets. It revokes the glyph cache during recording and compares
-complete frames against CPU text output. Build the exact executable with
-`zig build zoo-d3d12-text-test-build` using the same target and options.
+run the real Wattle UI glyph painter through independently submitted
+targets, revoke the glyph cache during recording and compare complete
+frames against CPU text output. The full seeded scene uses the same decoded
+sprite, generated stream, text and editing field across target replacement
+and increasing sprite doses. Build the exact executable with
+`zig build zoo-d3d12-test-build` using the same target and options.
 The proof uses the established Windows Text LLVM/LLD linker exception.
 
 The initial scene combines a decoded static sprite, a changing 320x180

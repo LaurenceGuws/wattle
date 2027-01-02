@@ -25,8 +25,8 @@ heap serve independently owned targets. Whole-target clear and
 painter-ordered clipped solid and sampled draws use Wattle's exact
 viewport, child geometry and Q16 inverse mapping. Nearest and alpha-aware
 bilinear sampling support alpha8 coverage, straight RGBA8, XRGB8888 and
-premultiplied ARGB8888. Rounded coverage and preservation are subsequent
-capabilities.
+premultiplied ARGB8888. Circular and continuous rounded fills, inset borders
+and sampled clips share the exact 8×8 subpixel coverage contract.
 
 - `Renderer.createTarget` admits a bounded RGBA8 UNORM offscreen resource.
   `presentationHandles` lends the DXGI factory, D3D12 device and direct
@@ -47,22 +47,28 @@ capabilities.
   submitted draws retain the span through their fences. The empty arena is
   released.
 - `begin`, `Frame.clear`, `Frame.canvas`, its child/fill and retained
-  sample/mask operations record bounded geometry in caller order. A mask
+  rounded and sample/mask operations record bounded geometry in caller order. A mask
   batch rolls back all record counters on refusal. The CPU prepares exact
   Q16 axes and ordered tile references; one raster shader composes encoded
   RGB exactly once per pixel directly into the RTV. Command, coordinate,
   tile-reference and per-target upload limits bound the work. Each target
   owns its lazily acquired immutable frame upload through the fence;
   `frameBytes` reports actual committed upload bytes.
-  `submit` consumes the recording
-  and returns an occurrence-scoped submission. A different target can record
+  `Frame.preserve` admits the completed owned image and resets recorded
+  draws. Empty preservation needs no copy. Nonempty preservation copies
+  the bounding rectangle of the admitted damage to one temporary row-pitched
+  GPU buffer, bounded by the target's actual allocation bytes. The same
+  shader reads those prior pixels and writes directly to the target within
+  the damage rectangle. `preserveBytes` reports the actual temporary
+  allocation until its fence retires. Adopted flip-discard images require a
+  clear because their content lifetime belongs to DXGI.
+  `submit` consumes the recording and returns an occurrence-scoped submission. A different target can record
   and submit while the earlier target's receipt is held. Each target owns
   its allocator, command list and event; `Submission.wait(timeout_ms)`
   consumes the receipt only after its exact fence completes. A timeout retains
   ownership and can be retried. Adopted buffers return to PRESENT state.
 - `capture` acquires one bounded diagnostic readback, converts RGBA to
-  the caller's XRGB8888 storage and preserves row padding. Normal frames
-  have no readback or intermediate full-frame resource. A timed-out capture
+  the caller's XRGB8888 storage and preserves row padding. Clear-based frames have no readback or intermediate colour resource. A timed-out capture
   retains its resource and resumes on the next capture of the same target.
   Destroy idle targets before the renderer. The renderer owns no HWND or
   Present policy.
@@ -88,8 +94,9 @@ proof when regenerating a shader.
 `zig build d3d12-test-build -Dtarget=x86_64-windows-gnu -Dbackends=d3d12
 -Dd3d12-tests=true` builds the native Zig proof executable. Run it in a
 logged-in Windows session to exercise exact CPU geometry/padding, retained
-textures, all admitted alpha formats, hostile mappings, bounded admission,
-independent fence retirement/reuse, and textured drawing directly into a
+textures, all admitted alpha formats, hostile mappings, rounded coverage,
+exact preservation, bounded admission, independent fence retirement/reuse,
+and textured drawing directly into a
 hidden HWND backbuffer. No window is shown and no Present call is made.
 Hardware execution is explicitly enabled with `-Dd3d12-tests=true`.
 
